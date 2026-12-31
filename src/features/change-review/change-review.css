@@ -1,0 +1,22 @@
+/* A list on the left and the chosen entry beside it, for the panels of the security features. */
+.guard-split { display: grid; grid-template-columns: minmax(200px, 280px) minmax(0, 1fr); gap: var(--k-4); align-items: start; }
+@media (max-width: 760px) { .guard-split { grid-template-columns: minmax(0, 1fr); } }
+.guard-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--k-1); max-height: 58vh; overflow-y: auto; }
+.guard-list button {
+  width: 100%; display: grid; gap: var(--k-1); justify-items: start; padding: var(--k-2) var(--k-3); text-align: left; font: inherit; color: var(--text);
+  background: var(--k-surface); border: 1px solid var(--k-line); border-radius: var(--k-corner-small); cursor: pointer;
+}
+.guard-list button:hover { background: var(--k-raised); }
+.guard-list button[aria-current="true"] { background: var(--k-raised); border-color: var(--k-edge); }
+.guard-list strong { font-weight: 600; overflow-wrap: anywhere; }
+.guard-list small, .guard-dim { color: var(--k-dim); font-size: var(--k-type-2); }
+.guard-detail { display: grid; gap: var(--k-3); min-width: 0; }
+.guard-detail h4 { margin: 0; font-size: var(--k-type-5); overflow-wrap: anywhere; }
+.guard-items { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--k-2); }
+.guard-item { display: grid; gap: var(--k-1); padding: var(--k-3); background: var(--k-surface); border: 1px solid var(--k-line); border-radius: var(--k-corner-small); min-width: 0; }
+.guard-item code, .guard-code { font-family: var(--mono); font-size: var(--k-type-2); overflow-wrap: anywhere; white-space: pre-wrap; }
+.guard-code { margin: 0; max-height: 40vh; overflow: auto; padding: var(--k-3); background: var(--k-well); border: 1px solid var(--k-line); border-radius: var(--k-corner-small); }
+.guard-form { display: grid; gap: var(--k-2); }
+.guard-form label { display: grid; gap: var(--k-1); font-size: var(--k-type-2); color: var(--k-dim); }
+.guard-form :is(input, textarea, select) { font: inherit; font-size: var(--k-type-3); color: var(--text); background: var(--k-well); border: 1px solid var(--k-edge); border-radius: var(--k-corner-small); padding: var(--k-2); min-width: 0; }
+.guard-form textarea { font-family: var(--mono); font-size: var(--k-type-2); resize: vertical; }

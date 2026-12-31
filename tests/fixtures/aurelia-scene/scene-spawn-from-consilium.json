@@ -1,0 +1,203 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_from_consilium_1",
+  "ttl_seconds": null,
+  "title": "Consilium's cards, as its checker emits them",
+  "windows": [
+    {
+      "id": "card_chart",
+      "component": "chart",
+      "title": "A widget",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "kind": "line",
+        "categories": null,
+        "x_label": "",
+        "y_label": "",
+        "unit": "ms",
+        "series": [
+          {
+            "name": "p50",
+            "points": [
+              [
+                1,
+                20
+              ],
+              [
+                2,
+                24
+              ],
+              [
+                3,
+                19
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_table",
+      "component": "table",
+      "title": "A widget",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "columns": [
+          "Endpoint",
+          "p95 ms"
+        ],
+        "rows": [
+          [
+            "/thumb",
+            61
+          ],
+          [
+            "/render",
+            480
+          ]
+        ],
+        "caption": ""
+      }
+    },
+    {
+      "id": "card_stats",
+      "component": "stats",
+      "title": "A widget",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "items": [
+          {
+            "label": "CPU",
+            "value": 42,
+            "unit": "%",
+            "percent": 42,
+            "state": "ok",
+            "note": ""
+          },
+          {
+            "label": "Failures",
+            "value": 3,
+            "unit": "",
+            "percent": null,
+            "state": "none",
+            "note": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_steps",
+      "component": "steps",
+      "title": "A widget",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "steps": [
+          {
+            "id": "a",
+            "title": "Install",
+            "state": "done",
+            "command": "npm ci",
+            "output": "",
+            "seconds": null
+          },
+          {
+            "id": "b",
+            "title": "Build",
+            "state": "failed",
+            "command": "",
+            "output": "error TS2339",
+            "seconds": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_kanban",
+      "component": "kanban",
+      "title": "A widget",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "columns": [
+          {
+            "id": "todo",
+            "title": "To do",
+            "cards": [
+              {
+                "id": "c1",
+                "title": "Fix the cache key",
+                "owner": "Ada",
+                "note": "",
+                "tag": ""
+              }
+            ]
+          },
+          {
+            "id": "done",
+            "title": "Done",
+            "cards": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_tree",
+      "component": "tree",
+      "title": "A widget",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "nodes": [
+          {
+            "id": "root",
+            "label": "Release",
+            "parent": null,
+            "owner": "",
+            "status": "queued",
+            "note": ""
+          },
+          {
+            "id": "a",
+            "label": "Build",
+            "parent": "root",
+            "owner": "Ada",
+            "status": "running",
+            "note": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_matrix",
+      "component": "matrix",
+      "title": "A widget",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "columns": [
+          "Windows",
+          "Mac"
+        ],
+        "rows": [
+          {
+            "label": "Rust core",
+            "cells": [
+              {
+                "state": "pass",
+                "text": ""
+              },
+              {
+                "state": "fail",
+                "text": "2"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+.upkeep-parts { display: flex; flex-direction: column; gap: var(--k-5); }
+.upkeep-switches { display: grid; gap: var(--k-3); }
+.upkeep-job { display: grid; gap: var(--k-2); padding: var(--k-3) 0; border-top: 1px solid var(--k-line); }
+.upkeep-job:first-child { border-top: 0; }
+.upkeep-job > header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--k-2); }
+.upkeep-job h5 { margin: 0; font-size: var(--k-type-4); overflow-wrap: anywhere; }
+.upkeep-job dl { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: var(--k-1) var(--k-3); margin: 0; font-size: var(--k-type-2); }
+.upkeep-job dt { color: var(--k-dim); }
+.upkeep-job dd { margin: 0; overflow-wrap: anywhere; }
+.upkeep-file { font-family: var(--k-figures); overflow-wrap: anywhere; }
+@media (max-width: 640px) { .upkeep-job dl { grid-template-columns: minmax(0, 1fr); } }

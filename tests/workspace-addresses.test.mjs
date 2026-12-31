@@ -3,7 +3,7 @@ import test from "node:test";
 import {
   applyWorkspaceEvents, closeWorkspacePane, emptyWorkspaceLayout, normalizeWorkspacePath, openWorkspacePane,
   parseWorkspaceCommands, sanitizeWorkspaceLayout, workspaceAddress, workspaceAddressFromEntry, workspaceHasFiles,
-  workspaceIsOpen, workspaceMapEmbedUrl, workspacePaneLabel, workspaceTarget,
+  toggleWorkspace, workspaceIsOpen, workspaceMapEmbedUrl, workspacePaneLabel, workspaceTarget,
 } from "../src/workspace-state.mjs";
 
 test("a pane can be named by a secure web address, kept exactly as one spelling", () => {
@@ -131,7 +131,52 @@ test("only the web pane may run a page with its own origin, and it can never tak
     assert.ok(!sandbox.includes(refused), refused);
   }
   assert.match(pane, /referrerPolicy="no-referrer"/);
-  assert.match(pane, /\{!hidden && \(\s*<iframe/, "a hidden pane's page is not kept running");
+  assert.match(pane, /\{!hidden && \(target\.kind === "web"\s*\? <WebPageView[^\n]*\n\s*: frame\)\}/, "a hidden pane's page is not kept running");
+});
+
+test("files reach a web pane only through its system file picker", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { runInNewContext } = await import("node:vm");
+  const source = readFileSync(new URL("../src-tauri/src/web_panes.rs", import.meta.url), "utf8");
+  const guard = /const NO_DROPPED_FILES: &str = r#"([\s\S]*?)"#;/.exec(source)?.[1] ?? "";
+  assert.doesNotThrow(() => new Function(guard));
+  class Event {
+    preventDefault() { this.prevented = true; }
+    stopImmediatePropagation() { this.stopped = true; }
+  }
+  class DataTransfer {
+    constructor(types, files = []) { this._types = types; this._files = files; }
+    get types() { return this._types; }
+    get files() { return this._files; }
+    set dropEffect(value) { this.effect = value; }
+  }
+  class DragEvent extends Event {
+    constructor(transfer) { super(); this.transfer = transfer; }
+    get dataTransfer() { return this.transfer; }
+  }
+  class ClipboardEvent extends Event {
+    constructor(transfer) { super(); this.transfer = transfer; }
+    get clipboardData() { return this.transfer; }
+  }
+  const listeners = new Map();
+  const window = { addEventListener: (kind, run, capture) => {
+    assert.equal(capture, true);
+    listeners.set(kind, run);
+  } };
+  runInNewContext(guard, { window, Event, DataTransfer, DragEvent, ClipboardEvent });
+
+  const textDrag = new DragEvent(new DataTransfer(["text/plain"]));
+  listeners.get("drop")(textDrag);
+  assert.equal(textDrag.prevented, undefined, "ordinary page dragging still works");
+  const fileDrag = new DragEvent(new DataTransfer(["Files"], [{}]));
+  listeners.get("dragover")(fileDrag);
+  assert.deepEqual([fileDrag.prevented, fileDrag.stopped, fileDrag.transfer.effect], [true, true, "none"]);
+  const textPaste = new ClipboardEvent(new DataTransfer(["text/plain"]));
+  listeners.get("paste")(textPaste);
+  assert.equal(textPaste.prevented, undefined, "ordinary text paste still works");
+  const filePaste = new ClipboardEvent(new DataTransfer(["image/png"], [{}]));
+  listeners.get("paste")(filePaste);
+  assert.deepEqual([filePaste.prevented, filePaste.stopped], [true, true]);
 });
 
 test("AIs are told how to open a web page, a map and a window of their own, and what they cannot do", async () => {
@@ -145,4 +190,42 @@ test("AIs are told how to open a web page, a map and a window of their own, and 
   for (const example of ["https://example.com/a", "map 48.85,2.35", "map 48.85,2.35,14"]) {
     assert.ok(normalizeWorkspacePath(example), `${example} must open as the guidance says`);
   }
+});
+
+test("the Workspace button opens an empty workspace, and puts one with panes away without losing them", () => {
+  const empty = emptyWorkspaceLayout();
+  const opened = toggleWorkspace(empty);
+  assert.ok(workspaceIsOpen(opened) && !opened.chatOnly);
+  assert.equal(workspaceIsOpen(toggleWorkspace(opened)), false);
+  const map = openWorkspacePane(opened, "map:48.85,2.35,12", "human");
+  const away = toggleWorkspace(map);
+  assert.deepEqual([away.chatOnly, away.panes], [true, map.panes]);
+  assert.equal(toggleWorkspace(away).chatOnly, false);
+  // The last pane was closed while the workspace was away: the button still opens it.
+  assert.ok(workspaceIsOpen(toggleWorkspace({ ...empty, chatOnly: true })) && !toggleWorkspace({ ...empty, chatOnly: true }).chatOnly);
+});
+
+test("a web page's own view is drawn only where nothing of Consilium's is in front of it", async () => {
+  const { webPanePlace } = await import("../src/web-pane-place.mjs");
+  const window = { width: 1000, height: 700 };
+  const rect = { left: 400, top: 100, width: 500, height: 400 };
+  assert.deepEqual(webPanePlace(rect, window, () => true), { x: 400, y: 100, width: 500, height: 400, viewport: 1000 });
+  // A menu 80 px square anywhere over the pane hides the page.
+  for (const [left, top] of [[400, 100], [610, 250], [820, 420]]) {
+    const menu = (x, y) => x >= left && x <= left + 80 && y >= top && y <= top + 80;
+    assert.equal(webPanePlace(rect, window, (x, y) => !menu(x, y)), null, `${left},${top}`);
+  }
+  assert.equal(webPanePlace({ ...rect, top: 400 }, window, () => true), null, "partly below the window");
+  assert.equal(webPanePlace({ ...rect, left: -50 }, window, () => true), null, "partly off the side");
+  assert.equal(webPanePlace({ ...rect, width: 0 }, window, () => true), null, "chat at full width");
+});
+
+test("a pane says what happened to a download, and never at unreadable length", async () => {
+  const { webPaneNotice } = await import("../src/web-pane-place.mjs");
+  assert.equal(webPaneNotice("download", "a.zip"), "Downloading a.zip. Choose where to save it.");
+  assert.equal(webPaneNotice("saved", "/tmp/a.zip"), "Saved to /tmp/a.zip");
+  assert.match(webPaneNotice("download-cancelled", "a.zip"), /cancelled/);
+  assert.match(webPaneNotice("download-failed", "a.zip: the download did not finish"), /^Not downloaded/);
+  assert.match(webPaneNotice("blocked", "http://example.com/"), /blocked an address/);
+  assert.ok(webPaneNotice("blocked", `https://example.com/${"a".repeat(5000)}`).length < 300);
 });

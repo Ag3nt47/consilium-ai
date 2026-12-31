@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const COMMANDS: &[&str] =
-    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "task-audit", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage"];
+    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "task-audit", "model-archive", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, crate::ethernet_helper::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage", crate::command_guard::WORKER_ARG];
 
 /// Whether the program was started as the terminal command rather than to open the window.
 pub fn wants_cli(args: &[String]) -> bool {
@@ -34,6 +34,8 @@ Usage:
   consilium status                   the council: who is in it, signed in, access
   consilium check                    one tiny test message to every AI (uses a little allowance)
   consilium task-audit               review the shared task ledger and duplicate candidates (JSON)
+  consilium model-archive move|restore MODEL FOLDER [--apply]
+                                     preview an Ollama model transfer or apply it with --apply
   consilium install-cli              install this `consilium` command for your terminal
   consilium watchdog-signal setup    set up the private Signal restart group (Windows)
   consilium watchdog-signal commands post the Watchdog command list to Signal
@@ -67,6 +69,35 @@ const CHAT_HELP: &str = "  /to NAMES       who is asked: gpt, claude, gemini, co
   /status         the council
   /quit           leave (Ctrl-D too); AIs still answering are stopped
 @name in a message also asks that AI.";
+
+const ARCHIVE_USAGE: &str = "Usage: consilium model-archive move|restore MODEL FOLDER [--apply]
+Provide the model tag and an existing parent folder for Consilium-models.
+Without --apply, both commands preview the transfer and leave files unchanged.";
+
+struct ArchiveOptions {
+    model: String,
+    folder: PathBuf,
+    restore: bool,
+    apply: bool,
+}
+
+fn parse_model_archive(args: &[String]) -> Result<ArchiveOptions, &'static str> {
+    let [action, model, folder, flags @ ..] = args else { return Err(ARCHIVE_USAGE) };
+    let restore = match action.as_str() {
+        "move" => false,
+        "restore" => true,
+        _ => return Err(ARCHIVE_USAGE),
+    };
+    let apply = match flags {
+        [] => false,
+        [flag] if flag == "--apply" => true,
+        _ => return Err(ARCHIVE_USAGE),
+    };
+    if [model, folder].iter().any(|arg| arg.trim().is_empty() || arg.starts_with('-')) {
+        return Err(ARCHIVE_USAGE);
+    }
+    Ok(ArchiveOptions { model: model.clone(), folder: expand(folder), restore, apply })
+}
 
 #[derive(Debug, Default, PartialEq)]
 struct Opts {
@@ -404,6 +435,10 @@ pub fn main(args: Vec<String>) -> i32 {
         #[cfg(not(target_os = "macos"))]
         return 2;
     }
+    // Asked by an AI's own program before it runs a command: reads it, answers and ends.
+    if args.first().is_some_and(|arg| arg == crate::command_guard::WORKER_ARG) {
+        return crate::command_guard::worker_main();
+    }
     // Detached native helpers use no GUI/engine and never acquire the GUI profile lock.
     if args.first().is_some_and(|arg| arg == "--unix-handoff-worker") {
         #[cfg(unix)]
@@ -428,6 +463,9 @@ pub fn main(args: Vec<String>) -> i32 {
     }
     if args.first().is_some_and(|a| a == crate::watchdog_sleep::WORKER_ARG) {
         return if args.len() == 1 { crate::watchdog_sleep::run() } else { 2 };
+    }
+    if args.first().is_some_and(|a| a == crate::ethernet_helper::WORKER_ARG) {
+        return if args.len() == 1 { crate::ethernet_helper::worker() } else { 2 };
     }
     #[cfg(windows)]
     attach_console();
@@ -480,6 +518,41 @@ pub fn main(args: Vec<String>) -> i32 {
         }
         _ => {}
     }
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => return fail(&e.to_string()),
+    };
+    // Archive transfers use the local model store directly, without opening a council or conversation.
+    if command == "model-archive" {
+        if matches!(&args[1..], [flag] if flag == "--help" || flag == "-h") {
+            print(&format!("{ARCHIVE_USAGE}\n"));
+            return 0;
+        }
+        let opts = match parse_model_archive(&args[1..]) {
+            Ok(opts) => opts,
+            Err(usage) => {
+                eprintln!("{usage}");
+                return 2;
+            }
+        };
+        let result = rt.block_on(crate::model_archive::transfer(opts.model, opts.folder, opts.restore, opts.apply));
+        rt.shutdown_timeout(Duration::from_secs(1));
+        return match result {
+            Ok(report) => {
+                let action = if opts.restore { "Restore" } else { "Move" };
+                let status = if opts.apply { "complete" } else { "preview" };
+                print(&format!(
+                    "{action} {status} for {} ({} bytes)\nArchive folder: {}\n{}\n",
+                    report.model, report.bytes, report.folder, report.message
+                ));
+                if !opts.apply {
+                    print("No files changed. Repeat the command with --apply to proceed.\n");
+                }
+                0
+            }
+            Err(error) => fail(&error),
+        };
+    }
     let opts = match parse(&args[1..]) {
         Ok(o) => o,
         Err(e) => {
@@ -488,10 +561,6 @@ pub fn main(args: Vec<String>) -> i32 {
         }
     };
     let Some(data) = crate::data_dir() else { return fail("couldn't find this computer's app data folder") };
-    let rt = match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt,
-        Err(e) => return fail(&e.to_string()),
-    };
     let paint = Paint::new();
     let term = Arc::new(Term { paint, conversation: Mutex::new(String::new()), thinking: Mutex::new(vec![]) });
     let code = rt.block_on(async {
@@ -502,6 +571,10 @@ pub fn main(args: Vec<String>) -> i32 {
             Ok(e) => Arc::new(e),
             Err(e) => return fail(&format!("couldn't open {}: {e}", data.display())),
         };
+        // The commands that ask the AIs something look up the installed apps, as the window does.
+        if matches!(command.as_str(), "chat" | "ask") {
+            crate::app_harness::warm(&data);
+        }
         let r = match command.as_str() {
             "chat" => chat(&engine, &term, opts, paint).await,
             "ask" => ask(&engine, &term, opts, paint).await,
@@ -560,7 +633,7 @@ fn set_folder(engine: &Engine, id: &str, folder: &str) -> Result<ConversationMet
 fn targets(engine: &Engine, chosen: &Option<Vec<String>>) -> Vec<String> {
     match chosen {
         Some(t) if !t.is_empty() => t.clone(),
-        _ => engine.config.get().members,
+        _ => engine.config.regular().members,
     }
 }
 
@@ -593,7 +666,7 @@ async fn follow_turn(engine: &Arc<Engine>, feed: &mut Feed, p: Paint) {
             _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             _ = tokio::signal::ctrl_c() => {
                 print(&p.c("2", "· Stopping the AIs…\n"));
-                engine.stop(&conv);
+                stop_here(engine, &conv);
             }
         }
         feed.poll(engine, p);
@@ -678,9 +751,16 @@ fn new(engine: &Engine, o: Opts) -> Result<i32, String> {
     Ok(0)
 }
 
+fn stop_here(engine: &Arc<Engine>, conversation: &str) -> bool {
+    engine.stop_by_person(conversation).unwrap_or_else(|error| {
+        print(&format!("! {error}\n"));
+        false
+    })
+}
+
 async fn stop(engine: &Arc<Engine>, o: Opts) -> Result<i32, String> {
     let meta = conversation(engine, &o)?;
-    if !engine.stop(&meta.id) {
+    if !stop_here(engine, &meta.id) {
         print(&format!("Nobody is answering in \"{}\".\n", meta.title));
         return Ok(0);
     }
@@ -858,7 +938,7 @@ async fn chat(engine: &Arc<Engine>, term: &Arc<Term>, o: Opts, p: Paint) -> Resu
                             print(&p.c("2", "· One answer each\n"));
                         }
                         "stop" => {
-                            if !engine.stop(&meta.id) {
+                            if !stop_here(engine, &meta.id) {
                                 print(&p.c("2", "· Nobody is answering\n"));
                             }
                         }
@@ -952,7 +1032,7 @@ async fn chat(engine: &Arc<Engine>, term: &Arc<Term>, o: Opts, p: Paint) -> Resu
                 let again = last_interrupt.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                 if engine.busy(&meta.id) && !again {
                     print(&p.c("2", "· Stopping the AIs… (Ctrl-C again to leave)\n"));
-                    engine.stop(&meta.id);
+                    stop_here(engine, &meta.id);
                     last_interrupt = Some(std::time::Instant::now());
                 } else {
                     break;
@@ -1134,6 +1214,35 @@ mod tests {
     }
 
     #[test]
+    fn model_archive_only_applies_when_explicitly_requested() {
+        assert!(wants_cli(&args("model-archive")));
+        for action in ["move", "restore"] {
+            let mut input = vec![action.to_string(), "org/example:7b".to_string(), "External Drive".to_string()];
+            let preview = parse_model_archive(&input).unwrap();
+            assert_eq!(preview.model, "org/example:7b");
+            assert_eq!(preview.folder, PathBuf::from("External Drive"));
+            assert_eq!(preview.restore, action == "restore");
+            assert!(!preview.apply);
+            input.push("--apply".into());
+            let apply = parse_model_archive(&input).unwrap();
+            assert!(apply.apply);
+            assert_eq!(apply.restore, preview.restore);
+        }
+    }
+
+    #[test]
+    fn model_archive_rejects_missing_arguments_and_unexpected_flags() {
+        for input in [
+            "", "move", "restore example", "delete example drive", "move --apply drive",
+            "move example --apply", "move example drive --force", "restore example drive --apply --apply",
+            "move example drive extra", "move example drive --apply extra",
+        ] {
+            assert!(parse_model_archive(&args(input)).is_err(), "{input}");
+        }
+        assert!(parse_model_archive(&["move".into(), "example".into(), " ".into()]).is_err());
+    }
+
+    #[test]
     fn options_and_message_words_are_parsed() {
         let o = parse(&args("hello there --to gpt,Claude -c 2 --discuss 3")).unwrap();
         assert_eq!(o.words, ["hello", "there"]);
@@ -1212,6 +1321,7 @@ mod tests {
             source_event: None,
             trigger: None,
             signal_group: None,
+            harness: false,
         };
         assert_eq!(render(p, &e), "Claude\n  Done.\n  REQUEST: pick a name\n\n");
         let to_both = Event { sender: "human".into(), to: vec!["gpt".into(), "claude".into()], text: "hi".into(), ..e.clone() };

@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::mirror_journal::{Journaled, MirrorFile};
 use crate::peer_protocol::{PacketKind, PeerPacket};
 use crate::signal_chat::signal_text::native_command_receipt_ref;
 use crate::store::{Event, Store};
@@ -59,11 +60,29 @@ const RECENT: usize = 4096;
 const MAX_PER_MINUTE: usize = 40;
 /// Longest message text accepted from another computer, in characters.
 const MAX_TEXT: usize = 64_000;
+// Older peers dispatch ordinary messages by scanning their text. They must
+// ignore a live proposal rather than interpreting every suggested owner as a request.
+const CHECKED_HANDOFF: &str = "checked_handoff";
+
+fn chat_targets(event: &Event, receipt: impl FnOnce() -> Option<Vec<String>>) -> Option<(String, Vec<String>)> {
+    if event.sender != "human" && event.text.starts_with(crate::prompt::HANDOFF_PROPOSAL) {
+        Some((CHECKED_HANDOFF.into(), receipt()?))
+    } else {
+        Some((event.kind.clone(), event.to.clone()))
+    }
+}
+
+pub(crate) fn truncated_chat(text: &str) -> bool {
+    text.chars().nth(MAX_TEXT).is_some()
+}
+
 const MINUTE_MS: u64 = 60_000;
 /// Most earlier messages sent when a conversation is first shared with linked computers.
 const HISTORY_LIMIT: usize = 200;
-/// Largest total text in one history packet, well under the link's 3 MB line limit.
-const HISTORY_BYTES: usize = 1_500_000;
+/// Largest earlier messages in one history packet, as they are written on the wire. The packet
+/// travels in one peer frame, so this stays under that limit with room for the packet's own
+/// fields. The rest of a long conversation follows page by page (`chat_reconcile`).
+const HISTORY_BYTES: usize = crate::peer_protocol::MAX_FRAME_BYTES - 96 * 1024;
 /// Turns another computer's AIs may start here by addressing AIs here by handle, per human message.
 const MENTION_TURNS: u32 = 3;
 /// How many of this computer's most recent conversations are sent to a newly linked computer.
@@ -107,7 +126,7 @@ struct Mirrors {
     map: HashMap<String, String>,
     /// Packet ids already filed, so re-reading the inbox at startup files nothing twice.
     #[serde(default)]
-    filed: HashSet<String>,
+    filed: Journaled,
     /// This computer's conversations whose earlier messages have been sent to linked computers.
     #[serde(default)]
     backfilled: HashSet<String>,
@@ -124,6 +143,8 @@ struct Mirrors {
     /// the owner; unlike the live echo hint, these receipts survive app restart.
     #[serde(default)]
     chat_pending: HashMap<String, HashSet<String>>,
+    /// Local mirror events with nothing left to deliver: the owner has them, or can never take
+    /// them (`give_up_pending_chat`).
     #[serde(default)]
     chat_confirmed: HashSet<String>,
     /// One-to-one migration receipts for imports predating source event identities.
@@ -131,7 +152,7 @@ struct Mirrors {
     chat_legacy_matches: HashMap<String, String>,
     /// Relays confirmed by a source-bearing journal write, unlike old pre-write filed markers.
     #[serde(default)]
-    chat_relayed: HashSet<String>,
+    chat_relayed: Journaled,
     /// Expected sender/body fingerprints for local mirror events, written with their pending IDs.
     #[serde(default)]
     chat_fingerprints: HashMap<String, String>,
@@ -148,6 +169,20 @@ struct Mirrors {
     owner_review_permits: HashMap<String, Vec<OwnerReviewPermit>>,
     #[serde(default)]
     owner_review_cutoffs: HashMap<String, OwnerReviewCutoff>,
+}
+
+/// The two sets that grow with every message go to the journal beside `mirrors.json`.
+impl crate::mirror_journal::Kept for Mirrors {
+    fn sets(&self) -> Vec<(&'static str, &Journaled)> {
+        vec![("filed", &self.filed), ("chat_relayed", &self.chat_relayed)]
+    }
+    fn set_mut(&mut self, name: &str) -> Option<&mut Journaled> {
+        match name {
+            "filed" => Some(&mut self.filed),
+            "chat_relayed" => Some(&mut self.chat_relayed),
+            _ => None,
+        }
+    }
 }
 
 const LINKED_SWITCH_KIND: &str = "linked_ai_switch_v1";
@@ -206,6 +241,8 @@ const NETWORK_TASKS_ACK_KIND: &str = "network_tasks_v2_ack";
 const NETWORK_TASKS_REJECTED: &str = "The peer rejected this task-board cycle and will retry.";
 const BOARD_PACKET_BYTES: usize = 256 * 1024;
 const MAX_BOARD_CHUNKS: usize = 1024;
+/// How long no message has to arrive before the journal of `mirrors.json` is folded into it.
+const FOLD_QUIET: std::time::Duration = std::time::Duration::from_secs(10);
 const BOARD_POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 /// Even a continuously busy chat queue must make bounded progress on the task board. One board
 /// page may join that queue after this wait; the next page waits again, so a large board cannot
@@ -274,9 +311,11 @@ pub struct Sync {
     store: Arc<Store>,
     lan_notes: crate::lan_notes::Inbox,
     path: PathBuf,
-    /// Last durable `mirrors.json` bytes. Reconciliation revisits unchanged checkpoints often;
-    /// comparing in memory prevents a full rewrite (and Defender scan) for those no-op saves.
-    mirror_snapshot: Mutex<Vec<u8>>,
+    /// `mirrors.json` and its journal. Reconciliation revisits unchanged checkpoints often; it
+    /// compares in memory, so those saves write nothing.
+    mirror_file: MirrorFile,
+    /// Why the mirrors could not be read. Until then nothing is filed or saved.
+    unreadable: Option<String>,
     mirrors: Mutex<Mirrors>,
     /// Identity reads serve synchronous UI requests and must not wait for history filing,
     /// attachment work or durable writes performed under `mirrors`.
@@ -295,6 +334,8 @@ pub struct Sync {
     owner_approval: OnceLock<OwnerApproval>,
     owner_review: OnceLock<OwnerReview>,
     switch_changed: OnceLock<SwitchChanged>,
+    /// Stops a conversation here for a linked computer; says whether that was news.
+    stop_linked: OnceLock<StopLinked>,
     switch_member: OnceLock<SwitchMember>,
     switch_send: Mutex<()>,
     /// Per conversation: the human message the AIs here last started a turn of their own to react
@@ -380,6 +421,8 @@ pub fn set_workspace_notifier(
 
 /// Packet kind for "the human deleted this message". Older builds ignore it.
 const RETRACT_KIND: &str = "retract";
+/// "Stop all": stops every AI in one conversation. Sent as Consilium, so an older version ignores it.
+const STOP_KIND: &str = "stop_v1";
 /// Only explicit, locally journaled ordinary automatic approvals use this control frame.
 const AUTO_APPROVAL_KIND: &str = "auto_approval_v1";
 const AUTO_APPROVAL_REQUEST_KIND: &str = "auto_approval_request_v1";
@@ -447,6 +490,20 @@ fn completed_cloud_review(receipt: &crate::cloud_review::Receipt) -> bool {
     use crate::cloud_review::{Action, Kind};
     receipt.completed && matches!((receipt.item.kind, receipt.action),
         (Kind::Request, Action::Approve | Action::Deny) | (Kind::Command, Action::Deny))
+}
+
+/// Whether the computer that wrote imported AI message `event` already ran, denied or reviewed
+/// box `index`. Its records name the message by its original ID, not by this computer's copy.
+pub(crate) fn handled_at_source(events: &[Event], event: &Event, index: usize) -> bool {
+    let Some(source) = event.source_event.as_deref() else { return false };
+    let Some((_, original)) = source_parts(source) else { return false };
+    if crate::runcmd::handled(events, original, index) { return true; }
+    let Some(quote) = review_quote(event, crate::cloud_review::Kind::Command, index) else { return false };
+    events.iter().filter_map(peer_cloud_review_proof).any(|proof| {
+        let item = &proof.receipt.item;
+        item.kind == crate::cloud_review::Kind::Command && item.event_id == source && item.index == index
+            && item.sender == event.sender && proof.quote == quote
+    })
 }
 
 fn review_quote(event: &Event, kind: crate::cloud_review::Kind, index: usize) -> Option<String> {
@@ -591,9 +648,20 @@ struct Earlier {
     routing: ChatRouting,
 }
 
+fn contribution_payload(mut shared: Shared) -> Result<Value, serde_json::Error> {
+    if shared.kind == CHECKED_HANDOFF {
+        shared.routing.handoff_owner = shared.owner.take();
+    }
+    serde_json::to_value(shared)
+}
+
 /// Optional provenance travels separately from the visible message and its chat identity.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ChatRouting {
+    /// Older conversation owners mark unknown contributions filed, even when
+    /// skipped. Keep this route out of their ordinary contribution handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trigger: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -609,6 +677,13 @@ pub(crate) fn source_parts(source: &str) -> Option<(&str, &str)> {
 
 fn valid_signal_group(group: &str) -> bool {
     !group.is_empty() && group.len() <= 512 && group.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// The system of the linked computer that wrote imported message `event`, as that computer last
+/// reported it over its authenticated link. None until it has reported since this app started.
+pub(crate) fn author_os(event: &Event) -> Option<String> {
+    let (node, _) = source_parts(event.source_event.as_deref()?)?;
+    SYNC.get()?.peer_resources().get(node).map(|host| host.os.clone())
 }
 
 fn canonical_source_of(event: &Event, node: &str) -> Option<String> {
@@ -627,7 +702,7 @@ impl ChatRouting {
         let signal_group = if event.sender == "human" && event.via.as_deref() == Some("Signal") {
             event.signal_group.clone().filter(|group| valid_signal_group(group))
         } else { None };
-        Self { trigger, signal_group }
+        Self { trigger, signal_group, handoff_owner: None }
     }
 
     fn trigger_in(&self, me: &str, resolve: impl FnOnce(&str) -> Option<String>) -> Option<String> {
@@ -730,6 +805,7 @@ type Wake = Box<dyn Fn(&str, &Event, &dyn Fn() -> bool) + Send + std::marker::Sy
 type OwnerApproval = Box<dyn Fn(&str, &[(String, usize)]) + Send + std::marker::Sync>;
 type OwnerReview = Box<dyn Fn(&str, &crate::cloud_review::Item) + Send + std::marker::Sync>;
 type SwitchChanged = Box<dyn Fn(&str, &str, bool) + Send + std::marker::Sync>;
+type StopLinked = Box<dyn Fn(&str) -> Result<bool, String> + Send + std::marker::Sync>;
 type SwitchMember = Box<dyn Fn(&str) -> bool + Send + std::marker::Sync>;
 type BoardChange = Box<dyn Fn() + Send + std::marker::Sync>;
 type SyncNote = Box<dyn Fn(&str, &str) + Send + std::marker::Sync>;
@@ -737,12 +813,14 @@ type SyncNote = Box<dyn Fn(&str, &str) + Send + std::marker::Sync>;
 impl Sync {
     pub fn new(store: Arc<Store>, link_dir: &Path) -> Self {
         let path = link_dir.join("mirrors.json");
-        let (mirrors, mirror_snapshot) = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(mirrors) => (mirrors, bytes),
-                Err(_) => (Mirrors::default(), Vec::new()),
-            },
-            Err(_) => (Mirrors::default(), Vec::new()),
+        // Starting this anew would file every shared conversation a second time, so when it cannot
+        // be read nothing is filed or saved, and the person is told why.
+        let (mirrors, mirror_file, unreadable) = match MirrorFile::open::<Mirrors>(&path) {
+            Ok((mirrors, file)) => (mirrors, file, None),
+            Err(why) => {
+                crate::saved::problem(&path, &why);
+                (Mirrors::default(), MirrorFile::closed(&path), Some(why))
+            }
         };
         let mirror_origins = mirrors.map.iter().map(|(key, local)| {
             // Even an unreadable legacy origin remains a mirror/tombstone, just as map.values()
@@ -754,7 +832,8 @@ impl Sync {
             store,
             lan_notes: crate::lan_notes::Inbox::open(link_dir),
             path,
-            mirror_snapshot: Mutex::new(mirror_snapshot),
+            mirror_file,
+            unreadable,
             mirrors: Mutex::new(mirrors),
             mirror_origins: RwLock::new(mirror_origins),
             recent: Mutex::new((HashSet::new(), VecDeque::new())),
@@ -767,6 +846,7 @@ impl Sync {
             owner_approval: OnceLock::new(),
             owner_review: OnceLock::new(),
             switch_changed: OnceLock::new(),
+            stop_linked: OnceLock::new(),
             switch_member: OnceLock::new(),
             switch_send: Mutex::new(()),
             reacted: Mutex::new(HashMap::new()),
@@ -842,7 +922,8 @@ impl Sync {
     fn notify(&self, conversation: &str, e: &Event) {
         if let Some(wake) = self.wake.get() {
             let human = e.sender == "human";
-            let addressed = !human && !crate::prompt::mentioned_here(&e.text).is_empty();
+            let addressed = !human && !crate::prompt::linked_mentions(e).is_empty();
+            if !human && !addressed && crate::prompt::checked_proposal(&e.text) { return; }
             wake(conversation, e, &|| human || if addressed { self.may_address(conversation) } else { self.may_react(conversation) });
         }
     }
@@ -931,6 +1012,68 @@ impl Sync {
         Ok(true)
     }
 
+    /// Whether the owning computer can never take `event`. It drops a human reply longer than
+    /// `MAX_TEXT` without a word (`take_reply`), so no copy ever comes back to settle it.
+    fn undeliverable(event: &Event) -> bool {
+        event.sender == "human" && event.kind == "message" && event.text.chars().count() > MAX_TEXT
+    }
+
+    /// Whether `theirs`, from `sender`, is what the owning computer keeps of `mine`, an AI's
+    /// answer written on this computer. The owner files at most `MAX_TEXT` characters of one and
+    /// ends it with a note (`take_contribution`, `capped`), so its copy of a longer answer never
+    /// equals the whole answer kept here. Comparing the two as they stand left the answer waiting
+    /// for good, sent again on every check, and stopped that conversation's checks at it.
+    fn cut_by_owner(mine: &Event, sender: &str, theirs: &str) -> bool {
+        mine.sender != "human" && mine.sender == sender && mine.kind == "message"
+            && mine.via.is_none() && mine.source_event.is_none()
+            && mine.text.chars().count() > MAX_TEXT
+            && reconcile::fingerprint(sender, theirs) == reconcile::fingerprint(sender, &capped(mine.text.clone()))
+    }
+
+    /// Whether a message of `text` from `node`, the computer that keeps its conversation, is left
+    /// out of this copy until that computer's next check brings it whole (`chat_reconcile`).
+    /// Filed cut, as it used to be, the copy never matched the owner's message again: the
+    /// conversation stayed "out of sync", its checks stopped at that message, and a card in it
+    /// lost its end and was shown as text. It is left out only when a check is known to bring it:
+    /// that computer has checked a conversation with this one before, and one page of a check
+    /// can carry the message. Otherwise it is filed cut as before, which is better than not at all.
+    /// A person's own message is always filed at once, cut if it must be: it is what the AIs on
+    /// this computer are woken by, and a check does not wake them.
+    fn left_for_check(mirrors: &Mirrors, node: &str, sender: &str, text: &str) -> bool {
+        let checked = format!("{node}/");
+        sender != "human" && text.chars().count() > MAX_TEXT && capped(text.to_string()) != text
+            && reconcile::page_carries(text)
+            && mirrors.chat_cursors.keys().any(|conversation| conversation.starts_with(&checked))
+    }
+
+    /// Stops waiting for the owner to confirm a reply it can never take, and returns whether one
+    /// was waiting. A version before 0.3.92 stored and queued such a reply; it was then sent
+    /// again on every check and kept its conversation "out of sync" for good. The message stays
+    /// in this copy. It is filed with the confirmed ones, which is what keeps a restart or the
+    /// window showing it again from queuing it once more (`recover_local_pending`,
+    /// `outgoing_prepared`).
+    fn give_up_pending_chat(&self, event: &Event) -> Result<bool, String> {
+        let local = &event.conversation;
+        let mut mirrors = self.mirrors.lock().unwrap();
+        let pending = mirrors.chat_pending.get_mut(local).is_some_and(|events| events.remove(&event.id));
+        let unsent = mirrors.chat_unsent.get_mut(local).is_some_and(|events| events.remove(&event.id));
+        if !pending && !unsent { return Ok(false); }
+        let filed = mirrors.chat_confirmed.insert(event.id.clone());
+        if let Err(error) = self.save(&mirrors) {
+            // Not saved, so still waiting: the next check tries again, and the human is told once.
+            if filed { mirrors.chat_confirmed.remove(&event.id); }
+            if pending { mirrors.chat_pending.entry(local.clone()).or_default().insert(event.id.clone()); }
+            if unsent { mirrors.chat_unsent.entry(local.clone()).or_default().insert(event.id.clone()); }
+            return Err(error);
+        }
+        drop(mirrors);
+        let mut sent = self.sent.lock().unwrap();
+        if let Some(index) = sent.iter().position(|(conversation, body)| conversation == local && body == event.text.trim()) {
+            sent.remove(index);
+        }
+        Ok(true)
+    }
+
     /// A live task uses the same canonical identity as shared chat messages: the owning node
     /// and its conversation id. Local mirror UUIDs are never meaningful on another computer.
     fn progress_origin(&self, conversation: &str) -> Option<(String, String)> {
@@ -974,18 +1117,34 @@ impl Sync {
     ) -> Result<(Event, Value), String> {
         if native_command_receipt_ref("human", "message", text, None) != Some(suggestion)
             || !self.store.load(mirror)?.iter().any(|event| {
-                event.id == suggestion && event.via.is_none() && event.source_event.is_none()
-                    && event.sender != "human" && known_sender(&event.sender)
+                // A linked AI's box that the person reviewed and ran here is imported; its receipt
+                // names this computer's copy, so the owner files it without a command trigger.
+                let author = if event.via.is_some() {
+                    event.source_event.as_deref().and_then(source_parts).is_some() && peer_sender(&event.sender)
+                } else {
+                    event.source_event.is_none() && known_sender(&event.sender)
+                };
+                event.id == suggestion && author && event.sender != "human" && event.sender != crate::council::CONSILIUM
                     && matches!(event.kind.as_str(), "message" | "error")
             })
         {
-            return Err("The command receipt does not match a local suggestion in this conversation.".into());
+            return Err("The command receipt does not match a suggestion in this conversation.".into());
         }
         self.reply_with_trigger(mirror, text, targets, Some(suggestion))
     }
 
     fn reply_with_trigger(&self, mirror: &str, text: &str, targets: &[String], trigger: Option<&str>) -> Result<(Event, Value), String> {
         let (owner, conversation) = self.origin(mirror).ok_or("this isn't another computer's conversation")?;
+        // The owning computer takes at most `MAX_TEXT` characters from a linked one. A longer
+        // message used to be kept here, shown as sent, dropped there without a word and sent
+        // again on every retry. Say so before anything is stored. A command's receipt
+        // (`trigger`) is of work already done and is always kept.
+        if trigger.is_none() && text.chars().count() > MAX_TEXT {
+            return Err(format!(
+                "This message is too long for a conversation kept on another computer ({} characters; {MAX_TEXT} is the most). Send it in parts, or attach it as a file on that computer.",
+                text.chars().count()
+            ));
+        }
         let event = self.store.append_imported_with_trigger(
             mirror, "human", "message", targets.to_vec(), text, None, None, trigger.map(str::to_string), None,
         )?;
@@ -996,9 +1155,18 @@ impl Sync {
             self.retain_failed_chat(&event);
         }
         self.reconciliation.changed(mirror);
-        self.sent.lock().unwrap().push((mirror.to_string(), text.to_string()));
+        // As stored, not as typed: the store masks secrets, and the owner's copy comes back masked
+        // the same way. The typed text never matched it, and the chat stayed "out of sync".
+        self.sent.lock().unwrap().push((mirror.to_string(), event.text.trim().to_string()));
         // Sent here, so `outgoing` doesn't send it a second time when the window shows it.
         self.first_time(&event.id);
+        // Resolved to the original author's ID: only a command written here keeps its trigger. An
+        // imported one named as this computer's would wait on the owner for ever.
+        let me = self.me.lock().unwrap().clone();
+        let routing = ChatRouting::outgoing(&event, |id| {
+            self.store.load(mirror).ok()?.iter().find(|candidate| candidate.id == id)
+                .and_then(|candidate| canonical_source_of(candidate, &me))
+        });
         let payload = serde_json::to_value(Shared {
             conversation,
             title: String::new(),
@@ -1008,7 +1176,7 @@ impl Sync {
             to: targets.to_vec(),
             text: text.to_string(),
             via: None,
-            routing: ChatRouting::outgoing(&event, |id| Some(format!("ev:{}/{id}", self.me.lock().unwrap()))),
+            routing,
             owner: Some(owner),
             history: vec![],
             attachments: vec![],
@@ -1882,6 +2050,52 @@ impl Sync {
         let note = format!("Council: {agent_name} was {state_str} on {computer}.");
         let event = self.store.append_imported(&local_conv, crate::council::CONSILIUM, "system", vec![], &note, None, None)?;
         Ok(Some(event))
+    }
+
+    fn stop_packet(&self, conversation: &str) -> Option<Value> {
+        let (conversation, owner) = match self.origin(conversation) {
+            Some((owner, remote)) => (remote, Some(owner)),
+            None => {
+                let mirrors = self.mirrors.lock().unwrap();
+                if !(mirrors.backfilled.contains(conversation) || mirrors.shared_with.contains_key(conversation)) { return None; }
+                (conversation.to_string(), None)
+            }
+        };
+        Some(serde_json::json!({ "conversation": conversation, "owner": owner, "title": "", "id": uuid::Uuid::new_v4().to_string(),
+            "sender": crate::council::CONSILIUM, "kind": STOP_KIND, "text": "stop" }))
+    }
+
+    /// "Stop all" on a linked computer. Only ever stops: letting go takes the person's next message.
+    fn take_stop(&self, packet: &PeerPacket, shared: &Shared, computer: &str) -> Result<Option<Event>, String> {
+        if shared.sender != crate::council::CONSILIUM || self.mirrors.lock().unwrap().filed.contains(&packet.id) { return Ok(None); }
+        let (local, owned) = if let Some(owner) = &shared.owner {
+            if *owner != *self.me.lock().unwrap() || self.store.meta(&shared.conversation).is_err() || self.is_mirror(&shared.conversation) { return Ok(None); }
+            let mirrors = self.mirrors.lock().unwrap();
+            if !mirrors.backfilled.contains(&shared.conversation)
+                && !mirrors.shared_with.get(&shared.conversation).is_some_and(|peers| peers.contains(&packet.node_id)) { return Ok(None); }
+            (shared.conversation.clone(), true)
+        } else {
+            let mirrors = self.mirrors.lock().unwrap();
+            let Some(local) = mirrors.map.get(&format!("{}/{}", packet.node_id, shared.conversation)).filter(|id| self.store.meta(id).is_ok()).cloned() else { return Ok(None) };
+            (local, false)
+        };
+        // Delivered late, after the person here asked for something newer: that stands.
+        if self.store.load(&local)?.iter().rev().any(|event| event.sender == "human" && event.via.is_none()
+            && event.ts > packet.timestamp_ms && crate::held::lets_go(event.trigger.as_deref(), &event.text)) {
+            self.take_control_once(packet)?;
+            return Ok(None);
+        }
+        let news = match self.stop_linked.get() { Some(stop) => stop(&local)?, None => false };
+        self.take_control_once(packet)?;
+        if owned {
+            // The other computers with a copy hear it from the owner.
+            if let Some(link) = crate::link_handle().filter(|link| link.enabled() && link.has_peers()) {
+                if let Some(payload) = self.stop_packet(&local) { let _ = link.send(PacketKind::Chat, payload); }
+            }
+        }
+        if !news { return Ok(None); }
+        let note = format!("Stopped from {computer}. The AIs here wait until someone writes or approves something.");
+        self.store.append_imported(&local, crate::council::CONSILIUM, "system", vec![], &note, None, None).map(Some)
     }
 
     fn linked_switch_packet<T: Serialize>(owner: &str, conversation: &str, id: &str, kind: &str, content: &T) -> Result<Value, String> {
@@ -2933,11 +3147,15 @@ impl Sync {
     }
 
     fn owner_approval_packet(&self, conversation: &str, peer: &str, requests: &[crate::autocontinue::RemoteApprovalRequest], now: u64) -> Option<Value> {
-        if self.is_mirror(conversation) || !crate::auto_run::is_on(self.store.dir(), conversation) { return None; }
+        if self.is_mirror(conversation) || !crate::auto_run::is_on(self.store.dir(), conversation)
+            || crate::held::is_held(self.store.dir(), conversation) { return None; }
+        // A cached candidate list can outlive a Stop without any log append.
+        let stopped = self.store.approval_stop_through(conversation).ok()?;
         let me = self.me.lock().unwrap().clone();
         if me.is_empty() { return None; }
         let local_models = self.peer_local_review_agents(peer);
         let refs: Vec<_> = requests.iter().filter(|request| request.fresh_and_ready(now)
+            && stopped.is_none_or(|seq| request.seq > seq)
             && !local_models.contains(&request.sender)
             && source_parts(&request.source).is_some_and(|(node, _)| node == peer))
             .take(MAX_APPROVAL_REFS).map(|request| (&request.source, request.index)).collect();
@@ -3110,6 +3328,11 @@ impl Sync {
         if origin.is_some() && ((e.sender == "human" && e.via.is_some()) || !known_sender(&e.sender)) {
             return None;
         }
+        // The window watcher can see the answer before its board write. Do
+        // not spend the send-once slot until the decision is durable.
+        let (kind, to) = chat_targets(e, || {
+            crate::prompt::handoff_receipt(e, &self.store.load(&e.conversation).ok()?)
+        })?;
         if !self.first_time(&e.id) {
             return None;
         }
@@ -3129,13 +3352,13 @@ impl Sync {
                 // Its copy coming back from the owner is already shown here.
                 self.sent.lock().unwrap().push((e.conversation.clone(), e.text.trim().to_string()));
             }
-            return serde_json::to_value(Shared {
+            return contribution_payload(Shared {
                 conversation,
                 title: String::new(),
                 id: e.id.clone(),
                 sender: e.sender.clone(),
-                kind: e.kind.clone(),
-                to: e.to.clone(),
+                kind,
+                to,
                 text: e.text.clone(),
                 via: None,
                 routing,
@@ -3156,8 +3379,8 @@ impl Sync {
             title,
             id: e.id.clone(),
             sender: e.sender.clone(),
-            kind: e.kind.clone(),
-            to: e.to.clone(),
+            kind,
+            to,
             text: e.text.clone(),
             via: e.via.clone(),
             routing,
@@ -3220,17 +3443,20 @@ impl Sync {
             canonical_source_of(event, &node).map(|source| (event.id.as_str(), source))
         }).collect();
         let mut earlier: Vec<Earlier> = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = 0usize;
         for ev in events.iter().rev().filter(|ev| ev.kind == "message" && Some(ev.id.as_str()) != except && !ev.text.trim().is_empty()) {
-            bytes += ev.text.len();
-            if earlier.len() >= HISTORY_LIMIT || bytes > HISTORY_BYTES {
-                break;
-            }
-            earlier.push(Earlier {
+            let item = Earlier {
                 id: ev.id.clone(), sender: ev.sender.clone(), to: ev.to.clone(), text: ev.text.clone(), via: ev.via.clone(),
                 source_event: sources.get(ev.id.as_str()).cloned(),
                 routing: ChatRouting::outgoing(ev, |trigger| sources.get(trigger).cloned()),
-            });
+            };
+            // Counted as sent: a line break or a quote is two bytes on the wire, and each
+            // message carries its ids and routing as well as its text.
+            bytes = bytes.saturating_add(serde_json::to_vec(&item).map_or(usize::MAX, |json| json.len() + 1));
+            if earlier.len() >= HISTORY_LIMIT || bytes > HISTORY_BYTES {
+                break;
+            }
+            earlier.push(item);
         }
         if earlier.is_empty() {
             return None;
@@ -3360,6 +3586,7 @@ impl Sync {
     /// Files a received chat packet in its mirror conversation. Returns the new event, if any.
     /// `computer` is the sending computer's name.
     pub fn file(&self, packet: &PeerPacket, computer: &str) -> Result<Option<Event>, String> {
+        if let Some(why) = &self.unreadable { return Err(why.clone()); }
         if packet.kind != PacketKind::Chat {
             return Ok(None);
         }
@@ -3377,7 +3604,7 @@ impl Sync {
             if let Err(error) = &result { eprintln!("peer chat reconciliation: {error}"); }
             return if transport_failed { Ok(None) } else { result };
         }
-        let shared: Shared = match serde_json::from_value(packet.payload.clone()) {
+        let mut shared: Shared = match serde_json::from_value(packet.payload.clone()) {
             Ok(shared) => shared,
             Err(error) if matches!(packet.payload.get("kind").and_then(Value::as_str), Some(WORKSPACE_CHUNK_KIND | WORKSPACE_OPEN_KIND)) => {
                 eprintln!("peer workspace delivery rejected: {error}");
@@ -3385,6 +3612,15 @@ impl Sync {
             }
             Err(error) => return Err(error.to_string()),
         };
+        if shared.kind == CHECKED_HANDOFF {
+            if shared.sender == "human" || shared.owner.is_some() || !shared.text.starts_with(crate::prompt::HANDOFF_PROPOSAL) {
+                return Ok(None);
+            }
+            shared.owner = shared.routing.handoff_owner.take();
+            shared.kind = "message".into();
+        } else if shared.kind == "message" && shared.sender != "human" && shared.text.starts_with(crate::prompt::HANDOFF_PROPOSAL) {
+            shared.to.clear();
+        }
         if shared.kind == AUTO_APPROVAL_KIND {
             return self.take_auto_approval(packet, shared, computer);
         }
@@ -3465,6 +3701,10 @@ impl Sync {
             }
             return Ok(None);
         }
+        if shared.kind == crate::fleet_votes::KIND {
+            if self.take_control_once(packet)? { crate::fleet_votes::take(packet, &shared.text); }
+            return Ok(None);
+        }
         if shared.kind == crate::peer_model::REQUEST_KIND {
             if self.take_control_once(packet)? { crate::peer_model::take_request(packet, &shared.text); }
             return Ok(None);
@@ -3485,6 +3725,10 @@ impl Sync {
             if self.take_control_once(packet)? { crate::peer_processes::take_response(packet, &shared.text); }
             return Ok(None);
         }
+        if matches!(shared.kind.as_str(), crate::peer_library::REQUEST_KIND | crate::peer_library::RESPONSE_KIND) {
+            if self.take_control_once(packet)? { crate::peer_library::take(packet, &shared.kind, &shared.text); }
+            return Ok(None);
+        }
         if shared.kind == crate::process_actions::REQUEST_KIND {
             if self.take_control_once(packet)? { crate::process_actions::take_request(packet, &shared.text); }
             return Ok(None);
@@ -3492,6 +3736,9 @@ impl Sync {
         if shared.kind == crate::process_actions::RESPONSE_KIND {
             if self.take_control_once(packet)? { crate::process_actions::take_response(packet, &shared.text); }
             return Ok(None);
+        }
+        if shared.kind == STOP_KIND {
+            return self.take_stop(packet, &shared, computer);
         }
         if shared.kind == "switched" {
             return self.take_switched(packet, shared, computer);
@@ -3586,6 +3833,17 @@ impl Sync {
                 return Ok(None);
             }
         }
+        // Too long to file whole from a live packet: nothing is filed, and nothing is recorded as
+        // seen, so the owner's next check adds the whole message (`left_for_check`). Until then
+        // this copy is behind and says so. One with files is filed cut as before: a check that
+        // could not send its files again would never bring it.
+        if shared.attachments.is_empty() && shared.attachments_omitted == 0
+            && Self::left_for_check(&m, &packet.node_id, &shared.sender, &shared.text)
+        {
+            drop(m);
+            self.reconciliation.changed(&local);
+            return Ok(None);
+        }
         let via = shown_via(&shared.sender, &shared.via, computer);
         let mut text = shared.text.clone();
         if shared.attachments_omitted > 0 {
@@ -3657,7 +3915,12 @@ impl Sync {
         let _receiving = self.reconciliation.receiving.lock().unwrap();
         let mut sources = HashMap::new();
         let mut legacy = HashSet::new();
+        // Long messages written here, by the identity the owner files them under (`cut_by_owner`).
+        let mut long = HashMap::new();
         for event in self.store.load_including_retracted(local)? {
+            if event.text.len() > MAX_TEXT && event.via.is_none() && event.source_event.is_none() {
+                long.insert(format!("ev:{me}/{}", event.id), event.clone());
+            }
             if let Some(source) = event.source_event {
                 sources.insert(source, event.id);
             } else {
@@ -3665,9 +3928,13 @@ impl Sync {
             }
         }
         let mut last = None;
+        // Whether a message was left for the owner's next check to bring whole (`left_for_check`).
+        let mut behind = false;
         for item in earlier.into_iter().take(HISTORY_LIMIT) {
             let seen = format!("ev:{node}/{}", item.id);
             let source = item.source_event.filter(|source| source_parts(source).is_some()).unwrap_or_else(|| seen.clone());
+            let left = item.text.chars().count() > MAX_TEXT
+                && Self::left_for_check(&self.mirrors.lock().unwrap(), node, &item.sender, &item.text);
             let text = capped(item.text);
             if !peer_sender(&item.sender) || {
                 let mirrors = self.mirrors.lock().unwrap();
@@ -3680,6 +3947,17 @@ impl Sync {
                 continue;
             }
             if legacy.contains(&(item.sender.clone(), crate::redact::scrub(&text))) {
+                continue;
+            }
+            // The owner's cut copy of an AI's answer written here. The answer is already in this
+            // copy, whole. It used to be refused as a changed message, and the messages after it
+            // in the packet were never filed. The owner's next check settles it (`chat_reconcile`).
+            if long.get(&source).is_some_and(|mine| Self::cut_by_owner(mine, &item.sender, &text)) {
+                continue;
+            }
+            // Not filed cut and not recorded as seen: the messages after it are still filed.
+            if left {
+                behind = true;
                 continue;
             }
             let via = shown_via(&item.sender, &item.via, computer);
@@ -3700,6 +3978,11 @@ impl Sync {
             mirrors.filed.insert(source);
         }
         self.save(&self.mirrors.lock().unwrap())?;
+        // This copy is behind until that check, and says so.
+        if behind {
+            drop(_receiving);
+            self.reconciliation.changed(local);
+        }
         Ok(last)
     }
 
@@ -3763,14 +4046,28 @@ impl Sync {
         Ok(false)
     }
     fn save(&self, m: &Mirrors) -> Result<(), String> {
-        let bytes = serde_json::to_vec(m).map_err(|e| e.to_string())?;
-        let mut snapshot = self.mirror_snapshot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *snapshot == bytes { return Ok(()); }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-        crate::store::replace_file(&tmp, &self.path).map_err(|e| e.to_string())?;
-        *snapshot = bytes;
-        Ok(())
+        if let Some(why) = &self.unreadable { return Err(why.clone()); }
+        self.mirror_file.save(m)
+    }
+
+    /// Puts what the journal holds into `mirrors.json` once it has been quiet for `quiet`, so that
+    /// an earlier release finds everything there. It waits for nobody: a later look does it.
+    fn fold_mirrors(&self, quiet: std::time::Duration) -> bool {
+        if self.unreadable.is_some() { return true; }
+        let Ok(mirrors) = self.mirrors.try_lock() else { return false };
+        if let Err(why) = self.mirror_file.fold(&*mirrors, quiet) {
+            eprintln!("[consilium] mirrors.json: {why}");
+        }
+        true
+    }
+}
+
+/// Called once as the app ends. A message that is being filed at that moment has half a second.
+pub(crate) fn fold_at_exit() {
+    let Some(sync) = SYNC.get() else { return };
+    for _ in 0..20 {
+        if sync.fold_mirrors(std::time::Duration::ZERO) { return; }
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
@@ -3785,7 +4082,7 @@ fn shown_via(sender: &str, via: &Option<String>, computer: &str) -> Option<Strin
 
 /// `text`, cut to `MAX_TEXT` characters with a note if it was longer.
 fn capped(text: String) -> String {
-    if text.chars().count() <= MAX_TEXT {
+    if !truncated_chat(&text) {
         return text;
     }
     let mut t: String = text.chars().take(MAX_TEXT).collect();
@@ -4003,6 +4300,8 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     let _ = s.switch_changed.set(Box::new(move |conversation, agent, on| {
         switching.chat_switch_changed(conversation, agent, on);
     }));
+    let stopping = engine.clone();
+    let _ = s.stop_linked.set(Box::new(move |conversation| stopping.stop_from_linked(conversation)));
     let membership = engine.clone();
     let _ = s.switch_member.set(Box::new(move |agent| {
         crate::agents::by_id(agent).is_some() && membership.config.is_member(agent)
@@ -4038,7 +4337,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     let now = crate::store::now_ms();
                     let ready: Vec<String> = engine
                         .config
-                        .get()
+                        .regular()
                         .members
                         .into_iter()
                         .filter(|m| crate::agents::by_id(m).is_some_and(crate::agents::installed) && engine.bench.until(m, now).is_none())
@@ -4185,6 +4484,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                 }
                 // One worker publishes lifecycle changes in order, including a disconnect.
                 reconcile::poll_reconnect_status(sync, link);
+                let _ = tokio::task::spawn_blocking(move || sync.fold_mirrors(FOLD_QUIET)).await;
             }
             tokio::time::sleep(BOARD_POLL_EVERY).await;
         }
@@ -4560,6 +4860,23 @@ pub(crate) fn switch_observed_ai(conversation: &str, agent: &str, on: bool) -> R
     set_linked_ai_on(conversation, node, agent, on)
 }
 
+/// How many linked computers' AIs may be working in `conversation` too.
+pub fn linked_with(conversation: &str) -> usize {
+    let (Some(s), Some(link)) = (SYNC.get(), crate::link_handle()) else { return 0 };
+    if !link.enabled() || !link.has_peers() || s.stop_packet(conversation).is_none() { return 0; }
+    link.status().peers.len()
+}
+
+/// Asks every linked computer with this conversation to stop its AIs there. Queued durably.
+pub fn share_stop(conversation: &str) -> Result<(), String> {
+    let (Some(s), Some(link)) = (SYNC.get(), crate::link_handle()) else { return Ok(()) };
+    if !link.enabled() || !link.has_peers() { return Ok(()); }
+    match s.stop_packet(conversation) {
+        Some(payload) => link.send(PacketKind::Chat, payload).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
 /// Sends an AI's switched on/off state in `conversation` to linked computers.
 pub fn share_switched(conversation: &str, agent: &str, on: bool) {
     let (Some(s), Some(link)) = (SYNC.get(), crate::link_handle()) else { return };
@@ -4697,6 +5014,13 @@ pub fn receive(packet: &PeerPacket) -> Result<Option<Event>, String> {
     let Some((sync, link)) = SYNC.get().zip(crate::link_handle()) else { return Ok(None) };
     wait_for_replay();
     let result = file_received(sync, link, packet);
+    if let Err(error) = &result {
+        eprintln!("[consilium] not filed ({}): {error}", packet.id);
+        // Told once in a run and without the reason, which can quote what was sent.
+        if packet.kind == PacketKind::Chat && !is_pair_bound_control(packet) && sync.unreadable.is_none() {
+            crate::saved::problem(&sync.path, "A message from a linked computer could not be added to its conversation. It is kept, and tried again when Consilium next starts.");
+        }
+    }
     // Retry failed durable cleanup and review revocation writes. Invalid/stale controls are
     // terminal; ordinary chat and renewable review intents keep their existing replay behavior.
     if crate::conversation_cleanup::is_control(packet) || (packet.kind == PacketKind::Chat
@@ -4764,6 +5088,14 @@ fn valid_model_capability(capability: &crate::customai::ModelCapability) -> bool
     safe_agent && safe_model
         && matches!(capability.runner.as_str(), "ollama" | "lm-studio" | "openai-compatible")
 }
+
+#[cfg(test)]
+#[path = "peer_sync_save_cost_tests.rs"]
+mod save_cost_tests;
+
+#[cfg(test)]
+#[path = "peer_sync_journal_tests.rs"]
+mod journal_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4884,6 +5216,18 @@ mod tests {
         assert!(workspace_relative("folder/notes.md").is_some());
     }
 
+    /// Makes every save of `path` fail, on any system, until the returned function is called: a
+    /// file cannot take a folder's place.
+    fn block_saving(path: &Path) -> impl FnOnce() + use<> {
+        let (path, held) = (path.to_path_buf(), path.with_extension("held"));
+        std::fs::rename(&path, &held).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        move || {
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&held, &path).unwrap();
+        }
+    }
+
     #[test]
     fn unchanged_mirror_state_does_not_rewrite_its_snapshot() {
         let root = std::env::temp_dir().join(format!("peer-mirror-save-cache-{}", uuid::Uuid::new_v4()));
@@ -4893,8 +5237,7 @@ mod tests {
             mirrors.filed.insert("first".into());
             sync.save(&mirrors).unwrap();
         }
-        let blocker = sync.path.with_extension("json.tmp");
-        std::fs::create_dir(&blocker).unwrap();
+        let blocked = block_saving(&sync.path);
         {
             let mirrors = sync.mirrors.lock().unwrap();
             sync.save(&mirrors).expect("an unchanged snapshot must not touch the filesystem");
@@ -4904,7 +5247,7 @@ mod tests {
             mirrors.filed.insert("second".into());
             assert!(sync.save(&mirrors).is_err(), "a changed snapshot still performs a durable write");
         }
-        std::fs::remove_dir(&blocker).unwrap();
+        blocked();
         {
             let mirrors = sync.mirrors.lock().unwrap();
             sync.save(&mirrors).unwrap();
@@ -5369,6 +5712,36 @@ mod tests {
     }
 
     #[test]
+    fn auto_run_project_access_is_approved_separately_on_each_linked_computer() {
+        let root = std::env::temp_dir().join(format!("peer-auto-run-{}", uuid::Uuid::new_v4()));
+        let (owner_dir, peer_dir) = (root.join("owner"), root.join("peer"));
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("chats")).unwrap()), &owner_dir);
+        let peer = Sync::new(Arc::new(Store::new(peer_dir.join("chats")).unwrap()), &peer_dir);
+        let owner_project = owner_dir.join("project");
+        let peer_project = peer_dir.join("project");
+        std::fs::create_dir_all(&owner_project).unwrap();
+        std::fs::create_dir_all(&peer_project).unwrap();
+
+        let chat = owner.store.create("Shared project").unwrap().id;
+        owner.store.set_workspace(&chat, owner_project.to_str()).unwrap();
+        crate::auto_run::set_with_project(owner.store.dir(), &chat, true, Some(owner_project.canonicalize().unwrap())).unwrap();
+        let message = owner.store.append(&chat, "human", "message", vec![], "hello").unwrap();
+        let message = packet("node-a", "shared-project", owner.outgoing(&message).unwrap());
+        let mirror = peer.file(&message, "Owner").unwrap().unwrap().conversation;
+        assert!(peer.store.saved_workspace(&mirror).unwrap().is_none());
+        assert!(!crate::auto_run::is_on(peer.store.dir(), &mirror));
+
+        peer.store.set_workspace(&mirror, peer_project.to_str()).unwrap();
+        assert!(!crate::auto_run::status(peer.store.dir(), &mirror, Some(&peer_project)).full_capacity);
+        crate::auto_run::set_with_project(peer.store.dir(), &mirror, true, Some(peer_project.canonicalize().unwrap())).unwrap();
+        assert!(crate::auto_run::status(peer.store.dir(), &mirror, Some(&peer_project)).full_capacity);
+        assert!(!crate::auto_run::status(peer.store.dir(), &mirror, Some(&owner_project)).full_capacity);
+        crate::auto_run::set(owner.store.dir(), &chat, false).unwrap();
+        assert!(crate::auto_run::status(peer.store.dir(), &mirror, Some(&peer_project)).full_capacity);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_deleted_mirror_stays_deleted_when_late_messages_arrive() {
         let root = std::env::temp_dir().join(format!("peer-sync-deleted-mirror-{}", uuid::Uuid::new_v4()));
         let (a_dir, b_dir) = (root.join("a"), root.join("b"));
@@ -5559,6 +5932,47 @@ mod tests {
         assert!(!crate::switched::is_off(a.store.dir(), &conv.id, "claude"), "claude is now on in owner");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stop_all_reaches_the_other_computers_copy_and_never_undoes_a_newer_request() {
+        let root = std::env::temp_dir().join(format!("stop-all-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        *a.me.lock().unwrap() = "node-a".into();
+        *b.me.lock().unwrap() = "node-b".into();
+        for sync in [&a, &b] {
+            let dir = sync.store.dir().to_owned();
+            assert!(sync.stop_linked.set(Box::new(move |conversation| crate::held::hold(&dir, conversation, true))).is_ok());
+        }
+        let conv = a.store.create("Plans").unwrap().id;
+        assert!(a.stop_packet(&conv).is_none(), "nobody else has this chat");
+        let typed = a.store.append(&conv, "human", "message", vec![], "hello").unwrap();
+        let copy = b.file(&packet("node-a", "p1", a.outgoing(&typed).unwrap()), "MacBook").unwrap().unwrap().conversation;
+        a.mirrors.lock().unwrap().backfilled.insert(conv.clone());
+        let at = |id: &str, node: &str, payload: &Value, ts: u64| PeerPacket { timestamp_ms: ts, ..packet(node, id, payload.clone()) };
+        let now = crate::store::now_ms() + 1_000;
+
+        // From the owner to the copy.
+        let stop = a.stop_packet(&conv).unwrap();
+        let note = b.file(&at("s1", "node-a", &stop, now), "MacBook").unwrap().expect("the chat says why");
+        assert!(note.text.starts_with("Stopped from MacBook"));
+        assert!(crate::held::is_held(b.store.dir(), &copy));
+        assert!(b.file(&at("s2", "node-a", &stop, now), "MacBook").unwrap().is_none(), "said once");
+        assert!(b.file(&at("s3", "node-x", &stop, now), "Stranger").unwrap().is_none());
+
+        // And back, from the copy to the owner.
+        let back = b.stop_packet(&copy).unwrap();
+        a.file(&at("s5", "node-b", &back, now), "MSI").unwrap();
+        assert!(crate::held::is_held(a.store.dir(), &conv));
+
+        // Delivered late: the person at the copy has asked for something since.
+        crate::held::let_go(b.store.dir(), &copy).unwrap();
+        b.store.append(&copy, "human", "message", vec![], "do this instead").unwrap();
+        assert!(b.file(&at("s6", "node-a", &stop, 1), "MacBook").unwrap().is_none());
+        assert!(!crate::held::is_held(b.store.dir(), &copy));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -5881,6 +6295,58 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_too_long_for_the_owner_is_refused_where_it_is_typed() {
+        let root = std::env::temp_dir().join(format!("peer-sync-long-reply-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        *a.me.lock().unwrap() = "node-a".into();
+        *b.me.lock().unwrap() = "node-b".into();
+        let conv = a.store.create("Plans").unwrap();
+        let ask = a.store.append(&conv.id, "claude", "message", vec![], "Paste the log.").unwrap();
+        let mirror = b.file(&packet("node-a", "p1", a.outgoing(&ask).unwrap()), "MacBook").unwrap().unwrap();
+
+        let long = "x".repeat(MAX_TEXT + 1);
+        let refused = b.reply(&mirror.conversation, &long, &[]).expect_err("a message the owner would drop is refused");
+        assert!(refused.contains("too long") && refused.contains(&MAX_TEXT.to_string()), "{refused}");
+        // Nothing is stored, shown as sent, or left to be retried.
+        assert_eq!(b.store.load(&mirror.conversation).unwrap().len(), 1);
+        assert!(b.mirrors.lock().unwrap().chat_pending.get(&mirror.conversation).is_none_or(HashSet::is_empty));
+        assert!(b.sent.lock().unwrap().is_empty());
+
+        // The longest message the owner takes is still sent, and the owner does take it.
+        let most = "y".repeat(MAX_TEXT);
+        let (_, payload) = b.reply(&mirror.conversation, &most, &[]).unwrap();
+        let store = a.store.clone();
+        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>, _trigger| {
+            store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
+        }));
+        let taken = a.file(&packet("node-b", "r1", payload), "PC").unwrap().expect("the owner takes the longest allowed reply");
+        assert_eq!(taken.text.chars().count(), MAX_TEXT);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_history_packet_of_long_messages_fits_one_peer_frame() {
+        let root = std::env::temp_dir().join(format!("peer-history-frame-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("a");
+        let a = Sync::new(Arc::new(Store::new(dir.join("c")).unwrap()), &dir);
+        let conv = a.store.create("Long answers").unwrap();
+        // About 6 kB each, full of line breaks and quotes, which are two bytes each on the wire.
+        let text = "a \"quoted\" line of an answer\n".repeat(220);
+        for _ in 0..HISTORY_LIMIT {
+            a.store.append(&conv.id, "claude", "message", vec![], &text).unwrap();
+        }
+        let packets = a.catch_up(&["node-b".to_string()]);
+        assert_eq!(packets.len(), 1);
+        let sent = packets[0]["history"].as_array().unwrap().len();
+        assert!(sent > 100 && sent < HISTORY_LIMIT, "as many of the newest messages as fit: {sent}");
+        let frame = crate::peer_protocol::PeerPacket::signed("node-a", 1, crate::peer_protocol::PacketKind::Chat, 1, packets[0].clone(), &[7; 32]);
+        assert!(frame.is_ok(), "the packet is accepted as one peer frame: {:?}", frame.err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_answer_typed_in_a_mirror_runs_on_the_owner_and_shows_once() {
         let root = std::env::temp_dir().join(format!("peer-sync-reply-{}", uuid::Uuid::new_v4()));
         let (a_dir, b_dir) = (root.join("a"), root.join("b"));
@@ -6179,9 +6645,42 @@ mod tests {
         assert_eq!(filed.trigger.as_deref(), Some(prompt.id.as_str()));
         assert!(filed.signal_group.is_none(), "answers inherit the origin only through their trigger");
 
-        let unverified = ChatRouting { trigger: None, signal_group: Some("fixture-agent-group".into()) };
+        let unverified = ChatRouting { signal_group: Some("fixture-agent-group".into()), ..Default::default() };
         assert!(unverified.signal_group_in("human", Some("Signal"), "ev:owner-node/source", "another-node").is_none());
         assert!(unverified.signal_group_in("human", None, "ev:owner-node/source", "owner-node").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn earlier_messages_holding_the_owners_cut_copy_of_a_long_answer_are_still_filed() {
+        let root = std::env::temp_dir().join(format!("peer-cut-history-{}", uuid::Uuid::new_v4()));
+        let (owner_dir, mirror_dir) = (root.join("owner"), root.join("mirror"));
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("c")).unwrap()), &owner_dir);
+        let mirror = Sync::new(Arc::new(Store::new(mirror_dir.join("c")).unwrap()), &mirror_dir);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        *mirror.me.lock().unwrap() = "mirror-node".into();
+
+        let conversation = owner.store.create("Long answers").unwrap().id;
+        let ask = owner.store.append(&conversation, "human", "message", vec![], "Write it all out").unwrap();
+        let first = mirror.file(&packet("owner-node", "ask", owner.outgoing(&ask).unwrap()), "Owner").unwrap().unwrap();
+        let local = first.conversation;
+        // An AI here answers at length, and the owner keeps the answer cut.
+        let long = format!("All of it\n{}", "x".repeat(MAX_TEXT + 1000));
+        let answer = mirror.store.append(&local, "claude", "message", vec![], &long).unwrap();
+        let kept = owner.file(&packet("mirror-node", "answer", mirror.outgoing(&answer).unwrap()), "Mirror")
+            .unwrap().unwrap();
+        assert!(kept.text.contains("cut short"));
+        owner.store.append(&conversation, "human", "message", vec![], "Missed while away").unwrap();
+
+        // The owner sends its earlier messages before its first check has settled the answer:
+        // within 30 seconds of a new conversation, or when a third computer is linked.
+        let history = owner.catch_up(&["mirror-node".to_string()]);
+        assert_eq!(history.len(), 1);
+        mirror.file(&packet("owner-node", "history", history[0].clone()), "Owner")
+            .expect("the owner's cut copy of this computer's own answer is not an error");
+        let texts: Vec<_> = mirror.store.load(&local).unwrap().into_iter().map(|event| event.text).collect();
+        assert_eq!(texts, ["Write it all out", answer.text.as_str(), "Missed while away"],
+            "the answer is kept whole, once, and the message after it arrives");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6314,6 +6813,52 @@ mod tests {
         spoofed["id"] = Value::String(uuid::Uuid::new_v4().to_string());
         let unscoped = owner.file(&packet("other-node", "spoofed", spoofed), "Other").unwrap().unwrap();
         assert!(unscoped.trigger.is_none(), "another peer cannot claim the runner's command");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_linked_command_run_in_a_mirror_keeps_its_result_and_honours_the_owners_denial() {
+        let root = std::env::temp_dir().join(format!("peer-linked-receipt-{}", uuid::Uuid::new_v4()));
+        let (owner_dir, mirror_dir) = (root.join("owner"), root.join("mirror"));
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("c")).unwrap()), &owner_dir);
+        let mirror = Sync::new(Arc::new(Store::new(mirror_dir.join("c")).unwrap()), &mirror_dir);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        *mirror.me.lock().unwrap() = "mirror-node".into();
+        let owner_store = owner.store.clone();
+        let _ = owner.relay.set(Box::new(move |id, text, to, computer, source, _, trigger| {
+            owner_store.append_imported_with_trigger(
+                id, "human", "message", to, text, Some(computer.into()), Some(source.into()), trigger, None,
+            )
+        }));
+
+        let lang = crate::runcmd::native_lang();
+        let conversation = owner.store.create("Linked box").unwrap().id;
+        let boxes = format!("```{lang}\necho one\n```\n```{lang}\necho two\n```");
+        let theirs = owner.store.append(&conversation, "claude", "message", vec![], &boxes).unwrap();
+        let copy = mirror.file(&packet("owner-node", "box", owner.outgoing(&theirs).unwrap()), "Owner").unwrap().unwrap();
+        assert_ne!(copy.id, theirs.id);
+        let local = copy.conversation.clone();
+
+        // Denied on the owner while the review is open here: the note names the owner's ID.
+        let before = mirror.store.load(&local).unwrap();
+        assert!(crate::runcmd::recheck_linked_command(&before, &copy, 1).is_ok());
+        let denial = format!("Denied command from Claude's message.\n{}", crate::runcmd::reference(&theirs.id, 1));
+        let denial = owner.store.append(&conversation, "human", "message", vec![], &denial).unwrap();
+        mirror.file(&packet("owner-node", "denial", owner.outgoing(&denial).unwrap()), "Owner").unwrap().unwrap();
+        let after = mirror.store.load(&local).unwrap();
+        assert!(crate::runcmd::recheck_linked_command(&after, &copy, 1).is_err(), "the owner's denial counts here");
+        assert!(crate::runcmd::take_linked_command(&after, &copy.id, 1, crate::runcmd::other_os).err().unwrap().contains("already run or denied"));
+        assert!(crate::runcmd::recheck_linked_command(&after, &copy, 0).is_ok(), "the other box is untouched");
+
+        // Run here: the result is kept, reaches the owner, and settles the box on both computers.
+        let outcome = crate::runcmd::Outcome { code: Some(0), output: "one".into(), elapsed: std::time::Duration::from_secs(1), timed_out: false };
+        let report = crate::runcmd::linked_report(&copy, 0, outcome, "Mirror");
+        let (receipt, payload) = mirror.reply_with_command_receipt(&local, &report, &[], &copy.id).unwrap();
+        assert_eq!(receipt.trigger.as_deref(), Some(copy.id.as_str()));
+        let filed = owner.file(&packet("mirror-node", "receipt", payload), "Mirror").unwrap().expect("the owner files the result");
+        assert!(filed.trigger.is_none(), "the sending computer did not write the command");
+        assert!(crate::runcmd::handled(&owner.store.load(&conversation).unwrap(), &theirs.id, 0), "it can't run there too");
+        assert!(crate::runcmd::handled(&mirror.store.load(&local).unwrap(), &copy.id, 0));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6672,6 +7217,10 @@ mod tests {
         origin.file(&expired, "Windows").unwrap();
         assert_eq!(dispatched.lock().unwrap().len(), 1);
         assert!(!crate::auto_run::is_on(origin.store.dir(), &mirror));
+        owner.store.record_approval_stop(&conv.id).unwrap();
+        owner.store.append(&conv.id, "gpt", "message", vec![], "Other work").unwrap();
+        assert!(owner.owner_approval_packet(&conv.id, "node-b", &requests, now).is_none(),
+            "a cached peer request cannot cross the owner's Stop");
         crate::auto_run::set(owner.store.dir(), &conv.id, false).unwrap();
         assert!(owner.owner_approval_packet(&conv.id, "node-b", &requests, now).is_none());
         let _ = std::fs::remove_dir_all(&root);
@@ -6775,11 +7324,10 @@ mod tests {
         let revoke = owner.owner_review_revoke_packet(&conv, "node-source", now + 1).unwrap();
         let revoke_packet = packet("node-owner", "revoke", revoke.clone());
         assert!(is_pair_bound_control(&revoke_packet));
-        let fault = origin.path.with_extension("json.tmp");
-        std::fs::create_dir(&fault).unwrap();
+        let fault = block_saving(&origin.path);
         assert!(origin.take_owner_review_revoke(&revoke_packet, serde_json::from_value(revoke.clone()).unwrap(), "fixture-pair").is_err());
         assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty(), "a failed write must not restore live authority");
-        std::fs::remove_dir(&fault).unwrap();
+        fault();
         origin.take_owner_review_revoke(&revoke_packet, serde_json::from_value(revoke).unwrap(), "fixture-pair").unwrap();
         assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty());
         let reopened = Sync::new(origin.store.clone(), &source_dir);
@@ -7058,6 +7606,44 @@ mod tests {
     }
 
     #[test]
+    fn linked_checked_handoff_replay_wakes_once_only_after_confirmation() {
+        crate::prompt::set_here("Windows PC");
+        let root = std::env::temp_dir().join(format!("peer-checked-handoff-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        let wakes = record_wakes(&b);
+        let c = a.store.create("Handoff").unwrap().id;
+        let human = a.store.append(&c, "human", "message", vec![], "check work").unwrap();
+        b.file(&packet("node-a", "start", a.outgoing(&human).unwrap()), "MacBook").unwrap().unwrap();
+        wakes.lock().unwrap().clear();
+        let text = format!("{}TASK: hand #2 to @ChatGPT-windows-pc\n@gpt-windows-pc take it", crate::prompt::HANDOFF_PROPOSAL);
+        let proposal = a.store.append(&c, "claude", "message", vec![], &text).unwrap();
+        assert!(a.outgoing(&proposal).is_none(), "the watcher must wait for the board decision");
+        a.store.append_handoff_note(&proposal, "Tasks: held", vec![], None).unwrap();
+        let pending = a.outgoing(&proposal).unwrap();
+        assert_eq!(pending["kind"], CHECKED_HANDOFF);
+        let proposed = packet("node-a", "offer", pending);
+        let stored = b.file(&proposed, "MacBook").unwrap().unwrap();
+        assert_eq!(stored.text, text);
+        assert!(b.file(&proposed, "MacBook").unwrap().is_none());
+        assert!(wakes.lock().unwrap().is_empty());
+        let cut = capped(format!("{}@gpt-windows-pc {}\nTASK: hand #2 to @gpt-windows-pc", crate::prompt::HANDOFF_PROPOSAL, "x".repeat(MAX_TEXT)));
+        assert!(crate::prompt::mentioned_here(&cut).is_empty());
+        let confirmation = a.store.append(&c, "claude", "message", vec![], &text).unwrap();
+        assert!(a.outgoing(&confirmation).is_none());
+        a.store.append_handoff_note(&confirmation, "Tasks: assigned", vec![], Some("gpt-windows-pc".into())).unwrap();
+        let payload = a.outgoing(&confirmation).unwrap();
+        assert_eq!(payload["kind"], CHECKED_HANDOFF);
+        let confirmed = packet("node-a", "confirmed", payload);
+        let received = b.file(&confirmed, "MacBook").unwrap().unwrap();
+        assert_eq!(crate::prompt::linked_mentions(&received), ["gpt"]);
+        assert!(b.file(&confirmed, "MacBook").unwrap().is_none());
+        assert_eq!(*wakes.lock().unwrap(), [(stored.conversation, "claude".to_string(), true)]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn addressing_ais_here_by_handle_starts_at_most_three_turns_per_human_message() {
         crate::prompt::set_here("Windows PC");
         let root = std::env::temp_dir().join(format!("peer-sync-handle-{}", uuid::Uuid::new_v4()));
@@ -7250,8 +7836,8 @@ mod tests {
         let now = crate::store::now_ms();
         let ts = now.saturating_sub(crate::autocontinue::AUTO_RUN_DELAY_SECS * 1000);
         let requests = vec![
-            crate::autocontinue::RemoteApprovalRequest { source: "ev:node-windows/qwen-request".into(), sender: "qwen".into(), index: 0, ts },
-            crate::autocontinue::RemoteApprovalRequest { source: "ev:node-windows/claude-request".into(), sender: "claude".into(), index: 0, ts },
+            crate::autocontinue::RemoteApprovalRequest { source: "ev:node-windows/qwen-request".into(), sender: "qwen".into(), index: 0, ts, seq: 1 },
+            crate::autocontinue::RemoteApprovalRequest { source: "ev:node-windows/claude-request".into(), sender: "claude".into(), index: 0, ts, seq: 2 },
         ];
         let intent = b.owner_approval_packet(&conversation.id, "node-windows", &requests, now).unwrap();
         assert_eq!(intent["text"].as_str(), Some("[[\"ev:node-windows/claude-request\",0]]"));

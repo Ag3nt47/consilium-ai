@@ -1,4 +1,5 @@
 use super::EthernetStatus;
+use tokio_util::sync::CancellationToken;
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 const DISCONNECTED: EthernetStatus = EthernetStatus {
@@ -28,7 +29,10 @@ fn summarize(links: impl IntoIterator<Item = Option<EthernetStatus>>) -> Option<
 }
 
 #[cfg(windows)]
-pub(super) fn probe() -> Option<EthernetStatus> {
+use windows_sys::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2;
+
+#[cfg(windows)]
+fn with_windows_rows<T>(inspect: impl FnOnce(&[MIB_IF_ROW2]) -> T) -> Result<T, String> {
     use std::{ptr, slice};
     use windows_sys::Win32::Foundation::NO_ERROR;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -47,23 +51,93 @@ pub(super) fn probe() -> Option<EthernetStatus> {
     let mut raw = ptr::null_mut();
     // SAFETY: raw points to valid storage for the table pointer returned by GetIfTable2.
     if unsafe { GetIfTable2(&mut raw) } != NO_ERROR || raw.is_null() {
-        return None;
+        return Err("Windows could not enumerate Ethernet adapters.".into());
     }
     let table = IfTable(raw);
-    // SAFETY: The API returns a count followed by that many aligned MIB_IF_ROW2 records.
-    // Use the Table field address to account for padding without borrowing its one-entry stub.
+    // SAFETY: The count describes the aligned rows that follow the header.
     let rows = unsafe {
         let count = (*table.0).NumEntries as usize;
         if count == 0 {
-            return Some(DISCONNECTED);
+            return Ok(inspect(&[]));
         }
         slice::from_raw_parts(ptr::addr_of!((*table.0).Table).cast(), count)
     };
-    summarize(
+    Ok(inspect(rows))
+}
+
+#[cfg(windows)]
+pub(super) fn probe() -> Option<EthernetStatus> {
+    with_windows_rows(|rows| {
+        summarize(
+            rows.iter()
+                .filter(|row| windows_is_ethernet(row))
+                .map(windows_link),
+        )
+    })
+    .ok()
+    .flatten()
+}
+
+#[cfg(windows)]
+fn windows_adapter_id(row: &MIB_IF_ROW2) -> uuid::Uuid {
+    let guid = row.InterfaceGuid;
+    uuid::Uuid::from_fields(guid.data1, guid.data2, guid.data3, &guid.data4)
+}
+
+#[cfg(windows)]
+pub(super) fn windows_adapters() -> Result<Vec<crate::ethernet_helper::Adapter>, String> {
+    with_windows_rows(|rows| {
         rows.iter()
             .filter(|row| windows_is_ethernet(row))
-            .map(windows_link),
-    )
+            .filter_map(|row| {
+                let id = windows_adapter_id(row);
+                if id.is_nil() {
+                    return None;
+                }
+                let label = String::from_utf16_lossy(
+                    row.Alias
+                        .split(|&unit| unit == 0)
+                        .next()
+                        .unwrap_or_default(),
+                );
+                Some(crate::ethernet_helper::Adapter {
+                    id: id.to_string(),
+                    label,
+                })
+            })
+            .collect()
+    })
+}
+
+#[cfg(windows)]
+fn windows_adapter(id: uuid::Uuid) -> Result<Option<MIB_IF_ROW2>, String> {
+    with_windows_rows(|rows| physical_adapter(rows, id).copied())
+}
+
+#[cfg(windows)]
+fn physical_adapter(rows: &[MIB_IF_ROW2], id: uuid::Uuid) -> Option<&MIB_IF_ROW2> {
+    rows.iter()
+        .find(|row| windows_is_ethernet(row) && windows_adapter_id(row) == id)
+}
+
+#[cfg(windows)]
+pub(super) fn windows_failback_adapters(enrolled: uuid::Uuid) -> Option<Vec<uuid::Uuid>> {
+    const IF_TYPE_IEEE80211: u32 = 71;
+    with_windows_rows(|rows| {
+        let wired = physical_adapter(rows, enrolled).and_then(windows_link)?;
+        if !wired.connected {
+            return None;
+        }
+        Some(
+            rows.iter()
+                .filter(|row| row.Type == IF_TYPE_IEEE80211)
+                .map(windows_adapter_id)
+                .filter(|id| !id.is_nil())
+                .collect(),
+        )
+    })
+    .ok()
+    .flatten()
 }
 
 #[cfg(windows)]
@@ -119,6 +193,78 @@ fn windows_link(
         connected: true,
         link_mbps,
     })
+}
+
+#[cfg(windows)]
+pub(super) fn recover(authorized: &CancellationToken) -> Result<bool, String> {
+    use std::{thread, time::Duration};
+    use windows_sys::Win32::NetworkManagement::Ndis::{
+        NET_IF_ADMIN_STATUS_DOWN, NET_IF_ADMIN_STATUS_UP,
+    };
+
+    let Some(id) = crate::ethernet_helper::enrolled_adapter()? else {
+        return Ok(false);
+    };
+    if windows_adapter(id)?.is_some_and(|adapter| adapter.AdminStatus != NET_IF_ADMIN_STATUS_DOWN)
+        || authorized.is_cancelled()
+    {
+        return Ok(false);
+    }
+    crate::ethernet_helper::request(id, authorized)?;
+    for _ in 0..60 {
+        thread::sleep(Duration::from_millis(250));
+        if authorized.is_cancelled() {
+            let _ = crate::ethernet_helper::cancel();
+            return Err(
+                "Automatic Ethernet recovery was cancelled while verifying the adapter.".into(),
+            );
+        }
+        if windows_adapter(id)
+            .is_ok_and(|row| row.is_some_and(|row| row.AdminStatus == NET_IF_ADMIN_STATUS_UP))
+        {
+            return Ok(true);
+        }
+    }
+    let _ = crate::ethernet_helper::cancel();
+    Err("Windows did not verify that the selected Ethernet adapter was enabled.".into())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn enabled_readback_and_selection_follow_guid_instead_of_first_adapter_or_index() {
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_IF_ADMIN_STATUS_DOWN;
+
+    let physical = |id, index| {
+        let mut row = MIB_IF_ROW2 {
+            InterfaceIndex: index,
+            InterfaceGuid: GUID::from_u128(id),
+            AdminStatus: NET_IF_ADMIN_STATUS_DOWN,
+            Type: 6,
+            ..Default::default()
+        };
+        row.InterfaceAndOperStatusFlags._bitfield = 0b101;
+        row
+    };
+    let chosen = uuid::Uuid::from_u128(2);
+    let first = physical(1, 3);
+    let mut second = physical(2, 7);
+    assert_eq!(
+        physical_adapter(&[first, second], chosen)
+            .unwrap()
+            .InterfaceIndex,
+        7
+    );
+    second.InterfaceIndex = 9;
+    assert_eq!(
+        physical_adapter(&[first, second], chosen)
+            .unwrap()
+            .InterfaceIndex,
+        9
+    );
+    assert!(physical_adapter(&[first], chosen).is_none());
+    second.InterfaceAndOperStatusFlags._bitfield = 0;
+    assert!(physical_adapter(&[first, second], chosen).is_none());
 }
 
 #[cfg(target_os = "macos")]
@@ -195,6 +341,125 @@ fn macos_link_speed(media: &str) -> Option<f64> {
     (mbps.is_finite() && mbps > 0.0).then_some(mbps)
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn recover(authorized: &CancellationToken) -> Result<bool, String> {
+    use std::time::Duration;
+
+    if authorized.is_cancelled() {
+        return Err("Automatic Ethernet recovery was cancelled.".into());
+    }
+    let order = super::run_tool(
+        "/usr/sbin/networksetup",
+        &["-listnetworkserviceorder"],
+        Duration::from_secs(3),
+        Some(authorized),
+    )
+    .ok_or("macOS could not list Ethernet network services.")?;
+    let services = parse_macos_service_order(&order);
+    let mut disabled = None;
+    for service in services {
+        let state = super::run_tool(
+            "/usr/sbin/networksetup",
+            &["-getnetworkserviceenabled", service.as_str()],
+            Duration::from_secs(3),
+            Some(authorized),
+        )
+        .and_then(|output| macos_service_enabled(&output));
+        if state == Some(false) {
+            disabled = Some(service);
+            break;
+        }
+    }
+    let Some(service) = disabled else {
+        return Ok(false);
+    };
+    // Never make an automatic background task summon an administrator-password prompt. A future
+    // signed helper may hold this narrow privilege; until then an elevated launch or one-time
+    // human-approved setup is required.
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(format!(
+            "Automatic Ethernet recovery found the disabled macOS service {service:?}, but enabling it needs one-time administrator authorization"
+        ));
+    }
+    if authorized.is_cancelled() {
+        return Err(
+            "Automatic Ethernet recovery was cancelled before changing the service.".into(),
+        );
+    }
+    super::run_tool(
+        "/usr/sbin/networksetup",
+        &["-setnetworkserviceenabled", service.as_str(), "on"],
+        Duration::from_secs(5),
+        Some(authorized),
+    )
+    .ok_or_else(|| format!("macOS could not enable Ethernet service {service:?}."))?;
+    for _ in 0..8 {
+        if authorized.is_cancelled() {
+            return Err(
+                "Automatic Ethernet recovery was cancelled while verifying the service.".into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        let state = super::run_tool(
+            "/usr/sbin/networksetup",
+            &["-getnetworkserviceenabled", service.as_str()],
+            Duration::from_secs(3),
+            Some(authorized),
+        )
+        .and_then(|output| macos_service_enabled(&output));
+        if state == Some(true) {
+            return Ok(true);
+        }
+    }
+    Err(format!(
+        "macOS did not verify that Ethernet service {service:?} was enabled."
+    ))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_service_order(output: &str) -> Vec<String> {
+    let mut service = None;
+    let mut ethernet = Vec::new();
+    for line in output.lines().map(str::trim) {
+        if line.starts_with('(') && !line.starts_with("(Hardware Port:") {
+            service = line
+                .split_once(") ")
+                .map(|(_, name)| name.trim_start_matches('*').trim().to_owned());
+            continue;
+        }
+        let Some(details) = line
+            .strip_prefix("(Hardware Port: ")
+            .and_then(|line| line.strip_suffix(')'))
+        else {
+            continue;
+        };
+        let Some((port, device)) = details.split_once(", Device: ") else {
+            continue;
+        };
+        let port = port.to_ascii_lowercase();
+        let wired = port.contains("ethernet")
+            || (port.ends_with(" lan") && !port.contains("wi-fi") && !port.contains("wireless"));
+        if wired && !device.is_empty() {
+            if let Some(name) = service.take().filter(|name| !name.is_empty()) {
+                ethernet.push(name);
+            }
+        }
+    }
+    ethernet
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_service_enabled(output: &str) -> Option<bool> {
+    let state = output.split_whitespace().last()?;
+    if state.eq_ignore_ascii_case("enabled") {
+        Some(true)
+    } else if state.eq_ignore_ascii_case("disabled") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn probe() -> Option<EthernetStatus> {
     use std::{fs, path::Path};
@@ -257,9 +522,21 @@ pub(super) fn probe() -> Option<EthernetStatus> {
     summarize(links)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn recover(_authorized: &CancellationToken) -> Result<bool, String> {
+    // Linux distributions delegate adapter administration to different NetworkManager/polkit
+    // policies. Do not trigger an unsolicited authorization agent from background recovery.
+    Ok(false)
+}
+
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub(super) fn probe() -> Option<EthernetStatus> {
     None
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub(super) fn recover(_authorized: &CancellationToken) -> Result<bool, String> {
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -332,6 +609,18 @@ mod tests {
             Some(10_000.0)
         );
         assert_eq!(macos_link_speed("autoselect (none)"), None);
+    }
+
+    #[test]
+    fn reads_only_physical_ethernet_services_and_their_enabled_state() {
+        let order = "An asterisk (*) denotes that a network service is disabled.\n\
+            (1) *USB LAN\n(Hardware Port: USB 10/100/1000 LAN, Device: en4)\n\n\
+            (2) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n\n\
+            (3) ProtonVPN\n(Hardware Port: ch.protonvpn.mac, Device: )\n";
+        assert_eq!(parse_macos_service_order(order), ["USB LAN"]);
+        assert_eq!(macos_service_enabled("USB LAN Enabled\n"), Some(true));
+        assert_eq!(macos_service_enabled("USB LAN Disabled\n"), Some(false));
+        assert_eq!(macos_service_enabled("unexpected"), None);
     }
 
     #[cfg(windows)]

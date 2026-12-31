@@ -1,0 +1,28 @@
+/* The 3D view: the drawing on the left, what is chosen on the right. */
+.kit-dialog.space .kit-dialog-body { display: flex; flex-direction: column; gap: var(--k-3); min-height: 0; overflow: hidden; }
+.space-split { flex: 1 1 0 !important; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(200px, 280px); gap: var(--k-4); }
+.space-room { position: relative; min-width: 0; min-height: 0; background: var(--k-well); border: 1px solid var(--k-line); }
+.space-room[hidden] { display: none; }
+.space-stage { position: absolute; inset: 0; cursor: grab; }
+.space-stage:active { cursor: grabbing; }
+.space-stage:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.space-stage canvas { display: block; width: 100%; height: 100%; }
+.space-wait { position: absolute; left: var(--k-4); top: var(--k-3); }
+.space-list { min-width: 0; min-height: 0; overflow: hidden; }
+.space-about { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.space-split > .kit-empty { align-self: start; }
+.space aside { min-width: 0; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: var(--k-3); }
+.space aside > * { flex-shrink: 0; }
+.space aside input { min-height: 34px; padding: 4px var(--k-2); color: var(--text); background: var(--k-well); border: 1px solid var(--k-line); border-radius: var(--k-corner-small); font: var(--k-type-3)/1.4 var(--font); }
+.space aside ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; font-size: var(--k-type-3); }
+.space aside li { min-width: 0; overflow-wrap: anywhere; }
+.space aside li .link { min-height: 26px; text-align: left; }
+.space-groups li { display: flex; align-items: center; gap: var(--k-2); }
+.space-groups span { flex: 1; min-width: 0; }
+.space-groups i { flex: none; width: 10px; height: 10px; border-radius: 50%; }
+.space-groups small, .space-node h4 small { color: var(--k-dim); font: var(--k-type-1) var(--k-figures); }
+.space-node { display: flex; flex-direction: column; gap: var(--k-3); align-items: start; }
+.space-node h3 { margin: 0; font: 600 var(--k-type-4)/1.4 var(--font); overflow-wrap: anywhere; }
+.space-node p { margin: 0; max-height: 14em; overflow: auto; font-size: var(--k-type-3); overflow-wrap: anywhere; white-space: pre-wrap; }
+.space-node h4 { margin: 0 0 var(--k-1); font: 600 var(--k-type-1)/1.6 var(--font); color: var(--k-dim); }
+@media (max-width: 760px) { .space-split { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(120px, 34%); } }

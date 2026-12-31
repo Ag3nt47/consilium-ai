@@ -26,7 +26,10 @@ const prompt = readFileSync(new URL("../src-tauri/src/prompt.rs", import.meta.ur
 test("project workspace stays hidden until a project conversation has an open pane", () => {
   assert.match(app, /current && workspaceIsOpen\(projectWorkspace\.layout\) && !projectWorkspace\.layout\.chatOnly/);
   assert.match(app, /conversation-shell\$\{projectWorkspaceVisible \? " with-project-workspace" : ""\}/);
-  assert.match(app, /Chat full width/);
+  // One button, in the row under the chat, named and reachable; the pane's Close does the same.
+  assert.equal(app.match(/className=\{`btn [^`]*workspace-toggle/g).length, 1);
+  assert.match(app, /aria-pressed=\{projectWorkspaceVisible\} onClick=\{\(\) => projectWorkspace\.update\(toggleWorkspace\)\}/);
+  assert.match(panel, /onClick=\{\(\) => update\(toggleWorkspace\)\}>\s+Close/);
 });
 
 test("HTML previews have local assets but no Tauri or network authority", () => {
@@ -76,7 +79,9 @@ test("project preview admission and deletion share the edit lease; reading never
   assert.match(reading, /preview_in_root\(&admission\.token, &admission\.root, requested, admission\.linked\)/);
   const fileRead = native.slice(native.indexOf("fn preview_in_root("), native.indexOf("fn replace_project_file("));
   assert.doesNotMatch(fileRead, /token_for\(/);
-  assert.match(nativeApp, /project_workspace::preview_scoped\(\s*&engine\.data, &id,[\s\S]*?\|\| engine\.store\.meta\(&id\)/);
+  assert.match(nativeApp, /project_workspace::preview_scoped\(\s*&engine\.data, &id,[\s\S]*?\|\| command_workspace\(&engine, &id\)/);
+  assert.match(nativeApp, /fn command_workspace\([^{]+\{\s*working_folder\(&engine\.store, id, engine\.config\.get\(\)\.default_workspace\)/);
+  assert.match(nativeApp, /fn working_folder\([^{]+\{\s*if let Some\(selected\) = store\.saved_workspace\(id\)\?\.or\(default\)/);
   assert.match(nativeApp, /async fn delete_conversation\([\s\S]*?lock_edits\(&engine\.data\)\?[\s\S]*?engine\.store\.delete\(&id\)[\s\S]*?revoke_conversation\(&id\)/);
   assert.match(nativeApp, /async fn delete_all_conversations\([\s\S]*?conversation_cleanup::confirm\(&state\.engine, operation_id\)\.await/);
   const applyCleanup = cleanup.slice(cleanup.indexOf("async fn apply("), cleanup.indexOf("pub(crate) fn is_control("));

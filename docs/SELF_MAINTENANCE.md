@@ -1,0 +1,50 @@
+# Self-maintenance
+
+Three switches under Settings → Council, all off at first. Control Room → **Upkeep when idle** shows what they do (`?upkeep=1` in the browser demo).
+
+| Switch | What it does |
+|---|---|
+| Start the night shift when the council is idle | Starts the [night shift](NIGHT_SHIFT.md) as you set it up when nobody has written and no AI, command or update is at work. It rests after each shift, longer after one that got nothing done, and the shifts it begins in one day share the tokens you allow one night. When you write, or an update stands ready, it finishes the job it is on and begins no other. Stop all ends it at once. |
+| Keep work in copies out of each other's files | A file belongs to the first copy of the project that changed it, for as long as it stays changed there. AIs in the other copies are told; a night-shift job that holds a file of another does not count as finished. Nothing is locked on the disk. |
+| Hand faults straight back to the AI that made them | After an answer that changed files, those that no longer parse go back to the AI that answered last, with the lines, at most twice. Then you are told. When several AIs answered, or you changed files yourself meanwhile, Consilium cannot tell whose fault it is. |
+
+## A job goes on, whoever does it
+
+Each night-shift job has a small checkpoint in the data folder: where it began, the commit it is at, the files it changed, what is not committed, the checks that ran with their results, and what is left. Consilium reads all of it from Git and the commands that ran; none of it is an AI's word. Whoever takes the job over is given it: a local AI when the cloud allowance is used up, the cloud AI when it is back, or either after a restart.
+
+Two linked computers that took the same entry of a list notice it, and the one that began later leaves it. If it has changed files by the time it notices, its copy is kept. Entries are compared by their titles, so two projects with an entry of the same name are taken for one.
+
+## Files that are left out
+
+Lock files, minified files and whatever Git marks as `linguist-generated` are named in the Git status the AIs get, but their contents are not. A project adds its own in `.consilium/ignore`, one pattern a line, like `.gitignore`. `!Cargo.lock` takes a usual one back in.
+
+## Syntax of more languages
+
+The check of changed files also asks `bash -n`, `gofmt`, `php -l` and `ruby -c`, for files of those kinds, when the program is installed. None of them runs the file. On macOS a script with newer syntax than its bash 3.2 knows is not asked about, and on Windows the bash that only starts Linux is not used.
+
+On the command line:
+
+```
+node scripts/symbol-map.mjs <file> --filter <name>     declarations and their lines, in 17 languages
+node scripts/symbol-edit.mjs <file> <name>             prints one declaration and its mark
+node scripts/symbol-edit.mjs <file> <name> --mark <mark> --with <file>
+node scripts/local-preflight.mjs --changed             syntax of every changed file
+```
+
+`symbol-edit` changes the file only when the declaration is still the one that was read and the result parses.
+
+## How AIs hand work over
+
+Control Room → **Hand-off check** (`?handoffs=1`) asks one AI four fixed, made-up questions with the rules every real turn has, and counts what needs no opinion: whether the receiver could read the checkpoint, whether it went to the right AI, whether it says what failed, and how long it is. You approve each round.
+
+## Clearing up
+
+Control Room → **Clear up after finished work** (`?clearup=1`) lists copies and `consilium/` branches that no job needs. A copy can go only when every commit in it is on a branch of the project and nothing in it is uncommitted. One that holds a file Git ignores, such as `.env`, stays too, unless it is in a folder that a build or a test makes again (`node_modules`, `target`, `dist` and the like). A branch can go only when all its commits are in the current one. The rest is shown with the reason it stays. You approve each piece by name, and each is proven again just before it goes.
+
+## What the engine spends its time on
+
+Control Room → **The app's own steps** (`?steptimes=1`) counts how long each kind of request waits and runs. Only names from the program, counts and milliseconds are kept. While it is on, the night shift gives the slowest ones to a job that looks for an improvement in Consilium itself.
+
+## Not shown to work here
+
+None of this has run for a whole night with real AIs, on two linked computers, or in an installed app on macOS or Windows. The tests use made-up AIs and real Git projects.

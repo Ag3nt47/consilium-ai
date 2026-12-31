@@ -1,0 +1,112 @@
+use super::*;
+use crate::test_support::temp;
+use std::sync::Arc;
+
+fn hit(path: &str, text: &str, modified: u64) -> Passage {
+    Passage { folder: "app".into(), path: path.into(), start: 1, end: 2, heading: String::new(), text: text.into(), modified, how: How::Words }
+}
+
+fn packet(node: &str, id: &str, kind: &str, text: &str) -> PeerPacket {
+    PeerPacket {
+        version: 1, id: id.into(), node_id: node.into(), timestamp_ms: crate::store::now_ms(), kind: PacketKind::Chat, seq: 0,
+        payload: serde_json::json!({ "conversation": "", "title": "", "id": id, "sender": "system", "kind": kind, "to": [], "text": text }),
+        payload_sha256: String::new(), mac: String::new(),
+    }
+}
+
+#[test]
+fn the_same_passage_on_two_computers_is_one_result_and_an_older_version_stands_beside_it() {
+    let newer = "The installer is signed with the cobalt certificate before upload to the mirror.";
+    let older = "The installer is signed with the cobalt certificate before upload.";
+    let merged = merge(vec![
+        (String::new(), vec![hit("docs/a.md", "same  text here", 5), hit("docs/release.md", older, 10)]),
+        ("Laptop".into(), vec![hit("notes/copy.md", "same text\r\nhere", 6), hit("docs/release.md", newer, 20), hit("docs/other.md", "only on the laptop", 1)]),
+        ("Desk".into(), vec![hit("old/release.md", older, 9)]),
+    ], 10);
+    assert_eq!(merged.len(), 3, "{merged:#?}");
+    assert_eq!((merged[0].place.computer.as_str(), merged[0].also[0].path.as_str()), ("", "notes/copy.md"));
+    let release = merged.iter().find(|one| one.place.path == "docs/release.md").unwrap();
+    assert_eq!((release.place.computer.as_str(), release.text.as_str()), ("Laptop", newer), "the newer one is shown");
+    let mut old: Vec<&str> = release.older.iter().map(|place| place.computer.as_str()).collect();
+    old.sort_unstable();
+    assert_eq!(old, ["", "Desk"]);
+    // The older text again, once the newer one is shown, is an older version and not the same text.
+    let late = merge(vec![("a".into(), vec![hit("r.md", older, 1)]), ("b".into(), vec![hit("r.md", newer, 9)]), ("c".into(), vec![hit("r.md", older, 1)])], 9);
+    assert_eq!((late.len(), late[0].text.as_str(), late[0].also.len(), late[0].older.len()), (1, newer, 0, 2), "{late:#?}");
+    // Two files with the same name and nothing else in common are two results.
+    assert_eq!(merge(vec![("a".into(), vec![hit("README.md", "about apples and pears in autumn", 1)]), ("b".into(), vec![hit("README.md", "about engines and their many parts", 2)])], 9).len(), 2);
+}
+
+#[test]
+fn two_copies_of_a_folder_are_compared_file_by_file() {
+    let entry = |path: &str, print: &str, modified| Entry { path: path.into(), print: print.into(), modified };
+    let found = compared(
+        vec![entry("a", "1", 1), entry("b", "1", 9), entry("c", "1", 1), entry("mine", "1", 1)],
+        vec![entry("a", "1", 7), entry("b", "2", 3), entry("c", "3", 5), entry("yours", "1", 1)],
+    );
+    assert_eq!((found.same, found.differ, found.only_here, found.only_there), (1, 2, 1, 1));
+    assert_eq!(found.changed, [Changed { path: "b".into(), newer_here: true }, Changed { path: "c".into(), newer_here: false }]);
+    assert_eq!((found.here, found.there), (vec!["mine".to_string()], vec!["yours".to_string()]));
+}
+
+#[tokio::test]
+async fn a_computer_answers_from_the_ticked_folders_only_and_only_while_switched_on() {
+    let bench = crate::test_support::temp_engine("");
+    let data = &bench.engine.data;
+    let (open, closed) = (temp("peer-open"), temp("peer-closed"));
+    std::fs::write(open.0.join("a.md"), "The cobalt certificate. password=abcdefgh12345").unwrap();
+    std::fs::write(closed.0.join("b.md"), "A cobalt secret of the diary.").unwrap();
+    let request = |wanted| Request { request_id: uuid::Uuid::new_v4().to_string(), asked_at_ms: 0, wanted };
+    let search = || request(Wanted::Search { query: "cobalt".into() });
+    assert!(answer(data, search()).await.error.unwrap().contains("switched off"));
+    crate::features::set(data, SWITCH, true).unwrap();
+    assert!(answer(data, search()).await.error.unwrap().contains("No folder is ticked"));
+
+    std::fs::write(data.join("library.json"), serde_json::json!({ "shared": [open.0], "vaults": [{ "path": closed.0, "for_ais": true }] }).to_string()).unwrap();
+    let found = answer(data, search()).await;
+    assert_eq!((found.hits.len(), found.hits[0].path.as_str(), found.error), (1, "a.md", None));
+    assert!(!found.hits[0].text.contains("abcdefgh12345") && found.hits[0].text.contains("[REDACTED"));
+    let name = open.0.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(answer(data, request(Wanted::Folders)).await.folders, std::slice::from_ref(&name));
+    assert_eq!(answer(data, request(Wanted::Files { folder: name })).await.files.len(), 1);
+    let hidden = closed.0.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(answer(data, request(Wanted::Files { folder: hidden })).await.error.unwrap().contains("not ticked"));
+
+    // Two folders with many results do not hide the one of a third.
+    let many: Vec<_> = (0..3).map(|n| temp(&format!("peer-many-{n}"))).collect();
+    for (n, dir) in many.iter().enumerate() {
+        for file in 0..if n == 2 { 1 } else { 9 } {
+            std::fs::write(dir.0.join(format!("{file}.md")), format!("Cobalt note {n} {file}.")).unwrap();
+        }
+    }
+    std::fs::write(data.join("library.json"), serde_json::json!({ "shared": many.iter().map(|dir| &dir.0).collect::<Vec<_>>() }).to_string()).unwrap();
+    let hits = answer(data, search()).await.hits;
+    assert!(hits.len() == MAX_HITS && hits.iter().any(|hit| hit.text.contains("note 2")), "{hits:#?}");
+}
+
+/// Through the real dispatch of what linked computers send: an answer reaches the question once,
+/// from the computer that was asked, and what is broken or hostile is dropped without an error.
+#[tokio::test]
+async fn an_answer_arrives_once_and_only_from_the_computer_that_was_asked() {
+    let dir = temp("peer-library-sync");
+    let sync = crate::peer_sync::Sync::new(Arc::new(crate::store::Store::new(dir.0.join("c")).unwrap()), &dir.0);
+    let id = uuid::Uuid::new_v4().to_string();
+    let (done, mut answered) = oneshot::channel();
+    lock(&WAITING).insert(id.clone(), Waiting { node: "node-b".into(), done });
+    let text = serde_json::json!({ "request_id": id, "hits": [
+        { "folder": "app\u{202E}", "path": "a\nb.md", "start": 3, "end": 1, "heading": "", "text": "x".repeat(9_000), "modified": 1, "how": "words" },
+    ], "folders": vec!["f"; 99] }).to_string();
+    for (node, packet_id, kind, text) in [
+        ("node-c", "1", RESPONSE_KIND, text.as_str()), ("node-b", "2", RESPONSE_KIND, "{\"request_id\":4"), ("node-b", "3", REQUEST_KIND, "not json"),
+    ] {
+        assert!(sync.file(&packet(node, packet_id, kind, text), "Other").unwrap().is_none());
+    }
+    assert!(answered.try_recv().is_err(), "nothing yet from the right computer");
+    let right = packet("node-b", "4", RESPONSE_KIND, &text);
+    assert!(sync.file(&right, "Laptop").unwrap().is_none());
+    let response = answered.try_recv().unwrap();
+    assert_eq!((response.hits[0].path.as_str(), response.hits[0].folder.as_str(), response.hits[0].end), ("ab.md", "app", 3));
+    assert_eq!((response.hits[0].text.chars().count(), response.folders.len()), (1_700, MAX_FOLDERS));
+    assert!(sync.file(&right, "Laptop").unwrap().is_none(), "the same packet again does nothing");
+    assert_eq!(std::fs::read_dir(dir.0.join("c")).unwrap().filter(|entry| entry.as_ref().unwrap().path().extension().is_some_and(|end| end == "jsonl")).count(), 0, "no conversation came of it");
+}

@@ -9,9 +9,11 @@ library on every start, so it is replaced on update. Add new findings to
 ## Gemini / Antigravity
 - **"Gemini tried to use a tool its access doesn't allow (Bash / ReadFile) and wrote no reply."**
   Cause: in print mode (`agy -p`), `--dangerously-skip-permissions` makes Antigravity refuse shell
-  commands and reads outside the workspace (`denied_actions`). Fix (0.3.49): Unrestricted passes
-  explicit `--settings` allow rules (`read_file(*)`, `write_file(*)`, `edit_file(*)`,
-  `run_command(*)`) on every OS. A completed inline answer after only file-write or edit refusals
+  commands and reads outside the workspace (`denied_actions`). Fix (0.3.49): Unrestricted began
+  passing explicit `--settings` allow rules for reads, writes, edits and `run_command(*)` on every
+  OS. Antigravity 1.6.4 later changed the permission it authorizes to `command(*)`, although its
+  stream still names the tool `run_command`; the current fix grants both exact permission names.
+  A completed inline answer after only file-write or edit refusals
   is shown with a refusal notice. Command and read refusals, unknown refusals, and refusals without
   a completed answer remain errors without a retry. Code: `agents.rs` `antigravity_allow_rules`,
   `antigravity_reply`.
@@ -26,6 +28,17 @@ library on every start, so it is replaced on update. Add new findings to
   `cmd /c "agy --input-format stream-json --output-format stream-json --print-timeout 0s --settings {...} --add-dir <dir> -p "" < msg.json"`
   with `msg.json` = `{"event":"user","message":{"content":"..."}}` written without a BOM.
 
+## Claude Code
+- **"Claude Code denied a tool call. Access mode is Unrestricted. Denied tools include Bash."**
+  Claude Code runs its own safety checks (including `Dangerous rm` on `rm`/`rmdir` with variable or
+  wildcard paths) as well as any user hooks or settings rules even with
+  `--dangerously-skip-permissions`. Because a council turn has nobody to answer interactive prompts,
+  the call is denied and the reply is discarded. Delete a literal absolute path, or write
+  `"${d:?}"/*`, which stops when the variable is empty, rather than switching the check off. If
+  Consilium's command-judge hook fails to parse or judge a command, it fails closed (exit 2) and
+  reports that hook failure explicitly. Code: `agents.rs` `claude_denial_reason`, `claude_reply`;
+  `command_guard/mod.rs` `worker_run`, `Armed`.
+
 ## Local models (Ollama: Qwen, Llama, Phi, DeepSeek)
 - **HTTP 500 “Context size has been exceeded” in a long council chat.** Some llama.cpp versions
   omit the numeric context limit from this refusal. Since the next release, Consilium recognizes
@@ -37,8 +50,9 @@ library on every start, so it is replaced on update. Add new findings to
   renewed every 4 min). Check with `curl http://127.0.0.1:11434/api/ps`.
 - **"empty reply"** from a local model: reasoning models put `<think>…</think>` in the reply.
   It is stripped (`apiagent.rs` `strip_think`); an empty answer is asked once more.
-- **"connection refused" / Ollama not running.** Consilium runs `ollama serve` itself when the
-  endpoint is this computer and nothing answers, then retries (`start_local_ollama`).
+- **"could not connect to its server" / Ollama not running.** When Ollama stops on this computer
+  while a local AI is on, Consilium shows a card that asks: restart it, keep its AIs off, or
+  troubleshoot (`ollama_down.rs`). It starts nothing by itself. In the terminal, run `ollama serve`.
 - Models on a data drive: set `OLLAMA_MODELS` (this PC: `D:\Ollama\models`) before `ollama pull`.
 - A 7-8B model on a small GPU handles small, well-defined edits; give it focused tasks and point
   it at the runbooks in this library.
@@ -108,6 +122,8 @@ library on every start, so it is replaced on update. Add new findings to
 - **An Auto-run chat goes quiet after a command box.** Auto-continue held back while a box looked
   unrun and never looked again. Since 0.3.49 it rechecks every 30 s (`autocontinue.rs`
   `Decision::Recheck`). Auto-run rounds follow 5 s apart and pause after 25.
+- **A build was stopped after 10 minutes with no output.** A command box may now run for an hour
+  (`runcmd::TIMEOUT`); Stop ends one sooner.
 - **A command result arrived but its AI never answered it**: the result came in while that AI
   was mid-answer. Auto-continue (above) or any message picks it up.
 
@@ -134,9 +150,11 @@ library on every start, so it is replaced on update. Add new findings to
 - **A local AI forgets its instructions in a long conversation.** Ollama loads a model with a
   4,096-token window by default and drops the start of a longer prompt. Since 0.3.83 Consilium
   reads the window and cuts the prompt itself, so the rules stay, but a small window still holds
-  little. **Local AIs → Practice run → Show the last result** names the window. To double it, set
-  `OLLAMA_CONTEXT_LENGTH=8192` before Ollama starts, or raise Context length in the Ollama app's
-  settings. Code: `apiagent.rs` `local_window`, `ollama.rs` `serve_window`.
+  little. Since 0.5.0 it asks an Ollama on the same computer for 8,192 tokens when the computer has
+  16 GB or more, unless the model or `OLLAMA_CONTEXT_LENGTH` says otherwise. **Local AIs → Practice
+  run → Show the last result** names the window. To choose it yourself, set `OLLAMA_CONTEXT_LENGTH`
+  before Ollama starts, or Context length in the Ollama app's settings. Code: `ollama_window.rs`,
+  `apiagent.rs` `local_window`, `ollama.rs` `serve_window`.
 - **A check is "not counted: already failing before this change".** It fails the same way on the
   project's last commit, so it is not the local AI's doing. To have it count, ask for it ("make
   the tests pass"). In a Node project an old failure still counts, because the clean copy has no
@@ -167,6 +185,13 @@ library on every start, so it is replaced on update. Add new findings to
   PowerShell's `Set-Content -Encoding utf8` (BOM, cp1252 round trip) or with CRLF line endings.
   The repo is UTF-8 without BOM, LF. Write files with
   `[IO.File]::WriteAllText($p, $text, [Text.UTF8Encoding]::new($false))`, check `git diff --stat`.
+
+- **Cleanup reports a Git timeout during worktree removal.**
+  An interrupted removal can leave missing files that Git treats as uncommitted work.
+  Check the cleanup log, `git status --short`, and the worktree's branch and owner.
+  A deletion may be intentional. Restore only paths confirmed to have been removed by
+  the interruption. Leave uncertain changes for the owner to review. Cleanup allows
+  15 minutes for each removal and one minute for each inspection.
 
 ## Working together
 - Never delete a worktree, branch or folder you didn't create: another AI's uncommitted work was

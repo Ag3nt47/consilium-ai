@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/a/folder"]
+    },
+    "tracker": {
+      "command": "tracker-mcp",
+      "args": ["--read-only"],
+      "env": { "TRACKER_TOKEN": "paste-the-token-here" }
+    }
+  }
+}

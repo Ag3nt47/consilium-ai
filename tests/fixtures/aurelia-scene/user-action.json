@@ -1,0 +1,6 @@
+{
+  "type": "USER_ACTION",
+  "storyline_id": "story_9042",
+  "source_window": "win_actions",
+  "action_id": "rollback"
+}

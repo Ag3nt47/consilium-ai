@@ -8,7 +8,7 @@ import { peerCloudReviewProof } from "../src/peer-review-proof.mjs";
 const path = new URL("../src/App.tsx", import.meta.url);
 const app = readFileSync(path, "utf8").replace(/\r\n/g, "\n");
 const functions = [
-  "requestKey", "requestResponseTargets", "requestWords", "withdraws", "requiresHumanApproval", "requestText",
+  "requestKey", "requestResponseTargets", "requestWords", "withdraws", "requiresHumanApproval", "requestText", "requestLines",
   "localAutoApprovalSignature", "answeredRequests", "pendingRequests",
 ];
 const source = functions.map((name) => {
@@ -20,8 +20,8 @@ const source = functions.map((name) => {
 const outputText = stripTypeScriptTypes(source);
 const STALE_AFTER_MS = 60_000;
 const now = 120_000;
-const { requestResponseTargets, localAutoApprovalSignature, answeredRequests, pendingRequests } = runInNewContext(
-  `${outputText}\n({ requestResponseTargets, localAutoApprovalSignature, answeredRequests, pendingRequests });`,
+const { requestKey, requestResponseTargets, localAutoApprovalSignature, answeredRequests, pendingRequests } = runInNewContext(
+  `${outputText}\n({ requestKey, requestResponseTargets, localAutoApprovalSignature, answeredRequests, pendingRequests });`,
   { STALE_AFTER_MS, Date: { now: () => now }, peerCloudReviewProof },
 );
 
@@ -70,6 +70,24 @@ test("a linked request response keeps its remote provenance even when a local AI
   assert.equal(localRoute.useLocalFallback, false);
   assert.match(app, /api\.send\(current, decisionText\(request, approved\), to, composerRounds\(\), false, \[\], useLocalFallback, key\)/);
   assert.match(app, /api\.send\(current, responseText\(request, response\), to, composerRounds\(\), false, \[\], useLocalFallback, key\)/);
+});
+
+test("a targeted legacy approval clears only the intended AI's identical request", () => {
+  const first = reply("first", 1, "REQUEST: continue?");
+  const second = { ...reply("second", 2, "REQUEST: continue?"), sender: "gpt" };
+  const approval = {
+    ...receipt(3, "second", 0),
+    to: ["gpt"],
+    text: "Auto-continue: auto-approved:\nApproved: continue?",
+  };
+  const answered = answeredRequests([first, second, approval]);
+  assert.equal(answered.has("first:0"), false);
+  assert.equal(answered.get("second:0"), "approved");
+
+  const replay = { ...approval, id: "receipt-4", seq: 4 };
+  const repeated = answeredRequests([first, second, approval, replay]);
+  assert.equal(repeated.has("first:0"), false);
+  assert.equal(repeated.get("second:0"), "approved");
 });
 
 test("a receipt approves the fresh request when an expired request has the same wording", () => {
@@ -219,3 +237,190 @@ test("a linked cloud decision resolves only the matching original request and ex
   assert.deepEqual(Array.from(pendingRequests([source], answered, 0)), ["local-mirror:0", "local-mirror:2"]);
   assert.equal(answeredRequests([source, review(6, 0, "first?", "approve")]).get("local-mirror:0"), "approved");
 });
+
+test("a legacy Auto-run receipt clears only the addressed AI with identical request wording", () => {
+  const other = { ...reply("first", 1, "REQUEST: continue?"), sender: "gpt" };
+  const target = reply("second", 2, "REQUEST: continue?");
+  const addressed = receipt(3, target.id, 0);
+  const legacy = {
+    ...addressed,
+    text: "Auto-continue: auto-approved:\nApproved: continue?",
+  };
+
+  const answered = answeredRequests([other, target, legacy]);
+  assert.equal(answered.size, 1);
+  assert.deepEqual([...answered.values()], ["approved"]);
+  assert.deepEqual([...answered], [...answeredRequests([target, addressed])]);
+  assert.equal(answeredRequests([other, legacy]).size, 0);
+});
+
+test("a targeted text-only approval resolves only its intended asker", () => {
+  const first = { ...reply("g1", 1, "REQUEST: continue?"), sender: "gpt" };
+  const second = reply("c1", 2, "REQUEST: continue?");
+  const legacy = {
+    ...receipt(3, second.id, 0),
+    text: "Auto-continue: auto-approved:\nApproved: continue?",
+  };
+  const answers = answeredRequests([first, second, legacy]);
+  assert.equal(answers.size, 1);
+  assert.equal(answers.get(requestKey(second.id, 0)), "approved");
+  assert.equal(answers.has(requestKey(first.id, 0)), false);
+  assert.equal(answeredRequests([first, legacy]).size, 0);
+});
+
+test("replaying a targeted approval cannot consume another AI's request", () => {
+  const first = reply("c2", 1, "REQUEST: continue?");
+  const second = { ...reply("g2", 2, "REQUEST: continue?"), sender: "gpt" };
+  const legacy = {
+    ...receipt(3, first.id, 0),
+    text: "Auto-continue: auto-approved:\nApproved: continue?",
+  };
+  const replay = { ...legacy, id: "replayed", seq: 4 };
+  const answers = answeredRequests([first, second, legacy, replay]);
+  assert.equal(answers.size, 1);
+  assert.equal(answers.get(requestKey(first.id, 0)), "approved");
+  assert.equal(answers.has(requestKey(second.id, 0)), false);
+});
+
+test("a late targeted approval preserves an earlier human denial", () => {
+  const first = reply("c3", 1, "REQUEST: continue?");
+  const denial = { ...reply("d3", 2, "Denied: continue?"), sender: "human" };
+  const second = { ...reply("g3", 3, "REQUEST: continue?"), sender: "gpt" };
+  const late = {
+    ...receipt(4, first.id, 0),
+    text: "Auto-continue: auto-approved:\nApproved: continue?",
+  };
+  const answers = answeredRequests([first, denial, second, late]);
+  assert.equal(answers.size, 1);
+  assert.equal(answers.get(requestKey(first.id, 0)), "denied");
+  assert.equal(answers.has(requestKey(second.id, 0)), false);
+});
+
+test("a targeted legacy receipt resolves only the matching local asker", () => {
+  const first = { ...reply("from-claude", 1, "REQUEST: continue?"), sender: "claude" };
+  const second = { ...reply("from-gpt", 2, "REQUEST: continue?"), sender: "gpt" };
+  const legacy = {
+    ...receipt(3, second.id, 0),
+    to: ["gpt"],
+    text: "Auto-continue: auto-approved:\nApproved: continue?\nGo ahead with what you asked.",
+  };
+  const answered = answeredRequests([first, second, legacy]);
+  assert.equal(answered.has("from-claude:0"), false);
+  assert.equal(answered.get("from-gpt:0"), "approved");
+
+  const unmatched = answeredRequests([first, second, { ...legacy, to: ["gemini"] }]);
+  assert.equal(unmatched.has("from-claude:0"), false);
+  assert.equal(unmatched.has("from-gpt:0"), false);
+});
+
+
+test("an exact local receipt arriving before its request clears only that request", () => {
+  const other = reply("early-other", 1, "REQUEST: continue?");
+  const target = reply("early-target", 2, "REQUEST: continue?");
+  const proof = receipt(3, target.id, 0);
+  const expected = requestKey(target.id, 0);
+  const untouched = requestKey(other.id, 0);
+
+  const ordered = answeredRequests([other, target, proof]);
+  assert.equal(ordered.get(expected), "approved");
+  assert.equal(ordered.has(untouched), false);
+
+  const replayed = answeredRequests([proof, other, target]);
+  assert.equal(replayed.get(expected), "approved");
+  assert.equal(replayed.has(untouched), false);
+  assert.equal(replayed.size, 1);
+  assert.deepEqual(
+    Array.from(pendingRequests([other, target], replayed, 0)),
+    [untouched],
+  );
+});
+
+test("an early local receipt cannot approve a human-only request", () => {
+  const manual = reply("early-manual", 1, "REQUEST: [HUMAN_ONLY] Publish release?");
+  const proof = receipt(2, manual.id, 0);
+  assert.equal(answeredRequests([proof, manual]).size, 0);
+});
+
+test("an exact approval delivered before an earlier human denial keeps the denial", () => {
+  const ask = reply("denied-first", 1, "REQUEST: continue?");
+  const deny = { ...reply("denial", 2, "Denied: continue?"), sender: "human", to: ["claude"] };
+  const proof = receipt(3, ask.id, 0);
+  for (const replay of [[proof, ask, deny], [ask, proof, deny], [deny, proof, ask], [ask, deny, proof]]) {
+    assert.equal(answeredRequests(replay).get(requestKey(ask.id, 0)), "denied");
+  }
+});
+
+test("an exact approval cannot preempt an earlier withdrawal from the requester", () => {
+  const ask = reply("withdrawn-first", 1, "REQUEST: continue?");
+  const withdrawal = reply("withdrawal", 2, "WITHDRAW: continue?");
+  const proof = receipt(3, ask.id, 0);
+  assert.equal(answeredRequests([proof, ask, withdrawal]).get(requestKey(ask.id, 0)), "withdrawn");
+});
+
+test("an exact receipt must come from a local system event for the addressed requester", () => {
+  const ask = reply("addressed", 1, "REQUEST: continue?");
+  const proof = receipt(2, ask.id, 0);
+  for (const invalid of [{ ...proof, kind: "message" }, { ...proof, to: [] }, { ...proof, to: ["gpt"] },
+      { ...proof, source_event: "ev:foreign/receipt" }]) {
+    assert.equal(answeredRequests([invalid, ask]).size, 0);
+  }
+});
+
+test("the native Auto-run receipt resolves its ordinary request and preserves manual approvals", () => {
+  const ask = reply("native-ask", 1, "REQUEST: continue?");
+  const proof = receipt(2, ask.id, 0);
+  proof.text = proof.text.replace("auto-approved:", "auto-approved because Auto-run this chat is on:");
+  assert.equal(answeredRequests([proof, ask]).get(requestKey(ask.id, 0)), "approved");
+  for (const manual of ["[HUMAN_ONLY] Publish?", "INSTALL_COMMAND_JSON: {}", "ELEVATED_COMMAND_JSON: {}"]) {
+    assert.equal(answeredRequests([proof, reply(ask.id, 1, "REQUEST: " + manual)]).size, 0);
+  }
+  assert.equal(answeredRequests([proof, { ...ask, source_event: "ev:foreign/request" }]).size, 0);
+});
+
+test("reloading a deferred approval clears only its request before and after delivery", () => {
+  const ask = reply("before", 1, "REQUEST: continue?\nREQUEST: [HUMAN_ONLY] Publish?");
+  const saved = receipt(2, ask.id, 0);
+  saved.text = saved.text.replace("auto-approved:", "auto-approved because Auto-run this chat is on:")
+    + "\nAuto-run will follow up after the current turn ends.";
+  const later = reply("later", 3, "REQUEST: continue?");
+  const delivered = { ...reply("done", 4, "Finished."), trigger: saved.id };
+  for (const events of [[ask, saved, later], [ask, saved, later, delivered]]) {
+    const restored = JSON.parse(JSON.stringify(events));
+    const answers = answeredRequests(restored);
+    assert.equal(answers.size, 1);
+    assert.equal(answers.get("before:0"), "approved");
+    const pending = pendingRequests(restored, answers, restored.at(-1).seq);
+    assert.deepEqual([...pending], ["before:1", "later:0"]);
+    assert.equal(localAutoApprovalSignature(restored, pending, false), "");
+    assert.equal(localAutoApprovalSignature(restored, pending, true), "later:0");
+  }
+});
+
+for (const [label, changes, suffix, expected] of [
+  ["accepts valid exact references", {},
+    '\nAuto-approval request refs: [["req",0]]', true],
+  ["accepts targeted legacy receipts", {}, "", true],
+  ["rejects malformed markers without a space", {},
+    '\nAuto-approval request refs:[["other",0]]', false],
+  ["rejects partially malformed reference arrays", {},
+    '\nAuto-approval request refs: [["req",0],["other","bad"]]', false],
+  ["rejects untargeted legacy receipts", { to: [] }, "", false],
+  ["rejects non-system legacy receipts", { kind: "message" }, "", false],
+  ["rejects imported legacy receipts", { source_event: "peer/1" }, "", false],
+]) {
+  test(`Auto-run receipt validation ${label}`, () => {
+    const request = {
+      id: "req", seq: 1, ts: 1, sender: "claude",
+      kind: "message", to: [], text: "REQUEST: continue?",
+      requests: ["continue?"],
+    };
+    const receipt = {
+      id: "receipt", seq: 2, ts: 2, sender: "consilium",
+      kind: "system", to: ["claude"], requests: [],
+      text: "Auto-continue: auto-approved because Auto-run this chat is on:\nApproved: continue?" + suffix,
+      ...changes,
+    };
+    const answers = answeredRequests([request, receipt]);
+    assert.deepEqual([...answers.values()], expected ? ["approved"] : []);
+  });
+}

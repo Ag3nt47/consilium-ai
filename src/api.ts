@@ -1,12 +1,33 @@
+import type { WaitingApprovals } from "./approval-inbox.mjs";
+import type { CatchUp } from "./catch-up.mjs";
+import type { Mission, MissionUndone } from "./mission.mjs";
+import type { NightAction, NightItem, NightSettings, NightShift } from "./night-shift.mjs";
+import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
 import type { CiStatus } from "./projects";
+import type { WebPaneNoticeKind } from "./web-pane-place.mjs";
 import { invoke } from "@tauri-apps/api/core";
+import type { CleanupStatus } from "./cleanup-notice.mjs";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { demoApi, onDemoActivity, onDemoEvent, onDemoTurn } from "./demo";
+import { demoData } from "./demo-data";
+import type { SearchOutcome } from "./conversation-search.mjs";
+import type { MeaningFound, MeaningModel, MeaningStatus } from "./meaning-search.mjs";
+import type { LocalWorkTurn } from "./local-work-log.mjs";
+import type { ScorecardReport } from "./scorecard-figures.mjs";
+import type { HarnessView } from "./app-harness.mjs";
+import type { McpCallView, McpDraft, McpView } from "./mcp.mjs";
 
 /** True inside the Consilium app; false in an ordinary browser, where the demo data is shown. */
+export interface StopState {
+  stopped: boolean;
+  /** Stopped on the linked computers too. */
+  everywhere: boolean;
+  /** Linked computers whose AIs also work in the chat. */
+  linked: number;
+}
+
 export interface CatalogTool {
   name: string;
   source: string;
@@ -14,6 +35,8 @@ export interface CatalogTool {
   installed: string | null;
   detectable: boolean;
   install_command: string | null;
+  /** Left out of "Install all": installed only from its own button. */
+  approved_singly?: boolean;
 }
 
 /** Optional files accepted by one installed module action. */
@@ -55,6 +78,8 @@ export interface ProjectWorkspacePreview {
   kind: "html" | "markdown" | "mermaid" | "model" | "step" | "module" | "image" | "svg" | "code";
   /** Editable text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific protocol origin. */
   content: string;
+  /** Large HTML renders through the protocol without loading its source in the editor. */
+  source_omitted: boolean;
   url: string | null;
   /** Hash of this file alone, used to reject saves over a newer AI or external edit. */
   file_revision: string;
@@ -193,6 +218,19 @@ export interface OllamaModel {
   };
 }
 
+/** The local receipt remains available with the drive disconnected. */
+export interface ArchivedModel {
+  red_team?: string;
+  model: string;
+  bytes: number;
+  /** Parent of the Consilium-models folder on the selected drive. */
+  folder: string;
+}
+
+export interface ModelTransferReport extends ArchivedModel {
+  message: string;
+}
+
 /** One installed Ollama model as ranked for this computer by the local model scout. */
 export interface ScoutCandidate {
   model: string;
@@ -266,7 +304,16 @@ export interface LocalModelConfig {
   host?: string | null;
 }
 
-export const IN_APP = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+// False in a browser, and also while the app plays its demo: for that page it runs on sample data.
+export const IN_APP = IN_SHELL && !DEMO_TOUR;
+// A file a card makes: begun, added to in pieces, then saved to a place the person chose or given
+// up (made-file.ts). Works during the demo too, so its exports are real files.
+export const exportOpen = () => invoke<string>("export_open");
+export const exportWrite = (id: string, position: number, piece: string) => invoke<void>("export_write", { id, position, piece });
+export const exportSave = (id: string, path: string) => invoke<void>("export_save", { id, path });
+export const exportDiscard = (id: string) => invoke<void>("export_discard", { id });
+/** The same for text the app saves as it is: a picture drawn as SVG, a page, notes. */
+export const saveTextFile = (path: string, content: string) => invoke<void>("save_material", { path, content });
 
 export type TaskPriority = "high" | "normal" | "low";
 export type TaskEffort = "light" | "normal" | "heavy";
@@ -325,6 +372,8 @@ export interface ChatEvent {
   seen?: string[];
   /** Transport or bridge the message arrived through (e.g. "Signal"), if not sent directly in-app. */
   via?: string | null;
+  /** Local journal event that generated a command or MCP result. */
+  trigger?: string | null;
   /** Canonical origin identity for a message or receipt imported from a linked computer. */
   source_event?: string | null;
 }
@@ -372,7 +421,7 @@ export interface ReconnectFocus {
 export interface ReconnectSyncStatus {
   node: string;
   peer: string;
-  phase: "syncing" | "waiting" | "complete" | "failed";
+  phase: "syncing" | "slow" | "waiting" | "complete" | "failed";
   detail: string;
 }
 
@@ -383,6 +432,9 @@ export interface Council {
   members: string[];
   local_ai_favorite?: string | null;
   local_ai_fallback_order?: string[];
+  auto_local_backup?: boolean;
+  local_backup_min_free_ram_mb?: number;
+  local_backup_cloud_below_percent?: number;
   access: Record<string, Access>;
   default_workspace: string | null;
   default_access: Access;
@@ -402,6 +454,12 @@ export interface Council {
   auto_update_agent_clis?: boolean;
   /** Local models get short instructions and a check that keeps them on the request (on unless turned off). */
   local_focus?: boolean;
+  /** Run the built-in SwitchBlade on ordinary local turns by default. */
+  super_harness?: boolean;
+  /** Version compiled into the running native app, independent of screen updates. */
+  super_harness_version?: string;
+  /** Install newer SwitchBlade releases by themselves, apart from Consilium's own updates. */
+  auto_update_switchblade?: boolean;
   /** Consilium runs the project's checks when a local AI reports its work finished (on unless turned off). */
   local_checks?: boolean;
   /** AIs get an extract of the project's memory files and can add to them (on unless turned off). */
@@ -410,6 +468,30 @@ export interface Council {
   local_mode?: "code" | "plan" | "debug";
   /** Hand-overs from local AIs are logged for fine-tuning offline (off unless turned on). */
   handover_log?: boolean;
+  /** Every turn a local AI takes is logged on this computer, to review how it did (on unless turned off). */
+  local_work_log?: boolean;
+  /** A local model's server is asked to hold its replies to a fixed shape (off unless turned on). */
+  live_replies?: boolean;
+  guides_on_demand?: boolean;
+  short_history?: boolean;
+  local_shaped_replies?: boolean;
+  /** Local models that can think before they answer do so (on unless turned off). */
+  local_thinking?: boolean;
+  /** Messages are also found by what they are about, with a model on this computer (off unless turned on). */
+  meaning_search?: boolean;
+  /** How long each cloud AI's turn took is logged on this computer, for the scorecard (on unless turned off). */
+  cloud_turn_log?: boolean;
+}
+
+/** The local work log, as the Local AIs window is given it. */
+export interface LocalWorkLogView {
+  /** Whether turns are being logged now. */
+  on: boolean;
+  /** Turns in the log; `entries` holds the newest of them. */
+  kept: number;
+  /** Newest first. Only the first `detailed` carry their thinking. */
+  entries: LocalWorkTurn[];
+  detailed: number;
 }
 
 export const ACCESS_LEVELS: { id: Access; name: string; note: string }[] = [
@@ -428,6 +510,8 @@ export interface AgentInfo {
   access: Access;
   transport: string;
   local_model?: boolean;
+  ollama_tag?: string;
+  red_team?: string;
   /** An AI the person added themselves (it can be deleted). */
   custom?: boolean;
   tool: string;
@@ -450,10 +534,27 @@ export interface AgentInfo {
   benched_until?: number | null;
   /** Whether that time came from the AI's own tool, not Consilium's retry guess. */
   reset_known?: boolean;
+  /** A lowest-tier Gemini trial is allowed despite the shared meter showing zero. */
+  gemini_lowest_retry?: boolean;
   /** The model chosen in its council box (#29); null means the CLI's own default. */
   model?: string | null;
   /** For a local model on this computer: "on", "off" (the default) or "starting". */
   local_power?: "on" | "off" | "starting" | null;
+}
+
+export interface OllamaDown {
+  since: number;
+  ais: { id: string; name: string }[];
+  /** Its program is on this computer, so it can be started from here. */
+  installed: boolean;
+  /** It answers again, but its AIs were switched off when it ended. */
+  running: boolean;
+}
+
+export interface OllamaDiagnosis {
+  facts: [string, string][];
+  steps: string[];
+  log: string[];
 }
 
 export interface LocalPowerReport {
@@ -665,6 +766,15 @@ export interface WifiStatus {
   link_mbps?: number | null;
   ethernet?: { connected: boolean; link_mbps?: number | null } | null;
   recovery_detail?: string;
+  ethernet_recovery_detail?: string;
+}
+
+export interface EthernetRecoveryStatus {
+  supported: boolean;
+  installed: boolean;
+  needs_cleanup: boolean;
+  detail: string;
+  adapters?: { id: string; label: string }[];
 }
 
 /** Authenticated capacity report from one linked computer. */
@@ -733,11 +843,21 @@ export interface AgentActivity {
   progress?: { completed: number; total: number; current_task?: string };
 }
 
+/** What one AI has written so far of the answer it is working on (src-tauri/src/draft.rs). An
+ *  empty text takes it away. Never saved, synced or acted on. */
+export interface AgentDraft {
+  conversation: string;
+  agent: string;
+  text: string;
+}
+
 /** A running turn as the window should show it (src-tauri/src/live_turns.rs). */
 export interface LiveTurn {
   turn: TurnState;
   /** The newest activity of each AI still answering. */
   activities: AgentActivity[];
+  /** What each of them has written so far, where it says. */
+  drafts: AgentDraft[];
 }
 
 /** One paired computer, as the direct link sees it (src-tauri/src/link.rs). */
@@ -862,6 +982,9 @@ export type PeerTestReport = {
   summary: string;
 };
 
+export type BackupWifiProfile = { interface_id: string; name: string };
+export type BackupWifiOption = { profile: BackupWifiProfile; adapter: string };
+
 export type LinkStatus = {
   enabled: boolean;
   node_id: string;
@@ -958,14 +1081,30 @@ export function buildCompare(b: Build, mine: Build): "newer" | "older" | "same" 
 }
 
 const appApi = {
+  /** Where Aurelia's scene bus is and its token, or null when Aurelia is not running here. */
+  aureliaSceneBus: () => invoke<{ url: string; token: string } | null>("aurelia_scene_bus"),
   agents: () => invoke<AgentInfo[]>("agents_status"),
   /** null while the startup inbox replay runs; afterwards the conversations it added to. */
   inboxReplayResult: () => invoke<string[] | null>("inbox_replay_result"),
-  /** Keys (`eventId#index`) of command boxes running on this computer, including auto-run ones. */
-  runningCommands: () => invoke<string[]>("running_commands"),
+  /** Keys (`eventId#index`) of command boxes running in this conversation, including auto-run ones. */
+  runningCommands: (conversation: string) => invoke<string[]>("running_commands", { conversation }),
   /** Remaining plan usage per council member id; members that don't report it are absent. */
   usage: () => invoke<Record<string, UsageStatus>>("agents_usage"),
   list: () => invoke<Conversation[]>("list_conversations"),
+  /** Messages on this computer that hold every word of the query, grouped by conversation. */
+  searchConversations: (query: string) => invoke<SearchOutcome>("search_conversations", { query }),
+  /** Messages about what the query is about. Asks the chosen model on this computer; nothing with the switch off. */
+  searchByMeaning: (query: string) => invoke<MeaningFound>("search_by_meaning", { query }),
+  meaningStatus: () => invoke<MeaningStatus>("meaning_status"),
+  setMeaningSearch: (on: boolean) => invoke<void>("set_meaning_search", { on }),
+  /** Models on this computer that could be used for it. Reads lists only. */
+  findMeaningModels: () => invoke<MeaningModel[]>("find_meaning_models"),
+  /** Tries the model with a short test text first; fails with a reason when it cannot be used. */
+  chooseMeaningModel: (server: string, model: string) => invoke<MeaningStatus>("choose_meaning_model", { server, model }),
+  /** Until it is continued or Consilium restarts. */
+  pauseMeaningIndex: (paused: boolean) => invoke<void>("pause_meaning_index", { paused }),
+  /** Deletes the index and turns the switch off. Call only after the human confirmed it. */
+  deleteMeaningIndex: () => invoke<void>("delete_meaning_index"),
   create: () => invoke<Conversation>("new_conversation"),
   load: (id: string) => invoke<ChatEvent[]>("load_conversation", { id }),
   /** Token totals for one conversation and across all conversations since local midnight. */
@@ -998,6 +1137,9 @@ const appApi = {
   /** Runs command box `index` of AI message `eventId` once; its output goes to that AI as your message. */
   linkDiscoverLan: (includeLegacy = true) => invoke<string[]>("link_discover_lan", { includeLegacy }),
   linkStatus: () => invoke<LinkStatus>("link_status"),
+  linkBackupWifi: () => invoke<BackupWifiProfile | null>("link_backup_wifi"),
+  linkBackupWifiProfiles: () => invoke<BackupWifiOption[]>("link_backup_wifi_profiles"),
+  linkSetBackupWifi: (profile: BackupWifiProfile | null) => invoke<void>("link_set_backup_wifi", { profile }),
   conversationSyncStatus: () => invoke<Record<string, ConversationSyncStatus>>("get_conversation_sync_status"),
   bluetoothStatus: () => invoke<BluetoothStatus>("bluetooth_status"),
   bluetoothSetEnabled: (enabled: boolean) => invoke<BluetoothStatus>("bluetooth_set_enabled", { enabled }),
@@ -1026,17 +1168,43 @@ const appApi = {
   linkSend: (payload: unknown) => invoke<string>("link_send", { payload }),
   linkLanNotes: () => invoke<LanNote[]>("link_lan_notes"),
   linkSendLanNote: (nodeId: string, text: string) => invoke<string>("link_send_lan_note", { nodeId, text }),
+  /** Everything waiting for the person, in every conversation on this computer. */
+  waitingApprovals: () => invoke<WaitingApprovals>("waiting_approvals"),
+  catchUpSince: (since: number) => invoke<CatchUp>("catch_up_since", { since }),
+  /** Jobs done while the person is away (src-tauri/src/night_shift.rs). `clock`: minutes ahead of UTC. */
+  nightShift: (clock: number) => invoke<NightShift>("night_shift", { clock }),
+  /** What the project's own to-do lists still have open. */
+  nightItems: (id: string) => invoke<NightItem[]>("night_items", { id }),
+  nightSettings: (id: string, settings: NightSettings, clock: number) => invoke<void>("night_settings", { id, settings, clock }),
+  nightAdd: (id: string, title: string, detail: string, doneWhen: string[], key: string | null) => invoke<void>("night_add", { id, title, detail, doneWhen, key }),
+  nightJob: (job: string, action: NightAction) => invoke<void>("night_job", { job, action }),
+  /** What one job changed, as a Git patch. */
+  nightChanges: (job: string) => invoke<{ patch: string; cut: boolean }>("night_changes", { job }),
+  nightRun: (on: boolean) => invoke<void>("night_run", { on }),
+  nightForgetLessons: () => invoke<void>("night_forget_lessons"),
+  /** One job with a checked end (src-tauri/src/mission.rs), newest first. */
+  missions: (id: string) => invoke<Mission[]>("missions", { id }),
+  startMission: (id: string, goal: string, doneWhen: string[], targets: string[]) => invoke<Mission>("start_mission", { id, goal, doneWhen, targets }),
+  stopMission: (id: string) => invoke<void>("stop_mission", { id }),
+  /** Puts back the files an ended mission changed, except those edited since. */
+  undoMission: (id: string, mission: string) => invoke<MissionUndone>("undo_mission", { id, mission }),
   runCommand: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_command", { id, eventId, index }),
   /** Opens the native window picker for a stored action. Approval is made in the picker. */
   runComputerControl: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_computer_control", { id, eventId, index }),
   runEditedCommand: (id: string, eventId: string, index: number, editedCode: string) =>
     invoke<ChatEvent | null>("run_edited_command", { id, eventId, index, editedCode }),
+  /** Runs a linked computer's AI's box here, after the native review. Null when cancelled there. */
+  runLinkedCommand: (id: string, eventId: string, index: number) =>
+    invoke<ChatEvent | null>("run_linked_command", { id, eventId, index }),
   /** Shows the system file picker; returns the chosen files. */
   pickFiles: async (): Promise<string[]> => {
     const r = await openDialog({ multiple: true, directory: false, title: "Attach files" });
     return Array.isArray(r) ? r : typeof r === "string" ? [r] : [];
   },
   stop: (id: string) => invoke<boolean>("stop", { id }),
+  /** The Stop button; with `everywhere`, Stop all. */
+  stopChat: (id: string, everywhere: boolean) => invoke<StopState>("stop_chat", { id, everywhere }),
+  stopState: (id: string) => invoke<StopState>("chat_stop_state", { id }),
   /** Lets an AI that ran out of usage be asked again now. */
   unbench: (agent: string) => invoke<void>("unbench", { agent }),
   running: () => invoke<string[]>("running"),
@@ -1052,11 +1220,37 @@ const appApi = {
   setAutoContinue: (on: boolean) => invoke<void>("set_auto_continue", { on }),
   setIsolateAgents: (on: boolean) => invoke<void>("set_isolate_agents", { on }),
   setAutoRunCommands: (on: boolean) => invoke<void>("set_auto_run_commands", { on }),
+  setSuperHarness: (on: boolean) => invoke<void>("set_super_harness", { on }),
+  setAutoUpdateSwitchblade: (on: boolean) => invoke<void>("set_auto_update_switchblade", { on }),
+  /** The SwitchBlade that answers now, and how its own updates stand. */
+  switchbladeStatus: () => invoke<SwitchbladeStatus>("switchblade_status"),
+  /** Installs a newer SwitchBlade release now. No restart is needed. */
+  checkSwitchbladeUpdate: () => invoke<SwitchbladeStatus>("check_switchblade_update"),
   setLocalFocus: (on: boolean) => invoke<void>("set_local_focus", { on }),
   setLocalChecks: (on: boolean) => invoke<void>("set_local_checks", { on }),
   setProjectMemory: (on: boolean) => invoke<void>("set_project_memory", { on }),
   setLocalMode: (mode: "code" | "plan" | "debug") => invoke<void>("set_local_mode", { mode }),
   setHandoverLog: (on: boolean) => invoke<void>("set_handover_log", { on }),
+  setLocalWorkLog: (on: boolean) => invoke<void>("set_local_work_log", { on }),
+  setShortHistory: (on: boolean) => invoke<void>("set_short_history", { on }),
+  setGuidesOnDemand: (on: boolean) => invoke<void>("set_guides_on_demand", { on }),
+  setLiveReplies: (on: boolean) => invoke<void>("set_live_replies", { on }),
+  setLocalShapedReplies: (on: boolean) => invoke<void>("set_local_shaped_replies", { on }),
+  setLocalThinking: (on: boolean) => invoke<void>("set_local_thinking", { on }),
+  /** The newest turns local AIs took, from the log kept on this computer. */
+  localWorkLog: () => invoke<LocalWorkLogView>("read_local_work_log"),
+  /** Deletes that log. Call only after the human confirmed it. */
+  clearLocalWorkLog: () => invoke<void>("clear_local_work_log"),
+  /** Opens the folder the log is in, in the system's file manager. */
+  openLocalWorkLogFolder: () => invoke<void>("open_local_work_log_folder"),
+  /**
+   * What each AI did on this computer since `from`, counted from the records kept here. `id` is
+   * the open conversation, whose project is counted apart as well.
+   */
+  scorecard: (id: string | null, from: number) => invoke<ScorecardReport>("read_scorecard", { id, from }),
+  setCloudTurnLog: (on: boolean) => invoke<void>("set_cloud_turn_log", { on }),
+  /** Deletes the log of how long cloud AIs took. Call only after the human confirmed it. */
+  clearCloudTurnLog: () => invoke<void>("clear_cloud_turn_log"),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   setAutoUpdateAgentClis: (on: boolean) => invoke<void>("set_auto_update_agent_clis", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
@@ -1071,6 +1265,13 @@ const appApi = {
   /** Copies an open file, as it is on disk, to the place chosen in the system dialog. */
   projectWorkspaceExport: (id: string, path: string, expectedWorkspace: string, destination: string) =>
     invoke<void>("project_workspace_export", { id, path, expectedWorkspace, destination }),
+  /** Lays a web pane's own page over `place`, or hides it. False: this computer needs the iframe. */
+  webPanePlace: (pane: string, place: WebPanePlace | null) => invoke<boolean>("web_pane_place", { pane, place }),
+  webPaneGo: (pane: string, to: "back" | "reload" | "start") => invoke<void>("web_pane_go", { pane, to }),
+  /** Ends one web pane's page, or all of them. Sign-ins are kept. */
+  webPaneClose: (pane: string | null) => invoke<void>("web_pane_close", { pane }),
+  /** Windows only. Returns whether the window is full screen; `state` only asks. */
+  fullScreen: (action: "state" | "toggle" | "exit" | "minimize" | "close") => invoke<boolean>("full_screen", { action }),
   projectWorkspaceSave: (id: string, path: string, content: string, baseRevision: string, expectedRoot: string) =>
     invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision, expectedRoot }),
   projectWorkspaceStageHtmlDraft: (id: string, path: string, content: string, expectedRoot: string, previewToken: string) =>
@@ -1079,6 +1280,8 @@ const appApi = {
     invoke<void>("project_workspace_release_html_draft", { previewToken, draftId }),
   projectWorkspaceShare: (id: string, path: string, expectedWorkspace: string) =>
     invoke<number>("project_workspace_share", { id, path, expectedWorkspace }),
+  projectWorkspaceShareSite: (id: string, address: string) =>
+    invoke<void>("project_workspace_share_site", { id, address }),
   projectWorkspaceModuleGuard: (name: string) =>
     invoke<{ supported: boolean; ready: boolean }>("project_workspace_module_guard", { name }),
   projectWorkspaceModuleSource: (name: string, document: string) =>
@@ -1133,6 +1336,28 @@ const appApi = {
   forgetApproval: (grant: string) => invoke<Council>("forget_approval", { grant }),
   /** Settings → Tools: not-bundled tools the AIs know about, with install state and pinned commands. */
   toolCatalog: () => invoke<CatalogTool[]>("tool_catalog"),
+  /** Settings → Tools → App harness: every app adapter with what was last found on this computer. */
+  appHarness: () => invoke<HarnessView>("app_harness_list"),
+  runCouncilHarness: (id: string, agent: string, prompt: string) =>
+    invoke<ChatEvent>("run_council_harness", { id, agent, prompt }),
+  /** Reads the adapters folder and looks for every app again. */
+  refreshAppHarness: () => invoke<HarnessView>("app_harness_refresh"),
+  /** Opens the folder the person's own adapters go in, in the system's file manager. */
+  openAppHarnessFolder: () => invoke<void>("app_harness_open_folder"),
+  /** Settings → Tools → MCP servers: every server of the servers file with its state, tools and log tail. */
+  mcpServers: () => invoke<McpView>("mcp_servers"),
+  /** Adds a server to the file or changes one. It is off afterwards. */
+  saveMcpServer: (draft: McpDraft) => invoke<McpView>("mcp_server_save", { draft }),
+  removeMcpServer: (name: string) => invoke<McpView>("mcp_server_remove", { name }),
+  /** The person's on/off switch: on starts the server's program, off stops it. */
+  switchMcpServer: (name: string, on: boolean) => invoke<McpView>("mcp_server_switch", { name, on }),
+  /** Shows the servers file in the system's file manager. */
+  showMcpFile: () => invoke<void>("mcp_show_file"),
+  /** One MCP tool call an AI asked for, as the stored message has it, and whether it can run. */
+  mcpCall: (id: string, eventId: string, index: number) => invoke<McpCallView>("mcp_call", { id, eventId, index }),
+  /** The person approved the call: it is made once, and its result goes back to the AI that asked. */
+  runMcpCall: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_mcp_call", { id, eventId, index }),
+  denyMcpCall: (id: string, eventId: string, index: number) => invoke<ChatEvent>("deny_mcp_call", { id, eventId, index }),
   /** Optional local workflows shown by the Modules button. */
   modulesCatalog: () => invoke<ModuleCatalog>("modules_catalog"),
   pickModulePackage: async (): Promise<string | null> => {
@@ -1171,8 +1396,24 @@ const appApi = {
   /** Asks every council member for a one-word reply, in parallel. Uses a little of each AI's allowance. */
   selfCheck: () => invoke<CheckResult[]>("self_check"),
   getCouncil: () => invoke<Council>("get_council"),
-  setLocalAiPreferences: (favorite: string | null, order: string[]) =>
-    invoke<Council>("set_local_ai_preferences", { favorite, order }),
+  getUpdateRepository: () => invoke<string | null>("get_update_repository"),
+  setUpdateRepository: (repository: string | null) => invoke<string | null>("set_update_repository", { repository }),
+  setLocalAiPreferences: (
+    favorite: string | null,
+    order: string[],
+    options?: {
+      autoBackup?: boolean;
+      minFreeRamMb?: number;
+      cloudBelowPercent?: number;
+    },
+  ) =>
+    invoke<Council>("set_local_ai_preferences", {
+      favorite,
+      order,
+      autoBackup: options?.autoBackup,
+      minFreeRamMb: options?.minFreeRamMb,
+      cloudBelowPercent: options?.cloudBelowPercent,
+    }),
   setDefaultAccess: (access: Access) => invoke<void>("set_default_access", { access }),
   setDefaultWorkspace: (folder: string | null) => invoke<string | null>("set_default_workspace", { folder }),
   getMemory: () => invoke<string>("get_memory"),
@@ -1182,8 +1423,9 @@ const appApi = {
   setAiOn: (conversation: string, agent: string, on: boolean) => invoke<string[]>("set_ai_on", { conversation, agent, on }),
   setLinkedAiOn: (conversation: string, peerNode: string, agent: string, on: boolean) => invoke<void>("set_linked_ai_on", { conversation, peerNode, agent, on }),
   linkedAiSwitches: (conversation: string) => invoke<LinkedAiSwitchState[]>("linked_ai_switches", { conversation }),
-  setChatAutoRun: (conversation: string, on: boolean) => invoke<boolean>("set_chat_auto_run", { conversation, on }),
-  chatAutoRun: (conversation: string) => invoke<boolean>("chat_auto_run", { conversation }),
+  setChatAutoRun: (conversation: string, on: boolean, fullCapacityWorkspace?: string) =>
+    invoke<{ on: boolean; full_capacity: boolean }>("set_chat_auto_run", { conversation, on, fullCapacityWorkspace }),
+  chatAutoRun: (conversation: string) => invoke<{ on: boolean; full_capacity: boolean }>("chat_auto_run", { conversation }),
   /** Replays pending ordinary local requests after an Auto-run wake-up race. */
   recheckChatAutoRun: (conversation: string) => invoke<void>("recheck_chat_auto_run", { conversation }),
   switchedOff: (conversation: string) => invoke<string[]>("switched_off", { conversation }),
@@ -1191,6 +1433,7 @@ const appApi = {
   setModel: (agent: string, model: string | null) => invoke<void>("set_model", { agent, model }),
   listModels: (agent: string) => invoke<ModelChoice[]>("list_models", { agent }),
   setWorkspace: (id: string, folder: string | null) => invoke<Conversation>("set_workspace", { id, folder }),
+  chatWorkFolder: (id: string) => invoke<string | null>("chat_work_folder", { id }),
   /** Shows the system folder picker; returns the chosen folder or null. */
   pickFolder: async (): Promise<string | null> => {
     const r = await openDialog({ directory: true, multiple: false, title: "Choose the project folder for this conversation" });
@@ -1214,11 +1457,27 @@ const appApi = {
   localPowerAllOff: (conversation?: string | null) =>
     invoke<LocalPowerOutcome[]>("local_power_all_off", { conversation: conversation ?? null }),
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),
+  /** The question to show while Ollama is stopped and a local AI needs it; null when there is none. */
+  ollamaDown: () => invoke<OllamaDown | null>("ollama_down_now"),
+  ollamaClose: () => invoke<void>("ollama_down_close"),
+  /** Gives the reason for each AI that did not come back on. */
+  ollamaRestart: (conversation?: string | null) => invoke<string[]>("ollama_down_restart", { conversation: conversation ?? null }),
+  ollamaKeepOff: (conversation?: string | null) => invoke<void>("ollama_down_keep_off", { conversation: conversation ?? null }),
+  ollamaDiagnose: () => invoke<OllamaDiagnosis>("ollama_down_diagnose"),
   probeStrata: (baseUrl?: string) => invoke<StrataModel[]>("probe_strata", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>
     invoke<string>("import_ollama_model", { model, baseUrl }),
   /** Ranks every model Ollama has installed for this computer, including those not in the council. */
   scoutLocalModels: (baseUrl?: string) => invoke<ScoutReport>("scout_local_models", { baseUrl }),
+  archivedModels: () => invoke<ArchivedModel[]>("archived_models"),
+  pinnedLocalModels: () => invoke<{ name: string; model: string }[]>("pinned_local_models"),
+  archiveModel: (model: string, folder: string, restore: boolean, apply: boolean) =>
+    invoke<ModelTransferReport>("archive_model", { model, folder, restore, apply }),
+  redownloadModel: (model: string) => invoke<string>("redownload_model", { model }),
+  pickModelDrive: async () => {
+    const path = await openDialog({ directory: true, multiple: false, title: "Choose a drive or folder for the model archive" });
+    return typeof path === "string" ? path : null;
+  },
   /** Makes an installed model the favourite local AI, adding it to the council if needed. Returns its id. */
   adoptLocalModel: (model: string, baseUrl?: string) => invoke<string>("adopt_local_model", { model, baseUrl }),
   /** Every rule book, who gets them, and the favourite local AI. */
@@ -1249,6 +1508,9 @@ const appApi = {
   requestProcessPolicy: (nodeId: string | null, action: PolicyAction, subject: PolicySubject) => invoke<ProcessPolicyResult>("request_process_policy", { nodeId, action, subject }),
   /** Samples Wi-Fi link quality (0-100%). */
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
+  ethernetRecoveryStatus: () => invoke<EthernetRecoveryStatus>("ethernet_recovery_status"),
+  ethernetRecoveryInstall: (adapterId: string) => invoke<EthernetRecoveryStatus>("ethernet_recovery_install", { adapterId }),
+  ethernetRecoveryRemove: () => invoke<EthernetRecoveryStatus>("ethernet_recovery_remove"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
   peerResources: () => invoke<Record<string, PeerResourceReport>>("get_peer_resources"),
   messagingStatus: () => invoke<ConnectorStatus[]>("messaging_status"),
@@ -1267,6 +1529,7 @@ const appApi = {
   updateAvailable: () => invoke<StagedUpdate | null>("update_available"),
   /** Whether a GitHub release installer is currently downloading. */
   updateDownloadStatus: () => invoke<UpdateDownloadStatus>("update_download_status"),
+  cleanupStatus: () => invoke<CleanupStatus | null>("cleanup_status"),
   requestDraftInstallers: () => invoke<string | null>("request_draft_installers"),
   /** Pauses the AIs, installs the staged build and relaunches; their turns resume afterwards. */
   updateNow: () => invoke<void>("update_now"),
@@ -1317,13 +1580,22 @@ export interface StagedUpdate {
   current: string;
 }
 
+export interface SwitchbladeStatus {
+  version: string;
+  built_in: string;
+  state: "idle" | "checking" | "downloading";
+  latest: string | null;
+  checked_at: number | null;
+  error: string | null;
+}
+
 export interface UpdateDownloadStatus {
   active: boolean;
   version: string;
 }
 
 export const api: typeof appApi = IN_APP ? appApi : ({
-  ...demoApi,
+  ...demoData()?.demoApi,
   conversationSyncStatus: async () => ({}),
   inboxReplayResult: async () => [] as string[],
 } as unknown as typeof appApi);
@@ -1350,7 +1622,22 @@ export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn
   return listen<ChatEvent[]>("consilium://history", (msg) => fn(msg.payload));
 }
 
+/** A web pane's position in this page's pixels, with the width this page thinks the window has. */
+export type WebPanePlace = { x: number; y: number; width: number; height: number; viewport: number };
+export type WebPaneNotice = { pane: string; kind: "loading" | "loaded" | WebPaneNoticeKind; url: string };
+
+export function onWebPane(fn: (notice: WebPaneNotice) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => {});
+  return listen<WebPaneNotice>("web-pane", (msg) => fn(msg.payload));
+}
+
 /** A linked computer opened or refreshed one bounded attachment-style workspace copy. */
+/** Full screen started or ended, or the pointer reached or left the top edge. */
+export function onFullScreen(fn: (state: { on: boolean; controls: boolean }) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => {});
+  return listen<{ on: boolean; controls: boolean }>("full-screen", (msg) => fn(msg.payload));
+}
+
 export function onProjectWorkspaceSync(fn: (notice: ProjectWorkspaceSyncNotice) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => {});
   return listen<ProjectWorkspaceSyncNotice>("consilium://workspace", (msg) => fn(msg.payload));
@@ -1372,24 +1659,34 @@ export function onReconnectFocus(fn: (focus: ReconnectFocus) => void): Promise<U
   return listen<ReconnectFocus>("consilium://reconnect-focus", (msg) => fn(msg.payload));
 }
 
+export function onOllama(fn: (down: OllamaDown | null) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<OllamaDown | null>("consilium://ollama", (msg) => fn(msg.payload));
+}
+
 export function onReconnectSync(fn: (status: ReconnectSyncStatus) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen<ReconnectSyncStatus>("consilium://reconnect-sync", (msg) => fn(msg.payload));
 }
 
 export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(onDemoEvent(fn));
+  if (!IN_APP) return Promise.resolve(demoData()!.onDemoEvent(fn));
   return listen<ChatEvent>("consilium://event", (msg) => fn(msg.payload));
 }
 
 export function onTurn(fn: (t: TurnState) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(onDemoTurn(fn));
+  if (!IN_APP) return Promise.resolve(demoData()!.onDemoTurn(fn));
   return listen<TurnState>("consilium://turn", (msg) => fn(msg.payload));
 }
 
 export function onActivity(fn: (activity: AgentActivity) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(onDemoActivity(fn));
+  if (!IN_APP) return Promise.resolve(demoData()!.onDemoActivity(fn));
   return listen<AgentActivity>("consilium://activity", (msg) => fn(msg.payload));
+}
+
+export function onDraft(fn: (draft: AgentDraft) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(demoData()!.onDemoDraft(fn));
+  return listen<AgentDraft>("consilium://draft", (msg) => fn(msg.payload));
 }
 
 /** Any local or linked-computer mutation of the one network-wide task board. */
@@ -1400,6 +1697,7 @@ export function onTaskBoardChanged(fn: () => void): Promise<UnlistenFn> {
 
 export function senderName(sender: Sender, agents: AgentInfo[], via?: string | null): string {
   if (sender === "human") return via ? `You (${via})` : "You";
+  if (sender === "consilium" && !via) return "Consilium"; // What a feature asks the person itself.
   const name = agents.find((a) => a.id === sender)?.name ?? sender;
   // An AI from another linked computer is named for it, e.g. "Claude (MacBook)".
   return via ? `${name} (${via})` : name;

@@ -1,11 +1,45 @@
+import { blueModel } from "./blue-models.mjs";
+
+const tag = (model) => model.trim().toLowerCase().replace(/^registry\.ollama\.ai\//, "").replace(/^library\//, "").replace(/:latest$/, "");
+
+/** Only live, ordinary Council members belong in the automatic scroll and power group. */
+export function councilGroups(members, archives = []) {
+  const cloud = members.filter((member) => !member.local_model && !member.red_team);
+  const redTeam = members.filter((member) => member.local_model && member.red_team);
+  const archived = archives.map((item) => {
+    const member = members.find((a) => a.ollama_tag && tag(a.ollama_tag) === tag(item.model));
+    const red_team = member?.red_team ?? item.red_team;
+    return { ...item, name: member?.name ?? item.model, red_team,
+      blue_team: red_team ? undefined : blueModel(item.model)?.id };
+  });
+  const moved = new Set(archives.map((item) => tag(item.model)));
+  const live = members.filter((member) => member.local_model && !member.red_team
+    && !(member.ollama_tag && moved.has(tag(member.ollama_tag))));
+  const blueTeam = live.filter((member) => blueModel(member.ollama_tag));
+  const local = live.filter((member) => !blueModel(member.ollama_tag));
+  return { cloud, local, redTeam, blueTeam, archived, ordered: [...cloud, ...local] };
+}
+
 /**
- * The council list in two groups: cloud AIs first, then local AIs, each in the order given.
- * `ordered` is the order the cards are drawn in.
+ * Configured local AIs shown in Red Team AI even when switched off or not yet in the Council.
+ * Council members take priority over non-member aliases for the same Ollama tag, and archived
+ * tags stay in recovery.
  */
-export function councilGroups(members) {
-  const cloud = members.filter((member) => !member.local_model);
-  const local = members.filter((member) => member.local_model);
-  return { cloud, local, ordered: [...cloud, ...local] };
+export function redTeamLocalModels(agents, archives = []) {
+  const moved = new Set(archives.map((item) => tag(item.model)));
+  const seenTags = new Set();
+  const ordered = [
+    ...agents.filter((agent) => agent.local_model && !agent.red_team && agent.member),
+    ...agents.filter((agent) => agent.local_model && !agent.red_team && !agent.member),
+  ];
+  const locals = [];
+  for (const agent of ordered) {
+    const canonical = agent.ollama_tag ? tag(agent.ollama_tag) : "";
+    if (canonical && (moved.has(canonical) || seenTags.has(canonical))) continue;
+    if (canonical) seenTags.add(canonical);
+    locals.push(agent);
+  }
+  return locals;
 }
 
 /**

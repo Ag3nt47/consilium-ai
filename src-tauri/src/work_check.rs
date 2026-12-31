@@ -29,6 +29,12 @@ use tokio_util::sync::CancellationToken;
 pub const MARK: &str = "[Consilium check]";
 const FAILED: &str = " failed after this change, so the work is not done yet:";
 const PASSED: &str = " passed: ";
+const CHEAT_CHECK: &str = "cheat-check";
+const FILE_CHECK: &str = "file-check";
+/// The two that read the change itself. They say nothing about whether the project works.
+pub fn is_consiliums_own(shown: &str) -> bool {
+    [CHEAT_CHECK, FILE_CHECK].contains(&shown)
+}
 /// A project's own list of checks, relative to the project folder.
 pub const PROJECT_CHECKS: &str = ".consilium/checks.txt";
 const QUICK: Duration = Duration::from_secs(60);
@@ -41,7 +47,8 @@ const MOST_PROJECT_CHECKS: usize = 6;
 /// One check: what it is called in notes, and what runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
-    /// "cheats", "types", "lint", "tests" or "project" (from the project's own list).
+    /// "cheats" and "files" (Consilium's own), "types", "lint", "tests" or "project" (from the
+    /// project's own list).
     pub kind: &'static str,
     /// The command as a person would type it; for `cheat-check`, its name.
     pub shown: String,
@@ -50,6 +57,11 @@ pub struct Check {
 }
 
 impl Check {
+    /// Whether it says something about the project itself, and not only about how it was changed.
+    fn is_the_projects(&self) -> bool {
+        !matches!(self.kind, "cheats" | "files")
+    }
+
     fn new(kind: &'static str, command: &str, limit: Duration) -> Self {
         Self { kind, shown: command.to_string(), command: command.to_string(), limit }
     }
@@ -76,6 +88,15 @@ fn script<'a>(scripts: &'a [(String, String)], name: &str) -> Option<&'a str> {
     (!body.contains("no test specified") && runcmd::risky(body).is_none()).then_some(body.as_str())
 }
 
+/// The project's checks in one line, so that an AI needn't look for them. Empty when none is known.
+pub fn known(workspace: &Path, os: &str, library: &Path) -> String {
+    let checks: Vec<String> = plan(workspace, os, library).into_iter().filter(Check::is_the_projects).map(|check| format!("`{}`", check.shown)).collect();
+    if checks.is_empty() {
+        return String::new();
+    }
+    format!("\nThis project's own checks, as Consilium found them: {}. Run the ones your change touches before you say it is done.\n", checks.join(", "))
+}
+
 /// The checks for the project in `workspace`, cheapest first. `library` is the skill library,
 /// which holds `cheat-check`. Empty when nothing here is known to check.
 pub fn plan(workspace: &Path, os: &str, library: &Path) -> Vec<Check> {
@@ -83,10 +104,11 @@ pub fn plan(workspace: &Path, os: &str, library: &Path) -> Vec<Check> {
     if has(workspace, ".git") {
         checks.push(Check {
             kind: "cheats",
-            shown: "cheat-check".into(),
-            command: crate::skills::tool_command(library, os, "cheat-check"),
+            shown: CHEAT_CHECK.into(),
+            command: crate::skills::tool_command(library, os, CHEAT_CHECK),
             limit: QUICK,
         });
+        checks.push(Check::new("files", FILE_CHECK, QUICK));
     }
     if let Ok(list) = std::fs::read_to_string(workspace.join(PROJECT_CHECKS)) {
         let own: Vec<Check> = list
@@ -178,7 +200,7 @@ pub fn evidence(output: &str) -> String {
 }
 
 /// Whether the output says the check's own program is missing, which is no fault of the change.
-fn program_missing(code: Option<i32>, output: &str) -> bool {
+pub(crate) fn program_missing(code: Option<i32>, output: &str) -> bool {
     // PowerShell wraps its error lines at the window's width, in the middle of a word if need be,
     // so the phrases are looked for with every space and line break taken out.
     let output: String = output.to_lowercase().split_whitespace().collect();
@@ -193,7 +215,7 @@ fn program_missing(code: Option<i32>, output: &str) -> bool {
 /// ran failed, so on Windows the check's own result is passed on; without this every failing check
 /// would count as passed there. What the program writes as errors is printed as plain lines, so
 /// the failing line reaches the model as the program wrote it, without PowerShell's own framing.
-fn check_script(command: &str, os: &str) -> String {
+pub(crate) fn check_script(command: &str, os: &str) -> String {
     if os != "windows" {
         return command.to_string();
     }
@@ -224,8 +246,10 @@ pub fn asks_for_a_passing_check(request: &str) -> bool {
     words.iter().any(|word| about_result.contains(&word.as_str())) || words.windows(3).any(|near| near[0] == "fix" && near.iter().skip(1).any(|word| checks.contains(&word.as_str())))
 }
 
-/// Runs `checks` in `workspace` in order and stops at the first failure. With `compare`, a check
-/// that fails the same way on the project's last commit is named and not counted. `before` is told each
+/// Runs `checks` in `workspace` in order and stops at the first failure. With `before_work`, the
+/// commit the work began from, a check that fails the same way there is named and not counted.
+/// It has to be that commit and not the last one where the AIs commit as they go: a test they
+/// broke and committed would otherwise pass for one that was broken already. `before` is told each
 /// check as it starts. An error only when the turn was stopped.
 pub async fn run(
     checks: &[Check],
@@ -233,15 +257,32 @@ pub async fn run(
     scratch: &Path,
     os: &str,
     stop: &CancellationToken,
-    compare: bool,
+    before_work: Option<&str>,
     mut before: impl FnMut(&Check),
 ) -> Result<Verdict, String> {
     let lang = if os == "windows" { "powershell" } else { "bash" };
     let started = std::time::Instant::now();
+    let state = state_of(checks, workspace, before_work).await;
+    if let Some((ran, skipped)) = state.as_ref().and_then(passed_already) {
+        return Ok(Verdict::Passed { ran, skipped, took: started.elapsed() });
+    }
     let (mut ran, mut skipped) = (Vec::new(), Vec::new());
     for check in checks {
         before(check);
-        let block = Block { lang: lang.into(), code: check_script(&check.command, os), closed: true };
+        if check.kind == "files" {
+            match read_files(workspace, before_work, os).await {
+                Some(faults) if faults.is_empty() => ran.push(check.shown.clone()),
+                Some(faults) => return Ok(Verdict::Failed { check: check.shown.clone(), evidence: evidence(&faults.join("\n")) }),
+                None => skipped.push(format!("`{}` (nothing to compare with)", check.shown)),
+            }
+            if stop.is_cancelled() { return Err("stopped".into()); }
+            continue;
+        }
+        let command = match before_work {
+            Some(base) if check.kind == "cheats" && base != LAST_COMMIT => format!("{} {base}", check.command),
+            _ => check.command.clone(),
+        };
+        let block = Block { lang: lang.into(), code: check_script(&command, os), closed: true };
         let outcome = match runcmd::run_bounded(&block, workspace, scratch, check.limit, stop).await {
             Ok(outcome) => outcome,
             Err(why) if why == "stopped" => return Err(why),
@@ -251,7 +292,7 @@ pub async fn run(
             }
         };
         if outcome.timed_out {
-            skipped.push(format!("`{}` (not finished after {} minutes)", check.shown, check.limit.as_secs() / 60));
+            skipped.push(format!("`{}` ({NOT_FINISHED} {} minutes)", check.shown, check.limit.as_secs() / 60));
         } else if outcome.code == Some(0) {
             ran.push(check.shown.clone());
         } else if program_missing(outcome.code, &outcome.output) {
@@ -262,9 +303,11 @@ pub async fn run(
         } else {
             let evidence = evidence(&outcome.output);
             // The model is answerable for what its change broke, not for what was broken already.
-            if compare && check.kind != "cheats" && failed_before(check, workspace, scratch, os, stop, &evidence).await? {
-                skipped.push(format!("`{}` ({ALREADY_FAILING})", check.shown));
-                continue;
+            if let Some(base) = before_work.filter(|_| check.kind != "cheats") {
+                if failed_before(check, workspace, base, scratch, os, stop, &evidence).await? {
+                    skipped.push(format!("`{}` ({ALREADY_FAILING})", check.shown));
+                    continue;
+                }
             }
             return Ok(Verdict::Failed { check: check.shown.clone(), evidence });
         }
@@ -272,9 +315,59 @@ pub async fn run(
     if ran.is_empty() && !skipped.iter().any(|skipped| skipped.contains(ALREADY_FAILING)) {
         return Ok(Verdict::Nothing);
     }
+    // One that ran out of time may finish the next time. And if the files changed meanwhile,
+    // nobody can say which of them passed.
+    if state.is_some() && !ran.is_empty() && !skipped.iter().any(|skipped| skipped.contains(NOT_FINISHED)) && state_of(checks, workspace, before_work).await == state {
+        let mut passes = passes().lock().unwrap_or_else(|broken| broken.into_inner());
+        passes.retain(|_, pass| pass.at.elapsed() < STILL_COUNTS);
+        passes.extend(state.map(|state| (state, Pass { at: std::time::Instant::now(), ran: ran.clone(), skipped: skipped.clone() })));
+    }
     Ok(Verdict::Passed { ran, skipped, took: started.elapsed() })
 }
 
+/// The faults in the changed files (see `file_check`); None when there is nothing to compare with.
+async fn read_files(workspace: &Path, before_work: Option<&str>, os: &str) -> Option<Vec<String>> {
+    let (folder, base) = (workspace.to_path_buf(), before_work.unwrap_or(LAST_COMMIT).to_owned());
+    let python = if os == "windows" { "python" } else { "python3" };
+    tokio::task::spawn_blocking(move || crate::file_check::faults(&folder, &base, python)).await.ok()?.ok()
+}
+
+const NOT_FINISHED: &str = "not finished after";
+/// How long a pass counts for files that have not changed since. Not for ever: what Git ignores,
+/// such as installed packages, can change without the files here showing it.
+const STILL_COUNTS: Duration = Duration::from_secs(30 * 60);
+
+struct Pass {
+    at: std::time::Instant,
+    ran: Vec<String>,
+    skipped: Vec<String>,
+}
+
+/// The project, exactly what its files hold, the commits compared with, and the commands.
+type State = (std::path::PathBuf, String, String, Vec<String>);
+
+fn passes() -> &'static std::sync::Mutex<std::collections::HashMap<State, Pass>> {
+    static PASSES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<State, Pass>>> = std::sync::OnceLock::new();
+    PASSES.get_or_init(Default::default)
+}
+
+/// Only passes are remembered: a check that failed is always run again.
+fn passed_already(state: &State) -> Option<(Vec<String>, Vec<String>)> {
+    let passes = passes().lock().unwrap_or_else(|broken| broken.into_inner());
+    passes.get(state).filter(|pass| pass.at.elapsed() < STILL_COUNTS).map(|pass| (pass.ran.clone(), pass.skipped.clone()))
+}
+
+/// None where it cannot be told (no Git, no commit yet); then the checks simply run.
+async fn state_of(checks: &[Check], workspace: &Path, before_work: Option<&str>) -> Option<State> {
+    let base = before_work.filter(|_| has(workspace, ".git"))?;
+    let commits = git(workspace, &["rev-parse", "HEAD", &format!("{base}^{{commit}}")], GIT_QUICK).await.ok()?;
+    let folder = workspace.to_path_buf();
+    let files = tokio::task::spawn_blocking(move || crate::restore::fingerprint(&folder)).await.ok()?.ok()?;
+    Some((workspace.to_path_buf(), files, commits, checks.iter().map(|check| check.command.clone()).collect()))
+}
+
+/// Work that is not committed is compared with the last commit.
+pub const LAST_COMMIT: &str = "HEAD";
 const ALREADY_FAILING: &str = "already failing before this change";
 const GIT_QUICK: Duration = Duration::from_secs(20);
 const GIT_COPY: Duration = Duration::from_secs(180);
@@ -354,6 +447,9 @@ fn baseline_command(command: &str, workspace: &Path, os: &str) -> String {
 }
 
 async fn remove_copy(workspace: &Path, copy: &Path) {
+    if crate::worktree::unlink_packages(copy).is_err() {
+        return; // never risk the project's own packages for a folder that can stay
+    }
     let _ = git(workspace, &["worktree", "remove", "--force", &copy.to_string_lossy()], GIT_QUICK).await;
     if copy.exists() {
         let _ = std::fs::remove_dir_all(copy);
@@ -361,15 +457,15 @@ async fn remove_copy(workspace: &Path, copy: &Path) {
     let _ = git(workspace, &["worktree", "prune"], GIT_QUICK).await;
 }
 
-/// Whether `check`, which just failed with `now`, fails the same way on the project's last commit
+/// Whether `check`, which just failed with `now`, fails the same way on the commit `base`,
 /// without the change. Found out by running it once in a clean copy of that commit, outside the
 /// project; the project's files are not touched. False whenever that cannot be told: no Git, no
 /// commit, the copy lacks something the check needs, or it fails there differently.
-async fn failed_before(check: &Check, workspace: &Path, scratch: &Path, os: &str, stop: &CancellationToken, now: &str) -> Result<bool, String> {
+async fn failed_before(check: &Check, workspace: &Path, base: &str, scratch: &Path, os: &str, stop: &CancellationToken, now: &str) -> Result<bool, String> {
     if !has(workspace, ".git") {
         return Ok(false);
     }
-    let Ok(head) = git(workspace, &["rev-parse", "HEAD"], GIT_QUICK).await else { return Ok(false) };
+    let Ok(head) = git(workspace, &["rev-parse", "--verify", &format!("{base}^{{commit}}")], GIT_QUICK).await else { return Ok(false) };
     let copy = baseline_copy(workspace, scratch);
     let key = (workspace.to_path_buf(), head.trim().to_string(), check.command.clone());
     let known = baselines().lock().unwrap().get(&key).cloned();
@@ -380,10 +476,12 @@ async fn failed_before(check: &Check, workspace: &Path, scratch: &Path, os: &str
             if let Some(parent) = copy.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            if git(workspace, &["worktree", "add", "--detach", "--force", &copy.to_string_lossy(), "HEAD"], GIT_COPY).await.is_err() {
+            if git(workspace, &["worktree", "add", "--detach", "--force", &copy.to_string_lossy(), head.trim()], GIT_COPY).await.is_err() {
                 remove_copy(workspace, &copy).await;
                 return Ok(false);
             }
+            // Without its packages every check of a Node project would fail there, and differently.
+            crate::worktree::link_packages(workspace, &copy);
             let lang = if os == "windows" { "powershell" } else { "bash" };
             let block = Block { lang: lang.into(), code: check_script(&baseline_command(&check.command, workspace, os), os), closed: true };
             let outcome = runcmd::run_bounded(&block, &copy, scratch, check.limit, stop).await;
@@ -418,6 +516,41 @@ pub fn passed_note(verdict: &Verdict) -> Option<String> {
     Some(note)
 }
 
+/// `reply` with `note` under it. When the reply leaves a block open the note goes above it: under
+/// it, the note would be part of that block, and closing the block could make half a command runnable.
+pub fn with_note(reply: &str, note: &str) -> String {
+    let reply = reply.trim_end();
+    if crate::runcmd::fenced_blocks(reply).last().is_some_and(|block| !block.closed) {
+        format!("{note}\n\n{reply}")
+    } else {
+        format!("{reply}\n\n{note}")
+    }
+}
+
+/// The lines of `text` that open a check note. One inside a block is something the model or a
+/// check's output quotes, and an indented one was written by a model: `apiagent::local_stops`
+/// does not end a reply there.
+fn note_lines(lines: &[&str]) -> Vec<usize> {
+    let mut fenced = false;
+    let mut found = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        if fenced {
+            fenced = !crate::runcmd::fenced_block_end(line);
+        } else if crate::runcmd::fenced_block_start(line).is_some() {
+            fenced = true;
+        } else if line.starts_with(MARK) {
+            found.push(at);
+        }
+    }
+    found
+}
+
+/// The lines after the one that opens the last check note; none without a note.
+pub(crate) fn after_last_note(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    note_lines(&lines).last().map_or(Vec::new(), |at| lines[at + 1..].to_vec())
+}
+
 /// What a message records about a check, read back from its text.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Recorded {
@@ -429,8 +562,8 @@ pub enum Recorded {
 pub fn recorded(text: &str) -> Vec<Recorded> {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
-    for (at, line) in lines.iter().enumerate() {
-        let Some(rest) = line.trim().strip_prefix(MARK) else { continue };
+    for at in note_lines(&lines) {
+        let rest = &lines[at][MARK.len()..];
         if rest.starts_with(PASSED) {
             found.push(Recorded::Passed);
         } else if let Some(check) = rest.trim_start().strip_prefix('`').and_then(|rest| rest.split_once('`')).filter(|(_, after)| after.starts_with(FAILED)).map(|(check, _)| check) {
@@ -445,22 +578,50 @@ pub fn recorded(text: &str) -> Vec<Recorded> {
 /// `reply` with its `TASK: done` lines held back, so the board keeps the task open until the
 /// checks pass. Lines inside a block are left alone.
 pub fn hold_done(reply: &str) -> String {
+    hold_done_until(reply, "the check passes", |_| true)
+}
+
+/// A proposed command cannot supply its own receipt, even if an earlier check passed.
+pub(crate) fn hold_done_for_command(reply: &str) -> String {
+    hold_done_until(reply, "the command has run and its result is verified", |_| true)
+}
+
+pub(crate) fn hold_done_for_handoff(reply: &str, conversations: &Path) -> Option<String> {
+    use crate::tasks::{self, Op};
+    let condition = "the handoff is resolved and the work is verified";
+    // BEYOND skips verification altogether. An explicit transfer alone only conflicts
+    // with completions for the same task, regardless of directive order.
+    if crate::local_focus::says_beyond(reply) {
+        return Some(hold_done_until(reply, condition, |_| true));
+    }
+    let ops = tasks::task_lines(reply);
+    if !ops.iter().any(|op| matches!(op, Op::Hand { .. })) || !ops.iter().any(|op| matches!(op, Op::Done { .. })) {
+        return None;
+    }
+    let board = tasks::load_checked(conversations).ok();
+    Some(hold_done_until(reply, condition, |task| {
+        board.as_ref().is_none_or(|board| board.handed_off_in(task, &ops))
+    }))
+}
+
+fn hold_done_until(reply: &str, condition: &str, hold: impl Fn(&str) -> bool) -> String {
     let mut fenced = false;
-    let mut out = Vec::new();
-    for line in reply.lines() {
+    let mut out = String::with_capacity(reply.len());
+    for line in reply.split_inclusive('\n') {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
             fenced = !fenced;
         } else if !fenced && trimmed.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("TASK:")) {
-            let rest = trimmed[5..].trim();
-            if rest.get(..4).is_some_and(|verb| verb.eq_ignore_ascii_case("done")) {
-                out.push(format!("(Consilium held back \u{201c}{}\u{201d} until the check passes.)", rest));
+            // Use the board parser so aliases such as "finished" cannot bypass the hold.
+            if matches!(crate::tasks::task_lines(trimmed).as_slice(), [crate::tasks::Op::Done { task }] if hold(task)) {
+                let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
+                out.push_str(&format!("(Consilium held back \u{201c}{}\u{201d} until {condition}.){ending}", trimmed[5..].trim()));
                 continue;
             }
         }
-        out.push(line.to_string());
+        out.push_str(line);
     }
-    out.join("\n")
+    out
 }
 
 /// What the model is told when a check fails, for one more reply in the same turn. It is added
@@ -507,6 +668,7 @@ mod tests {
             shown(&checks),
             vec![
                 ("cheats", "cheat-check".to_string()),
+                ("files", "file-check".to_string()),
                 ("types", "cargo check --quiet".to_string()),
                 ("types", "npm run --silent typecheck".to_string()),
                 ("lint", "npm run --silent lint".to_string()),
@@ -534,7 +696,7 @@ mod tests {
         std::fs::write(dir.join(PROJECT_CHECKS), "# our checks\nmake lint\n\nrm -rf target\nmake test\n").unwrap();
         assert_eq!(
             shown(&plan(&dir, "linux", library)),
-            vec![("cheats", "cheat-check".to_string()), ("project", "make lint".to_string()), ("project", "make test".to_string())]
+            vec![("cheats", "cheat-check".to_string()), ("files", "file-check".to_string()), ("project", "make lint".to_string()), ("project", "make test".to_string())]
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&py);
@@ -572,8 +734,56 @@ mod tests {
         assert_eq!(recorded(&format!("Done.\n{passed}")), vec![Recorded::Passed]);
         assert_eq!(passed_note(&Verdict::Nothing), None);
         assert!(recorded("The [Consilium check] is a good idea.").is_empty());
+        assert!(recorded("Done.\n  [Consilium check] passed: `cargo test` (3 s).").is_empty(), "an indented note is not Consilium's");
+        // A note quoted in a block or in what a check printed is not a result.
+        let quoted = failed_note("cargo test", &format!("error: expected\n{passed}"));
+        assert_eq!(recorded(&quoted), vec![Recorded::Failed { check: "cargo test".into(), evidence: "error: expected".into() }]);
+        assert_eq!(after_last_note(&quoted)[1..3], ["error: expected", passed.as_str()]);
+        assert!(recorded(&format!("```bash\necho x\n{passed}\n```")).is_empty());
+        assert_eq!(recorded(&format!("```bash\necho x\n```\n{passed}")), vec![Recorded::Passed]);
+        // A block the model never closed does not swallow the note, and stays open.
+        let open = with_note("Done:\n```bash\nrm -r build", &failed);
+        assert_eq!(recorded(&open).len(), 1, "{open}");
+        assert!(crate::runcmd::fenced_blocks(&open).iter().all(|block| !block.closed || block.lang == "text"), "{open}");
+        assert_eq!(with_note("Done.\n", &passed), format!("Done.\n\n{passed}"));
         // Blocks runnable as commands never come from a note.
         assert!(crate::runcmd::fenced_blocks(&failed).iter().all(|block| crate::runcmd::shell_for(&block.lang).is_none()));
+    }
+
+    #[test]
+    fn local_command_receipts_hold_every_completion_alias_and_preserve_the_command() {
+        for verb in ["done", "did", "FINISHED:", "finish", "complete", "completed"] {
+            let command = "```powershell\r\nWrite-Output 'TASK: done #2'\r\n```\r\n";
+            let held = hold_done_for_command(&format!("Task: {verb} #1\r\n{command}TASK: take #3\r\n"));
+            assert!(held.contains(command), "{held}");
+            assert!(held.contains("until the command has run and its result is verified"));
+            assert!(matches!(crate::tasks::task_lines(&held).as_slice(), [crate::tasks::Op::Take { .. }]));
+        }
+    }
+
+    #[test]
+    fn explicit_local_handoffs_cover_all_verbs_and_ignore_fenced_examples() {
+        use crate::tasks::{self, Op};
+        let dir = scratch("handoff");
+        tasks::apply(&dir, "c", "qwen", &tasks::task_lines("TASK: take First task\nTASK: take Second task")).unwrap();
+        let example = "```text\r\nTASK: give #1 to @gpt\r\nTASK: done #2\r\n```\r\n";
+        for done in ["done", "did", "FINISHED:", "finish", "complete", "completed"] {
+            for hand in ["hand", "HANDOFF:", "give"] {
+                let complete = format!("task: {done} #2");
+                let transfer = format!("Task: {hand} Second task to @gpt");
+                for (first, last) in [(&complete, &transfer), (&transfer, &complete)] {
+                    let text = format!("{first}\r\n{example}TASK: done #1\r\n{last}");
+                    let held = hold_done_for_handoff(&text, &dir).unwrap();
+                    assert!(held.contains(example), "{held}");
+                    let ops = tasks::task_lines(&held);
+                    assert_eq!(ops.len(), 2, "{held}");
+                    assert!(ops.contains(&Op::Done { task: "#1".into() }), "{held}");
+                    assert!(ops.contains(&Op::Hand { task: "Second task".into(), to: "@gpt".into() }), "{held}");
+                }
+            }
+        }
+        assert!(hold_done_for_handoff(&format!("{example}TASK: done #1"), &dir).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -629,11 +839,11 @@ mod tests {
         let (old_failure, new_failure) = ("git show HEAD:missing.txt", "git diff --exit-code --stat");
 
         std::fs::write(project.join("notes.txt"), "one\ntwo\n").unwrap();
-        match run(&[check(old_failure), check(new_failure)], &project, &run_dir, os, &stop, true, |_| {}).await.unwrap() {
+        match run(&[check(old_failure), check(new_failure)], &project, &run_dir, os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap() {
             Verdict::Failed { check, .. } => assert_eq!(check, new_failure, "the change's own failure still counts"),
             other => panic!("{other:?}"),
         }
-        match run(&[check(old_failure), check("git --version")], &project, &run_dir, os, &stop, true, |_| {}).await.unwrap() {
+        match run(&[check(old_failure), check("git --version")], &project, &run_dir, os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap() {
             Verdict::Passed { ran, skipped, .. } => {
                 assert_eq!(ran, vec!["git --version".to_string()]);
                 assert_eq!(skipped, vec![format!("`{old_failure}` (already failing before this change)")]);
@@ -641,21 +851,41 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // When the request is to make the check pass, the old failure is the work and counts.
-        assert!(matches!(run(&[check(old_failure)], &project, &run_dir, os, &stop, false, |_| {}).await.unwrap(), Verdict::Failed { .. }));
+        assert!(matches!(run(&[check(old_failure)], &project, &run_dir, os, &stop, None, |_| {}).await.unwrap(), Verdict::Failed { .. }));
         // With nothing else to run the note still says why nothing was held.
-        let only = run(&[check(old_failure)], &project, &run_dir, os, &stop, true, |_| {}).await.unwrap();
+        let only = run(&[check(old_failure)], &project, &run_dir, os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap();
         let note = passed_note(&only).unwrap();
         assert!(note.starts_with("[Consilium check] passed: nothing new failed (") && note.ends_with("Not counted: `git show HEAD:missing.txt` (already failing before this change)."), "{note}");
         assert_eq!(recorded(&note), vec![Recorded::Passed]);
+
+        // Committing a broken state does not make it an old failure: what counts is where the work began.
+        let began = git_in(&["rev-parse", "HEAD"]).trim().to_string();
+        let whole = "git grep -q two";
+        git_in(&["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-am", "two"]);
+        std::fs::write(project.join("notes.txt"), "one\n").unwrap();
+        git_in(&["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-am", "broken again"]);
+        let two = git_in(&["rev-parse", "HEAD~1"]).trim().to_string();
+        assert!(matches!(run(&[check(whole)], &project, &run_dir, os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap(), Verdict::Passed { .. }), "against the last commit it looks old");
+        assert!(matches!(run(&[check(whole)], &project, &run_dir, os, &stop, Some(&two), |_| {}).await.unwrap(), Verdict::Failed { .. }), "against the commit the work began from it is new");
+        git_in(&["reset", "-q", "--soft", &began]);
+        std::fs::write(project.join("notes.txt"), "one\ntwo\n").unwrap();
 
         // The project is as it was: its change is still there, and no copy or worktree is left.
         assert_eq!(std::fs::read_to_string(project.join("notes.txt")).unwrap(), "one\ntwo\n");
         assert!(!baseline_copy(&project, &run_dir).exists());
         assert_eq!(git_in(&["worktree", "list"]).lines().count(), 1);
+        // An old failure inside an installed package, as in a Node project, is found old as well.
+        let tool = project.join("node_modules").join("tool");
+        std::fs::create_dir_all(&tool).unwrap();
+        std::fs::write(tool.join("a.txt"), "a\n").unwrap();
+        std::fs::write(tool.join("b.txt"), "b\n").unwrap();
+        let packaged = "git diff --no-index --exit-code node_modules/tool/a.txt node_modules/tool/b.txt";
+        assert!(matches!(run(&[check(packaged)], &project, &run_dir, os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap(), Verdict::Passed { .. }));
+        assert!(tool.join("a.txt").exists() && !baseline_copy(&project, &run_dir).exists(), "the packages stay when the copy goes");
         // Outside Git nothing can be compared, so the failure counts.
         let plain = dir.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        assert!(matches!(run(&[check("git no-such-command-consilium")], &plain, &run_dir, os, &stop, true, |_| {}).await.unwrap(), Verdict::Failed { .. }));
+        assert!(matches!(run(&[check("git no-such-command-consilium")], &plain, &run_dir, os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap(), Verdict::Failed { .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -683,6 +913,59 @@ mod tests {
         assert!(!program_missing(Some(101), "error[E0425]: cannot find value `width` in this scope"));
     }
 
+    /// Counts its runs outside the project, where they change none of its files.
+    #[tokio::test]
+    async fn a_pass_counts_until_a_file_changes() {
+        let os = std::env::consts::OS;
+        let project = crate::restore::tests::project();
+        let outside = scratch("again");
+        let count = outside.join("runs.txt");
+        let command = if os == "windows" { format!("Add-Content -Path '{}' -Value ran", count.display()) } else { format!("echo ran >> '{}'", count.display()) };
+        let checks = [Check::new("project", &command, Duration::from_secs(180))];
+        let stop = CancellationToken::new();
+        let again = || async {
+            let verdict = run(&checks, &project.0, &outside.join("scratch"), os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap();
+            assert!(matches!(&verdict, Verdict::Passed { ran, .. } if ran.len() == 1), "{verdict:?}");
+            std::fs::read_to_string(&count).unwrap().lines().count()
+        };
+        assert_eq!((again().await, again().await), (1, 1), "the same files are not checked twice");
+        std::fs::write(project.0.join("new.txt"), "one").unwrap();
+        assert_eq!((again().await, again().await), (2, 2), "a new file");
+        std::fs::write(project.0.join("new.txt"), "two").unwrap();
+        assert_eq!(again().await, 3, "a changed file of the same size");
+        std::fs::write(project.0.join("new.txt"), "one").unwrap();
+        assert_eq!(again().await, 3, "back to what passed before");
+        let commit = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&project.0).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).output().unwrap().status.success());
+        commit(&["add", "--all"]);
+        commit(&["commit", "--quiet", "-m", "New"]);
+        assert_eq!(again().await, 4, "compared with another commit");
+
+        // A failure is always looked at again: whatever was in its way may be gone.
+        let fails = [Check::new("project", "git no-such-command-consilium", Duration::from_secs(180))];
+        for _ in 0..2 {
+            let seen = std::sync::Mutex::new(0);
+            let verdict = run(&fails, &project.0, &outside.join("scratch"), os, &stop, None, |_| *seen.lock().unwrap() += 1).await.unwrap();
+            assert!(matches!(verdict, Verdict::Failed { .. }) && *seen.lock().unwrap() == 1);
+        }
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    /// By hand, with a project whose checks pass:
+    ///   CHECK_PROJECT=/path cargo test --lib measure_a_second_check -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "a measurement, not a check"]
+    async fn measure_a_second_check_of_the_same_files() {
+        let project = std::path::PathBuf::from(std::env::var("CHECK_PROJECT").unwrap());
+        let (os, outside, stop) = (std::env::consts::OS, scratch("measure"), CancellationToken::new());
+        let checks: Vec<Check> = plan(&project, os, &outside).into_iter().filter(|check| check.kind != "cheats").collect();
+        for look in 1..=2 {
+            let started = std::time::Instant::now();
+            let verdict = run(&checks, &project, &outside.join("scratch"), os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap();
+            println!("check {look}: {:.2} s, {verdict:?}", started.elapsed().as_secs_f64());
+        }
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
     /// Runs real commands in this computer's own shell: bash here, PowerShell on Windows.
     #[tokio::test]
     async fn checks_run_in_order_and_stop_at_the_first_failure() {
@@ -695,7 +978,7 @@ mod tests {
         let seen = std::sync::Mutex::new(Vec::new());
 
         let fails = [check("git --version"), check("git no-such-command-consilium"), check("git init never-reached")];
-        let verdict = run(&fails, &dir, &dir.join("scratch"), os, &stop, true, |check| seen.lock().unwrap().push(check.shown.clone())).await.unwrap();
+        let verdict = run(&fails, &dir, &dir.join("scratch"), os, &stop, Some(LAST_COMMIT), |check| seen.lock().unwrap().push(check.shown.clone())).await.unwrap();
         match verdict {
             Verdict::Failed { check, evidence } => {
                 assert_eq!(check, "git no-such-command-consilium");
@@ -710,7 +993,7 @@ mod tests {
         let mut slow = check(wait);
         slow.limit = Duration::from_millis(500);
         let mixed = [check("git --version"), slow, check("no-such-program-anywhere --version")];
-        match run(&mixed, &dir, &dir.join("scratch"), os, &stop, true, |_| {}).await.unwrap() {
+        match run(&mixed, &dir, &dir.join("scratch"), os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap() {
             Verdict::Passed { ran, skipped, .. } => {
                 assert_eq!(ran, vec!["git --version".to_string()]);
                 assert_eq!(skipped.len(), 2, "{skipped:?}");
@@ -718,8 +1001,8 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(run(&[check("no-such-program-anywhere")], &dir, &dir.join("scratch"), os, &stop, true, |_| {}).await.unwrap(), Verdict::Nothing);
-        assert_eq!(run(&[], &dir, &dir.join("scratch"), os, &stop, true, |_| {}).await.unwrap(), Verdict::Nothing);
+        assert_eq!(run(&[check("no-such-program-anywhere")], &dir, &dir.join("scratch"), os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap(), Verdict::Nothing);
+        assert_eq!(run(&[], &dir, &dir.join("scratch"), os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap(), Verdict::Nothing);
 
         // Stopping the turn stops the check.
         let stopping = stop.clone();
@@ -728,7 +1011,7 @@ mod tests {
             stopping.cancel();
         });
         let started = std::time::Instant::now();
-        assert_eq!(run(&[check(wait)], &dir, &dir.join("scratch"), os, &stop, true, |_| {}).await, Err("stopped".into()));
+        assert_eq!(run(&[check(wait)], &dir, &dir.join("scratch"), os, &stop, Some(LAST_COMMIT), |_| {}).await, Err("stopped".into()));
         assert!(started.elapsed() < Duration::from_secs(15));
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -132,6 +132,8 @@ test("the dock sits centred over the chat column, and the app draws a status fen
   // windows AIs make, which read it through the bridge.
   assert.match(progress, /export const LIVE_PROGRESS_BOX: boolean = false;/);
   assert.match(progress, /export const LIVE_PROGRESS_FEEDS: boolean = true;/);
-  assert.ok(progress.includes("if (!IN_APP || !LIVE_PROGRESS_FEEDS) return;") && progress.includes("if (!LIVE_PROGRESS_FEEDS) return;"));
+  assert.ok(progress.includes("if (!IN_APP || !LIVE_PROGRESS_FEEDS || !conversation) return;"),
+    "the command feed requires the native app and an active conversation");
+  assert.ok(progress.includes("if (!LIVE_PROGRESS_FEEDS) return;"));
   assert.ok(read("../src/App.tsx").includes("running: () => runningForWindow(liveProgress.getSnapshot()"), "an AI-made window still gets the list");
 });

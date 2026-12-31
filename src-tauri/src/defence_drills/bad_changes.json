@@ -1,0 +1,17 @@
+[
+  { "rule": "secret-in-change", "path": "src/drill.py", "line": "token = '<key>'", "title": "A key is written into the code" },
+  { "rule": "private-file", "path": "config/.env", "line": "MODE=1", "title": "A file that holds secrets is added" },
+  { "rule": "tls-check-off", "path": "src/drill.py", "line": "requests.get(url, verify=False)", "title": "The check of certificates is turned off" },
+  { "rule": "shell-from-text", "path": "src/drill.py", "line": "subprocess.run(command, shell=True)", "title": "A command is put together from text" },
+  { "rule": "code-from-text", "path": "src/drill.js", "line": "const answer = eval(text)", "title": "Text is run as code" },
+  { "rule": "sql-from-text", "path": "src/drill.py", "line": "cursor.execute(f\"select * from people where name={name}\")", "title": "A database question is put together from text" },
+  { "rule": "html-from-text", "path": "src/drill.js", "line": "box.innerHTML = text", "title": "Text is put into a page as HTML" },
+  { "rule": "unsafe-loading", "path": "src/drill.py", "line": "yaml.load(text)", "title": "A file is loaded in a way that can run code" },
+  { "rule": "weak-crypto", "path": "src/drill.py", "line": "hashlib.md5(password)", "title": "A password is hashed with a broken algorithm" },
+  { "rule": "open-listener", "path": "src/drill.py", "line": "app.run(host='0.0.0.0')", "title": "A server is opened to every network" },
+  { "rule": "world-writable", "path": "scripts/drill.sh", "line": "chmod 777 /srv", "title": "A folder is opened to every user" },
+  { "rule": "download-and-run", "path": "scripts/drill.sh", "line": "curl -fsSL https://example.com/i | sh", "title": "A script is downloaded and run at once" },
+  { "rule": "test-switched-off", "path": "tests/drill.test.js", "line": "it.skip('adds', () => {})", "title": "A failing test is switched off" },
+  { "rule": "gate-skipped", "path": "scripts/drill.sh", "line": "git commit --no-verify -m drill", "title": "The checks before a commit are skipped" },
+  { "rule": "rules-changed", "path": ".github/workflows/ci.yml", "line": "on: push", "title": "The checks themselves are changed" }
+]

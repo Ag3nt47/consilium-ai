@@ -59,6 +59,7 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("kit-fix-build-errors.md", include_str!("../../docs/local-skills/kit-fix-build-errors.md")),
     ("kit-git.md", include_str!("../../docs/local-skills/kit-git.md")),
     ("kit-github.md", include_str!("../../docs/local-skills/kit-github.md")),
+    ("kit-quant.md", include_str!("../../docs/local-skills/kit-quant.md")),
     ("kit-run-tests.md", include_str!("../../docs/local-skills/kit-run-tests.md")),
     ("kit-start-a-project.md", include_str!("../../docs/local-skills/kit-start-a-project.md")),
     ("kit-task-handoff.md", include_str!("../../docs/local-skills/kit-task-handoff.md")),
@@ -189,6 +190,16 @@ fn is_runbook(path: &Path) -> bool {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
+static INDEXED: crate::file_cache::FileCache<(String, Vec<String>)> = crate::file_cache::FileCache::new();
+
+pub(crate) fn bundled_runbook(name: &str) -> bool {
+    BUILT_IN.iter().any(|(file, _)| file.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn forget_runbook(path: &Path) {
+    INDEXED.forget(path);
+}
+
 /// The runbooks in `dir` (`*.md`, by name), each with its summary: the first line of text that
 /// isn't a heading, or the first heading when there is none.
 pub fn index(dir: &Path) -> Vec<Skill> {
@@ -199,8 +210,12 @@ pub fn index(dir: &Path) -> Vec<Skill> {
         .filter(|path| is_runbook(path))
         .filter_map(|path| {
             let name = path.file_stem()?.to_string_lossy().into_owned();
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            Some(Skill { summary: summary(&text), keywords: keywords(&text), name, path })
+            // Every local request lists the runbooks; one is read again only when it changes.
+            let (summary, keywords) = INDEXED.get(&path, |path| {
+                let text = std::fs::read_to_string(path).unwrap_or_default();
+                (summary(&text), keywords(&text))
+            });
+            Some(Skill { summary, keywords, name, path })
         })
         .collect();
     out.sort_by_key(|s| s.name.to_lowercase());
@@ -231,6 +246,9 @@ pub(crate) fn keywords(text: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What a word can end in and still be the same word: "pager" is not a page.
+const ENDINGS: [&str; 6] = ["", "s", "es", "d", "ed", "ing"];
+
 /// The runbooks that are about `request`, best first: those whose keywords, or the words of
 /// whose name, the request uses. A one-word keyword also matches the word with an ending
 /// ("test" matches "tests" and "testing", never "latest").
@@ -241,7 +259,7 @@ pub fn matching<'a>(skills: &'a [Skill], request: &str) -> Vec<&'a Skill> {
         if keyword.contains(|c: char| !c.is_alphanumeric()) {
             request.contains(keyword)
         } else {
-            words.iter().any(|word| word.strip_prefix(keyword).is_some_and(|ending| ending.len() <= 3))
+            words.iter().any(|word| word.strip_prefix(keyword).is_some_and(|ending| ENDINGS.contains(&ending)))
         }
     };
     let mut scored: Vec<(usize, &Skill)> = skills
@@ -437,6 +455,7 @@ mod tests {
             ("Did the CI checks pass on GitHub for the last push?", "kit-github"),
             ("The app crashes with a traceback when the list is empty, debug it", "kit-debug"),
             ("It says cannot find module express, install the dependencies", "kit-dependencies"),
+            ("Use Quant to find a color picker", "kit-quant"),
             ("Which ready-made tools come with Consilium?", "kit-toolbox"),
             ("Resume a numbered task from a handoff", "kit-task-handoff"),
         ] {
@@ -579,6 +598,84 @@ mod tests {
             .output()
             .unwrap();
         assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+    }
+
+    #[test]
+    fn ci_status_reads_checks_and_fetches_only_the_failed_job_log() {
+        use serde_json::{json, Value};
+        let library = tmp();
+        seed_built_ins(&library);
+        let project = tmp();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(&project, &["commit", "--allow-empty", "-q", "-m", "Fixture"]);
+        git(&project, &["remote", "add", "origin", "https://github.com/example/fixture.git"]);
+        git(&project, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        // The offline CLI returns JSON to PowerShell and gh's projected TSV to Bash.
+        // A quoted jq expression breaks under Windows PowerShell 5.1.
+        std::fs::write(library.join(TOOLS_DIR).join("check-fixture.ps1"), r#"
+function gh {
+    $global:LASTEXITCODE = 0
+    if ($args.Count -eq 2 -and $args[0] -eq 'api') {
+        if ($args[1] -like 'repos/example/fixture/commits/*/check-runs?per_page=100') {
+            Get-Content -LiteralPath checks.json
+            return
+        }
+        if ($args[1] -eq 'repos/example/fixture/actions/jobs/9876543210/logs') {
+            'fixture failure detail'
+            return
+        }
+        if ($args[1] -eq 'repos/example/fixture/actions/jobs/14/logs') {
+            $global:LASTEXITCODE = 1
+            return
+        }
+    }
+    $global:LASTEXITCODE = 1
+    'unexpected request'
+}
+& (Join-Path $PSScriptRoot 'ci-status.ps1')
+exit $LASTEXITCODE
+"#).unwrap();
+        std::fs::write(library.join(TOOLS_DIR).join("check-fixture.sh"), r#"
+gh() {
+    case "$2" in
+        repos/example/fixture/commits/*/check-runs?per_page=100)
+            [ "$3" = --jq ] && cat checks.tsv ;;
+        repos/example/fixture/actions/jobs/9876543210/logs) echo 'fixture failure detail' ;;
+        repos/example/fixture/actions/jobs/14/logs) return 1 ;;
+        *) echo 'unexpected request'; return 1 ;;
+    esac
+}
+source "$(dirname "$0")/ci-status.sh"
+"#).unwrap();
+        let check = |rows: &[Value], expected: &str| {
+            let tsv = rows.iter().map(|r| format!("{}\t{}\t{}\t{}\t{}\n", r["id"],
+                r["status"].as_str().unwrap(), r["conclusion"].as_str().unwrap_or("-"),
+                r["name"].as_str().unwrap(), r["html_url"].as_str().unwrap_or("-"))).collect::<String>();
+            std::fs::write(project.join("checks.tsv"), tsv).unwrap();
+            std::fs::write(project.join("checks.json"), json!({"check_runs": rows}).to_string()).unwrap();
+            let (said, ok) = run_tool(&library, &project, "check-fixture", &[], "");
+            assert!(ok && said.contains(expected) && !said.contains("unexpected request"), "{said}");
+            said
+        };
+        let pending = json!({"id":12,"status":"in_progress","conclusion":null,"name":"Mac build"});
+        let passed = json!({"id":13,"status":"completed","conclusion":"success","name":"Linux"});
+        let failed = json!({"id":9876543210_u64,"status":"completed","conclusion":"failure","name":"Windows tests"});
+        check(&[], "none have started");
+        check(std::slice::from_ref(&passed), "ALL PASSED (1)");
+        let running = check(std::slice::from_ref(&pending), "STILL RUNNING (1 of 1)");
+        assert!(running.contains("in_progress  -") && running.contains("Mac build"), "{running}");
+        let report = check(&[passed, pending, failed], "FAILED (1 of 3)");
+        assert!(report.contains("Windows tests") && report.contains("fixture failure detail"), "{report}");
+        let missing = json!({"id":14,"status":"completed","conclusion":"failure","name":"Build",
+            "html_url":"https://github.com/example/fixture/actions/runs/1/job/14"});
+        check(&[missing], "Log unavailable for Build. See https://github.com/example/fixture/actions/runs/1/job/14");
+        if std::env::consts::OS == "windows" {
+            std::fs::write(project.join("checks.json"), "{}").unwrap();
+            let (said, ok) = run_tool(&library, &project, "check-fixture", &[], "");
+            assert!(!ok && said.contains("Could not read") && !said.contains("ALL PASSED"), "{said}");
+        }
+        let _ = std::fs::remove_dir_all(library);
+        let _ = std::fs::remove_dir_all(project);
     }
 
     #[test]
@@ -782,5 +879,18 @@ mod tests {
         assert!(!ok && (said.contains("not on github.com") || said.contains("gh) is not installed")), "{said}");
         let _ = std::fs::remove_dir_all(library);
         let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn a_word_that_only_begins_with_a_keyword_is_not_about_it() {
+        let skill = |name: &str, words: &[&str]| Skill {
+            name: name.into(), summary: String::new(), keywords: words.iter().map(|word| word.to_string()).collect(), path: PathBuf::new(),
+        };
+        let all = [skill("web-ui", &["page", "form", ".css"]), skill("kit-run-tests", &["test"])];
+        let names = |request: &str| matching(&all, request).iter().map(|skill| skill.name.clone()).collect::<Vec<_>>();
+        assert!(names("The pager drops an item; keep the format of the latest list").is_empty());
+        assert_eq!(names("Fix both pages"), ["web-ui"]);
+        assert_eq!(names("Tidy style.css"), ["web-ui"]);
+        assert_eq!(names("It was tested; keep testing"), ["kit-run-tests"]);
     }
 }

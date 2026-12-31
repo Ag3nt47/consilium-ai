@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { BridgedFrame } from "./WindowBridge";
@@ -8,7 +8,6 @@ import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs"
 import { participantColor } from "./chat-highlights.mjs";
 import { completeScopedWorkspaceSave, openScopedWorkspaceFile, reconcileWorkspaceSave, stageScopedWorkspaceDraft, workspacePreviewUrl } from "./project-workspace-actions.mjs";
 import WorkspaceAddressPane from "./WorkspaceAddressPane";
-import WorkspaceMermaid from "./WorkspaceMermaid";
 import WorkspaceModel from "./WorkspaceModel";
 import WorkspaceModuleRenderer from "./WorkspaceModuleRenderer";
 import {
@@ -18,6 +17,8 @@ import {
   loadWorkspaceLayout,
   moveWorkspacePane,
   observeWorkspaceRevision,
+  linkedPaneMissingNotice,
+  openLinkedCopy,
   openWorkspacePane,
   recordWorkspaceRevision,
   resolveWorkspacePane,
@@ -29,7 +30,10 @@ import {
   workspaceTarget,
   type WorkspaceLayout,
   type WorkspacePane,
+  toggleWorkspace,
 } from "./workspace-state.mjs";
+
+const WorkspaceMermaid = lazy(() => import("./WorkspaceMermaid"));
 
 type LayoutUpdate = WorkspaceLayout | ((layout: WorkspaceLayout) => WorkspaceLayout);
 
@@ -66,7 +70,7 @@ export function useProjectWorkspace(conversation: string | null, events: ChatEve
         ? `${notice.name} · ${notice.omitted} linked asset${notice.omitted === 1 ? "" : "s"} omitted`
         : notice.name;
       setStored((layout) => recordWorkspaceRevision(
-        openWorkspacePane(layout, notice.path, `peer:${notice.computer}`, title),
+        openLinkedCopy(layout, notice.path, `peer:${notice.computer}`, title),
         notice.path,
         notice.revision,
         `peer:${notice.computer}`,
@@ -134,6 +138,7 @@ function WorkspacePreview({
   pane,
   eco,
   hidden,
+  idle,
   onResolved,
   onObserved,
   onSaved,
@@ -143,6 +148,8 @@ function WorkspacePreview({
   pane: WorkspacePane;
   eco: boolean;
   hidden: boolean;
+  /** Nobody can see it: the pane is put away, or the whole workspace is. */
+  idle: boolean;
   onResolved: (requested: string, resolved: string) => void;
   onObserved: (path: string, revision: string, observedAt: number) => void;
   onSaved: (path: string, revision: string, changedAt: number) => void;
@@ -199,16 +206,20 @@ function WorkspacePreview({
 
   useEffect(() => {
     const scope = editorScope.current;
-    if (!scope) return;
+    // The file is read again as soon as the pane is back in view.
+    if (!scope || idle) return;
     let live = true;
     let running = false;
+    let nextRefresh = 0;
     const isCurrent = () => live && editorScope.current === scope;
     const refresh = async () => {
-      if (running) return;
+      if (running || document.hidden) return;
+      if (performance.now() < nextRefresh) return;
       running = true;
       try {
         const next = await api.projectWorkspacePreview(scope.conversation, scope.path, scope.root);
         if (!isCurrent()) return;
+        nextRefresh = next.source_omitted ? performance.now() + 4000 : 0;
         if (next.path !== pane.path) onResolved(pane.path, next.path);
         onObserved(next.path, next.file_revision, Date.now());
         setPreview((current) => current?.revision === next.revision && current.path === next.path
@@ -235,11 +246,13 @@ function WorkspacePreview({
     };
     void refresh();
     const timer = window.setInterval(refresh, eco ? 4000 : 1000);
+    document.addEventListener("visibilitychange", refresh);
     return () => {
       live = false;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
     };
-  }, [conversation, eco, onObserved, onResolved, pane.path, root]);
+  }, [conversation, eco, idle, onObserved, onResolved, pane.path, root]);
 
   const save = async () => {
     const scope = editorScope.current;
@@ -255,7 +268,9 @@ function WorkspacePreview({
           setPreview(result.current);
           setConflict(result.current);
           setView("compare");
-          setNotice("A newer edit is on disk. Review both versions before choosing what to keep.");
+          setNotice(result.current.source_omitted
+            ? "The newer file is too large to compare here. Your draft is still available to copy."
+            : "A newer edit is on disk. Review both versions before choosing what to keep.");
           return;
         }
         const next = result.preview;
@@ -297,7 +312,7 @@ function WorkspacePreview({
   };
 
   const keepDraftAfterReview = () => {
-    if (!conflict) return;
+    if (!conflict || conflict.source_omitted) return;
     setPreview(conflict);
     setSavedContent(conflict.content);
     setBaseRevision(conflict.file_revision);
@@ -310,7 +325,7 @@ function WorkspacePreview({
   };
 
   const linked = pane.path.startsWith("@linked/");
-  const editable = !linked && (preview?.kind === "html" || preview?.kind === "markdown");
+  const editable = !linked && ((preview?.kind === "html" && (!preview.source_omitted || dirty)) || preview?.kind === "markdown");
   const protocolPreviewUrl = IN_APP && preview?.url
     ? workspacePreviewUrl(convertFileSrc("", "consilium-workspace"), preview.url, preview.revision)
     : "";
@@ -319,10 +334,11 @@ function WorkspacePreview({
   const previewRoot = preview?.workspace_root;
   const previewPath = preview?.path;
   const previewContent = preview?.content;
+  const sourceOmitted = preview?.source_omitted;
   const draftRequest = useMemo<HtmlDraftRequest | null>(() => {
-    if (!IN_APP || linked || hidden || !showPreview || !htmlRoute || !previewRoot || previewPath !== pane.path || renderedDraft === previewContent) return null;
+    if (!IN_APP || linked || hidden || !showPreview || sourceOmitted || !htmlRoute || !previewRoot || previewPath !== pane.path || renderedDraft === previewContent) return null;
     return { conversation, path: pane.path, root: previewRoot, token: htmlRoute.split("/")[0], content: renderedDraft };
-  }, [conversation, root, pane.path, linked, hidden, showPreview, htmlRoute, previewRoot, previewPath, previewContent, renderedDraft]);
+  }, [conversation, root, pane.path, linked, hidden, showPreview, sourceOmitted, htmlRoute, previewRoot, previewPath, previewContent, renderedDraft]);
 
   useLayoutEffect(() => {
     draftGeneration.current = draftRequest;
@@ -351,6 +367,8 @@ function WorkspacePreview({
   const liveDocument = useMemo(() => preview ? previewDocument(preview, renderedDraft) : null, [preview, renderedDraft]);
   if (loading && !preview) return <div className="project-workspace-state">Loading preview…</div>;
   if (error && !preview) {
+    const missing = linkedPaneMissingNotice(pane, error);
+    if (missing) return <div className="project-workspace-state" role="status">{missing}</div>;
     return <div className="project-workspace-state project-workspace-error" role="alert">{error}</div>;
   }
   if (!preview) return null;
@@ -385,7 +403,7 @@ function WorkspacePreview({
             <b>Newer file found</b>
             <span>An AI or another app changed this file after you began editing. Nothing was overwritten.</span>
             <button type="button" onClick={useNewer}>Use newer file</button>
-            <button type="button" onClick={keepDraftAfterReview}>Keep my reviewed draft</button>
+            {!conflict.source_omitted && <button type="button" onClick={keepDraftAfterReview}>Keep my reviewed draft</button>}
           </div>
         )}
         {error && <div className="project-workspace-stale" role="status">Editor refresh failed: {error}</div>}
@@ -419,7 +437,9 @@ function WorkspacePreview({
           {view === "compare" && conflict && (
             <section className="project-workspace-newer" aria-label="Newer file on disk">
               <span>Newer file on disk</span>
-              <pre><code>{conflict.content}</code></pre>
+              {conflict.source_omitted
+                ? <p>Open the newer file to preview it. Its source exceeds the 2 MiB editor limit.</p>
+                : <pre><code>{conflict.content}</code></pre>}
             </section>
           )}
           {showPreview && !hidden && preview.kind === "html" && IN_APP && (htmlPreviewUrl ? (
@@ -457,7 +477,10 @@ function WorkspacePreview({
   return (
     <div className="project-workspace-preview" data-kind={preview.kind}>
       {error && <div className="project-workspace-stale" role="status">Preview refresh failed: {error}</div>}
-      {linked && preview.kind === "html" && protocolPreviewUrl && (
+      {!linked && preview.source_omitted && (
+        <small className="project-workspace-address-note">Preview only. HTML source editing supports files up to 2 MiB.</small>
+      )}
+      {preview.kind === "html" && protocolPreviewUrl && !hidden && (
         <BridgedFrame
           key={preview.revision}
           windowKey={`${conversation}:${pane.path}`}
@@ -473,7 +496,11 @@ function WorkspacePreview({
       {(preview.kind === "image" || preview.kind === "svg") && (
         <div className="project-workspace-image"><img src={preview.content} alt={preview.name} /></div>
       )}
-      {preview.kind === "mermaid" && <WorkspaceMermaid source={preview.content} eco={eco} />}
+      {preview.kind === "mermaid" && (
+        <Suspense fallback={<div className="project-workspace-state">Loading diagram…</div>}>
+          <WorkspaceMermaid source={preview.content} eco={eco} />
+        </Suspense>
+      )}
       {preview.kind === "model" && <WorkspaceModel preview={preview} url={protocolPreviewUrl} eco={eco} />}
       {(preview.kind === "step" || preview.kind === "module") && <WorkspaceModuleRenderer preview={preview} url={protocolPreviewUrl} />}
       {preview.kind === "code" && <pre><code>{preview.content}</code></pre>}
@@ -489,6 +516,7 @@ function PaneCard({
   agents,
   eco,
   hidden,
+  idle,
   update,
 }: {
   conversation: string;
@@ -498,6 +526,7 @@ function PaneCard({
   agents: readonly AgentInfo[];
   eco: boolean;
   hidden: boolean;
+  idle: boolean;
   update: (change: LayoutUpdate) => void;
 }) {
   const selected = layout.selected === pane.path;
@@ -602,7 +631,7 @@ function PaneCard({
         </div>
       </header>
       {target.kind !== "file" ? (
-        <WorkspaceAddressPane target={target} title={label} hidden={hidden} />
+        <WorkspaceAddressPane conversation={conversation} target={target} title={label} hidden={hidden} />
       ) : root ? (
         <WorkspacePreview
           conversation={conversation}
@@ -610,6 +639,7 @@ function PaneCard({
           pane={pane}
           eco={eco}
           hidden={hidden}
+          idle={idle}
           onResolved={resolve}
           onObserved={observe}
           onSaved={saved}
@@ -691,10 +721,10 @@ export function ProjectWorkspacePanel({
           })}>
           Preview: {PREVIEW_SCHEME_LABELS[previewScheme]}
         </button>
-        {root && <button type="button" className="btn small-btn" onClick={openFile}>Open file</button>}
-        <button type="button" className="btn small-btn"
-          onClick={() => update((current) => (current.panes.length ? { ...current, chatOnly: true } : { ...current, launcher: false }))}>
-          Chat full width
+        {root && layout.panes.length > 0 && <button type="button" className="btn small-btn" onClick={openFile}>Open file</button>}
+        <button type="button" className="btn small-btn" title="Close the workspace; what is open in it stays ready"
+          onClick={() => update(toggleWorkspace)}>
+          Close
         </button>
       </header>
       {overflow.length > 0 && (
@@ -711,11 +741,12 @@ export function ProjectWorkspacePanel({
         <div className="project-workspace-empty-box">
           <b>Nothing open yet</b>
           <p>Type a web address or a map point above{root ? ", or open a project file" : ""}. AIs in this conversation can open things here too.</p>
+          {root && <button type="button" className="btn small-btn" onClick={openFile}>Open a project file</button>}
         </div>
       )}
       <div className={`project-workspace-grid tiles-${visible.length}`} style={previewStyle}>
         {layout.panes.map((pane) => (
-          <PaneCard key={`${conversation}\u0000${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} update={update} />
+          <PaneCard key={`${conversation}\u0000${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} idle={hidden || !visiblePaths.has(pane.path)} update={update} />
         ))}
       </div>
     </section>

@@ -28,7 +28,12 @@ export function isReconcileFrame(packet) {
 }
 
 /// Addresses of this computer's own interfaces, so a saved "route" to itself can be flagged.
-export function localAddresses(interfaces = os.networkInterfaces()) {
+export function localAddresses(interfaces) {
+  if (interfaces === undefined) {
+    // Some restricted hosts allow sockets but deny interface enumeration.
+    // Keep "could not check" distinct from "no matching addresses".
+    try { interfaces = os.networkInterfaces(); } catch { return null; }
+  }
   const addresses = new Set();
   for (const list of Object.values(interfaces)) {
     for (const entry of list || []) {
@@ -52,7 +57,7 @@ function routeHost(addr) {
 }
 
 /// Per linked computer: how full its queue is, what is in it and how old it is.
-export function inspectQueues(outbox, peers, now = Date.now(), ownAddresses = localAddresses()) {
+export function inspectQueues(outbox, peers, now = Date.now(), ownAddresses) {
   const names = new Map(peers.map((peer) => [peer?.node_id, typeof peer?.name === "string" ? peer.name : "linked computer"]));
   const routesByPeer = new Map(peers.map((peer) => [peer?.node_id, Array.isArray(peer?.addrs) ? peer.addrs : []]));
   const ids = new Set([...names.keys(), ...Object.keys(outbox || {})]);
@@ -61,7 +66,17 @@ export function inspectQueues(outbox, peers, now = Date.now(), ownAddresses = lo
     const stamped = queue.filter((packet) => Number(packet?.timestamp_ms) > 0);
     const oldest = stamped.reduce((a, b) => (Number(b.timestamp_ms) < Number(a.timestamp_ms) ? b : a), stamped[0]);
     // Only the count leaves this function: the report must not carry saved addresses.
-    const selfRoutes = (routesByPeer.get(id) || []).filter((addr) => ownAddresses.has(routeHost(addr))).length;
+    let selfRoutes = 0;
+    for (const route of routesByPeer.get(id) || []) {
+      const host = routeHost(route);
+      if (!host) continue;
+      if (ownAddresses === undefined) ownAddresses = localAddresses();
+      if (ownAddresses === null) {
+        selfRoutes = null;
+        break;
+      }
+      if (ownAddresses.has(host)) selfRoutes++;
+    }
     return {
       name: names.get(id) || "unpaired computer",
       queued: queue.length,
@@ -109,6 +124,9 @@ export function inspectDurableState(dataDir) {
   if (queues.some((queue) => !Array.isArray(queue))) problems.push("outbox.json has an invalid peer queue");
   if (queued > 0) warnings.push(`${queued} packet(s) are queued for authenticated retry`);
   const queueHealth = inspectQueues(outbox.value && typeof outbox.value === "object" ? outbox.value : {}, peers);
+  if (queueHealth.some((queue) => queue.selfRoutes === null)) {
+    warnings.push("Network interfaces unavailable. Could not check whether saved routes point to this computer.");
+  }
   for (const queue of queueHealth) {
     const pct = Math.round(queue.fill * 100);
     const line = `queue to ${queue.name}: ${queue.queued} of ${OUTBOX_LIMIT} (${pct}%)`

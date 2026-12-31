@@ -667,6 +667,8 @@ impl CleanupOperation {
             return Ok(deleted);
         }
         let deleted = store.delete_many(&self.ids)?;
+        // Before the receipt: after a crash here the next attempt does it again.
+        if let Some(data) = store.dir().parent() { self.ids.iter().for_each(|id| crate::own_files::forget_conversation(data, id)); }
         // Commit separately so a failed receipt write never overwrites the immutable IDs.
         store::write_atomic(&self.snapshot.with_extension("done"), COMPLETED)
             .map_err(|error| format!("Could not save the conversation cleanup receipt: {error}"))?;
@@ -842,7 +844,7 @@ mod tests {
 
         let id = operation_id(OPERATION).unwrap();
         let snapshot = confirm_plan(&engine.store, id, true).unwrap();
-        assert_eq!(snapshot.ids(), &[original.id.clone()]);
+        assert_eq!(snapshot.ids(), std::slice::from_ref(&original.id));
         drop(snapshot);
         let new = engine
             .store
@@ -881,7 +883,7 @@ mod tests {
         let id = operation_id(OPERATION).unwrap();
         let (mut operation, cutoff) = late_mirror_sweep(store, id, &target, 100, owner_of).unwrap();
         assert_eq!(cutoff, 100);
-        assert_eq!(operation.ids(), &[old_copy.id.clone()]);
+        assert_eq!(operation.ids(), std::slice::from_ref(&old_copy.id));
         operation.finish(store).unwrap();
         let (replayed, cutoff) = late_mirror_sweep(store, id, &target, 125, owner_of).unwrap();
         assert_eq!(cutoff, 100);

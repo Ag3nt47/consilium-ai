@@ -20,6 +20,11 @@ use std::time::Duration;
 #[cfg(any(windows, test))]
 #[path = "windows_update.rs"]
 mod windows;
+#[path = "release_stage.rs"]
+pub(crate) mod release_stage;
+#[cfg(not(target_os = "macos"))]
+#[path = "stale_downloads.rs"]
+mod stale_downloads;
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Staged {
@@ -146,7 +151,10 @@ pub(crate) fn staged_build_unlocked(data: &Path) -> Option<crate::build_id::Buil
         if version.is_empty() {
             return None;
         }
-        Some(staged_build_for_version(data, version.into()))
+        match release_stage::read(data, &staged_dir(data), version).ok()? {
+            Some(receipt) => Some(receipt.build),
+            None => Some(staged_build_for_version(data, version.into())),
+        }
     }
 }
 
@@ -155,10 +163,12 @@ pub(crate) fn macos_staged_build_unlocked(data: &Path) -> Option<crate::build_id
     if macos_staging_incomplete(data) {
         return None;
     }
-    Some(staged_build_for_version(
+    let build = staged_build_for_version(
         data,
         bundle_version(&staged_app(data))?,
-    ))
+    );
+    release_stage::mac(data, &build).ok()?;
+    Some(build)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -774,22 +784,25 @@ fn record_download_result(data: &Path, version: &str, result: &Result<(), String
     }
 }
 
-/// Downloads and stages a release installer. macOS extracts `Consilium.app` from the release DMG;
-/// Windows and Linux keep their installer or executable in `<data>/update/next`.
-/// Release downloads are only taken from this project's own GitHub releases.
-const RELEASE_PREFIX: &str = "https://github.com/Ag3nt47/consilium-ai/releases/download/";
+pub(crate) fn release_version(version: &str) -> Option<&str> {
+    let plain = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    (plain.split('.').count() == 3 && plain.split('.').all(|part| {
+        (1..=10).contains(&part.len()) && part.bytes().all(|c| c.is_ascii_digit())
+    })).then_some(plain)
+}
 
-/// Checks a release download before anything is fetched: it must be one of this project's
-/// GitHub release files, the version must be a plain version number, and GitHub's published
-/// SHA-256 (`sha256:<64 hex>`) must be supplied so the file can be checked after download.
-fn check_release_download(version: &str, url: &str, digest: &str) -> Result<String, String> {
-    let path = url.strip_prefix(RELEASE_PREFIX).ok_or("update downloads must come from Consilium's own GitHub releases")?;
-    if path.contains("..") || path.contains('?') || path.contains('#') || path.split('/').count() != 2 {
-        return Err("the update download address is not a release file".into());
-    }
-    let v = version.trim_start_matches(['v', 'V']);
-    if v.is_empty() || !v.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return Err("the update version is not a version number".into());
+/// Bind every download to the selected repository and version before contacting GitHub.
+pub(crate) fn check_release_download(repository: &str, version: &str, url: &str, digest: &str) -> Result<String, String> {
+    let prefix = format!("https://github.com/{repository}/releases/download/");
+    let Some(path) = url.get(prefix.len()..).filter(|_| url[..prefix.len()].eq_ignore_ascii_case(&prefix)) else {
+        return Err("Updates must come from the GitHub repository selected in Settings.".into());
+    };
+    let (tag, file) = path.split_once('/').ok_or("The update address is not a release file.")?;
+    let v = release_version(version).ok_or("The update version is not a version number.")?;
+    if release_version(tag) != Some(v) || file.len() > 255 || file.contains("..")
+        || !file.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        || !file.bytes().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c)) {
+        return Err("The update address is not a release file for this version.".into());
     }
     let hex = digest.strip_prefix("sha256:").unwrap_or("").to_ascii_lowercase();
     if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -799,45 +812,75 @@ fn check_release_download(version: &str, url: &str, digest: &str) -> Result<Stri
 }
 
 pub async fn stage_from_url(data: &Path, version: &str, url: &str, digest: &str) -> Result<(), String> {
-    let result = match check_release_download(version, url, digest) {
-        Ok(want) => track_download(download_state(), version, stage_from_url_inner(data, version, url, &want)).await,
+    let build = crate::build_id::Build { version: version.into(), ..Default::default() };
+    stage_build_from_url(data, &build, url, digest).await
+}
+
+pub(crate) async fn stage_build_from_url(data: &Path, build: &crate::build_id::Build, url: &str, digest: &str) -> Result<(), String> {
+    let repository = crate::update_source::require(data)?;
+    let version = build.version.as_str();
+    let result = match check_release_download(&repository, version, url, digest) {
+        Ok(want) => {
+            crate::update_source::verify(data, &repository).await?;
+            crate::update_source::ensure_current(data, &repository)?;
+            crate::release_times::note(data, version, crate::release_times::Step::Began);
+            track_download(download_state(), version, stage_from_url_inner(data, &repository, build, url, &want)).await
+        }
         Err(error) => Err(error),
     };
+    crate::release_times::note(data, version, if result.is_ok() { crate::release_times::Step::Staged } else { crate::release_times::Step::Failed });
     record_download_result(data, version, &result);
     result
 }
 
-fn release_download_client(read_timeout: Duration) -> Result<reqwest::Client, String> {
+fn release_asset_redirect(url: &reqwest::Url) -> bool {
+    url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        && url.port().is_none() && matches!(url.host_str(), Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
+}
+
+pub(crate) fn release_download_client(read_timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("Consilium-Updater")
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() <= 3 && release_asset_redirect(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(read_timeout)
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))
 }
 
-async fn stage_from_url_inner(data: &Path, version: &str, url: &str, want: &str) -> Result<(), String> {
+/// Several times the largest installer there has been; its checksum is known only at the end.
+const MAX_INSTALLER: usize = 512 * 1024 * 1024;
+
+async fn stage_from_url_inner(data: &Path, repository: &str, build: &crate::build_id::Build, url: &str, want: &str) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let client = release_download_client(Duration::from_secs(45))?;
-    let resp = client.get(url).send().await.map_err(|e| format!("download failed: {e}"))?;
+    let resp = client.get(url).send().await.map_err(|e| format!("download failed: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("download returned HTTP {}", resp.status()));
     }
-    let bytes = resp.bytes().await.map_err(|e| format!("read failed: {e}"))?;
+    let bytes = crate::web_answer::bytes(resp, MAX_INSTALLER).await.map_err(|why| format!("read failed: {why}"))?;
+    crate::release_times::note(data, &build.version, crate::release_times::Step::Loaded(bytes.len() as u64));
     let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     if got != want {
         return Err("the downloaded update didn't match GitHub's checksum, so it was thrown away".into());
     }
+    crate::update_source::ensure_current(data, repository)?;
 
     #[cfg(target_os = "macos")]
     {
         let _ = url;
-        stage_macos_dmg(data, version, &bytes)
+        stage_macos_dmg(data, &build.version, &bytes, repository, want)
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        stage_non_macos_download(data, version, url, &bytes)
+        stage_non_macos_download(data, repository, build, url, &bytes, want)
     }
 }
 
@@ -912,6 +955,18 @@ mod macos_publication {
         force: bool,
     ) -> Result<bool, String> {
         publish_with(data, pending, build, stamped, force, commit_stamp)
+    }
+
+    pub(super) fn publish_release(data: &Path, pending: &Path, receipt: &release_stage::Receipt) -> Result<bool, String> {
+        let stamp = receipt.mac_stamp()?;
+        let hash = release_stage::digest(&pending.join("Contents/MacOS/consilium"))?;
+        receipt.verify(data, &receipt.build, "consilium", &hash)?;
+        publish_with(data, pending, &receipt.build, false, false, |_, path| {
+            // This callback runs under the staging lease. A disconnect causes the
+            // existing publication rollback to restore the complete previous pair.
+            crate::update_source::ensure_current(data, &receipt.repository)?;
+            crate::store::write_atomic(path, &stamp).map_err(|e| e.to_string())
+        })
     }
 
     fn publish_with(
@@ -1083,6 +1138,28 @@ mod macos_publication {
                 .join(format!("download-{}.staged", uuid::Uuid::new_v4()));
             bundle(&path, build, contents);
             path
+        }
+
+        #[test]
+        fn downloaded_bundle_stamp_follows_the_verified_repository_and_signed_executable() {
+            let data = Scratch::new();
+            let config = data.0.join("update-source.json");
+            std::fs::write(&config, r#"{"repository":"alice/app"}"#).unwrap();
+            let build = build("999.0.0", 0);
+            let source = pending(&data.0, &build, "signed executable");
+            let receipt = release_stage::Receipt {
+                repository: "alice/app".into(), build: build.clone(), asset: "consilium".into(),
+                download_sha256: "a".repeat(64),
+                payload_sha256: release_stage::digest(&source.join("Contents/MacOS/consilium")).unwrap(),
+            };
+            publish_release(&data.0, &source, &receipt).unwrap();
+            assert_eq!(macos_staged_build_unlocked(&data.0).as_ref(), Some(&build));
+            std::fs::write(&config, r#"{"repository":"bob/app"}"#).unwrap();
+            assert!(macos_staged_build_unlocked(&data.0).is_none());
+            assert!(publish_release(&data.0, &pending(&data.0, &build, "signed executable"), &receipt).is_err());
+            std::fs::write(&config, r#"{"repository":"alice/app"}"#).unwrap();
+            std::fs::write(staged_app(&data.0).join("Contents/MacOS/consilium"), b"changed").unwrap();
+            assert!(macos_staged_build_unlocked(&data.0).is_none());
         }
 
         fn assert_pair(data: &Path, build: &Build, contents: &str) {
@@ -1510,14 +1587,23 @@ mod macos_publication {
 /// Copies a complete app bundle into the place the existing macOS installer already swaps in.
 /// `ditto` preserves the bundle's symlinks, extended attributes and code-signing resources.
 #[cfg(target_os = "macos")]
-fn stage_macos_app(data: &Path, version: &str, source: &Path) -> Result<(), String> {
+fn stage_macos_app(data: &Path, version: &str, source: &Path, origin: Option<(&str, &str)>) -> Result<(), String> {
     let version = version.trim_start_matches(['v', 'V']).trim();
     let build = crate::build_id::Build {
         version: version.into(),
         ..Default::default()
     };
     let pending = prepare_macos_app(data, version, source, true)?;
-    let result = macos_publication::publish(data, &pending, &build, false, false);
+    let result = match origin {
+        Some((repository, digest)) => release_stage::digest(&pending.join("Contents/MacOS/consilium")).and_then(|payload_sha256| {
+            let receipt = release_stage::Receipt {
+                repository: repository.into(), build, asset: "consilium".into(),
+                download_sha256: digest.into(), payload_sha256,
+            };
+            macos_publication::publish_release(data, &pending, &receipt)
+        }),
+        None => macos_publication::publish(data, &pending, &build, false, false),
+    };
     macos_publication::cleanup_pending(data, &pending);
     result.map(|_| ())
 }
@@ -1773,7 +1859,7 @@ fn sign_macos_app(data: &Path, app: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn stage_macos_dmg(data: &Path, version: &str, bytes: &[u8]) -> Result<(), String> {
+fn stage_macos_dmg(data: &Path, version: &str, bytes: &[u8], repository: &str, want: &str) -> Result<(), String> {
     use std::process::Command;
 
     let work = data.join("update").join(format!("dmg-{}", uuid::Uuid::new_v4()));
@@ -1801,7 +1887,8 @@ fn stage_macos_dmg(data: &Path, version: &str, bytes: &[u8]) -> Result<(), Strin
             .ok()
             .and_then(|entries| entries.filter_map(Result::ok).map(|e| e.path()).find(|p| p.extension().and_then(|e| e.to_str()) == Some("app")))
     };
-    let result = source.as_deref().ok_or_else(|| "the macOS update DMG contains no app bundle".to_string()).and_then(|app| stage_macos_app(data, version, app));
+    let result = source.as_deref().ok_or_else(|| "the macOS update DMG contains no app bundle".to_string())
+        .and_then(|app| stage_macos_app(data, version, app, Some((repository, want))));
     let detached = Command::new("/usr/bin/hdiutil").arg("detach").arg(&mount).output();
     let _ = std::fs::remove_dir_all(&work);
     result?;
@@ -1813,10 +1900,8 @@ fn stage_macos_dmg(data: &Path, version: &str, bytes: &[u8]) -> Result<(), Strin
 }
 
 #[cfg(not(target_os = "macos"))]
-fn stage_non_macos_download(data: &Path, version: &str, url: &str, bytes: &[u8]) -> Result<(), String> {
-    let next_dir = staged_dir(data);
-    let tmp_dir = data.join("update").join("tmp_download");
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+fn stage_non_macos_download(data: &Path, repository: &str, build: &crate::build_id::Build, url: &str, bytes: &[u8], want: &str) -> Result<(), String> {
+    let tmp_dir = data.join("update").join(format!("download-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create tmp dir: {e}"))?;
 
     let filename = if cfg!(windows) {
@@ -1838,13 +1923,30 @@ fn stage_non_macos_download(data: &Path, version: &str, url: &str, bytes: &[u8])
         let _ = std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o755));
     }
 
-    let clean_ver = version.trim_start_matches(['v', 'V']).trim();
+    let clean_ver = release_version(&build.version).ok_or("Invalid release version")?;
     std::fs::write(tmp_dir.join("VERSION"), format!("{clean_ver}\n")).map_err(|e| format!("write version: {e}"))?;
 
-    let _ = std::fs::remove_dir_all(&next_dir);
-    std::fs::rename(&tmp_dir, &next_dir).map_err(|e| format!("stage update: {e}"))?;
-    let _ = std::fs::remove_file(build_stamp(data));
-    Ok(())
+    let receipt = release_stage::Receipt {
+        repository: repository.into(),
+        build: crate::build_id::Build { version: clean_ver.into(), ..build.clone() },
+        asset: filename.into(), download_sha256: want.into(), payload_sha256: want.into(),
+    };
+    let result = release_stage::promote(data, &tmp_dir, &receipt);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn promote_peer_source(data: &Path, scratch: &Path, repository: &str, build: crate::build_id::Build) -> Result<(), String> {
+    let dir = staged_dir(scratch);
+    let asset = if std::env::var_os("APPIMAGE").is_some() { "Consilium.AppImage" } else { "consilium" };
+    let digest = release_stage::digest(&dir.join(asset))?;
+    let receipt = release_stage::Receipt {
+        repository: repository.into(), build, asset: asset.into(), download_sha256: digest.clone(), payload_sha256: digest,
+    };
+    release_stage::promote(data, &dir, &receipt)
 }
 
 /// A PowerShell script that asks WMI to start a Windows helper with no window, and
@@ -2026,6 +2128,10 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
         let helper_pid = start_windows_helper(&helper, &helper_dir.join("launch-helper.ps1"))?;
         let ready = windows::wait_ready(data, new_startup.nonce(), helper_pid,
             parent_started_ticks)?;
+        if let Some(source) = release_stage::read(data, &reservation.dir, &reservation.build.version)? {
+            let name = reservation.asset.file_name().and_then(|name| name.to_str()).ok_or("Missing release installer")?;
+            source.verify(data, &reservation.build, name, &reservation.digest)?;
+        }
         windows::arm(data, &ready)?;
     }
     #[cfg(target_os = "macos")]
@@ -2060,16 +2166,25 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
 /// nothing while a download is active. A DMG work folder whose mount point is still in use keeps
 /// that mount point, since only an empty folder is removed there. Returns what was removed.
 pub fn sweep_stale(data: &Path) -> Vec<PathBuf> {
+    sweep_stale_at(data, download_state(), std::time::SystemTime::now())
+}
+
+fn sweep_stale_at(data: &Path, state: &Mutex<DownloadState>, _now: std::time::SystemTime) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     let update_dir = data.join("update");
-    if !update_dir.is_dir() {
+    let Ok(profile) = data.canonicalize() else { return removed };
+    if !data.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+        || crate::chat_workspace::plain(&profile.join("update"), true).is_err()
+    {
         return removed;
     }
     // Held for the whole sweep, so a download that starts meanwhile waits until it ends.
-    let Ok(downloads) = download_state().lock() else { return removed };
+    let Ok(downloads) = state.lock() else { return removed };
     if downloads.active > 0 {
         return removed;
     }
+    #[cfg(not(target_os = "macos"))]
+    stale_downloads::sweep(&profile, _now, &mut removed);
     fn remove(removed: &mut Vec<PathBuf>, path: PathBuf) {
         let gone = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
         if gone.is_ok() {
@@ -2573,7 +2688,8 @@ mod tests {
             }
 
             fn wait_for(&self, path: &Path, probe: &mut Probe) {
-                let deadline = Instant::now() + Duration::from_secs(20);
+                // GitHub's Windows machines have taken over 20 seconds to start PowerShell.
+                let deadline = Instant::now() + Duration::from_secs(120);
                 while !path.exists() {
                     if probe.0.as_mut().unwrap().try_wait().unwrap().is_some() {
                         let output = probe.finish();
@@ -2596,7 +2712,7 @@ mod tests {
 
         impl Probe {
             fn finish(&mut self) -> Output {
-                let deadline = Instant::now() + Duration::from_secs(30);
+                let deadline = Instant::now() + Duration::from_secs(120);
                 loop {
                     if self.0.as_mut().unwrap().try_wait().unwrap().is_some() {
                         return self.0.take().unwrap().wait_with_output().unwrap();
@@ -2631,7 +2747,7 @@ mod tests {
             let mut parent = fixture.spawn(&format!(
                 "[IO.File]::WriteAllText({}, 'running')\n\
                  $clock = [Diagnostics.Stopwatch]::StartNew()\n\
-                 while (-not [IO.File]::Exists({}) -and $clock.ElapsedMilliseconds -lt 60000) {{ [Threading.Thread]::Sleep(20) }}",
+                 while (-not [IO.File]::Exists({}) -and $clock.ElapsedMilliseconds -lt 600000) {{ [Threading.Thread]::Sleep(20) }}",
                 ps_quote(&ready), ps_quote(&exit),
             ));
             fixture.wait_for(&ready, &mut parent);
@@ -3085,15 +3201,88 @@ mod tests {
 
     #[test]
     fn release_downloads_are_checked() {
-        let url = "https://github.com/Ag3nt47/consilium-ai/releases/download/v0.3.28/Consilium-Windows-Setup.exe";
+        let repo = "Alice/App";
+        let url = "https://github.com/alice/app/releases/download/v0.3.28/Consilium-Windows-Setup.exe";
         let d = format!("sha256:{}", "a".repeat(64));
-        assert_eq!(check_release_download("v0.3.28", url, &d).unwrap(), "a".repeat(64));
-        let dmg = "https://github.com/Ag3nt47/consilium-ai/releases/download/v0.3.28/Consilium-macOS.dmg";
-        assert_eq!(check_release_download("v0.3.28", dmg, &d).unwrap(), "a".repeat(64));
-        assert!(check_release_download("v0.3.28", url, "").is_err());
-        assert!(check_release_download("v0.3.28", "https://evil.example/x.exe", &d).is_err());
-        assert!(check_release_download("v0.3.28", "https://github.com/Ag3nt47/consilium-ai/releases/download/v1/../../x/y.exe", &d).is_err());
-        assert!(check_release_download("0.3.28; rm", url, &d).is_err());
+        assert_eq!(check_release_download(repo, "v0.3.28", url, &d).unwrap(), "a".repeat(64));
+        let dmg = "https://github.com/Alice/App/releases/download/v0.3.28/Consilium-macOS.dmg";
+        assert_eq!(check_release_download(repo, "0.3.28", dmg, &d).unwrap(), "a".repeat(64));
+        assert!(check_release_download(repo, "v0.3.28", url, "").is_err());
+        assert!(check_release_download("someone/app", "v0.3.28", url, &d).is_err());
+        assert!(check_release_download(repo, "v0.3.29", url, &d).is_err());
+        assert!(check_release_download(repo, "v0.3.28", "https://evil.example/x.exe", &d).is_err());
+        for suffix in ["../../x/y.exe", "escape%2fhere", "a#b", "a?x", "a\\b", "", "/extra"] {
+            let bad = format!("https://github.com/alice/app/releases/download/v0.3.28/{suffix}");
+            assert!(check_release_download(repo, "0.3.28", &bad, &d).is_err(), "{bad}");
+        }
+        for bad in ["vv0.3.28", "0.3.28; rm", "../x", "1.2", "1..2", "1.2.3.4", "12345678901.0.0"] {
+            assert!(release_version(bad).is_none());
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn downloaded_stage_is_bound_to_source_build_and_digest_but_local_stages_are_independent() {
+        use sha2::{Digest, Sha256};
+        let root = std::env::temp_dir().join(format!("release-source-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("update-source.json");
+        let choose = |owner: &str| std::fs::write(&source, format!(r#"{{"repository":"{owner}/app"}}"#)).unwrap();
+        let build = crate::build_id::Build { version: "999.1.2".into(), number: 17, commit: "0123456789ab".into() };
+        let publish = |repo: &str, bytes: &[u8]| {
+            let digest = crate::watchdog::hex_encode(&Sha256::digest(bytes));
+            stage_non_macos_download(&root, repo, &build, "installer.deb", bytes, &digest)
+        };
+        choose("alice");
+        publish("alice/app", b"alice").unwrap();
+        assert_eq!(staged_build(&root).as_ref(), Some(&build));
+        choose("bob");
+        assert!(staged(&root).is_none());
+        assert!(start_install(&root).is_err());
+        assert!(publish("alice/app", b"stale in-flight release").is_err());
+        publish("bob/app", b"bob").unwrap();
+        assert_eq!(staged_build(&root).as_ref(), Some(&build));
+        std::fs::remove_file(&source).unwrap();
+        assert!(staged_build(&root).is_none());
+        choose("bob");
+        let dir = staged_dir(&root);
+        let asset = if cfg!(windows) { "Consilium-Windows-Setup.exe" } else { "Consilium.deb" };
+        std::fs::write(dir.join(asset), b"different payload").unwrap();
+        assert!(staged_build(&root).is_none());
+        std::fs::write(dir.join("RELEASE.json"), b"invalid").unwrap();
+        assert!(staged_build(&root).is_none());
+        std::fs::remove_file(dir.join("RELEASE.json")).unwrap();
+        assert!(staged_build(&root).is_none());
+        std::fs::remove_file(dir.join(asset)).unwrap();
+        std::fs::remove_file(source).unwrap();
+        std::fs::write(dir.join(if cfg!(windows) { "consilium.exe" } else { "consilium" }), b"local").unwrap();
+        std::fs::write(build_stamp(&root), serde_json::to_vec(&build).unwrap()).unwrap();
+        assert_eq!(staged_build(&root), Some(build));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn release_redirects_allow_only_github_asset_storage() {
+        for host in ["release-assets.githubusercontent.com", "objects.githubusercontent.com"] {
+            assert!(release_asset_redirect(&format!("https://{host}/file?sig=example").parse().unwrap()));
+        }
+        for url in [
+            "https://github.com/other/app/releases/download/v1.2.3/app",
+            "https://release-assets.githubusercontent.com.example.org/x",
+            "http://objects.githubusercontent.com/x", "https://objects.githubusercontent.com:4433/x",
+            "https://example.com@objects.githubusercontent.com/x", // consilium-allow-secret-scan (test URL with synthetic userinfo)
+        ] {
+            assert!(!release_asset_redirect(&url.parse().unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_updater_refuses_all_downloads_before_network_access() {
+        let data = std::env::temp_dir().join(format!("no-source-{}", uuid::Uuid::new_v4()));
+        let url = "https://github.com/alice/app/releases/download/v1.2.3/app.exe";
+        let error = stage_from_url(&data, "1.2.3", url, &format!("sha256:{}", "a".repeat(64))).await.unwrap_err();
+        assert!(error.contains("Settings"));
+        assert!(!data.exists());
     }
 
     #[test]
@@ -3163,13 +3352,13 @@ mod tests {
         std::fs::write(old.join("Contents/Info.plist"), plist("998.0.0")).unwrap();
         std::fs::write(old.join("Contents/old"), b"preserve on failure").unwrap();
 
-        stage_macos_app(&data, "v999.1.0", &source).unwrap();
+        stage_macos_app(&data, "v999.1.0", &source, None).unwrap();
         assert_eq!(bundle_version(&old).as_deref(), Some("999.1.0"));
         assert_eq!(std::fs::read(old.join("Contents/copied")).unwrap(), b"complete");
         assert!(!old.join("Contents/old").exists());
 
         std::fs::write(source.join("Contents/Info.plist"), plist("1000.0.0")).unwrap();
-        assert!(stage_macos_app(&data, "v999.2.0", &source).is_err());
+        assert!(stage_macos_app(&data, "v999.2.0", &source, None).is_err());
         assert_eq!(bundle_version(&old).as_deref(), Some("999.1.0"));
         let _ = std::fs::remove_dir_all(&data);
     }

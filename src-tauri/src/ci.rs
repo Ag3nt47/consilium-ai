@@ -6,10 +6,11 @@
 //! result, and a Consilium note goes into the conversation when the newest commit's checks finish
 //! (passed or failed), so a failure is noticed straight away.
 
+use crate::one_shot::{self, End, Keep, Limits};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -56,21 +57,30 @@ fn gh() -> Option<PathBuf> {
     crate::bridge::find_tool("gh")
 }
 
-pub fn request_draft_installers(data: &Path) -> Result<Option<String>, String> {
+pub fn request_draft_installers(data: &Path, repository: &str) -> Result<Option<String>, String> {
+    crate::update_source::ensure_current(data, repository)?;
     let program = gh().ok_or("Install and sign in to the GitHub CLI to build installers.")?;
     let output = run(&program, data, &[
-        "workflow", "run", "release.yml", "--repo", "Ag3nt47/consilium-ai",
+        "workflow", "run", "release.yml", "--repo", &format!("github.com/{repository}"),
         "--ref", "main", "--raw-field", "draft_only=true",
     ])?;
-    Ok(installer_run_url(&output))
+    Ok(installer_run_url(repository, &output))
 }
 
-fn installer_run_url(output: &str) -> Option<String> {
-    const PREFIX: &str = "https://github.com/Ag3nt47/consilium-ai/actions/runs/";
+fn installer_run_url(repository: &str, output: &str) -> Option<String> {
+    let prefix = format!("https://github.com/{repository}/actions/runs/");
     output.lines().map(str::trim).find_map(|line| {
-        let id = line.strip_prefix(PREFIX)?;
+        let id = line.strip_prefix(&prefix)?;
         (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then(|| line.to_string())
     })
+}
+
+#[test]
+fn draft_installer_links_are_scoped_to_the_selected_repository() {
+    let url = "https://github.com/alice/app/actions/runs/123";
+    assert_eq!(installer_run_url("alice/app", url).as_deref(), Some(url));
+    assert_eq!(installer_run_url("other/app", url), None);
+    assert_eq!(installer_run_url("alice/app", &format!("{url}/jobs")), None);
 }
 
 /// Runs a command in `dir` with a hard timeout, returning stdout when it succeeds.
@@ -78,68 +88,85 @@ fn run(program: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
     run_with_timeout(program, dir, args, GH_TIMEOUT)
 }
 
-fn quiet_command(program: &Path) -> Command {
-    let mut command = Command::new(program);
-    command.stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    command
+/// Runs a command in `dir`, returning stdout when it succeeds. Never longer than `timeout`, and
+/// never past `one_shot::ANSWER` of output.
+pub(crate) fn run_with_timeout(program: &Path, dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    capped_run_with_timeout(program, dir, args, timeout, one_shot::ANSWER)
 }
 
-pub(crate) fn run_with_timeout(program: &Path, dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let mut command = quiet_command(program);
-    let mut child = command
+/// `run_with_timeout` for a program that should say little: past `keep` it is stopped.
+pub(crate) fn capped_run_with_timeout(program: &Path, dir: &Path, args: &[&str], timeout: Duration, keep: Keep) -> Result<String, String> {
+    let mut command = Command::new(program);
+    command
         .current_dir(dir)
         .args(args)
         .env("GH_PROMPT_DISABLED", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
-        .env("NO_COLOR", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() > timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("GitHub didn't answer in time".into());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return Err(e.to_string()),
-        }
+        .env("NO_COLOR", "1");
+    let out = one_shot::run_blocking(command, Limits { time: timeout, keep, stop: None }).map_err(|e| e.to_string())?;
+    match out.end {
+        End::Exited(status) if status.success() => Ok(out.stdout.text()),
+        End::Exited(_) => Err(out.stderr.text().lines().next().unwrap_or("gh failed").trim().chars().take(160).collect()),
+        End::TooMuch => Err("the answer was far too large".into()),
+        End::OutOfTime | End::Stopped => Err("GitHub didn't answer in time".into()),
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+const GH_MISSING: &str = "The GitHub CLI (gh) is not installed. Install it, run gh auth login for github.com and try again.";
+const GH_SIGNED_OUT: &str = "The GitHub CLI is not signed in to github.com. Run gh auth login for github.com and try again.";
+const GH_UNREACHABLE: &str = "Could not reach GitHub. Check this computer's connection and try again.";
+const GH_LIMITED: &str = "GitHub is limiting requests from this account right now. Try again in a few minutes.";
+const GH_REFUSED: &str = "GitHub could not complete the request. Try again; if it keeps failing, run gh auth status to check the sign-in.";
+const GH_SLOW: &str = "GitHub did not answer within 20 seconds. This computer or its connection may be busy; try again shortly. The sign-in was not checked.";
+
+/// Why `gh` exited with an error, from its exit code and what it printed. The text it printed is
+/// only matched, never shown, so nothing from it can reach the window or a conversation.
+/// `gh` exits with 4 when a command needs a sign-in it doesn't have.
+fn gh_failure(code: Option<i32>, stderr: &str) -> &'static str {
+    let said = stderr.to_ascii_lowercase();
+    let says = |needles: &[&str]| needles.iter().any(|needle| said.contains(needle));
+    if code == Some(4) || says(&["gh auth login", "bad credentials", "http 401"]) {
+        GH_SIGNED_OUT
+    } else if says(&["rate limit"]) {
+        GH_LIMITED
+    } else if says(&["error connecting", "internet connection", "dial tcp", "no such host", "tls handshake", "i/o timeout", "connection refused", "connection reset", "network is unreachable"]) {
+        GH_UNREACHABLE
     } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        Err(err.lines().next().unwrap_or("gh failed").trim().chars().take(160).collect())
+        GH_REFUSED
+    }
+}
+
+#[test]
+fn a_failed_github_request_names_its_own_cause() {
+    assert_eq!(gh_failure(Some(4), "To get started with GitHub CLI, please run:  gh auth login"), GH_SIGNED_OUT);
+    assert_eq!(gh_failure(Some(1), "gh: Bad credentials (HTTP 401)"), GH_SIGNED_OUT);
+    assert_eq!(gh_failure(Some(1), "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com"), GH_UNREACHABLE);
+    assert_eq!(gh_failure(Some(1), "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host"), GH_UNREACHABLE);
+    assert_eq!(gh_failure(Some(1), "gh: API rate limit exceeded for user ID 1. (HTTP 403)"), GH_LIMITED);
+    assert_eq!(gh_failure(Some(1), "gh: Something went wrong (HTTP 502)"), GH_REFUSED);
+    assert_eq!(gh_failure(None, ""), GH_REFUSED);
+    assert!(GH_SLOW.contains(&format!("{} seconds", GH_TIMEOUT.as_secs())));
+    // Only a missing sign-in sends the reader to gh auth login.
+    for other in [GH_UNREACHABLE, GH_LIMITED, GH_REFUSED, GH_SLOW] {
+        assert!(!other.contains("gh auth login"), "{other}");
     }
 }
 
 pub(crate) async fn github_output(data: &Path, args: &[&str]) -> Result<String, String> {
-    let gh = gh().ok_or("Install and sign in to the GitHub CLI.")?;
-    let mut command = tokio::process::Command::from(quiet_command(&gh));
-    command
-        .current_dir(data)
-        .args(args)
-        .env("GH_PROMPT_DISABLED", "1")
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(GH_TIMEOUT, command.output())
+    let gh = gh().ok_or(GH_MISSING)?;
+    let mut command = tokio::process::Command::new(&gh);
+    command.current_dir(data).args(args).env("GH_PROMPT_DISABLED", "1");
+    let output = one_shot::run(command, None, Limits { time: GH_TIMEOUT, keep: one_shot::ANSWER, stop: None })
         .await
-        .map_err(|_| "GitHub did not answer in time.")?
         .map_err(|_| "Could not start the GitHub CLI.")?;
-    if !output.status.success() {
-        return Err("GitHub could not complete the request. Check the connection and GitHub CLI sign-in.".into());
+    match output.end {
+        End::Exited(status) if status.success() => {}
+        End::Exited(status) => return Err(gh_failure(status.code(), &output.stderr.text()).into()),
+        End::TooMuch => return Err("GitHub returned an invalid response.".into()),
+        End::OutOfTime | End::Stopped => return Err(GH_SLOW.into()),
     }
-    String::from_utf8(output.stdout).map_err(|_| "GitHub returned an invalid response.".into())
+    String::from_utf8(output.stdout.into_bytes()).map_err(|_| "GitHub returned an invalid response.".into())
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -314,7 +341,7 @@ pub fn check(dir: &Path) -> CiStatus {
 }
 
 /// The cached checks for projects in `workspace`, without asking GitHub.
-fn cached_in(workspace: &Path) -> Vec<CiStatus> {
+pub(crate) fn cached_in(workspace: &Path) -> Vec<CiStatus> {
     let mut out: Vec<CiStatus> = CACHE
         .lock()
         .unwrap()

@@ -149,3 +149,30 @@ Run `node --test tests/llama-rpc-tunnel.test.mjs`. The tests use synthetic local
 TCP services and temporary certificates; no model process or physical peer is
 contacted. Certificate fixtures require an existing OpenSSL executable. Set
 `CONSILIUM_TEST_OPENSSL` when it is not on PATH; this does not install software.
+
+## Planning a split over any mix of computers
+
+`node scripts/hive-plan.mjs --plan plan.json` turns measured free memory into
+layer counts and llama.cpp arguments for one host plus any number of GPUs and
+RPC workers. The input format is at the top of the script. Local GPUs are filled
+first and other computers take only what the host cannot hold, because each
+remote layer cost speed in the [December 5 sweep](LLAMA_SPLIT_BENCHMARK_2026-12-05.md).
+If that order does not fit, it tries every other device order before it reports
+a shortfall, because uneven layers can fit one way and not another. It does not start a
+model or predict its speed.
+
+List every device exposed by an RPC endpoint, in the order shown by `--list-devices`.
+The generated command connects only to endpoints assigned work and renumbers their
+RPC devices for that command.
+
+Add `--model model.gguf` to read every layer's real size from the file header.
+Layers can differ widely, and the last ones are the ones offloaded, so an average
+can overfill a GPU. A table that `--lazy-mode` reads from disk is not counted.
+
+`--experts-on-host` plans a second kind of split for mixture-of-experts models. The
+first local GPU runs as many of this computer's layers as it can, while the experts that
+do not fit on it stay in the computer's memory. Layers it has no room for stay whole on this
+computer, at the start of the model, and other computers take the whole layers after those.
+It also works with no other computer. The placement was checked on b13171 with a 15M-parameter model and two
+loopback workers, which gave the same text as one CPU. Its speed has not been measured,
+so time it against the ordinary split before relying on it.

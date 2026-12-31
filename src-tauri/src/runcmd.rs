@@ -14,16 +14,20 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::one_shot::{self, End};
 use crate::store::Event;
 
-/// Longest a command may run before it is stopped.
-const TIMEOUT: Duration = Duration::from_secs(600);
+/// Longest a command may run before it is stopped. A game or release build often needs more than
+/// ten minutes; the person can end a box sooner with Stop (`live_runs`).
+const TIMEOUT: Duration = Duration::from_secs(3600);
 /// Output kept for the AI; longer output keeps its start and end.
 const MAX_OUTPUT: usize = 12_000;
+/// Bytes kept of each of a command's two outputs, so one that prints without end does not fill the
+/// memory. All of what is kept goes into the saved output file.
+const OUTPUT_KEPT: usize = 4 * 1024 * 1024;
 const OUTPUT_HEAD_CHARS: usize = MAX_OUTPUT / 3;
 const OUTPUT_TAIL_CHARS: usize = MAX_OUTPUT * 2 / 3;
 const OUTPUT_GAP_START: &str = "\n\u{2026} (";
@@ -92,6 +96,18 @@ pub enum Shell {
     Cmd,
 }
 
+/// A box language this computer runs, for tests here and in other modules.
+#[cfg(test)]
+pub(crate) fn native_lang() -> &'static str {
+    if cfg!(windows) { "powershell" } else { "bash" }
+}
+
+/// A linked computer whose system can't run `native_lang` boxes, for tests here and elsewhere.
+#[cfg(test)]
+pub(crate) fn other_os(_: &Event) -> Option<String> {
+    Some(if native_lang() == "bash" { "windows" } else { "macos" }.into())
+}
+
 pub fn shell_for(lang: &str) -> Option<Shell> {
     match lang {
         "bash" | "sh" | "shell" | "console" | "terminal" | "shell-session" => Some(Shell::Posix),
@@ -126,6 +142,51 @@ pub fn handled(events: &[Event], event_id: &str, index: usize) -> bool {
         &r,
         &unknown_outcome_note(event_id, index),
     )
+}
+
+/// `handled` for many boxes of one conversation: the conversation is read once, not once per box.
+/// A conversation with hundreds of command boxes otherwise reads every message for each of them.
+pub struct Handled<'a> {
+    events: &'a [Event],
+    /// Reference lines found in the human's messages.
+    references: std::collections::HashSet<&'a str>,
+    /// Consilium's unknown-outcome notes, whole.
+    unknown: std::collections::HashSet<&'a str>,
+    denied: std::collections::HashSet<(String, usize)>,
+}
+
+impl<'a> Handled<'a> {
+    pub fn of(events: &'a [Event]) -> Self {
+        const OPEN: &str = "(command ref ";
+        let mut references = std::collections::HashSet::new();
+        let mut unknown = std::collections::HashSet::new();
+        for e in events {
+            if e.sender == "human" && e.kind == "message" {
+                let mut rest = e.text.as_str();
+                while let Some(at) = rest.find(OPEN) {
+                    let from = &rest[at..];
+                    if let Some(end) = from.find(')') {
+                        references.insert(&from[..=end]);
+                    }
+                    rest = &from[OPEN.len()..];
+                }
+            } else if e.sender == crate::council::CONSILIUM && e.kind == "system" && e.text.starts_with(UNKNOWN_OUTCOME) {
+                unknown.insert(e.text.as_str());
+            }
+        }
+        Self { events, references, unknown, denied: crate::cloud_review::denied_commands(events) }
+    }
+
+    /// The same answer as `handled(events, event_id, index)`.
+    pub fn has(&self, event_id: &str, index: usize) -> bool {
+        // A reference is cut at its closing bracket; an id holding one is looked up the long way.
+        if event_id.contains(')') {
+            return handled(self.events, event_id, index);
+        }
+        self.references.contains(reference(event_id, index).as_str())
+            || self.unknown.contains(unknown_outcome_note(event_id, index).as_str())
+            || self.denied.iter().any(|(id, i)| id == event_id && *i == index)
+    }
 }
 
 /// Marks a box Consilium found started earlier with no saved result. Its receipt is kept, so it
@@ -359,11 +420,12 @@ pub struct Outcome {
 }
 
 /// Blocks currently running, so a double click can't start one twice.
-static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+pub(crate) type RunningKey = (String, String);
+static RUNNING: Mutex<Option<HashSet<RunningKey>>> = Mutex::new(None);
 
 #[derive(Debug)]
 pub struct RunGuard {
-    key: String,
+    key: RunningKey,
     _cli_lease: Option<crate::cli_updates::Lease>,
 }
 impl Drop for RunGuard {
@@ -374,25 +436,42 @@ impl Drop for RunGuard {
     }
 }
 
-/// Whether block `index` of message `event_id` is running right now on this computer.
-pub fn is_running(event_id: &str, index: usize) -> bool {
-    RUNNING.lock().unwrap().as_ref().is_some_and(|set| set.contains(&format!("{event_id}#{index}")))
+/// A command reference is unique only within its conversation.
+pub fn is_running(conversation: &str, event_id: &str, index: usize) -> bool {
+    let key = (conversation.to_owned(), format!("{event_id}#{index}"));
+    RUNNING.lock().unwrap().as_ref().is_some_and(|set| set.contains(&key))
 }
 
-/// Keys (`{event_id}#{index}`) of every block running right now on this computer, including
-/// ones auto-run started, so the request tray can leave them out of what's waiting.
-pub fn running_keys() -> Vec<String> {
-    RUNNING.lock().unwrap().as_ref().map(|set| set.iter().cloned().collect()).unwrap_or_default()
+/// The complete snapshot remains available for machine-wide maintenance and Signal.
+pub(crate) fn running_keys() -> HashSet<RunningKey> {
+    RUNNING.lock().unwrap().clone().unwrap_or_default()
 }
 
-fn claim(key: &str) -> Result<RunGuard, String> {
+/// Return command references belonging to the requested conversation only.
+pub fn running_keys_for(conversation: &str) -> Vec<String> {
+    let guard = RUNNING.lock().unwrap();
+    guard.as_ref().into_iter()
+        .flat_map(|set| set.iter())
+        .filter(|(owner, _)| owner == conversation)
+        .map(|(_, key)| key.clone())
+        .collect()
+}
+
+fn claim_block(events: &[Event], event_id: &str, index: usize) -> Result<RunGuard, String> {
+    let event = events.iter().find(|event| event.id == event_id)
+        .ok_or("command source message is missing")?;
+    claim(&event.conversation, &format!("{event_id}#{index}"))
+}
+
+fn claim(conversation: &str, key: &str) -> Result<RunGuard, String> {
     let lease = crate::cli_updates::try_shared().map_err(|_| "AI CLI maintenance is running; retry this command when it finishes")?;
     let mut guard = RUNNING.lock().unwrap();
     let set = guard.get_or_insert_with(HashSet::new);
-    if !set.insert(key.to_string()) {
+    let key = (conversation.to_owned(), key.to_owned());
+    if !set.insert(key.clone()) {
         return Err("this command is already running".into());
     }
-    Ok(RunGuard { key: key.to_string(), _cli_lease: lease })
+    Ok(RunGuard { key, _cli_lease: lease })
 }
 
 /// Everything that can refuse a block before anything starts.
@@ -474,6 +553,8 @@ fn risky_with_local_git_review(code: &str, hold_local_git: bool) -> Option<&'sta
                 _ => None,
             },
             "dd" | "mkfs" | "diskpart" | "format" | "format-volume" | "clear-disk" | "initialize-disk" => Some("it can erase a disk"),
+            // mkfs.ext4 and the like are programs of their own.
+            cmd if cmd.starts_with("mkfs.") => Some("it can erase a disk"),
             "diskutil" if args.iter().any(|a| a.starts_with("erase") || a.starts_with("partition") || *a == "zerodisk") => Some("it can erase a disk"),
             "shutdown" | "reboot" | "halt" | "poweroff" | "restart-computer" | "stop-computer" => Some("it shuts down or restarts the computer"),
             "kill" | "killall" | "pkill" | "taskkill" | "stop-process" | "spps" => Some("it stops running programs"),
@@ -567,16 +648,22 @@ pub(crate) fn local_auto_runnable(block: &Block) -> bool {
 }
 
 fn auto_runnable_with_local_git_review(block: &Block, hold_local_git: bool) -> bool {
-    if check(block).is_err() || without_sudo(&block.code).is_some() || risky_with_local_git_review(&block.code, hold_local_git).is_some() {
-        return false;
-    }
-    let code = strip_prompts(&block.code);
+    check(block).is_ok()
+        && risky_with_local_git_review(&block.code, hold_local_git).is_none()
+        && !needs_exact_approval(&block.code)
+}
+
+/// Whether a script asks for administrator rights or installs software. Those need the person's
+/// approval of the exact command, so neither auto-run nor a linked computer's box may start one.
+pub(crate) fn needs_exact_approval(code: &str) -> bool {
+    // A command split over lines (`npm \` then `install -g x`) is read as the one command it is.
+    let code = strip_prompts(code).replace("\r\n", "\n").replace("\\\n", " ").replace("`\n", " ");
     let lower = code.to_ascii_lowercase();
-    if lower.contains("runas") || lower.contains("with administrator privileges") {
-        return false;
-    }
-    let whole = code.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>();
-    !whole.iter().any(|line| crate::agents::elevated_command(line) || crate::toolbox::install_command(line))
+    without_sudo(&code).is_some()
+        || lower.contains("runas")
+        || lower.contains("with administrator privileges")
+        || code.lines().map(str::trim).filter(|line| !line.is_empty())
+            .any(|line| crate::agents::elevated_command(line) || crate::toolbox::install_command(line))
 }
 
 fn receipt_path(dir: &Path, conversation: &str, event_id: &str, index: usize) -> PathBuf {
@@ -623,11 +710,11 @@ impl Drop for CommandRunning {
 }
 
 pub async fn run(block: &Block, cwd: &Path, scratch: &Path) -> Result<Outcome, String> {
-    run_script(block, cwd, scratch, false, TIMEOUT, None).await
+    run_script(block, cwd, scratch, false, TIMEOUT, None, None).await
 }
 
 pub(crate) async fn run_edited_command(block: &Block, cwd: &Path, scratch: &Path) -> Result<Outcome, String> {
-    run_script(block, cwd, scratch, true, TIMEOUT, None).await
+    run_script(block, cwd, scratch, true, TIMEOUT, None, None).await
 }
 
 /// Runs `block` for at most `limit`, and stops it with everything it started as soon as `stop`
@@ -639,8 +726,36 @@ pub(crate) async fn run_bounded(
     limit: Duration,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Outcome, String> {
-    run_script(block, cwd, scratch, false, limit, Some(stop)).await
+    run_script(block, cwd, scratch, false, limit, Some(stop), None).await
 }
+
+/// Runs a command the person approved together with one secret (see `vault::release`), which it
+/// finds in the environment variable named first. Output that was cut is not shown: the secret
+/// could stand across the cut, where masking does not find it.
+pub(crate) async fn run_with_secret(block: &Block, cwd: &Path, scratch: &Path, secret: (&str, &str)) -> Result<Outcome, String> {
+    let mut outcome = run_script(block, cwd, scratch, false, TIMEOUT, None, Some(secret)).await?;
+    if outcome.output.contains(CUT_OUTPUT) {
+        outcome.output = "(The output was too long to be checked for the secret, so it is not shown.)".into();
+    }
+    outcome.output = without(outcome.output, secret.1);
+    Ok(outcome)
+}
+
+/// `text` without `secret`, however short it is, and without the longer lines of one that has
+/// several, such as a private key printed with other line ends. `redact` leaves short values alone,
+/// because it reads everything; this is the output of the one command that had this value.
+fn without(mut text: String, secret: &str) -> String {
+    let mut parts = vec![secret, secret.trim()];
+    parts.extend(secret.lines().map(str::trim).filter(|line| line.chars().count() >= 8));
+    parts.dedup();
+    for part in parts.into_iter().filter(|part| !part.is_empty()) {
+        text = text.replace(part, "[REDACTED vault secret]");
+    }
+    text
+}
+
+/// How the note begins that part of an output was not kept.
+const CUT_OUTPUT: &str = "[Consilium kept the start and the end of this output";
 
 async fn run_script(
     block: &Block,
@@ -649,6 +764,7 @@ async fn run_script(
     edited: bool,
     limit: Duration,
     stop: Option<&tokio_util::sync::CancellationToken>,
+    secret: Option<(&str, &str)>,
 ) -> Result<Outcome, String> {
     check(block)?;
     COMMANDS_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -680,79 +796,45 @@ async fn run_script(
     let args: Vec<String> = plan.args.iter().map(|a| a.replace("{script}", &path).replace("{applescript}", &applescript)).collect();
 
     let mut cmd = tokio::process::Command::new(&plan.program);
-    cmd.args(&args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    cmd.args(&args).current_dir(cwd);
     // The human's current search path, so installed tools are found after an update too.
     if let Some(path) = crate::searchpath::joined() {
         cmd.env("PATH", path);
     }
-    #[cfg(unix)]
-    cmd.process_group(0);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    if let Some((name, value)) = secret {
+        cmd.env(name, value);
     }
     let started = Instant::now();
-    let child = cmd.spawn().map_err(|e| format!("couldn't start {}: {e}", plan.program));
-    let child = match child {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&file);
-            return Err(e);
-        }
-    };
-    let pid = child.id();
-    let stopped = async {
-        match stop {
-            Some(stop) => stop.cancelled().await,
-            None => std::future::pending().await,
-        }
-    };
-    let result = tokio::select! {
-        result = tokio::time::timeout(limit, child.wait_with_output()) => result,
-        _ = stopped => {
-            if let Some(pid) = pid {
-                kill_tree(pid);
-            }
-            let _ = std::fs::remove_file(&file);
-            return Err("stopped".into());
-        }
-    };
+    let live = crate::live_runs::current_box();
+    if let Some(live) = &live { live.command(&block.code); }
+    let stop = stop.or(live.as_ref().map(|live| &live.stop));
+    let result = one_shot::run(crate::isolation::dress(cmd, &file), None, one_shot::Limits { time: limit, keep: one_shot::Keep::Ends(OUTPUT_KEPT), stop }).await;
     let _ = std::fs::remove_file(&file);
     let elapsed = started.elapsed();
-    match result {
-        Ok(Ok(out)) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-            let err = String::from_utf8_lossy(&out.stderr);
-            if !err.trim().is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(&err);
-            }
-            Ok(Outcome { code: out.status.code(), output: clip(&crate::redact::scrub(text.trim_end())), elapsed, timed_out: false })
+    let finished = result.map_err(|e| format!("couldn't start {}: {e}", plan.program))?;
+    let (code, timed_out) = match finished.end {
+        End::Exited(status) => (status.code(), false),
+        // The person ended a box: the AI is told, with what it printed until then.
+        End::Stopped if live.is_some() => (None, false),
+        End::Stopped => return Err("stopped".into()),
+        End::OutOfTime | End::TooMuch => (None, true),
+    };
+    let mut text = finished.stdout.text();
+    let err = finished.stderr.text();
+    if !err.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
         }
-        Ok(Err(e)) => Err(format!("the command failed to run: {e}")),
-        Err(_) => {
-            if let Some(pid) = pid {
-                kill_tree(pid);
-            }
-            Ok(Outcome { code: None, output: String::new(), elapsed, timed_out: true })
-        }
+        text.push_str(&err);
     }
-}
-
-fn kill_tree(pid: u32) {
-    #[cfg(unix)]
-    unsafe {
-        libc::killpg(pid as i32, libc::SIGKILL);
+    let mut text = crate::redact::scrub(text.trim_end());
+    let left_out = finished.stdout.left_out + finished.stderr.left_out;
+    if left_out > 0 {
+        // Said at the end too: what is shown of a long output is its start and its end.
+        text.push_str(&format!("\n{CUT_OUTPUT}; {left_out} bytes between them were not kept]"));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(CREATE_NO_WINDOW).status();
-    }
+    if finished.end == End::Stopped { text.push_str("\n[The person stopped this command before it ended.]"); }
+    Ok(Outcome { code, output: clip(&text), elapsed, timed_out })
 }
 
 /// The human's message reporting a run back to the AI that suggested it.
@@ -776,17 +858,94 @@ pub fn report(who: &str, event_id: &str, index: usize, outcome: &Outcome, edited
     )
 }
 
-fn source_block<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
+/// Command block `index` of AI message `event_id`, whichever computer the AI runs on.
+fn ai_block<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
     let event = events.iter().find(|e| e.id == event_id).ok_or("that message isn't in this conversation")?;
     if event.sender == "human" || (event.kind != "message" && event.kind != "error") {
         return Err("only commands an AI suggested can be run from here".into());
     }
-    // A command an AI on another linked computer wrote is for that computer, and runs there.
-    if let Some(computer) = event.via.as_deref().filter(|_| event.sender != "human") {
-        return Err(format!("this command is for {computer} and runs there, not on this computer"));
-    }
     let block = fenced_blocks(&event.text).into_iter().nth(index).ok_or("that command box isn't in the message")?;
     Ok((event, block))
+}
+
+fn source_block<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
+    let (event, block) = ai_block(events, event_id, index)?;
+    // A command an AI on another linked computer wrote is for that computer, and runs there. The
+    // one way to run it here is `take_linked_command`, after the person reviewed it natively.
+    if let Some(computer) = event.via.as_deref() {
+        return Err(format!("this command is for {computer} and runs there, not on this computer"));
+    }
+    Ok((event, block))
+}
+
+fn linked_source<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
+    let (event, block) = ai_block(events, event_id, index)?;
+    if event.via.is_none() || event.sender == crate::council::CONSILIUM || !closed_shell_box(&block) {
+        return Err("only a closed shell command from a linked computer's AI can be reviewed here".into());
+    }
+    Ok((event, block))
+}
+
+/// Who wrote a linked box, for the native review and the report. The other computer chose its own
+/// name, so only plain characters of it are shown.
+pub(crate) fn linked_author(event: &Event) -> String {
+    let computer: String = event.via.as_deref().unwrap_or_default().chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ')).take(40).collect();
+    let computer = if computer.trim().is_empty() { "a linked computer" } else { computer.trim() };
+    format!("{} ({computer})", crate::prompt::label(&event.sender))
+}
+
+/// Claims a box a linked computer's AI wrote, so the person here can review it and run it on
+/// this computer. The caller must show it in the native review before running it.
+///
+/// `author_os` names the system of the computer that wrote the box. Its auto-run could start the
+/// box while the review is open here, and nothing reserves a box across computers, so only a box
+/// that computer's system cannot run is accepted. An unknown system is refused.
+pub(crate) fn take_linked_command(
+    events: &[Event], event_id: &str, index: usize, author_os: impl FnOnce(&Event) -> Option<String>,
+) -> Result<(Event, Block, RunGuard), String> {
+    let (event, block) = linked_source(events, event_id, index)?;
+    check(&block)?;
+    if needs_exact_approval(&block.code) {
+        return Err("this command installs software or needs administrator rights. Ask an AI on this computer to request it, so you can approve the exact command".into());
+    }
+    let shell = shell_for(&block.lang).ok_or("only shell commands can be run")?;
+    match author_os(event).as_deref() {
+        Some(os @ ("windows" | "macos" | "linux")) if plan(shell, &block.code, os).is_err() => {}
+        Some("windows" | "macos" | "linux") => {
+            return Err("the computer that wrote this command can run it too, so run it there; otherwise it could run twice".into());
+        }
+        _ => return Err("this computer doesn't know yet which system the linked computer uses. Try again once it is connected".into()),
+    }
+    check_linked_pending(events, event, index)?;
+    let guard = claim_block(events, event_id, index)?;
+    Ok((event.clone(), block, guard))
+}
+
+/// The linked computer can still edit, delete, run or deny its message while the review is open.
+pub(crate) fn recheck_linked_command(events: &[Event], source: &Event, index: usize) -> Result<(), String> {
+    let (event, _) = linked_source(events, &source.id, index)?;
+    if event.text != source.text || event.sender != source.sender || event.via != source.via {
+        return Err("the suggested command changed. Review it again".into());
+    }
+    check_linked_pending(events, event, index)
+}
+
+/// An imported box has two names: this computer's copy and the original. Either may be settled.
+fn check_linked_pending(events: &[Event], event: &Event, index: usize) -> Result<(), String> {
+    if crate::peer_sync::handled_at_source(events, event, index) {
+        return Err("this command was already run or denied on the computer that wrote it".into());
+    }
+    check_pending(events, &event.id, index)
+}
+
+/// `report` for a linked AI's box run here. It says which computer ran it, and also names the
+/// original box so the computer that wrote it doesn't run it again.
+pub(crate) fn linked_report(event: &Event, index: usize, mut outcome: Outcome, computer: &str) -> String {
+    let original = event.source_event.as_deref().and_then(crate::peer_sync::source_parts)
+        .map(|(_, id)| format!(" {}", reference(id, index))).unwrap_or_default();
+    outcome.output = format!("[Consilium ran this on {computer}, not on the computer that wrote it.{original}]\n{}", outcome.output);
+    report(&linked_author(event), &event.id, index, &outcome, false)
 }
 
 fn check_pending(events: &[Event], event_id: &str, index: usize) -> Result<(), String> {
@@ -801,7 +960,7 @@ pub fn take(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Bl
     let (event, block) = source_block(events, event_id, index)?;
     check(&block)?;
     check_pending(events, event_id, index)?;
-    let guard = claim(&format!("{event_id}#{index}"))?;
+    let guard = claim_block(events, event_id, index)?;
     Ok((event.clone(), block, guard))
 }
 
@@ -810,7 +969,7 @@ pub(crate) fn take_for_review_denial(events: &[Event], event_id: &str, index: us
     let (_, block) = source_block(events, event_id, index)?;
     if !closed_shell_box(&block) { return Err("the pending shell box is not closed".into()); }
     check_pending(events, event_id, index)?;
-    claim(&format!("{event_id}#{index}"))
+    claim_block(events, event_id, index)
 }
 
 fn edited_source<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
@@ -834,7 +993,7 @@ pub(crate) fn take_edited_command(
     block.code = edited_code;
     check(&block)?;
     check_pending(events, event_id, index)?;
-    let guard = claim(&format!("{event_id}#{index}"))?;
+    let guard = claim_block(events, event_id, index)?;
     Ok((event.clone(), block, guard))
 }
 
@@ -866,7 +1025,7 @@ pub(crate) fn edited_command_review(block: &Block, cwd: &Path) -> Result<Vec<Str
     for (index, line) in block.code.split('\n').enumerate() {
         append_review_rows(&mut rows, &format!("{:04} | ", index + 1), line);
         if rows.len() > MAX_REVIEW_ROWS {
-            return Err("the edited script exceeds the 64-page command review limit".into());
+            return Err("the script exceeds the 64-page command review limit".into());
         }
     }
     let total = rows.len().div_ceil(ROWS_PER_PAGE);
@@ -919,11 +1078,11 @@ mod tests {
     #[test]
     fn running_keys_follow_the_claim_and_its_drop() {
         let key = "running-keys-test#3";
-        let guard = claim(key).expect("first claim");
-        assert!(running_keys().iter().any(|k| k == key));
-        assert!(claim(key).is_err(), "a running block can't be claimed twice");
+        let guard = claim("running-key-test", key).expect("first claim");
+        assert!(running_keys_for("running-key-test").iter().any(|k| k == key));
+        assert!(claim("running-key-test", key).is_err(), "a running block can't be claimed twice");
         drop(guard);
-        assert!(!running_keys().iter().any(|k| k == key));
+        assert!(!running_keys_for("running-key-test").iter().any(|k| k == key));
     }
 
     fn ev(id: &str, sender: &str, text: &str) -> Event {
@@ -1193,14 +1352,14 @@ mod tests {
         ] {
             assert_eq!(risky(code), None, "should run on its own: {code}");
         }
-        let native = if cfg!(windows) { "powershell" } else { "bash" };
+        let native = native_lang();
         assert!(!auto_runnable(&Block { lang: native.into(), code: "rm -rf build".into(), closed: true }));
     }
 
     #[test]
     fn always_run_skips_admin_install_and_other_os_commands() {
         let block = |lang: &str, code: &str| Block { lang: lang.into(), code: code.into(), closed: true };
-        let native = if cfg!(windows) { "powershell" } else { "bash" };
+        let native = native_lang();
         assert!(auto_runnable(&block(native, "git status")));
         assert!(!auto_runnable(&block(native, "sudo ls /")));
         assert!(!auto_runnable(&block(native, "Start-Process powershell -Verb RunAs")));
@@ -1215,7 +1374,7 @@ mod tests {
 
     #[test]
     fn local_auto_run_holds_publishing_risky_admin_and_install_commands() {
-        let native = if cfg!(windows) { "powershell" } else { "bash" };
+        let native = native_lang();
         let block = |code: &str| Block { lang: native.into(), code: code.into(), closed: true };
         assert!(local_auto_runnable(&block("git status --short")));
         assert!(auto_runnable(&block("git push origin work")), "cloud Always-run behavior is unchanged");
@@ -1263,7 +1422,7 @@ mod tests {
 
     #[test]
     fn a_command_from_another_computers_ai_never_runs_here() {
-        let lang = if cfg!(windows) { "powershell" } else { "bash" };
+        let lang = native_lang();
         let mut theirs = ev("e9", "claude", &format!("```{lang}\necho hi\n```"));
         theirs.via = Some("Lukes-MBP".into());
         let err = take(&[theirs], "e9", 0).err().unwrap();
@@ -1271,8 +1430,74 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_ais_command_is_claimed_only_for_native_review() {
+        let lang = native_lang();
+        // A computer whose system can't run this one's boxes, so it can't start the same box.
+        let foreign = other_os;
+        let body = format!("```text\nnote\n```\n```{lang}\necho hi\n```");
+        let mut theirs = ev("linked-1", "claude", &body);
+        assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1, foreign).is_err(), "a local AI's box uses Run");
+        theirs.via = Some("MSI-AGENT47".into());
+        assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 0, foreign).is_err(), "not a shell box");
+        {
+            let (event, block, _guard) = take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1, foreign).unwrap();
+            assert_eq!((event.via.as_deref(), block.code.as_str()), (Some("MSI-AGENT47"), "echo hi"));
+            assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1, foreign).is_err(), "claimed while reviewing");
+        }
+        assert!(take(std::slice::from_ref(&theirs), "linked-1", 1).is_err(), "Run and auto-run still refuse it");
+        let other = if cfg!(windows) { "bash" } else { "powershell" };
+        let mut wrong = ev("linked-2", "claude", &format!("```{other}\necho hi\n```"));
+        wrong.via = Some("MSI-AGENT47".into());
+        assert!(take_linked_command(&[wrong], "linked-2", 0, foreign).is_err(), "written for another system");
+        for sender in ["human", crate::council::CONSILIUM] {
+            let mut e = ev("linked-3", sender, &body);
+            e.via = Some("MSI-AGENT47".into());
+            assert!(take_linked_command(&[e], "linked-3", 1, foreign).is_err(), "{sender}");
+        }
+
+        assert!(linked_author(&theirs).ends_with(" (MSI-AGENT47)"));
+        let mut odd = theirs.clone();
+        odd.via = Some("PC)\n\u{202e}@gpt".into());
+        assert!(linked_author(&odd).ends_with(" (PCgpt)"), "{}", linked_author(&odd));
+
+        assert!(recheck_linked_command(std::slice::from_ref(&theirs), &theirs, 1).is_ok());
+        let mut changed = theirs.clone();
+        changed.text = body.replace("echo hi", "echo bye");
+        assert!(recheck_linked_command(&[changed], &theirs, 1).is_err());
+        assert!(recheck_linked_command(&[], &theirs, 1).is_err(), "deleted during the review");
+        let mut ran = ev("h-linked", "human", &format!("Ran command\n{}", reference("linked-1", 1)));
+        ran.via = Some("MSI-AGENT47".into());
+        assert!(recheck_linked_command(&[theirs.clone(), ran], &theirs, 1).is_err(), "it ran there meanwhile");
+    }
+
+    #[test]
+    fn a_linked_box_that_needs_exact_approval_or_could_run_twice_is_refused() {
+        let foreign = other_os;
+        let theirs = |code: &str| {
+            let mut e = ev("linked-9", "claude", &format!("```{}\n{code}\n```", native_lang()));
+            e.via = Some("MSI-AGENT47".into());
+            [e]
+        };
+        assert!(take_linked_command(&theirs("git status"), "linked-9", 0, foreign).is_ok());
+        for code in ["npm install -g left-pad", "echo ok\nnpm install -g left-pad", "sudo ls /", "echo ok; sudo ls /"] {
+            let err = take_linked_command(&theirs(code), "linked-9", 0, foreign).err().unwrap();
+            assert!(err.contains("exact command"), "{code}: {err}");
+        }
+        let split = if cfg!(windows) { "npm `\ninstall -g left-pad" } else { "npm \\\ninstall -g left-pad" };
+        assert!(take_linked_command(&theirs(split), "linked-9", 0, foreign).is_err(), "split over two lines");
+        assert!(!auto_runnable(&Block { lang: native_lang().into(), code: split.into(), closed: true }));
+
+        let same = |_: &Event| Some(std::env::consts::OS.to_string());
+        let err = take_linked_command(&theirs("git status"), "linked-9", 0, same).err().unwrap();
+        assert!(err.contains("run twice"), "{err}");
+        for unknown in [None, Some(String::new()), Some("plan9".to_string())] {
+            assert!(take_linked_command(&theirs("git status"), "linked-9", 0, |_| unknown).is_err());
+        }
+    }
+
+    #[test]
     fn runs_once_and_only_ai_blocks() {
-        let lang = if cfg!(windows) { "powershell" } else { "bash" };
+        let lang = native_lang();
         let ai = ev("e1", "claude", &format!("```{lang}\necho hi\n```"));
         let human = ev("h1", "human", &format!("```{lang}\necho hi\n```"));
         let events = vec![ai.clone(), human];
@@ -1287,6 +1512,39 @@ mod tests {
         assert!(take(&[ai, done], "e1", 0).is_err());
         let cut = ev("e2", "claude", &format!("```{lang}\nrm -rf build\nmake"));
         assert!(take(&[cut], "e2", 0).unwrap_err().contains("never closed"), "a cut-off block can't run");
+    }
+
+    #[test]
+    fn live_command_claims_are_isolated_by_conversation() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let lang = if cfg!(windows) { "powershell" } else { "sh" };
+        let body = format!("\x60\x60\x60{lang}\necho ok\n\x60\x60\x60");
+        let mut first = ev("e1", "claude", &body);
+        first.id = id.clone();
+        first.conversation = uuid::Uuid::new_v4().to_string();
+        let mut second = first.clone();
+        second.conversation = uuid::Uuid::new_v4().to_string();
+        let a = [first];
+        let b = [second];
+
+        let (_, _, guard_a) = take(&a, &id, 0).unwrap();
+        assert!(is_running(&a[0].conversation, &id, 0));
+        assert!(!is_running(&b[0].conversation, &id, 0));
+        assert!(running_keys_for(&b[0].conversation).is_empty());
+        assert!(take(&a, &id, 0).unwrap_err().contains("already running"));
+        assert!(take_for_review_denial(&a, &id, 0).is_err());
+
+        let (_, _, guard_b) = take(&b, &id, 0)
+            .expect("another conversation must claim the same event and index");
+        drop(guard_a);
+        assert!(!is_running(&a[0].conversation, &id, 0));
+        assert!(is_running(&b[0].conversation, &id, 0));
+        assert_eq!(running_keys_for(&b[0].conversation), vec![format!("{id}#0")]);
+        let _reclaimed_a = take_for_review_denial(&a, &id, 0).unwrap();
+        assert!(take(&b, &id, 0).unwrap_err().contains("already running"));
+
+        drop(guard_b);
+        let _reclaimed_b = take(&b, &id, 0).unwrap();
     }
 
     #[test]
@@ -1369,7 +1627,7 @@ mod unknown_outcome_tests {
     #[test]
     fn a_saved_report_with_no_output_is_handled() {
         let r = reference("ev", 0);
-        let report = format!("Ran command from Claude's message (stopped after 10 minutes without finishing, 600.0 s):\n(no output)\n{r}");
+        let report = format!("Ran command from Claude's message (stopped after 60 minutes without finishing, 3600.0 s):\n(no output)\n{r}");
         assert!(handled_in(
             [("human", "message", report.as_str())],
             &r,

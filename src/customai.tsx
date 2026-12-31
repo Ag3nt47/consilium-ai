@@ -1,7 +1,9 @@
 import { useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type OllamaModel } from "./api";
-import { LocalModelFit } from "./LocalModelFit";
+import { later } from "./later";
+
+const LocalModelFit = later(() => import("./LocalModelFit").then((module) => module.LocalModelFit));
 
 /** Common services and local model servers. Each only fills in the form; the person can change anything. */
 const PRESETS: { label: string; name: string; url: string; local: boolean; model?: string; hint: string }[] = [

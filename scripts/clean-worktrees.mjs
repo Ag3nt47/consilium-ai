@@ -7,16 +7,21 @@
 // A worktree counts as finished only when removing it can lose nothing:
 //   - it is not the main checkout and is not locked,
 //   - it has no modified, staged or untracked files,
+//   - the only ignored files in it are ones a build makes again,
 //   - every commit on it is already on the default branch (merged, rebased or squash-merged),
 //   - and nothing was checked out or committed in it for a day.
 // Its branch is always kept, so `git worktree add <path> <branch>` brings it back.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 
 /** A worktree an AI created today may simply not have its first commit yet. */
 export const WORKTREE_MIN_IDLE_MS = 24 * 60 * 60 * 1000;
+
+/** Ignored output that a build, a test run or `npm ci` makes again, so it may go with a worktree. */
+// Git names the folder above when nothing else is in it, so Tauri's schemas are here both ways.
+const REBUILT = ["node_modules", "dist", "src-tauri/target", "src-tauri/gen", "src-tauri/gen/schemas", ".build-tmp", "test-artifacts"];
 
 /**
  * One spelling of a folder, to compare paths from git with paths from the system: links and
@@ -37,10 +42,10 @@ export function isInside(inner, outer) {
 }
 
 /** Runs git in `cwd` and returns its output. Never takes locks or prompts, so it is safe beside a working AI. */
-export function runGit(cwd, args) {
+export function runGit(cwd, args, { timeout = 60_000 } = {}) {
   return execFileSync("git", ["-C", cwd, ...args], {
     encoding: "utf8",
-    timeout: 60_000,
+    timeout,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
@@ -90,14 +95,46 @@ export function defaultBase(repo, git = runGit) {
 }
 
 /**
+ * What the worktree at `path` holds that Git does not: how many files are changed or untracked,
+ * and the ignored ones nothing makes again, such as `.env`. Null when git could not say.
+ */
+export function uncommittedWork(path, git = runGit) {
+  let status;
+  try {
+    // -z gives each name as it is, without quotes or escapes. Untracked files are asked for by
+    // name, because a person's own git settings can hide them.
+    status = git(path, ["status", "--porcelain", "-z", "--untracked-files=normal", "--ignored"]);
+  } catch {
+    return null;
+  }
+  let changes = 0;
+  const ignored = [];
+  const entries = status.split("\0");
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry) continue;
+    if (entry.startsWith("!! ")) {
+      const name = entry.slice(3).replace(/\/$/, "");
+      if (!REBUILT.includes(name)) ignored.push(name);
+      continue;
+    }
+    changes++;
+    if (/^(?:[RC].|.[RC]) /.test(entry)) i++; // a rename or copy names the old path next
+  }
+  return { changes, ignored };
+}
+
+/**
  * Whether everything in the worktree at `path` is already on `base`.
- * Returns `{ state }`: "finished", "dirty" (uncommitted or untracked files), "unmerged" (commits
- * that are not on `base`) or "unknown" (git could not say, so it is left alone).
+ * Returns `{ state }`: "finished", "dirty" (uncommitted or untracked files), "ignored" (ignored
+ * files that nothing makes again), "unmerged" (commits that are not on `base`) or "unknown" (git
+ * could not say, so it is left alone).
  */
 export function worktreeState(path, base, git = runGit) {
-  const status = tryGit(git, path, ["status", "--porcelain"]);
-  if (status === null) return { state: "unknown" };
-  if (status !== "") return { state: "dirty", changes: status.split(/\r?\n/).length };
+  const work = uncommittedWork(path, git);
+  if (work === null) return { state: "unknown" };
+  if (work.changes) return { state: "dirty", changes: work.changes };
+  if (work.ignored.length) return { state: "ignored", files: work.ignored };
   const ahead = tryGit(git, path, ["rev-list", "--count", `${base}..HEAD`]);
   if (ahead === null) return { state: "unknown" };
   if (ahead === "0") return { state: "finished" };
@@ -134,6 +171,36 @@ export function worktreeLastUsedMs(path, git = runGit) {
 }
 
 /**
+ * When someone last worked in the worktree at `path`, ignoring housekeeping: `git gc` rewrites
+ * every worktree's log, and removing a build folder changes the date of the folder above it, so
+ * worktreeLastUsedMs can call a month-old worktree recent. This reads the time of the last logged
+ * action and the dates of uncommitted files instead. Now, when any of it cannot be read.
+ */
+export function worktreeLastWorkedMs(path, git = runGit) {
+  try {
+    const admin = resolve(path, git(path, ["rev-parse", "--git-dir"]).trim());
+    let newest = 0;
+    for (const file of ["HEAD", "gitdir", "index"]) {
+      if (existsSync(join(admin, file))) newest = Math.max(newest, statSync(join(admin, file)).mtimeMs);
+    }
+    const log = join(admin, "logs", "HEAD");
+    if (existsSync(log)) {
+      const last = readFileSync(log, "utf8").trimEnd().split("\n").pop();
+      const seconds = Number(/> (\d+) [+-]\d{4}(?:\t|$)/.exec(last)?.[1]);
+      newest = Math.max(newest, seconds ? seconds * 1000 : statSync(log).mtimeMs);
+    }
+    const changed = git(path, ["ls-files", "-z", "--modified", "--others", "--exclude-standard"]).split("\0");
+    for (const name of changed.filter(Boolean)) {
+      const file = join(path, name);
+      if (existsSync(file)) newest = Math.max(newest, lstatSync(file).mtimeMs);
+    }
+    return newest || Date.now();
+  } catch {
+    return Date.now();
+  }
+}
+
+/**
  * Every worktree of `repo` with what cleanup may do with it.
  * `removable` is true only for a finished, unlocked, idle worktree outside the main checkout.
  */
@@ -151,6 +218,7 @@ export function inspectWorktrees(repo, opts = {}) {
     const verdict = worktreeState(path, base, git);
     info.state = verdict.state;
     if (verdict.state === "dirty") return { ...info, reason: `${verdict.changes} uncommitted or untracked file(s)` };
+    if (verdict.state === "ignored") return { ...info, reason: ignoredReason(verdict.files) };
     if (verdict.state === "unmerged") return { ...info, reason: `${verdict.commits} commit(s) not on ${base}` };
     if (verdict.state !== "finished") return { ...info, reason: "git could not inspect it" };
     if (wt.locked) return { ...info, reason: "locked" };
@@ -161,9 +229,25 @@ export function inspectWorktrees(repo, opts = {}) {
   });
 }
 
-/** Removes one finished worktree. Git itself refuses if any file in it is modified or untracked. */
+const ignoredReason = (files) =>
+  `ignored files that would be lost: ${files.slice(0, 3).join(", ")}${files.length > 3 ? ` and ${files.length - 3} more` : ""}`;
+
+/**
+ * How long git may take to delete a worktree. Stopping it part-way leaves a folder with files
+ * missing, which then counts as uncommitted work and is never removed, so this allows for a big
+ * worktree on a slow, busy disk.
+ */
+export const WORKTREE_REMOVE_TIMEOUT_MS = 15 * 60_000;
+
+/**
+ * Removes one finished worktree. Git itself refuses if any file in it is modified or untracked,
+ * but deletes ignored ones without a word, so they are looked for once more here.
+ */
 export function removeWorktree(repo, path, git = runGit) {
-  git(repo, ["worktree", "remove", path]);
+  const work = uncommittedWork(path, git);
+  if (work === null) throw new Error("git could not inspect it");
+  if (work.ignored.length) throw new Error(ignoredReason(work.ignored));
+  git(repo, ["worktree", "remove", path], { timeout: WORKTREE_REMOVE_TIMEOUT_MS });
 }
 
 /** Forgets worktrees whose folders were already deleted. */

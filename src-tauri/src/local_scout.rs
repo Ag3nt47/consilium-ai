@@ -25,6 +25,32 @@ const CONTEXT_MB: u64 = 1024;
 const COMFORTABLE: f64 = 0.75;
 /// A model file smaller than this is a pointer to a cloud model, not weights on this computer.
 const SMALLEST_MODEL_MB: u64 = 50;
+/// A personal watch list is not Council membership, an installed model or permission to run.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Pin {
+    name: String,
+    model: String,
+}
+
+pub(crate) fn pins(data: &std::path::Path) -> std::io::Result<Vec<Pin>> {
+    let path = data.join("local-model-stars.json");
+    let file = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    if !file.is_file() || file.len() > 16_384 {
+        return Err(std::io::Error::other("Invalid local model list"));
+    }
+    let mut pins: Vec<Pin> = serde_json::from_reader(std::fs::File::open(path)?)?;
+    pins.retain(|pin| {
+        !pin.name.trim().is_empty() && pin.name.len() <= 80 && !pin.name.chars().any(char::is_control)
+            && !pin.model.is_empty() && pin.model.len() <= 160
+            && pin.model.bytes().all(|b| b.is_ascii_alphanumeric() || b"./:_-".contains(&b))
+            && !crate::red_team::specialist_model(&pin.model)
+    });
+    Ok(pins)
+}
+
 /// A card with less memory than this is the one built into the processor, not one to load a model onto.
 const SMALLEST_CARD_MB: u64 = 3 * 1024;
 
@@ -326,12 +352,21 @@ fn candidate(model: &OllamaTagModel, machine: &Machine, council: &[LocalModel], 
 /// Every installed model ranked for this computer. `council` is the local models already added
 /// to Consilium and `members` the ids in the council now.
 pub fn rank(models: &[OllamaTagModel], machine: Machine, council: &[LocalModel], members: &[String]) -> Report {
-    let mut candidates: Vec<Candidate> = models.iter().map(|model| candidate(model, &machine, council, members)).collect();
+    let mut candidates: Vec<Candidate> = models.iter()
+        .filter(|model| crate::red_team::private_local_tag(&model.name, council).is_none())
+        .map(|model| candidate(model, &machine, council, members)).collect();
     candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.size_mb.cmp(&b.size_mb)).then_with(|| a.model.cmp(&b.model)));
-    let usable = |c: &&Candidate| matches!(c.fit, Fit::Comfortable | Fit::Tight);
+    let usable = |c: &&Candidate| matches!(c.fit, Fit::Comfortable | Fit::Tight)
+        && !crate::red_team::specialist_model(&c.model) && !c.agent.as_deref().is_some_and(crate::red_team::specialist);
     let best = candidates.iter().find(usable);
     let unused = candidates.iter().filter(usable).filter(|c| !c.in_council).count();
     let summary = match best {
+        None if candidates.is_empty() && !models.is_empty() => {
+            "No installed models are available for automatic local backup.".into()
+        }
+        None if !candidates.is_empty() && candidates.iter().all(|c| crate::red_team::specialist_model(&c.model)) => {
+            "The installed models are available separately as specialist reviewers.".into()
+        }
         None if candidates.is_empty() => {
             "Ollama has no models installed. Pull one first, for example `ollama pull qwen2.5-coder:7b`.".to_string()
         }
@@ -361,6 +396,12 @@ pub async fn scan(base_url: Option<&str>, members: &[String]) -> Result<Report, 
 /// Makes `model` (an installed Ollama tag) the favourite local AI: adds it to Consilium and to
 /// the council if it isn't there, and puts it first in the fallback order. Returns its id.
 pub async fn adopt(config: &crate::config::Config, model: &str, base_url: Option<&str>) -> Result<String, String> {
+    if crate::red_team::private_tag(model).is_some() {
+        return Err("Red Team AI models are separate from automatic local backups.".into());
+    }
+    if crate::red_team::blue_catalog_id(model).is_some() {
+        return Err("Blue Team AI models are separate from automatic local backups.".into());
+    }
     let installed = crate::ollama::list_models(base_url).await?;
     let wanted = canonical(model);
     let found = installed
@@ -369,7 +410,10 @@ pub async fn adopt(config: &crate::config::Config, model: &str, base_url: Option
         .ok_or_else(|| format!("Ollama no longer lists {model}. Scan again."))?;
     let report = rank(std::slice::from_ref(found), tokio::task::spawn_blocking(Machine::sample).await.map_err(|e| e.to_string())?,
         &crate::customai::local_models(), &config.get().members);
-    let ranked = &report.candidates[0];
+    let ranked = report.candidates.first().ok_or("Choose a regular local model for automatic backup.")?;
+    if crate::red_team::specialist_model(&ranked.model) || ranked.agent.as_deref().is_some_and(crate::red_team::specialist) {
+        return Err("Choose a regular local model for automatic backup.".into());
+    }
     if !matches!(ranked.fit, Fit::Comfortable | Fit::Tight) {
         return Err(ranked.why.clone());
     }
@@ -452,6 +496,34 @@ mod tests {
 
     fn machine(memory_gb: u64, cores: usize) -> Machine {
         Machine { total_memory_mb: memory_gb * 1024, available_memory_mb: memory_gb * 512, cores, gpu_memory_mb: 0, gpu_shared: false }
+    }
+
+    #[test]
+    fn separate_catalogue_cards_never_become_the_default_local_backup() {
+        let models = [
+            model("fixture-private-reviewer:latest", 5.0, "2.6B", "BF16", "lfm2"),
+            model("blueteam-gguf:Q4_K_M", 1.0, "1.5B", "Q4_K_M", "llama"),
+            model("hf.co/Rumiii/Qwen4-35B-A3B-CyberDefence-GGUF:q8_0", 4.0, "35B", "Q8_0", "qwen"),
+            model("local:1b", 1.0, "1B", "Q4", "llama"),
+        ];
+        let report = rank(&models, machine(16, 8), &[], &[]);
+        assert_eq!(report.best.as_deref(), Some("local:1b"));
+        assert_eq!(report.unused, 1);
+        let private = rank(&models[..1], machine(16, 8), &[], &[]);
+        assert!(private.best.is_none() && private.candidates.is_empty());
+        let specialists = rank(&models[..3], machine(16, 8), &[], &[]);
+        assert!(specialists.best.is_none());
+        assert_eq!(specialists.unused, 0);
+        assert_eq!(specialists.candidates.len(), 2, "only the Blue Team scans remain visible");
+        let blue = specialists.candidates.iter().find(|card| card.model == models[1].name).unwrap();
+        assert_eq!(blue.size_mb, 1024);
+        assert!(matches!(blue.fit, Fit::Comfortable | Fit::Tight));
+        let alias = LocalModel {
+            id: "fixture-scout".into(), name: "fixture-private-reviewer".into(),
+            model: "library/local:1b".into(), runner: "ollama".into(), host: None,
+        };
+        let aliased = rank(&models[3..], machine(16, 8), &[alias], &[]);
+        assert!(aliased.best.is_none() && aliased.candidates.is_empty());
     }
 
     #[test]

@@ -1,3 +1,5 @@
+import { outlineText, textLanguage } from "./text-outline.mjs";
+
 export const SOURCE_LIMIT = 1024 * 1024;
 export const supportedSourceExtensions = new Set([".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]);
 
@@ -18,10 +20,11 @@ const clip = (text) => {
   return line.length > 140 ? line.slice(0, 139) + "…" : line;
 };
 
-function outline(ts, source, statements, filter) {
+function outline(ts, source, statements, filter, symbols) {
   let total = 0;
   const rows = [];
   const add = (node, kind, name) => {
+    symbols?.push({ kind, name, from: node.getStart(source), to: node.getEnd() });
     if (filter && !name.toLowerCase().includes(filter)) return;
     total++;
     if (rows.length >= ROW_LIMIT) return;
@@ -82,21 +85,31 @@ export function outlineSource(ts, source, functionName, filter) {
   return outline(ts, source, scope?.body.statements ?? source.statements, filter?.toLowerCase());
 }
 
+/** Every declaration with its place in the text, for an edit of exactly one of them. */
+export function sourceSymbols(ts, source) {
+  const symbols = [];
+  outline(ts, source, source.statements, undefined, symbols);
+  return symbols;
+}
+
 export function outlineSourceText(ts, file, text, functionName, filter) {
   return outlineSource(ts, parseSourceText(ts, file, text), functionName, filter);
 }
 
 // One selected file per worker. Filter-only requests reuse its parsed source.
 export function createOutlineSession(ts) {
-  let source;
+  let source, text;
   return async ({ file, functionName, filter }) => {
     if (file) {
-      source = undefined;
+      source = text = undefined;
       const extension = /\.[^.]+$/.exec(file.name)?.[0]?.toLowerCase() ?? "";
-      if (!supportedSourceExtensions.has(extension)) throw new Error("Choose a JavaScript or TypeScript file.");
+      const other = textLanguage(file.name);
+      if (!supportedSourceExtensions.has(extension) && !other) throw new Error("Choose a JavaScript or TypeScript file, or one in another language that is listed here.");
       if (file.size > SOURCE_LIMIT) throw new Error("Choose a source file up to 1 MiB.");
-      source = parseSourceText(ts, file.name, await file.text());
+      if (other) text = { name: file.name, content: await file.text() };
+      else source = parseSourceText(ts, file.name, await file.text());
     }
+    if (text) return outlineText(text.name, text.content, functionName || undefined, filter || undefined);
     if (!source) throw new Error("Choose a source file before building an outline.");
     return outlineSource(ts, source, functionName || undefined, filter || undefined);
   };

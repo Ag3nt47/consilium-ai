@@ -13,6 +13,23 @@ test("the request tray starts minimized and follows auto-run", () => {
   assert.match(app, /autoRun=\{!!council\?\.auto_run_commands \|\| chatAutoRun\}/);
 });
 
+test("resting the mouse on the folded tray opens it, and its buttons wait until it has settled", () => {
+  const tray = app.slice(app.indexOf("function RequestTray("), app.indexOf("function agentState("));
+  assert.match(tray, /const open = !collapsed \|\| peek;/);
+  assert.match(tray, /onPointerEnter=\{enter\} onPointerLeave=\{leave\}/);
+  assert.match(tray, /event\.pointerType === "touch"\) return;/);
+  assert.match(tray, /inert=\{!collapsed \|\| \(peek && armed\) \? undefined : true\}/);
+  assert.match(tray, /contains\(document\.activeElement\)\) setPeek\(false\)/, "typing an answer keeps it open");
+  assert.match(tray, /document\.documentElement\.addEventListener\("mouseleave", leaveWindow\)/,
+    "leaving the app closes a hover-open tray when it does not contain focus");
+  assert.match(tray, /window\.addEventListener\("blur", leaveWindow\)/);
+  assert.match(tray, /if \(!over\.current && !inner\.current\?\.contains\(document\.activeElement\)\) setPeek\(false\);/,
+    "replacing a focused request reconciles focus even when its control unmounts without blur");
+  assert.match(tray, /\}, \[item\?\.key\]\);/);
+  const ms = (name) => Number(app.match(new RegExp(`const ${name} = (\\d+);`))[1]);
+  assert.ok(ms("TRAY_ARM_MS") > 280, "longer than the 280ms opening movement in styles.css");
+});
+
 test("the tray waits for a chat's auto-run setting so it never flashes open", () => {
   assert.match(app, /\.finally\(\(\) => \{ if \(live\) setChatAutoRunFor\(current\); \}\)/);
   assert.match(app, /pendingItems\.length > 0 && \(council\?\.auto_run_commands \|\| chatAutoRunFor === current\) && \(/);
@@ -23,7 +40,7 @@ test("each chat gets its own tray, so a manual expand doesn't carry into the nex
 });
 
 test("the tray leaves out boxes auto-run is running but keeps ones the human started", () => {
-  assert.match(app, /api\.runningCommands\(\)/);
+  assert.match(app, /pollCommandKeys\(conversation,\s*api\.runningCommands,/);
   assert.match(app, /if \(cmd\.has\(key\) && !hiddenFromTray\(key, backendRunning, runningCommands\)\) found\.push/);
   assert.match(app, /running: busyCommands,/);
 });
@@ -34,6 +51,16 @@ test("the same editor handles pending local shell boxes in chat and the tray", (
   assert.match(app, /!running && !commands\.handled\.has\(item\.key\) && canEditCommand\(item\.event, item\.fence\)[\s\S]*?commands\.edit\(item\.event\.id, item\.index, item\.fence,/);
   assert.match(app, /api\.runCommand\(current, eventId, index\)/);
   assert.match(app, /api\.runEditedCommand\(\s*activeCommandEdit\.conversation, activeCommandEdit\.eventId, activeCommandEdit\.index, code,/);
+});
+
+test("a linked AI's box runs here only through the native review", () => {
+  assert.match(app, /!!event\.via && fence\.closed && runsOn\(fence\.lang, OS\)/);
+  assert.match(app, /canRunLinked\(event, fence\) \? \([\s\S]*?actions\.runLinked\(event\.id, index\)/);
+  assert.match(app, /api\.runLinkedCommand\(current, eventId, index\)/);
+  const linked = backend.match(/async fn run_linked_command\([\s\S]*?\n}/)?.[0] ?? "";
+  const review = linked.indexOf("confirm_pages(");
+  assert.ok(review > 0 && review < linked.indexOf("recheck_linked_command(") && review < linked.indexOf("run_claimed_block("));
+  assert.equal(backend.match(/take_linked_command\(/g)?.length, 1, "nothing else may claim a linked box");
 });
 
 test("auto-continue notes never mark human-only, install, or elevation requests as approved in the UI", () => {

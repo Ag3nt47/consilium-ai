@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "id": "imagemagick",
+  "name": "ImageMagick",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": ["magick"],
+      "locations": ["%ProgramFiles%\\ImageMagick-*\\magick.exe"]
+    },
+    "macos": {
+      "names": ["magick", "convert"],
+      "locations": ["/opt/homebrew/bin/magick", "/usr/local/bin/magick"]
+    },
+    "linux": {
+      "names": ["magick", "convert"],
+      "locations": ["/usr/bin/magick", "/usr/bin/convert"]
+    }
+  },
+  "version": { "args": ["-version"] },
+  "can": ["convert, resize and crop pictures", "layer pictures and draw text on them"],
+  "hand_over": {
+    "args": ["{input}", "{output}"],
+    "script": "no script: what to do goes between the two paths"
+  },
+  "result": "The file named as {output}, whose ending picks the format. Errors are in the command output, and a failed run ends with exit code 1.",
+  "cautions": [
+    "An output file that exists is replaced.",
+    "Version 7 is the program magick; version 6 on Linux and macOS is convert, with the same form.",
+    "On Windows only magick is right: convert there is a disk tool that belongs to Windows.",
+    "Some Linux packages are set to refuse PDF and PostScript files."
+  ]
+}

@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+pub(crate) mod additions;
+use additions::Additions;
+
 /// Longest task title kept, in characters.
 const MAX_TITLE: usize = 140;
 /// Soft retained-history target and per-packet record limit. Unfinished work is never evicted.
@@ -48,7 +51,16 @@ fn lock_board(conversations: &Path) -> Result<BoardLock, String> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReassignmentChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_binding: Option<String>,
+    // Same-owner edits keep the assignment binding but change the record revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_revision: Option<Revision>,
     task: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_key: Option<String>,
     from: String,
     to: String,
     status: Status,
@@ -58,8 +70,135 @@ struct ReassignmentChange {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingReassignment {
+    // One identity per transfer, retained when recovery updates display numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt_id: Option<String>,
     note: String,
     changes: Vec<ReassignmentChange>,
+}
+
+const TASK_REASSIGNMENT_PREFIX: &str = "task-reassignment:";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReassignmentKey {
+    Marker(String),
+    LegacyNote { original: String, journal: String },
+}
+
+impl PendingReassignment {
+    fn publication_key(&self) -> ReassignmentKey {
+        ReassignmentKey::new(self.receipt_id.as_deref(), &self.note)
+    }
+}
+
+pub(crate) struct ReassignmentPublication {
+    pub(crate) event: crate::store::Event,
+    pub(crate) appended: bool,
+}
+
+impl ReassignmentKey {
+    /// Serialize competing publishers against the durable board receipt.
+    /// The caller delivers a new event only after the board lock is released.
+    pub(crate) fn publish_reassignment(
+        &self,
+        store: &crate::store::Store,
+        conversation: &str,
+    ) -> Result<Option<ReassignmentPublication>, String> {
+        self.with_pending(store.dir(), conversation, |note| {
+            let events = store.load_for_reassignment(conversation)?;
+            if let Some(event) = events
+                .into_iter()
+                .rev()
+                .find(|event| self.matches_event(conversation, event))
+            {
+                return Ok(ReassignmentPublication {
+                    event,
+                    appended: false,
+                });
+            }
+
+            let event = store.append_note_about(
+                conversation,
+                crate::council::CONSILIUM,
+                note,
+                self.seen(),
+            )?;
+            Ok(ReassignmentPublication {
+                event,
+                appended: true,
+            })
+        })
+    }
+
+    fn new(receipt_id: Option<&str>, note: &str) -> Self {
+        match receipt_id {
+            Some(id) => Self::Marker(format!("{TASK_REASSIGNMENT_PREFIX}{id}")),
+            None => Self::LegacyNote {
+                original: note.to_owned(),
+                journal: crate::redact::scrub(note),
+            },
+        }
+    }
+
+    pub(crate) fn seen(&self) -> Vec<String> {
+        match self {
+            Self::Marker(marker) => vec![marker.clone()],
+            Self::LegacyNote { .. } => Vec::new(),
+        }
+    }
+
+    fn matches_note(&self, text: &str, seen: &[String]) -> bool {
+        match self {
+            Self::Marker(marker) => seen.contains(marker),
+            Self::LegacyNote { journal, .. } => {
+                text == journal
+                    && !seen
+                        .iter()
+                        .any(|id| id.starts_with(TASK_REASSIGNMENT_PREFIX))
+            }
+        }
+    }
+
+    pub(crate) fn matches_event(
+        &self,
+        conversation: &str,
+        event: &crate::store::Event,
+    ) -> bool {
+        event.conversation == conversation
+            && event.sender == crate::council::CONSILIUM
+            && event.kind == "system"
+            && self.matches_note(&event.text, &event.seen)
+    }
+
+    // Recheck the durable identity while holding the same lock used by
+    // reassignment. Journal lookup and append must both run inside apply.
+    // UI delivery and board sharing must run after this method returns.
+    pub(crate) fn with_pending<T>(
+        &self,
+        conversations: &Path,
+        conversation: &str,
+        apply: impl FnOnce(&str) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        let _guard = lock_board(conversations)?;
+        let Some(pending) = load_pending_reassignment(conversations, conversation)? else {
+            return Ok(None);
+        };
+        if &pending.publication_key() != self {
+            return Err("task reassignment receipt changed before publication".into());
+        }
+        // The receipt may survive a later ownership cycle. Validate the
+        // current assignments while the same board lock is still held.
+        let stored = load_stored_with(conversations, false)?;
+        let remaining = validate_reassignment_batch(
+            &stored,
+            &stored.board,
+            &pending.changes,
+        )?;
+        if !remaining.is_empty() {
+            return Err("task reassignment is not yet committed to the board".into());
+        }
+        apply(&pending.note).map(Some)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -199,6 +338,35 @@ pub struct ReplicaTask {
     preferred_id: u32,
     task: Task,
     revision: Revision,
+    /// First revision of the current ownership assignment.
+    /// Missing on older snapshots and on a fresh assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assignment: Option<Revision>,
+    /// Validated checkpoint provenance for this ownership assignment.
+    /// Absent on legacy snapshots and tasks without a transferred checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<TransferredCheckpoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct TransferredCheckpoint {
+    source_binding: String,
+    recipient_binding: String,
+    reference: String,
+}
+
+impl ReplicaTask {
+    fn assignment_revision(&self) -> &Revision {
+        self.assignment.as_ref().unwrap_or(&self.revision)
+    }
+
+    fn valid_assignment(&self) -> bool {
+        self.assignment.as_ref().is_none_or(|start| {
+            valid_replica_id(&start.replica)
+                && start.counter > 0
+                && (start.counter < self.revision.counter || start == &self.revision)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -312,6 +480,47 @@ pub(crate) fn retain_numbered_ops(ops: &mut Vec<Op>, scope: &HashSet<u32>) -> us
     before - ops.len()
 }
 
+/// Local models pick up only light work by themselves. A task the human named by number, or one
+/// the model already owns, is exempt. Effort changes and handing normal work to a local AI are held too,
+/// since either would get around the limit.
+pub(crate) fn retain_light_ops(ops: &mut Vec<Op>, board: &Board, who: &str, named: &HashSet<u32>) -> usize {
+    retain_light_ops_with(ops, board, who, named, is_local_owner)
+}
+
+/// Includes local AIs on linked computers, whose names carry a computer suffix.
+fn is_local_owner(id: &str) -> bool {
+    match crate::agents::by_id(id) {
+        Some(agent) => crate::agents::is_local(agent),
+        None => split_remote(id).is_some_and(|(agent, _)| crate::agents::is_local_id(agent)),
+    }
+}
+
+fn retain_light_ops_with(
+    ops: &mut Vec<Op>, board: &Board, who: &str, named: &HashSet<u32>, local_owner: impl Fn(&str) -> bool,
+) -> usize {
+    let before = ops.len();
+    let task = |reference: &str| board.find(reference).map(|index| &board.tasks[index]);
+    let assigned = |task: &Task| named.contains(&task.id) || task.owner.as_deref() == Some(who);
+    let is_self = |name: &str| name.trim().trim_start_matches('@').to_lowercase() == who;
+    let is_local = |name: &str| {
+        let id = name.trim().trim_start_matches('@').to_lowercase();
+        id == who || local_owner(&id)
+    };
+    ops.retain(|op| match op {
+        Op::Add { owner, .. } => owner.as_deref().is_none_or(|owner| !is_local(owner)),
+        // Blocking or finishing an unowned task also makes the sender its owner.
+        Op::Take { task: reference } | Op::Done { task: reference } | Op::Block { task: reference, .. } => task(reference).is_some_and(|t| t.effort == Effort::Light || assigned(t)),
+        Op::Hand { task: reference, to } => {
+            !is_local(to) || task(reference).is_some_and(|t| {
+                t.effort == Effort::Light || named.contains(&t.id) || (is_self(to) && assigned(t))
+            })
+        }
+        Op::Effort { task: reference, .. } => task(reference).is_some_and(|t| named.contains(&t.id)),
+        _ => true,
+    });
+    before - ops.len()
+}
+
 pub fn path(conversations: &Path, _conversation: &str) -> PathBuf {
     conversations.join(NETWORK_BOARD_FILE)
 }
@@ -338,28 +547,28 @@ fn save_pending_reassignment(
     pending: &PendingReassignment,
 ) -> Result<(), String> {
     let path = reassignment_path(conversations, conversation);
-    let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(pending).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    crate::store::replace_file(&tmp, &path).map_err(|e| e.to_string())
+    let text = serde_json::to_vec_pretty(pending).map_err(|e| e.to_string())?;
+    crate::store::write_atomic(&path, &text).map_err(|e| e.to_string())
 }
 
 /// Whether a saved ownership transfer still needs its chat note and dispatch published.
 pub fn has_pending_reassignment(conversations: &Path, conversation: &str) -> bool {
-    reassignment_path(conversations, conversation).is_file()
+    // Unreadable metadata or a directory at the receipt path must go through
+    // the checked reader. Only a missing receipt permits a fresh dispatch.
+    reassignment_path(conversations, conversation).try_exists().unwrap_or(true)
 }
 
 /// Clears the durable transfer receipt only after its note, board share and dispatch are ready.
-pub fn acknowledge_reassignment(
+pub(crate) fn acknowledge_reassignment(
     conversations: &Path,
     conversation: &str,
-    note: &str,
+    key: &ReassignmentKey,
 ) -> Result<(), String> {
     let _guard = lock_board(conversations)?;
     let Some(pending) = load_pending_reassignment(conversations, conversation)? else {
         return Ok(());
     };
-    if pending.note != note {
+    if &pending.publication_key() != key {
         return Err("task reassignment receipt changed before acknowledgement".into());
     }
     match std::fs::remove_file(reassignment_path(conversations, conversation)) {
@@ -374,6 +583,11 @@ pub fn acknowledge_reassignment(
 pub fn load_dispatch_snapshot(conversations: &Path) -> Result<(Board, BTreeMap<u32, String>), String> {
     let _guard = lock_board(conversations)?;
     let stored = load_stored(conversations)?;
+    let keys = dispatch_keys(&stored)?;
+    Ok((stored.board, keys))
+}
+
+fn dispatch_keys(stored: &StoredBoard) -> Result<BTreeMap<u32, String>, String> {
     let mut keys = BTreeMap::new();
     for record in stored.records.values() {
         if keys.insert(record.task.id, format!("{}:{}", stored.id, record.key)).is_some() {
@@ -383,14 +597,17 @@ pub fn load_dispatch_snapshot(conversations: &Path) -> Result<(Board, BTreeMap<u
     if stored.board.tasks.iter().any(|task| !keys.contains_key(&task.id)) {
         return Err("A task is missing its stable identity".into());
     }
-    Ok((stored.board, keys))
+    Ok(keys)
 }
 
 pub fn load(conversations: &Path, _conversation: &str) -> Board {
-    let Ok(_guard) = lock_board(conversations) else { return Board::default() };
-    load_stored(conversations)
-        .map(|stored| stored.board)
-        .unwrap_or_default()
+    load_checked(conversations).unwrap_or_default()
+}
+
+/// The board, for a decision that rests on what it says: an unreadable board is not an empty one.
+pub fn load_checked(conversations: &Path) -> Result<Board, String> {
+    let _guard = lock_board(conversations)?;
+    load_stored(conversations).map(|stored| stored.board)
 }
 
 /// Inspect the persisted canonical board without migration or repair writes.
@@ -503,9 +720,9 @@ pub fn replace(conversations: &Path, _conversation: &str, board: &Board) -> Resu
 /// authenticated as ready. Work is spread over the least-loaded ready owners, with council order
 /// breaking ties, so repeated calls are deterministic and idempotent.
 #[cfg(test)]
-pub fn reassign_unavailable(
+pub(crate) fn reassign_unavailable(
     conversations: &Path, conversation: &str, unavailable: &[String], ready: &[String],
-) -> Result<Option<String>, String> {
+) -> Result<Option<ReassignmentKey>, String> {
     reassign_with_capacity(conversations, conversation, unavailable, ready, &Default::default(), Some(&[]))
 }
 
@@ -514,14 +731,14 @@ pub(crate) mod handoff;
 /// `events` is `None` when the caller saw a saved transfer and so did not load the chat. If that
 /// transfer is gone once the board is locked, nothing moves: a new transfer made without the chat
 /// would lose the previous owner's handoff. The next attempt loads it.
-pub fn reassign_with_capacity(
+pub(crate) fn reassign_with_capacity(
     conversations: &Path,
     conversation: &str,
     unavailable: &[String],
     ready: &[String],
     capacity: &std::collections::HashMap<String, u8>,
     events: Option<&[crate::store::Event]>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<ReassignmentKey>, String> {
     // Parse once before taking the shared board lock, even for large batch transfers.
     let references = events.map(|events| handoff::references(events, conversation, unavailable));
     let unavailable: std::collections::HashSet<&str> = unavailable.iter().map(String::as_str).collect();
@@ -537,40 +754,145 @@ pub fn reassign_with_capacity(
         })
         .collect();
     let _g = lock_board(conversations)?;
-    if let Some(pending) = load_pending_reassignment(conversations, conversation)? {
-        let mut stored = load_stored(conversations)?;
-        let before = stored.board.clone();
-        let board = &mut stored.board;
-        let mut changed = false;
-        let mut relevant = false;
-        for change in &pending.changes {
-            let Some(task) = board.tasks.iter_mut().find(|task| task.id == change.task) else {
-                continue;
-            };
-            if task.owner.as_deref() == Some(change.to.as_str()) {
-                relevant = true;
-                continue;
-            }
-            if task.owner.as_deref() != Some(change.from.as_str()) || task.status == Status::Done {
-                continue;
-            }
-            task.owner = Some(change.to.clone());
-            task.status = change.status;
-            task.note = change.note.clone();
-            task.by = "consilium".into();
-            task.updated = change.updated;
-            changed = true;
-            relevant = true;
+    let describe = |task: &Task, from: &str, to: &str| {
+        format!(
+            "reassigned #{} {} from {} to {}",
+            task.id,
+            task.title,
+            name(from),
+            name(to)
+        )
+    };
+    let summary = |board: &Board, changes: &[String]| {
+        format!(
+            "Tasks: Consilium {} because the previous owner is unavailable. {}",
+            changes.join("; "),
+            board.progress()
+        )
+    };
+    if let Some(mut pending) = load_pending_reassignment(conversations, conversation)? {
+        let review = |reason: &str| format!("{REASSIGNMENT_REVIEW} {reason}. The receipt was retained.");
+        if pending.changes.is_empty() {
+            return Err(review("the receipt contains no changes"));
         }
-        if changed {
-            record_local_changes(&mut stored, &before)?;
+
+        let mut stored = load_stored(conversations)?;
+        let keys = dispatch_keys(&stored)?;
+        let current_bindings = handoff::assignment_bindings(&stored, &keys)?;
+        let mut positions = std::collections::HashMap::with_capacity(keys.len());
+        for (index, task) in stored.board.tasks.iter().enumerate() {
+            let key = keys
+                .get(&task.id)
+                .ok_or_else(|| review("a board identity is missing"))?;
+            if positions.insert(key.as_str(), index).is_some() {
+                return Err(review("a board identity is ambiguous"));
+            }
+        }
+
+        // Resolve the entire receipt against the locked board before
+        // changing either the durable receipt or task ownership.
+        let mut resolved_changes = Vec::with_capacity(pending.changes.len());
+        let mut records = std::collections::HashSet::new();
+        let mut numbers = std::collections::HashSet::new();
+        for change in &pending.changes {
+            let key = change
+                .task_key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+                .ok_or_else(|| review("a stable task identity is missing"))?;
+            let &index = positions
+                .get(key)
+                .ok_or_else(|| review("a stable task record is missing"))?;
+            if !records.insert(index) || !numbers.insert(change.task) {
+                return Err(review("a task occurs more than once"));
+            }
+
+            let task = &stored.board.tasks[index];
+            if task.status == Status::Done || change.status == Status::Done {
+                return Err(review("a task is already complete"));
+            }
+            if change.from.trim().is_empty()
+                || change.to.trim().is_empty()
+                || change.from == change.to
+                || (task.owner.as_deref() != Some(change.from.as_str())
+                    && task.owner.as_deref() != Some(change.to.as_str()))
+            {
+                return Err(review("task ownership is incompatible"));
+            }
+            // A former owner can return to the same stable task.
+            // Validate the original assignment before changing the board.
+            if task.owner.as_deref() == Some(change.from.as_str()) {
+                let expected = change
+                    .source_binding
+                    .as_ref()
+                    .ok_or_else(|| review("the source assignment is missing"))?;
+                if current_bindings.get(&task.id) != Some(expected) {
+                    return Err(review("the source assignment has changed"));
+                }
+            }
+            resolved_changes.push(index);
+        }
+
+        // A crash can leave the receipt ahead of the board, or both
+        // durable while the conversation acknowledgement is outstanding.
+        let mut preview = stored.board.clone();
+        let mut descriptions = Vec::with_capacity(pending.changes.len());
+        let mut renumbered = false;
+        for (change, index) in pending.changes.iter_mut().zip(resolved_changes) {
+            let task = &mut preview.tasks[index];
+            renumbered |= change.task != task.id;
+            change.task = task.id;
+
+            // Preserve subsequent progress on an already-applied transfer.
+            if task.owner.as_deref() == Some(change.from.as_str()) {
+                task.owner = Some(change.to.clone());
+                task.status = change.status;
+                task.note = change.note.clone();
+                task.by = "consilium".into();
+                task.updated = change.updated;
+            }
+            descriptions.push(describe(task, &change.from, &change.to));
+        }
+
+        // A legacy receipt uses its original text as its journal identity.
+        // Check that identity under the board lock before changing the text.
+        // A journal read failure must leave both receipt and board untouched.
+        let board_changed = preview != stored.board;
+        let before = std::mem::replace(&mut stored.board, preview);
+        let (rebound, changed) = prepare_recipient_assignments(
+            &mut stored,
+            &before,
+            &mut pending.changes,
+        )?;
+        if renumbered {
+            let published_legacy = if pending.receipt_id.is_none() {
+                let original = pending.publication_key();
+                let store = crate::store::Store::new(conversations.to_path_buf())
+                    .map_err(|error| error.to_string())?;
+                store
+                    .load_for_reassignment(conversation)?
+                    .iter()
+                    .any(|event| original.matches_event(conversation, event))
+            } else {
+                false
+            };
+            if !published_legacy {
+                // Give an unpublished legacy transfer its own durable identity
+                // before replacing the old display numbers in its summary.
+                pending
+                    .receipt_id
+                    .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+                pending.note = summary(&stored.board, &descriptions);
+            }
+        }
+        if renumbered || rebound {
+            save_pending_reassignment(conversations, conversation, &pending)?;
+        }
+        if board_changed {
+            record_workspace_tasks(conversations, conversation, changed)?;
             save_stored(conversations, &stored)?;
         }
-        if relevant {
-            return Ok(Some(pending.note));
-        }
-        std::fs::remove_file(reassignment_path(conversations, conversation)).map_err(|e| e.to_string())?;
-        return Ok(None);
+        return Ok(Some(pending.publication_key()));
     }
     let Some(references) = references else {
         return Ok(None);
@@ -580,6 +902,9 @@ pub fn reassign_with_capacity(
     }
 
     let mut stored = load_stored(conversations)?;
+    let keys = dispatch_keys(&stored)?;
+    let mut outgoing_bindings = handoff::assignment_bindings(&stored, &keys)?;
+    let prefix = format!("{}:", stored.id);
     let before = stored.board.clone();
     let board = &mut stored.board;
     let mut work: Vec<usize> = board
@@ -605,46 +930,54 @@ pub fn reassign_with_capacity(
     if assignments.is_empty() { return Ok(None); }
     let now = crate::store::now_ms();
     let mut changes = Vec::with_capacity(work.len());
+    let receipt_id = uuid::Uuid::new_v4().to_string();
     let mut receipt_changes = Vec::with_capacity(work.len());
     for (offset, (task_index, target)) in assignments.into_iter().enumerate() {
         let target = target.as_str();
         let task = &mut board.tasks[task_index];
+        let task_key = keys.get(&task.id).ok_or("A task is missing its stable identity")?;
+        let record = task_key.strip_prefix(&prefix)
+            .and_then(|key| stored.records.get(key))
+            .ok_or(REASSIGNMENT_REVIEW)?;
         let previous = task.owner.replace(target.to_string()).unwrap_or_default();
+        let source_binding = outgoing_bindings
+            .remove(&task.id)
+            .ok_or("Missing outgoing task assignment")?;
         if task.status != Status::Blocked {
             task.status = Status::Doing;
-            task.note = references.get(&(task.id, previous.clone())).cloned();
+            task.note = references.latest(&previous, &source_binding);
         }
         task.by = "consilium".into();
         task.updated = now.saturating_add(offset as u64);
         receipt_changes.push(ReassignmentChange {
+            source_binding: Some(source_binding),
+            source_revision: Some(record.revision.clone()),
+            recipient_binding: None,
             task: task.id,
+            task_key: Some(task_key.clone()),
             from: previous.clone(),
             to: target.to_string(),
             status: task.status,
             note: task.note.clone(),
             updated: task.updated,
         });
-        changes.push(format!(
-            "reassigned #{} {} from {} to {}",
-            task.id,
-            task.title,
-            name(&previous),
-            name(target)
-        ));
+        changes.push(describe(task, &previous, target));
     }
-    let note = format!(
-        "Tasks: Consilium {} because the previous owner is unavailable. {}",
-        changes.join("; "),
-        board.progress()
-    );
-    save_pending_reassignment(
-        conversations,
-        conversation,
-        &PendingReassignment { note: note.clone(), changes: receipt_changes },
+    let note = summary(board, &changes);
+    let mut publication_receipt = PendingReassignment {
+            receipt_id: Some(receipt_id),
+            note: note.clone(),
+            changes: receipt_changes,
+        };
+    let (_, changed) = prepare_recipient_assignments(
+        &mut stored,
+        &before,
+        &mut publication_receipt.changes,
     )?;
-    record_local_changes(&mut stored, &before)?;
+    save_pending_reassignment(conversations, conversation, &publication_receipt)?;
+    record_workspace_tasks(conversations, conversation, changed)?;
     save_stored(conversations, &stored)?;
-    Ok(Some(note))
+    Ok(Some(publication_receipt.publication_key()))
 }
 
 /// Owner and author ids as seen from this computer, for a board kept on the computer `from`
@@ -775,6 +1108,7 @@ fn validate_snapshot(snapshot: &ReplicaSnapshot) -> Result<(), String> {
             || !valid_replica_id(&record.revision.replica)
             || record.revision.counter == 0
             || record.revision.counter == u64::MAX
+            || !record.valid_assignment()
             || record.preferred_id == 0
             || record.task.id == 0
             || clean(title).as_deref() != Some(title)
@@ -967,8 +1301,18 @@ fn new_key(stored: &StoredBoard, revision: &Revision) -> String {
     format!("{}:{:016x}", stored.replica, revision.counter)
 }
 
-/// Updates merge metadata after an ordinary local mutation of the materialized board.
-fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<(), String> {
+/// Return the immutable identities touched by this mutation, before history pruning
+/// or a display-number collision can hide which records actually changed.
+fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<BTreeSet<String>, String> {
+    record_changes_with_transfers(stored, before, &HashSet::new())
+}
+
+fn record_changes_with_transfers(
+    stored: &mut StoredBoard,
+    before: &Board,
+    transferred: &HashSet<u32>,
+) -> Result<BTreeSet<String>, String> {
+    let mut changed = BTreeSet::new();
     let old_keys: BTreeMap<u32, String> = stored
         .records
         .iter()
@@ -987,6 +1331,7 @@ fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<(), 
         };
         let preferred_id = old.id;
         let revision = tick(stored)?;
+        changed.insert(key.clone());
         stored.records.remove(&key);
         stored.tombstones.insert(
             key.clone(),
@@ -1000,21 +1345,35 @@ fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<(), 
 
     for task in stored.board.tasks.clone() {
         if let Some(key) = old_keys.get(&task.id) {
-            if before_by_id.get(&task.id).is_some_and(|old| **old == task) {
+            let owner_changed = transferred.contains(&task.id)
+                || before_by_id.get(&task.id).is_some_and(|old| old.owner != task.owner);
+            if !owner_changed && before_by_id.get(&task.id).is_some_and(|old| **old == task) {
                 continue;
             }
             let revision = tick(stored)?;
             if let Some(record) = stored.records.get_mut(key) {
+                if owner_changed {
+                    record.checkpoint = None;
+                }
+                record.assignment = if owner_changed {
+                    None
+                } else {
+                    Some(record.assignment_revision().clone())
+                };
+                changed.insert(key.clone());
                 record.task = task;
                 record.revision = revision;
             }
         } else {
             let revision = tick(stored)?;
             let key = new_key(stored, &revision);
+            changed.insert(key.clone());
             stored.preferred_floor = stored.preferred_floor.max(task.id);
             stored.records.insert(
                 key.clone(),
                 ReplicaTask {
+                    assignment: None,
+                    checkpoint: None,
                     key,
                     preferred_id: task.id,
                     task,
@@ -1028,7 +1387,63 @@ fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<(), 
     // revision rather than being mistaken for a fresh, user-requested Drop above.
     trim_replica(stored)?;
     rebuild_board(stored);
-    Ok(())
+    Ok(changed)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceTasks {
+    version: u32,
+    conversation: String,
+    keys: Vec<String>,
+}
+
+/// Called under the board lock before publishing the board. A failed board write can
+/// leave an unresolved key, which must keep the chat workspace protected. Never infer
+/// completion from a missing, deleted or pruned record, or reset damaged evidence.
+fn record_workspace_tasks(conversations: &Path, conversation: &str, mut keys: BTreeSet<String>) -> Result<(), String> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let Some(work) = crate::chat_workspace::existing(conversations, conversation) else { return Ok(()) };
+    let slot = work.parent().ok_or("Invalid chat workspace location")?;
+    let file = slot.join("tasks.json");
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => {
+            crate::chat_workspace::plain(&file, false).map_err(|e| format!("Unsafe chat task evidence: {e}"))?;
+            let bytes = std::fs::read(&file).map_err(|e| format!("Could not read chat task evidence: {e}"))?;
+            let prior: WorkspaceTasks = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Invalid chat task evidence: {e}"))?;
+            if prior.version != 1 || prior.conversation != conversation || prior.keys.is_empty()
+                || prior.keys.iter().any(|key| !valid_record_key(key))
+                || prior.keys.iter().collect::<HashSet<_>>().len() != prior.keys.len()
+            {
+                return Err("Invalid chat task evidence, preserving the existing file".into());
+            }
+            keys.extend(prior.keys);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Could not inspect chat task evidence: {e}")),
+    }
+    let evidence = WorkspaceTasks { version: 1, conversation: conversation.to_owned(), keys: keys.into_iter().collect() };
+    let bytes = serde_json::to_vec(&evidence).map_err(|e| e.to_string())?;
+    // Unlike ordinary board saves, never fall back to overwriting an existing target in place.
+    let tmp = slot.join(format!(".tasks-{}.tmp", uuid::Uuid::new_v4()));
+    let mut output = std::fs::File::create_new(&tmp).map_err(|e| format!("Could not stage chat task evidence: {e}"))?;
+    let result = (|| {
+        use std::io::Write;
+        output.write_all(&bytes)?;
+        output.sync_all()?;
+        drop(output);
+        if crate::chat_workspace::existing(conversations, conversation).as_ref() != Some(&work) {
+            return Err(std::io::Error::other("Chat workspace changed during task update"));
+        }
+        crate::store::rename_into_place(&tmp, &file)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result.map_err(|e| format!("Could not save chat task evidence: {e}"))
 }
 
 /// Assigns human-facing numbers from stable keys. Existing preferred numbers win by key order;
@@ -1118,6 +1533,8 @@ fn initialize_records(stored: &mut StoredBoard) -> Result<bool, String> {
         stored.records.insert(
             key.clone(),
             ReplicaTask {
+                assignment: None,
+                checkpoint: None,
                 key,
                 preferred_id: task.id,
                 task,
@@ -1132,6 +1549,159 @@ fn initialize_records(stored: &mut StoredBoard) -> Result<bool, String> {
 fn save_stored(conversations: &Path, stored: &StoredBoard) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(stored).map_err(|e| e.to_string())?;
     crate::store::write_atomic(&path(conversations, ""), &text).map_err(|e| e.to_string())
+}
+
+/// The board is still private to this operation. Its records describe
+/// the previous assignments until record_changes_with_transfers runs.
+fn prepare_recipient_assignments(
+    stored: &mut StoredBoard,
+    before: &Board,
+    changes: &mut [ReassignmentChange],
+) -> Result<(bool, BTreeSet<String>), String> {
+    let transferred = validate_reassignment_batch(stored, before, changes)?;
+    if transferred.is_empty() {
+        return Ok((false, BTreeSet::new()));
+    }
+
+    let changed = record_changes_with_transfers(stored, before, &transferred)?;
+    let prepared_keys = dispatch_keys(stored)?;
+    let prepared = handoff::assignment_bindings(stored, &prepared_keys)?;
+    let mut rebound = false;
+    for change in changes.iter_mut() {
+        let id = change.task;
+        if !transferred.contains(&id) {
+            continue;
+        }
+        let key = prepared_keys.get(&id).ok_or(REASSIGNMENT_REVIEW)?;
+        let recipient = prepared.get(&id).ok_or(REASSIGNMENT_REVIEW)?;
+        if change.task_key.as_ref() != Some(key)
+            || change.source_binding.as_ref() == Some(recipient)
+        {
+            return Err(REASSIGNMENT_REVIEW.into());
+        }
+        // Reservation keys include the board identity. Replica records
+        // are indexed by the complete board-local key.
+        let board_prefix = format!("{}:", stored.id);
+        let local_key = key
+            .strip_prefix(board_prefix.as_str())
+            .ok_or(REASSIGNMENT_REVIEW)?;
+        let record = stored.records.get_mut(local_key).ok_or(REASSIGNMENT_REVIEW)?;
+        if record.key.as_str() != local_key
+            || record.task.id != id
+            || record.task.owner.as_deref() != Some(change.to.as_str())
+            || record.task.status != change.status
+            || record.task.note != change.note
+        {
+            return Err(REASSIGNMENT_REVIEW.into());
+        }
+        record.checkpoint = match change.note.as_ref() {
+            Some(reference) if change.status == Status::Doing => {
+                Some(TransferredCheckpoint {
+                    source_binding: change.source_binding.clone().ok_or(REASSIGNMENT_REVIEW)?,
+                    recipient_binding: recipient.clone(),
+                    reference: reference.clone(),
+                })
+            }
+            _ => None,
+        };
+        if change.recipient_binding.as_ref() != Some(recipient) {
+            change.recipient_binding = Some(recipient.clone());
+            rebound = true;
+        }
+    }
+    Ok((rebound, changed))
+}
+
+pub(crate) const REASSIGNMENT_REVIEW: &str = "Pending task reassignment needs manual review.";
+
+/// One warning per saved receipt across both engines. Never publish the unverified
+/// transfer text or let a warning count as acknowledgement of the transfer.
+pub(crate) fn warn_reassignment_review(
+    store: &crate::store::Store,
+    conversation: &str,
+) -> Result<Option<crate::store::Event>, String> {
+    use sha2::{Digest, Sha256};
+    let _guard = lock_board(store.dir())?;
+    let Some(pending) = load_pending_reassignment(store.dir(), conversation)? else {
+        return Ok(None);
+    };
+    // A peer may have repaired or superseded the failed receipt before we got the lock.
+    let stored = load_stored_with(store.dir(), false)?;
+    if validate_reassignment_batch(&stored, &stored.board, &pending.changes).is_ok() {
+        return Ok(None);
+    }
+    let bytes = serde_json::to_vec(&pending).map_err(|e| e.to_string())?;
+    let fingerprint = crate::watchdog::hex_encode(&Sha256::digest(bytes));
+    let marker = format!("task-transfer-review:{fingerprint}");
+    if store.load_for_reassignment(conversation)?.iter().any(|event| {
+        event.sender == crate::council::CONSILIUM && event.kind == "system"
+            && event.seen.contains(&marker)
+    }) {
+        return Ok(None);
+    }
+    let text = format!(
+        "Automatic handoff paused. Consilium could not match a saved transfer to the current tasks. \
+         Check the owners and blockers on the task board against the chat. Keep the newer work. \
+         After resolving the assignments, close Consilium and its CLI, rename \
+         {conversation}.tasks-reassignment.json in the conversations folder to end in .saved, \
+         then reopen Consilium. Keep the file for recovery."
+    );
+    store.append_note_about(conversation, crate::council::CONSILIUM, &text, vec![marker]).map(Some)
+}
+
+/// Validate every assignment before recovery or publication.
+/// Returns the task IDs whose transfers have not yet been committed.
+fn validate_reassignment_batch(
+    stored: &StoredBoard,
+    before: &Board,
+    changes: &[ReassignmentChange],
+) -> Result<std::collections::HashSet<u32>, String> {
+    if changes.is_empty() {
+        return Err(REASSIGNMENT_REVIEW.into());
+    }
+    let keys = dispatch_keys(stored)?;
+    let bindings = handoff::assignment_bindings(stored, &keys)?;
+    let owners: BTreeMap<_, _> = before
+        .tasks
+        .iter()
+        .map(|task| (task.id, task.owner.as_deref()))
+        .collect();
+    let mut transferred = HashSet::new();
+    let mut seen = HashSet::new();
+
+    // Validate the complete batch before allocating any new revision.
+    let prefix = format!("{}:", stored.id);
+    for change in changes.iter() {
+        let id = change.task;
+        let key = keys.get(&id).ok_or(REASSIGNMENT_REVIEW)?;
+        let current = bindings.get(&id).ok_or(REASSIGNMENT_REVIEW)?;
+        let owner = owners.get(&id).copied().flatten().ok_or(REASSIGNMENT_REVIEW)?;
+        let source = change.source_binding.as_ref().ok_or(REASSIGNMENT_REVIEW)?;
+        if !seen.insert(id)
+            || change.task_key.as_ref() != Some(key)
+            || change.status == Status::Done
+            || change.from.trim().is_empty()
+            || change.to.trim().is_empty()
+            || change.from == change.to
+        {
+            return Err(REASSIGNMENT_REVIEW.into());
+        }
+        if owner == change.from.as_str() {
+            let record = key.strip_prefix(&prefix)
+                .and_then(|key| stored.records.get(key))
+                .ok_or(REASSIGNMENT_REVIEW)?;
+            if source != current || change.source_revision.as_ref() != Some(&record.revision) {
+                return Err(REASSIGNMENT_REVIEW.into());
+            }
+            transferred.insert(id);
+        } else if owner != change.to.as_str()
+            || change.recipient_binding.as_ref() != Some(current)
+            || source == current
+        {
+            return Err(REASSIGNMENT_REVIEW.into());
+        }
+    }
+    Ok(transferred)
 }
 
 /// Repairs legacy or partially-written local records before they are offered to another
@@ -1224,13 +1794,18 @@ fn repair_local_replica(stored: &mut StoredBoard) -> Result<bool, String> {
         let revision_ok = valid_replica_id(&record.revision.replica)
             && record.revision.counter > 0
             && record.revision.counter < u64::MAX;
+        let assignment_ok = record.valid_assignment();
+        if !identity_ok || !revision_ok || !assignment_ok {
+            record.assignment = None;
+            record.checkpoint = None;
+        }
         if !identity_ok {
             let revision = tick(stored)?;
             let key = new_key(stored, &revision);
             used.insert(key.clone());
             record.key = key;
             record.revision = revision;
-        } else if changed || !revision_ok {
+        } else if changed || !revision_ok || !assignment_ok {
             record.revision = tick(stored)?;
         }
         // Rebuild assigns the display id from the stable preferred id.
@@ -1409,37 +1984,215 @@ pub fn apply(
     who: &str,
     ops: &[Op],
 ) -> Result<Option<String>, String> {
-    apply_with_additions(conversations, conversation, who, ops, true).map(|(note, _)| note)
+    apply_with_additions(conversations, conversation, who, ops, Additions::Direct).map(|(note, _)| note)
 }
 
-/// A continuation can change its existing work; creating a new independent task requires a
-/// direct human assignment. Decide under the board lock, including implicit title-based adds.
+/// Keep refusal text bounded even when the model emits hundreds of TASK lines.
+#[derive(Default)]
+pub(crate) struct HeldAdditions {
+    pub count: usize,
+    pub reasons: Vec<String>,
+}
+
+impl HeldAdditions {
+    fn hold(&mut self, title: &str, reason: &str) {
+        self.count += 1;
+        if self.reasons.len() < 3 {
+            self.reasons.push(format!("“{title}” ({reason})"));
+        }
+    }
+}
+
+fn references(op: &Op) -> [Option<&str>; 2] {
+    match op {
+        Op::Add { .. } => [None, None],
+        Op::Merge { task, into } => [Some(task), Some(into)],
+        Op::Take { task } | Op::Done { task } | Op::Block { task, .. } | Op::Hand { task, .. }
+        | Op::Reopen { task } | Op::Drop { task } | Op::Priority { task, .. } | Op::Effort { task, .. } => [Some(task), None],
+    }
+}
+
+/// Require one unambiguous piece of work already being done by this author. A reply
+/// cannot invent its own parent by claiming a task and creating more work in one batch.
+fn follow_up_parent(board: &Board, who: &str, ops: &[Op]) -> Option<u32> {
+    let active = board.tasks.iter().filter(|t| t.status == Status::Doing && t.owner.as_deref() == Some(who))
+        .map(|t| t.id).collect::<HashSet<_>>();
+    if active.len() == 1 { return active.into_iter().next(); }
+    let referenced = ops.iter().flat_map(references).flatten().filter_map(exact_task_number)
+        .filter(|id| active.contains(id)).collect::<HashSet<_>>();
+    (referenced.len() == 1).then(|| *referenced.iter().next().unwrap())
+}
+
+/// A check can fail without identifying one current assignment. Keep that distinct from
+/// an ordinary reply, which may legitimately update several tasks.
+#[derive(Debug)]
+pub enum CheckHandoff {
+    Unresolved,
+    Reserved { id: u32, binding: String },
+}
+
+impl CheckHandoff {
+    pub(crate) fn number(&self) -> Option<u32> {
+        match self {
+            Self::Reserved { id, .. } => Some(*id),
+            Self::Unresolved => None,
+        }
+    }
+
+    /// The model can give a title for a blocker it already supplied. Use the same lookup
+    /// as hand_over before the numbered-assignment filter, only for the reserved task.
+    pub(crate) fn normalize(&self, board: &Board, ops: &mut [Op]) {
+        let Some(id) = self.number() else { return };
+        for op in ops {
+            if let Op::Block { task, .. } | Op::Hand { task, .. } = op {
+                if board.reference_matches(task, id) {
+                    *task = format!("#{id}");
+                }
+            }
+        }
+    }
+
+    fn current(&self, stored: &StoredBoard, who: &str) -> Result<Option<u32>, String> {
+        let Self::Reserved { id, binding } = self else { return Ok(None) };
+        if !stored.board.tasks.iter().any(|row| row.id == *id && row.status == Status::Doing
+            && row.owner.as_deref() == Some(who)) {
+            return Ok(None);
+        }
+        let assignments = handoff::assignment_bindings(stored, &dispatch_keys(stored)?)?;
+        Ok(assignments.get(id).filter(|assignment| handoff::issued_binding(assignment, *id) == *binding).map(|_| *id))
+    }
+}
+
 pub(crate) fn apply_with_additions(
     conversations: &Path,
-    _conversation: &str,
+    conversation: &str,
     who: &str,
     ops: &[Op],
-    allow_new: bool,
-) -> Result<(Option<String>, usize), String> {
+    permission: Additions,
+) -> Result<(Option<String>, HeldAdditions), String> {
+    apply_reply(conversations, conversation, who, ops, permission, None)
+        .map(|(update, held)| (update.note, held))
+}
+
+/// The recipient is known only after the checked transfer has been saved under the board lock.
+#[derive(Default)]
+pub struct TaskUpdate {
+    pub note: Option<String>,
+    pub checked_recipient: Option<String>,
+}
+
+/// Validate the original assignment under the same lock as the write. A correction to a
+/// failed check may transfer or block that task once, never change another task.
+pub(crate) fn apply_reply(
+    conversations: &Path,
+    conversation: &str,
+    who: &str,
+    ops: &[Op],
+    permission: Additions,
+    check: Option<&CheckHandoff>,
+) -> Result<(TaskUpdate, HeldAdditions), String> {
     if ops.is_empty() {
-        return Ok((None, 0));
+        return Ok(Default::default());
     }
     let _g = lock_board(conversations)?;
     let mut stored = load_stored(conversations)?;
+    let mut held = HeldAdditions::default();
+    let ops = if let Some(check) = check {
+        let current = check.current(&stored, who)?;
+        let mut eligible = ops.iter().filter(|op| matches!(op,
+            Op::Hand { task, .. } | Op::Block { task, .. }
+                if current.is_some_and(|id| exact_task_number(task) == Some(id))));
+        let (Some(selected), None) = (eligible.next(), eligible.next()) else {
+            held.hold("failed check", "task assignment changed or handoff is ambiguous");
+            return Ok((TaskUpdate::default(), held));
+        };
+        std::slice::from_ref(selected)
+    } else {
+        ops
+    };
     let before = stored.board.clone();
     let board = &mut stored.board;
     let now = crate::store::now_ms();
     let mut said = Vec::new();
     let mut merges = Vec::new();
-    let mut held = 0;
+    let mut transferred = HashSet::new();
+    let mut new_ids = HashSet::new();
+    let parent = (permission == Additions::FollowUp).then(|| follow_up_parent(&before, who, ops)).flatten();
     for op in ops {
-        let new_task = match op {
-            Op::Add { .. } => true,
-            Op::Take { task } | Op::Done { task } | Op::Block { task, .. } =>
-                clean(task).is_some_and(|reference| board.find(&reference).is_none()),
-            _ => false,
+        if permission == Additions::FollowUp && !new_ids.is_empty() {
+            let newly_added = references(op).into_iter().flatten().filter_map(clean)
+                .filter_map(|r| board.find(&r)).map(|i| &board.tasks[i]).find(|t| new_ids.contains(&t.id));
+            if let Some(row) = newly_added {
+                held.hold(&row.title, "new tasks can only be changed in a later reply");
+                continue;
+            }
+        }
+        let candidate = match op {
+            Op::Add { title, .. } => clean(title),
+            Op::Take { task } | Op::Done { task } | Op::Block { task, .. } => clean(task)
+                .filter(|reference| board.find(reference).is_none()),
+            _ => None,
         };
-        if !allow_new && who != "human" && new_task { held += 1; continue; }
+        if let Some(title) = candidate.filter(|_| who != "human") {
+            if permission == Additions::Hold {
+                held.hold(&title, "new tasks are not allowed by this assignment");
+                continue;
+            }
+            if !matches!(op, Op::Add { .. }) && title.trim_start_matches('#').trim_end_matches('.').parse::<u32>().is_ok() {
+                held.hold(&title, "unknown task number");
+                continue;
+            }
+            if permission == Additions::FollowUp {
+                if matches!(op, Op::Done { .. } | Op::Block { .. }) {
+                    held.hold(&title, "completion and blocker updates require an existing task");
+                    continue;
+                }
+                if parent.is_none() {
+                    held.hold(&title, "identify one current task you already own");
+                    continue;
+                }
+            }
+            if let Some(reason) = additions::limit(new_ids.len(), 0) {
+                held.hold(&title, reason);
+                continue;
+            }
+            let key = additions::title_key(&title);
+            if key.is_empty() {
+                held.hold(&title, "empty task title");
+                continue;
+            }
+            let mut possible = None;
+            let mut duplicate = None;
+            let mut unfinished = 0;
+            for row in &board.tasks {
+                if row.by == who && matches!(row.status, Status::Todo | Status::Doing) { unfinished += 1; }
+                let other = additions::title_key(&row.title);
+                if key == other { duplicate = Some(row.id); break; }
+                if possible.is_none() && row.status != Status::Done && additions::possible_duplicate(&key, &other) {
+                    possible = Some(row.id);
+                }
+            }
+            if let Some(id) = duplicate {
+                held.hold(&title, &format!("already on the board as #{id}"));
+                continue;
+            }
+            if let Some(reason) = additions::limit(new_ids.len(), unfinished) {
+                held.hold(&title, reason);
+                continue;
+            }
+            let follow_up = Op::Add { title, owner: None, priority: Priority::Normal };
+            let proposed = if permission == Additions::FollowUp { &follow_up } else { op };
+            if let Some(mut note) = board.apply(who, proposed, now) {
+                let id = board.next;
+                new_ids.insert(id);
+                if let Some(parent) = parent { note.push_str(&format!(" (follow-up to #{parent})")); }
+                if let Some(other) = possible {
+                    note.push_str(&format!(" (possible duplicate of #{other}, please compare)"));
+                }
+                said.push(note);
+            }
+            continue;
+        }
         if let Op::Drop { task } = op {
             if board.find(task).is_some_and(|index| board.can_update(index, who) && board.tasks[index].status != Status::Done) {
                 return Err("Complete this task before removing it from the shared board.".into());
@@ -1450,23 +2203,86 @@ pub(crate) fn apply_with_additions(
                 merges.push((board.tasks[source].clone(), board.tasks[target].clone()));
             }
         }
-        if let Some(note) = board.apply(who, op, now) { said.push(note); }
+        if let Some(note) = board.apply_tracking_transfers(who, op, now, &mut transferred) {
+            said.push(note);
+        }
     }
     if said.is_empty() {
-        return Ok((None, held));
+        return Ok((TaskUpdate::default(), held));
     }
     // A hand-off to "@claude-<this computer>" means this computer's own Claude.
     localize(board, &crate::prompt::here_slug(), None);
-    record_local_changes(&mut stored, &before)?;
+    let changed = record_changes_with_transfers(&mut stored, &before, &transferred)?;
     let progress = stored.board.progress();
     for (source, target) in merges { archive_merge(conversations, &source, &target, who, now)?; }
+    record_workspace_tasks(conversations, conversation, changed)?;
     save_stored(conversations, &stored)?;
-    Ok((Some(format!(
-        "Tasks: {} {}. {}",
-        name(who),
-        said.join("; "),
-        progress
-    )), held))
+    let checked_recipient = check.and_then(CheckHandoff::number)
+        .filter(|id| transferred.contains(id))
+        .and_then(|id| stored.board.tasks.iter().find(|row| row.id == id)?.owner.clone());
+    Ok((TaskUpdate {
+        note: Some(format!("Tasks: {} {}. {}", name(who), said.join("; "), progress)),
+        checked_recipient,
+    }, held))
+}
+
+/// One change named in the note `apply` posts, as the scorecard counts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotedChange {
+    Took(u32),
+    Finished(u32),
+    Blocked(u32),
+    /// Given to the AI or person of this name.
+    Handed { task: u32, to: String },
+    Reopened(u32),
+}
+
+/// Who changed the board and what they did, read back from the note `apply` posts in the chat
+/// (`Tasks: Claude took #3 Fix the pager; finished #2 Write the test. Progress: …`). The board
+/// keeps only where each task stands now, so these notes are the one record of who took,
+/// finished, handed on or reopened what, and only of changes that were really applied. `who`
+/// is the name as written. None for any other note, including Consilium's own board upkeep.
+pub(crate) fn noted_changes(note: &str) -> Option<(&str, Vec<NotedChange>)> {
+    const VERBS: [&str; 9] = ["added", "took", "finished", "is blocked on", "handed", "reopened", "removed", "set", "merged duplicate"];
+    let body = note.strip_prefix("Tasks: ")?;
+    // The progress sentence always closes the note; a title can hold the same words earlier.
+    let end = body.rfind(". Progress: ").or_else(|| body.rfind(". The task list is empty."))?;
+    let body = &body[..end];
+    let change = |piece: &str| VERBS.iter().any(|verb| piece.strip_prefix(verb).is_some_and(|rest| rest.starts_with(" #")));
+    let start = VERBS.iter().filter_map(|verb| body.find(&format!(" {verb} #"))).min()?;
+    let who = &body[..start];
+    // A title can hold "; " itself: a piece that starts with no change belongs to the one before.
+    let mut pieces: Vec<String> = Vec::new();
+    for piece in body[start + 1..].split("; ") {
+        match pieces.last_mut() {
+            Some(last) if !change(piece) => {
+                last.push_str("; ");
+                last.push_str(piece);
+            }
+            _ => pieces.push(piece.to_string()),
+        }
+    }
+    let changes = pieces
+        .iter()
+        .filter_map(|piece| {
+            let (verb, rest) = VERBS.iter().find_map(|verb| Some((*verb, piece.strip_prefix(verb)?.strip_prefix(" #")?)))?;
+            let task = rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()?;
+            match verb {
+                "took" => Some(NotedChange::Took(task)),
+                "finished" => Some(NotedChange::Finished(task)),
+                "is blocked on" => Some(NotedChange::Blocked(task)),
+                "reopened" => Some(NotedChange::Reopened(task)),
+                "handed" => rest.rsplit_once(" to ").map(|(_, to)| NotedChange::Handed { task, to: to.to_string() }),
+                _ => None,
+            }
+        })
+        .collect();
+    Some((who, changes))
+}
+
+/// The name a board note gives `id`, so a note's name can be matched back to the AI.
+pub(crate) fn noted_name(id: &str) -> String {
+    name(id)
 }
 
 /// Preserve both records before removing a reviewed duplicate. The normal board transaction
@@ -1499,7 +2315,7 @@ fn duplicate_reference(note: Option<&str>) -> Option<u32> {
     note.strip_prefix("duplicate of #")?.trim_end_matches('.').parse().ok()
 }
 
-fn exact_task_number(reference: &str) -> Option<u32> {
+pub(crate) fn exact_task_number(reference: &str) -> Option<u32> {
     reference.trim().strip_prefix('#')?.parse().ok()
 }
 
@@ -1629,7 +2445,7 @@ pub fn cancel_for_deleted_message(conversations: &Path, ids: &[u32]) -> Result<O
 /// Stage an unassigned task list as one board update. Repeated imports skip existing titles.
 pub fn stage_plan(
     conversations: &Path,
-    _conversation: &str,
+    conversation: &str,
     plan: &str,
     priority: Priority,
 ) -> Result<(PlanReceipt, Option<String>), String> {
@@ -1663,7 +2479,8 @@ pub fn stage_plan(
         board.tasks[index].priority = priority;
     }
     let progress = board.progress();
-    record_local_changes(&mut stored, &before)?;
+    let changed = record_local_changes(&mut stored, &before)?;
+    record_workspace_tasks(conversations, conversation, changed)?;
     save_stored(conversations, &stored)?;
     let noun = if receipt.added == 1 { "task" } else { "tasks" };
     let note = format!("Tasks: The human staged {} unassigned {noun}. {progress}", receipt.added);
@@ -1681,6 +2498,24 @@ fn plan_title(line: &str) -> Option<String> {
 }
 
 impl Board {
+    pub(crate) fn reference_matches(&self, reference: &str, id: u32) -> bool {
+        self.find(reference).is_some_and(|index| self.tasks[index].id == id)
+    }
+
+    /// Resolve completion references as find_or_add does, and transfers as Op::Hand does.
+    /// Compare the whole reply before either operation can change the task.
+    pub(crate) fn handed_off_in(&self, completion: &str, ops: &[Op]) -> bool {
+        let Some(completion) = clean(completion) else { return false };
+        let row = self.find(&completion);
+        ops.iter().any(|op| match op {
+            Op::Hand { task, .. } => match row {
+                Some(index) => self.find(task) == Some(index),
+                None => task.eq_ignore_ascii_case(&completion),
+            },
+            _ => false,
+        })
+    }
+
     fn find(&self, reference: &str) -> Option<usize> {
         let r = reference.trim().trim_end_matches('.');
         let digits = r.strip_prefix('#').unwrap_or(r);
@@ -1796,6 +2631,16 @@ impl Board {
 
     /// Applies one change; returns what happened, worded for the chat note.
     fn apply(&mut self, who: &str, op: &Op, now: u64) -> Option<String> {
+        self.apply_tracking_transfers(who, op, now, &mut HashSet::new())
+    }
+
+    fn apply_tracking_transfers(
+        &mut self,
+        who: &str,
+        op: &Op,
+        now: u64,
+        transferred: &mut HashSet<u32>,
+    ) -> Option<String> {
         let (i, verb) = match op {
             Op::Add { title, owner, priority } => {
                 let title = clean(title)?;
@@ -1822,6 +2667,9 @@ impl Board {
                     return None;
                 }
                 let t = &mut self.tasks[i];
+                if t.owner.as_deref() != Some(who) {
+                    transferred.insert(t.id);
+                }
                 t.owner = Some(who.to_string());
                 t.status = Status::Doing;
                 t.note = None;
@@ -1864,6 +2712,9 @@ impl Board {
                     return None;
                 }
                 let t = &mut self.tasks[i];
+                if t.owner.as_deref() != Some(to.as_str()) {
+                    transferred.insert(t.id);
+                }
                 t.owner = Some(to.clone());
                 t.status = Status::Doing;
                 t.note = None;
@@ -2008,6 +2859,19 @@ fn name(id: &str) -> String {
 /// `TASK: hand <#n> to @name` · `TASK: add <title>` · `TASK: reopen <#n>` · `TASK: drop <#n>`.
 /// Lines inside fenced code blocks are ignored, so examples don't change the board.
 pub fn task_lines(text: &str) -> Vec<Op> {
+    parse_task_lines(text, crate::prompt::handoff_target)
+}
+
+/// Defer the handles as written. Looking up an already resolved id as a
+/// display name again can select a different member and clear the wrong wait.
+pub(crate) fn handoff_targets(text: &str) -> impl Iterator<Item = String> {
+    parse_task_lines(text, str::to_owned).into_iter().filter_map(|op| match op {
+        Op::Hand { to, .. } => Some(to),
+        _ => None,
+    })
+}
+
+fn parse_task_lines(text: &str, resolve: fn(&str) -> String) -> Vec<Op> {
     let mut ops = Vec::new();
     let mut fenced = false;
     for line in text.lines() {
@@ -2038,7 +2902,7 @@ pub fn task_lines(text: &str) -> Vec<Op> {
             "hand" | "handoff" | "give" => match arg.rsplit_once(" to ") {
                 Some((task, to)) => Op::Hand {
                     task: task.trim().into(),
-                    to: to.trim().into(),
+                    to: resolve(to.trim()),
                 },
                 None => continue,
             },
@@ -2101,12 +2965,15 @@ pub fn title_line(text: &str) -> Option<String> {
 }
 
 fn split_reason(arg: &str) -> (String, Option<String>) {
-    for sep in [" — ", " -- ", " - ", ": ", " because "] {
-        if let Some((task, why)) = arg.split_once(sep) {
-            return (task.trim().into(), Some(why.trim().into()));
-        }
+    // Prefer an explicit #n over separators in the evidence (e.g. cargo test -- ...).
+    // For titles, keep the first match in the existing delimiter order.
+    let parts = [" — ", " -- ", " - ", ": ", " because "].into_iter()
+        .filter_map(|sep| arg.split_once(sep))
+        .min_by_key(|(task, _)| exact_task_number(task).is_none());
+    match parts {
+        Some((task, why)) => (task.trim().into(), Some(why.trim().into())),
+        None => (arg.into(), None),
     }
-    (arg.into(), None)
 }
 
 /// The board and how to change it, for an AI's instructions.
@@ -2127,12 +2994,15 @@ pub fn for_prompt_excluding_reserved(board: &Board, agent: &str, compact: bool,
 
 fn for_prompt_inner(board: &Board, agent: &str, compact: bool, hidden: &HashSet<u32>,
     reserved: &HashSet<u32>) -> String {
+    if compact && board.tasks.is_empty() {
+        return "\n\nTASK BOARD (shared): empty. `TASK: add <title>` only for new work the human asked for.".into();
+    }
     // A local model works one task at a time: it gets the few actions that needs, in a few words.
     let mut s = String::from(if compact {
         "\n\nTASK BOARD (shared). Use existing task numbers first. Change your or unassigned tasks: `TASK: take #n`, `TASK: done #n` after checks, `TASK: blocked #n - <why>`, `TASK: add <title>` for direct new work only. Completed tasks stay done."
     } else {
         "\n\nTASK BOARD (shared across chats and linked computers; human-editable). \
-Finish existing tasks by number first. Add distinct work from a direct request. Take high priority first; change your or unassigned tasks. Claim once; mark done after commit and checks. Reopen only verified regressions. Only done tasks may be dropped. \
+Use existing numbers, high first. Change yours or unassigned. Claim once. Finish after commit and checks. Reopen verified regressions. Drop done only. Unless the human forbids it, add distinct assigned work or in-scope follow-ups to your active #n (3/reply, 5 open/AI). Leave follow-ups unclaimed. No new permissions. \
 One action per line: `TASK: take <title or #n>`, `TASK: done <title or #n>`, `TASK: blocked <#n> - <why>`, \
 `TASK: hand <#n> to @name`, `TASK: add <title>`, `TASK: reopen <#n>`, `TASK: priority <#n> <high|normal|low>`, `TASK: effort <#n> <light|normal|heavy>`, `TASK: drop <#n>`. \
 Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>` (max 60 chars)."
@@ -2229,6 +3099,548 @@ Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>`
 mod tests {
     use super::*;
 
+    fn source_revision(d: &Path, id: u32) -> Revision {
+        load_stored(d).unwrap().records.into_values()
+            .find(|record| record.task.id == id).unwrap().revision
+    }
+
+    mod reassignment_journal_tests {
+        use super::*;
+        use crate::store::Store;
+        use std::sync::Barrier;
+
+        fn fixture() -> (PathBuf, Store, String, PendingReassignment) {
+            let d = dir();
+            let store = Store::new(d.clone()).unwrap();
+            let c = store.create("Reassignment recovery").unwrap().id;
+            let task = |id| Task {
+                id,
+                title: format!("Task {id}"),
+                owner: Some("claude".into()),
+                status: Status::Doing,
+                priority: Priority::Normal,
+                effort: Effort::Normal,
+                note: None,
+                by: "claude".into(),
+                updated: 1,
+            };
+            replace(
+                &d,
+                &c,
+                &Board {
+                    tasks: vec![task(1), task(2)],
+                    next: 3,
+                },
+            )
+            .unwrap();
+            let dispatch = crate::tasks::handoff::load_dispatch(&d).unwrap();
+            let keys = dispatch.keys;
+            let pending = PendingReassignment {
+                receipt_id: Some(uuid::Uuid::new_v4().to_string()),
+                note: "Tasks: fixture reassignment #2".into(),
+                changes: vec![ReassignmentChange {
+                    source_binding: Some(dispatch.bindings[&2].clone()),
+                    source_revision: Some(source_revision(&d, 2)),
+                    recipient_binding: None,
+                    task: 2,
+                    task_key: Some(keys[&2].clone()),
+                    from: "claude".into(),
+                    to: "gpt".into(),
+                    status: Status::Doing,
+                    note: None,
+                    updated: 2,
+                }],
+            };
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+            reassign_unavailable(&d, &c, &[], &[])
+                .unwrap()
+                .expect("prepare the transfer");
+            let saved = load_pending_reassignment(&d, &c).unwrap().unwrap();
+            (d, store, c, saved)
+        }
+
+        fn events(store: &Store, conversation: &str) -> Vec<crate::store::Event> {
+            store.load(conversation).unwrap()
+        }
+
+        #[test]
+        fn review_rejects_invalid_fields_even_with_current_recipient_binding() {
+            let (d, store, c, pending) = fixture();
+            let mut completed = pending.clone();
+            completed.changes[0].status = Status::Done;
+            let mut blank_owner = pending;
+            blank_owner.changes[0].from = " ".into();
+            for invalid in [completed, blank_owner] {
+                save_pending_reassignment(&d, &c, &invalid).unwrap();
+                assert!(reassign_unavailable(&d, &c, &[], &[]).is_err());
+                assert!(warn_reassignment_review(&store, &c).unwrap().is_some());
+                assert!(warn_reassignment_review(&store, &c).unwrap().is_none());
+                assert!(invalid.publication_key().publish_reassignment(&store, &c).is_err());
+            }
+            assert_eq!(events(&store, &c).len(), 2);
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn a_delayed_warning_does_not_flag_a_repaired_transfer() {
+            let (d, store, c, pending) = fixture();
+            assert!(warn_reassignment_review(&store, &c).unwrap().is_none());
+            assert!(events(&store, &c).is_empty());
+            assert!(pending.publication_key().publish_reassignment(&store, &c).unwrap().unwrap().appended);
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn concurrent_publishers_append_one_durable_event() {
+            let (d, store, c, pending) = fixture();
+            let key = pending.publication_key();
+            let gate = Barrier::new(2);
+            let publish = || {
+                let other = Store::new(d.clone()).unwrap();
+                gate.wait();
+                key.publish_reassignment(&other, &c).unwrap().unwrap()
+            };
+            let [first, second] = std::thread::scope(|scope| {
+                let a = scope.spawn(publish);
+                let b = scope.spawn(publish);
+                [a.join().unwrap(), b.join().unwrap()]
+            });
+            assert_ne!(first.appended, second.appended);
+            assert_eq!(first.event.id, second.event.id);
+            assert_eq!(first.event.text, pending.note);
+            let persisted = events(&store, &c);
+            assert_eq!(
+                persisted
+                    .iter()
+                    .filter(|e| key.matches_event(&c, e))
+                    .count(),
+                1
+            );
+            assert!(persisted.iter().any(|e| e.id == first.event.id));
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        #[test]
+        fn later_transfer_with_identical_text_gets_its_own_event() {
+            let (d, store, c, mut pending) = fixture();
+            let first_key = pending.publication_key();
+            let first = first_key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(first.appended);
+
+            pending.receipt_id = Some(uuid::Uuid::new_v4().to_string());
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+            let next_key = pending.publication_key();
+            assert_ne!(first_key, next_key);
+            assert!(first_key.publish_reassignment(&store, &c).is_err());
+
+            let next = next_key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(next.appended);
+            assert_ne!(first.event.id, next.event.id);
+            assert_eq!(first.event.text, next.event.text);
+            let retry = next_key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(!retry.appended);
+            assert_eq!(retry.event.id, next.event.id);
+            let persisted = events(&store, &c);
+            for key in [&first_key, &next_key] {
+                assert_eq!(
+                    persisted
+                        .iter()
+                        .filter(|e| key.matches_event(&c, e))
+                        .count(),
+                    1
+                );
+            }
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        #[test]
+        fn recovery_after_renumber_keeps_published_text() {
+            let (d, store, c, mut pending) = fixture();
+            // The stable record is now #2, but the pre-reconciliation
+            // receipt and its durable journal event still refer to #1.
+            pending.changes[0].task = 1;
+            pending.note = "Tasks: original transfer of #1".into();
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+            let key = pending.publication_key();
+            let original = store
+                .append_note_about(&c, crate::council::CONSILIUM, &pending.note, key.seen())
+                .unwrap();
+            let before = load_dispatch_snapshot(&d).unwrap();
+
+            reassign_unavailable(&d, &c, &[], &[]).unwrap().unwrap();
+            let corrected = load_pending_reassignment(&d, &c).unwrap().unwrap();
+            assert_eq!(corrected.changes[0].task, 2);
+            assert_eq!(corrected.publication_key(), key);
+            assert_ne!(corrected.note, original.text);
+
+            let recovered = key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(!recovered.appended);
+            assert_eq!(recovered.event.id, original.id);
+            assert_eq!(recovered.event.text, original.text);
+            assert_eq!(load_dispatch_snapshot(&d).unwrap(), before);
+            assert_eq!(
+                events(&store, &c)
+                    .iter()
+                    .filter(|e| key.matches_event(&c, e))
+                    .count(),
+                1
+            );
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        #[test]
+        fn publication_retry_preserves_new_board_progress() {
+            let (d, store, c, pending) = fixture();
+            let key = pending.publication_key();
+            let first = key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(first.appended);
+            let before = load_dispatch_snapshot(&d).unwrap();
+            let (added, _) = stage_plan(
+                &d,
+                &c,
+                "Unrelated work after journal publication",
+                Priority::Normal,
+            )
+            .unwrap();
+            assert_eq!(added.added, 1);
+            let advanced = load_dispatch_snapshot(&d).unwrap();
+            assert_ne!(before.0.progress(), advanced.0.progress());
+
+            reassign_unavailable(&d, &c, &[], &[]).unwrap().unwrap();
+            let retry = key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(!retry.appended);
+            assert_eq!(retry.event.id, first.event.id);
+            assert_eq!(retry.event.text, first.event.text);
+            assert_eq!(load_dispatch_snapshot(&d).unwrap(), advanced);
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        fn check_legacy_renumber_recovery(published: bool) {
+            let (d, store, c, mut pending) = fixture();
+            pending.receipt_id = None;
+            pending.changes[0].task = 1;
+            pending.note = "Tasks: original transfer of #1".into();
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+
+            let original = published.then(|| {
+                store
+                    .append_note_about(&c, crate::council::CONSILIUM, &pending.note, vec![])
+                    .unwrap()
+            });
+            let before = events(&store, &c).len();
+
+            reassign_unavailable(&d, &c, &[], &[]).unwrap().unwrap();
+            let recovered = load_pending_reassignment(&d, &c).unwrap().unwrap();
+            assert_eq!(recovered.changes[0].task, 2);
+            let key = recovered.publication_key();
+
+            let first = key.publish_reassignment(&store, &c).unwrap().unwrap();
+            if let Some(old) = original {
+                assert!(!first.appended);
+                assert_eq!(first.event.id, old.id);
+                assert_eq!(first.event.text, old.text);
+            } else {
+                assert!(recovered.receipt_id.is_some());
+                assert!(first.appended);
+                assert!(key.matches_event(&c, &first.event));
+                assert!(first.event.text.contains("#2"), "{}", first.event.text);
+            }
+
+            let reopened = Store::new(d.clone()).unwrap();
+            let retry_key = reassign_unavailable(&d, &c, &[], &[]).unwrap().unwrap();
+            assert_eq!(retry_key, key);
+            let replay = retry_key.publish_reassignment(&reopened, &c).unwrap().unwrap();
+            assert!(!replay.appended);
+            assert_eq!(replay.event.id, first.event.id);
+            assert_eq!(
+                events(&store, &c).len(),
+                before + if published { 0 } else { 1 }
+            );
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        fn check_reassignment_journal_failure(legacy: bool) {
+            use std::fs;
+
+            let (d, store, c, mut pending) = fixture();
+            if legacy {
+                pending.receipt_id = None;
+                pending.changes[0].task = 1;
+                pending.note = "Tasks: original transfer of #1".into();
+                save_pending_reassignment(&d, &c, &pending).unwrap();
+            }
+
+            let key = pending.publication_key();
+            let original = store
+                .append_note_about(&c, crate::council::CONSILIUM, &pending.note, key.seen())
+                .unwrap();
+            let journal = d.join(format!("{c}.jsonl"));
+            let board = crate::tasks::path(&d, &c);
+            let receipt = crate::tasks::reassignment_path(&d, &c);
+            let good = fs::read(&journal).unwrap();
+            let board_before = fs::read(&board).unwrap();
+            let receipt_before = fs::read(&receipt).unwrap();
+            assert_eq!(good.last(), Some(&b'\n'));
+
+            let check = |reason: &str| {
+                for _ in 0..2 {
+                    if legacy {
+                        assert!(
+                            reassign_unavailable(&d, &c, &[], &[]).is_err(),
+                            "{reason}"
+                        );
+                    } else {
+                        assert!(
+                            key.publish_reassignment(&store, &c).is_err(),
+                            "{reason}"
+                        );
+                    }
+                    assert_eq!(fs::read(&board).unwrap(), board_before, "{reason}");
+                    assert_eq!(fs::read(&receipt).unwrap(), receipt_before, "{reason}");
+                }
+            };
+
+            // A directory at the log path produces a real read error even
+            // when tests run with permission to read ordinary files.
+            let saved = journal.with_extension("jsonl.saved");
+            fs::rename(&journal, &saved).unwrap();
+            check("missing journal");
+            assert!(!journal.exists());
+            fs::create_dir(&journal).unwrap();
+            check("unreadable journal");
+            fs::remove_dir(&journal).unwrap();
+            fs::rename(&saved, &journal).unwrap();
+
+            let mut damaged = good.clone();
+            damaged.extend_from_slice(b"invalid json\n");
+            let mut invalid_utf8 = good.clone();
+            invalid_utf8.extend_from_slice(&[0xff, b'\n']);
+
+            for (reason, bytes) in [
+                ("malformed journal", b"invalid json\n".to_vec()),
+                ("malformed after matching event", damaged),
+                ("invalid UTF-8 after matching event", invalid_utf8),
+                ("unterminated final event", good[..good.len() - 1].to_vec()),
+            ] {
+                fs::write(&journal, &bytes).unwrap();
+                check(reason);
+                assert_eq!(fs::read(&journal).unwrap(), bytes, "{reason}");
+            }
+
+            fs::write(&journal, &good).unwrap();
+            for _ in 0..2 {
+                let reopened = Store::new(d.clone()).unwrap();
+                let recovered = reassign_unavailable(&d, &c, &[], &[]).unwrap().unwrap();
+                let replay = recovered.publish_reassignment(&reopened, &c).unwrap().unwrap();
+                assert!(!replay.appended);
+                assert_eq!(replay.event.id, original.id);
+                assert_eq!(fs::read(&journal).unwrap(), good);
+            }
+            fs::remove_dir_all(d).unwrap();
+        }
+
+        #[test]
+        fn legacy_renumber_preserves_state_on_journal_failure() {
+            check_reassignment_journal_failure(true);
+        }
+
+        #[test]
+        fn marked_publication_preserves_state_on_journal_failure() {
+            check_reassignment_journal_failure(false);
+        }
+
+        #[test]
+        fn legacy_renumber_preserves_published_event() {
+            check_legacy_renumber_recovery(true);
+        }
+
+        #[test]
+        fn legacy_renumber_publishes_current_number_once() {
+            check_legacy_renumber_recovery(false);
+        }
+
+        #[test]
+        fn legacy_redacted_receipt_reuses_published_event() {
+            let (d, store, c, mut pending) = fixture();
+            pending.receipt_id = None;
+            let fixture_value = "a".repeat(40);
+            pending.note.push_str(&r#" {"api_key": "[REDACTED value]"}"#.replace("[REDACTED value]", &fixture_value));
+            assert!(pending.note.contains(fixture_value.as_str()));
+            assert!(!crate::redact::scrub(&pending.note).contains(fixture_value.as_str()));
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+            let key = pending.publication_key();
+            let published = store
+                .append_note_about(&c, crate::council::CONSILIUM, &pending.note, vec![])
+                .unwrap();
+            let journal = crate::redact::scrub(&pending.note);
+            assert_ne!(journal, pending.note);
+            assert_eq!(published.text, journal);
+
+            let before = events(&store, &c).len();
+            for _ in 0..2 {
+                let replay = key.publish_reassignment(&store, &c).unwrap().unwrap();
+                assert!(!replay.appended);
+                assert_eq!(replay.event.id, published.id);
+            }
+            assert_eq!(events(&store, &c).len(), before);
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        #[test]
+        fn legacy_redaction_collision_cannot_authorize_changed_receipt() {
+            let (d, _store, c, mut pending) = fixture();
+            pending.receipt_id = None;
+            let fixture_value = "a".repeat(40);
+            pending.note.push_str(&r#" {"api_key": "[REDACTED value]"}"#.replace("[REDACTED value]", &fixture_value));
+            assert!(pending.note.contains(fixture_value.as_str()));
+            assert!(!crate::redact::scrub(&pending.note).contains(fixture_value.as_str()));
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+            let first = pending.publication_key();
+            let original = pending.note.clone();
+
+            pending.note = original.replace(fixture_value.as_str(), &"b".repeat(40));
+            assert_ne!(original, pending.note);
+            assert_eq!(
+                crate::redact::scrub(&original),
+                crate::redact::scrub(&pending.note)
+            );
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+            let error = first.with_pending(&d, &c, |_| Ok(())).unwrap_err();
+            assert!(error.contains("receipt changed"));
+            assert!(pending
+                .publication_key()
+                .with_pending(&d, &c, |_| Ok(()))
+                .unwrap()
+                .is_some());
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        #[test]
+        fn legacy_receipt_recovers_only_exact_unmarked_system_note() {
+            let (d, store, c, mut pending) = fixture();
+            pending.receipt_id = None;
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+            let key = pending.publication_key();
+            let exact = store
+                .append_note_about(&c, crate::council::CONSILIUM, &pending.note, vec![])
+                .unwrap();
+            store
+                .append_note_about(
+                    &c,
+                    crate::council::CONSILIUM,
+                    &format!("{} changed", pending.note),
+                    vec![],
+                )
+                .unwrap();
+            store
+                .append_note_about(&c, "claude", &pending.note, vec![])
+                .unwrap();
+            store
+                .append_note_about(
+                    &c,
+                    crate::council::CONSILIUM,
+                    &pending.note,
+                    vec![format!("task-reassignment:{}", uuid::Uuid::new_v4())],
+                )
+                .unwrap();
+
+            let before = events(&store, &c).len();
+            let result = key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(!result.appended);
+            assert_eq!(result.event.id, exact.id);
+            assert_eq!(events(&store, &c).len(), before);
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn reassignment_marker_survives_display_number_changes() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let original = ReassignmentKey::new(Some(&id), "Tasks: #12 reassigned");
+        let recovered = ReassignmentKey::new(Some(&id), "Tasks: #91 reassigned");
+        assert_eq!(original, recovered);
+        assert_eq!(original.seen(), vec![format!("task-reassignment:{id}")]);
+        assert!(recovered.matches_note("Tasks: #12 reassigned", &original.seen()));
+        assert!(!recovered.matches_note("Tasks: #91 reassigned", &[]));
+        assert!(!recovered.matches_note("Tasks: #12 reassigned", &[id]));
+    }
+
+    #[test]
+    fn identical_reassignment_text_does_not_merge_distinct_transfers() {
+        let note = "Tasks: #12 reassigned";
+        let first = ReassignmentKey::new(Some(&uuid::Uuid::new_v4().to_string()), note);
+        let second = ReassignmentKey::new(Some(&uuid::Uuid::new_v4().to_string()), note);
+        assert_ne!(first, second);
+        assert!(!second.matches_note(note, &first.seen()));
+        assert!(second.matches_note(note, &second.seen()));
+    }
+
+    #[test]
+    fn legacy_reassignment_requires_exact_unmarked_note() {
+        let note = "Tasks: #12 reassigned";
+        let legacy = ReassignmentKey::new(None, note);
+        let modern = ReassignmentKey::new(Some(&uuid::Uuid::new_v4().to_string()), note);
+        assert!(legacy.seen().is_empty());
+        assert!(legacy.matches_note(note, &[]));
+        assert!(!legacy.matches_note("Tasks: #91 reassigned", &[]));
+        assert!(!legacy.matches_note(note, &modern.seen()));
+        assert!(!modern.matches_note(note, &[]));
+    }
+
+    #[test]
+    fn local_models_take_only_light_owned_or_named_tasks() {
+        let mut board = Board::default();
+        for (title, owner) in [
+            ("Tidy the changelog", None),
+            ("Rewrite the scheduler", None),
+            ("Measure startup memory", Some("qwen".to_string())),
+            ("Port the audio driver", None),
+        ] {
+            board.apply("human", &Op::Add { title: title.into(), owner, priority: Priority::Normal }, 1).unwrap();
+        }
+        assert_eq!(board.tasks.len(), 4);
+        board.tasks[0].effort = Effort::Light;
+        let ids: Vec<u32> = board.tasks.iter().map(|t| t.id).collect();
+        let named = HashSet::from([ids[3]]);
+        let held = |op: Op| retain_light_ops(&mut vec![op], &board, "qwen", &named) == 1;
+        let take = |id: u32| Op::Take { task: format!("#{id}") };
+        let hand = |id: u32, to: &str| Op::Hand { task: format!("#{id}"), to: to.into() };
+        let light = |id: u32| Op::Effort { task: format!("#{id}"), effort: Effort::Light };
+
+        assert!(!held(take(ids[0])), "light");
+        assert!(held(take(ids[1])), "not light");
+        assert!(!held(take(ids[2])), "already theirs");
+        assert!(!held(take(ids[3])), "named by the human");
+        assert!(held(Op::Take { task: "Invent a brand new subsystem".into() }), "new title");
+        assert!(held(hand(ids[1], "@Qwen")), "handed to itself");
+        assert!(!held(hand(ids[1], "claude")), "handed to someone else");
+        assert!(held(light(ids[1])), "relabelled as light");
+        assert!(!held(light(ids[3])), "effort of a named task");
+        let block = |task: String| Op::Block { task, note: None };
+        let done = |task: String| Op::Done { task };
+        let add = |owner: Option<&str>| Op::Add {
+            title: "Another new subsystem".into(), owner: owner.map(str::to_string), priority: Priority::Normal,
+        };
+        assert!(!held(block(format!("#{}", ids[2]))), "blocks its own task");
+        assert!(!held(done(format!("#{}", ids[2]))), "finishes its own task");
+        assert!(held(done(format!("#{}", ids[1]))), "finishes an unowned normal task");
+        assert!(held(block("Invent a blocked subsystem".into())), "blocked new title");
+        assert!(held(done("Invent a finished subsystem".into())), "finished new title");
+        assert!(held(add(Some("qwen"))), "adds a task for itself");
+        assert!(!held(add(None)), "adds an unowned task");
+        let held_with_lite = |op: Op| {
+            retain_light_ops_with(&mut vec![op], &board, "qwen", &named, |id: &str| id == "qwen-lite") == 1
+        };
+        assert!(held_with_lite(hand(ids[1], "@Qwen-Lite")), "hands a normal task to a local AI");
+        assert!(held_with_lite(hand(ids[2], "qwen-lite")), "hands its own normal task to a local AI");
+        assert!(!held_with_lite(hand(ids[0], "qwen-lite")), "hands a light task to a local AI");
+        assert!(!held_with_lite(hand(ids[3], "qwen-lite")), "hands a named task to a local AI");
+        assert!(held_with_lite(add(Some("@Qwen-Lite"))), "adds a task for a local AI");
+        assert!(!held_with_lite(add(Some("claude"))), "adds a task for a cloud AI");
+        let mut claim = vec![block(format!("#{}", ids[1])), take(ids[1])];
+        assert_eq!(retain_light_ops(&mut claim, &board, "qwen", &named), 2, "blocks, then takes");
+    }
+
     fn dir() -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "consilium-tasks-{}-{}",
@@ -2237,6 +3649,260 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn delayed_receipt_cannot_match_a_later_note_free_recipient_assignment() {
+        let d = std::env::temp_dir().join(format!(
+            "consilium-stale-recipient-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        apply(
+            &d,
+            "c",
+            "human",
+            &[Op::Add {
+                title: "Reject an obsolete recipient receipt".into(),
+                owner: Some("claude".into()),
+                priority: Priority::Normal,
+            }],
+        )
+        .unwrap();
+
+        let receipt_path = reassignment_path(&d, "c");
+        let transfer = |from: &str, to: &str| {
+            let publication = reassign_with_capacity(
+                &d,
+                "c",
+                &[from.to_owned()],
+                &[to.to_owned()],
+                &Default::default(),
+                Some(&[]),
+            )
+            .unwrap()
+            .unwrap();
+            let bytes = std::fs::read(&receipt_path).unwrap();
+            acknowledge_reassignment(&d, "c", &publication).unwrap();
+            bytes
+        };
+
+        let delayed = transfer("claude", "gpt");
+        let first = handoff::load_dispatch(&d).unwrap();
+        assert!(first.board.tasks[0].note.is_none());
+
+        transfer("gpt", "claude");
+        transfer("claude", "gpt");
+
+        let current = handoff::load_dispatch(&d).unwrap();
+        assert_eq!(first.keys, current.keys);
+        assert_ne!(first.bindings[&1], current.bindings[&1]);
+        assert_eq!(current.board.tasks[0].owner.as_deref(), Some("gpt"));
+        assert!(current.board.tasks[0].note.is_none());
+
+        let before = load_dispatch_snapshot(&d).unwrap();
+        std::fs::write(&receipt_path, &delayed).unwrap();
+
+        let replay = reassign_with_capacity(
+            &d,
+            "c",
+            &[],
+            &[],
+            &Default::default(),
+            None,
+        );
+        assert!(
+            replay.is_err(),
+            "a later recipient assignment cannot authorize an old receipt"
+        );
+        assert_eq!(load_dispatch_snapshot(&d).unwrap(), before);
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), delayed);
+        assert_eq!(
+            handoff::load_dispatch(&d).unwrap().bindings,
+            current.bindings
+        );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn delayed_receipt_cannot_transfer_a_returning_source_owner() {
+        let d = std::env::temp_dir().join(format!(
+            "consilium-stale-receipt-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        apply(
+            &d,
+            "c",
+            "human",
+            &[Op::Add {
+                title: "Reject a stale assignment receipt".into(),
+                owner: Some("claude".into()),
+                priority: Priority::Normal,
+            }],
+        )
+        .unwrap();
+
+        let original = handoff::load_dispatch(&d).unwrap();
+        let binding = original.bindings[&1].clone();
+        let issued_token = handoff::issued_binding(&binding, 1);
+        let event: crate::store::Event = serde_json::from_value(serde_json::json!({
+            "id": "old-assignment-checkpoint",
+            "seq": 1, "ts": 1, "conversation": "c",
+            "sender": "claude", "kind": "message", "to": [],
+            "text": format!(
+                "HANDOFF #1\nTask binding: {issued_token}\nRemaining steps: Old assignment\nEND HANDOFF"
+            ),
+            "via": null, "source_event": null,
+        }))
+        .unwrap();
+
+        let first = reassign_with_capacity(
+            &d,
+            "c",
+            &["claude".into()],
+            &["gpt".into()],
+            &Default::default(),
+            Some(std::slice::from_ref(&event)),
+        )
+        .unwrap()
+        .unwrap();
+        let path = reassignment_path(&d, "c");
+        let delayed = std::fs::read(&path).unwrap();
+        let pending = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        assert_eq!(pending.changes[0].source_binding.as_ref(), Some(&binding));
+        assert!(pending.changes[0].note.is_some());
+        acknowledge_reassignment(&d, "c", &first).unwrap();
+
+        let back = reassign_with_capacity(
+            &d,
+            "c",
+            &["gpt".into()],
+            &["claude".into()],
+            &Default::default(),
+            Some(&[]),
+        )
+        .unwrap()
+        .unwrap();
+        acknowledge_reassignment(&d, "c", &back).unwrap();
+
+        let returned = handoff::load_dispatch(&d).unwrap();
+        assert_eq!(returned.keys, original.keys);
+        assert_ne!(returned.bindings[&1], binding);
+        let before = load_dispatch_snapshot(&d).unwrap();
+        assert_eq!(before.0.tasks[0].owner.as_deref(), Some("claude"));
+
+        std::fs::write(&path, &delayed).unwrap();
+        let error = reassign_with_capacity(
+            &d,
+            "c",
+            &[],
+            &[],
+            &Default::default(),
+            None,
+        )
+        .expect_err("a delayed receipt cannot transfer a new assignment");
+
+        assert!(error.contains("source assignment"), "{error}");
+        assert_eq!(load_dispatch_snapshot(&d).unwrap(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), delayed);
+        assert_eq!(
+            handoff::load_dispatch(&d).unwrap().bindings,
+            returned.bindings
+        );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn assignment_survives_edits_and_rotates_on_same_batch_owner_return() {
+        let d = dir();
+        let title = "Assignment lifecycle regression";
+        let hand = |owner: &str| Op::Hand {
+            task: title.into(),
+            to: owner.into(),
+        };
+        apply(&d, "c", "human", &[Op::Add {
+            title: title.into(),
+            owner: Some("claude".into()),
+            priority: Priority::Normal,
+        }]).unwrap();
+
+        let read = || {
+            let saved = snapshot(&d).unwrap();
+            let record = &saved.tasks[0];
+            (
+                record.key.clone(),
+                record.assignment_revision().clone(),
+                record.task.owner.clone(),
+            )
+        };
+        let initial = read();
+        let (_, reservation_keys) = load_dispatch_snapshot(&d).unwrap();
+
+        apply(&d, "c", "human", &[Op::Block {
+            task: title.into(),
+            note: Some("Waiting for verification".into()),
+        }]).unwrap();
+        assert_eq!(read(), initial);
+
+        apply(&d, "c", "human", &[Op::Reopen {
+            task: title.into(),
+        }]).unwrap();
+        assert_eq!(read(), initial);
+
+        apply(&d, "c", "human", &[hand("gpt"), hand("claude")]).unwrap();
+        let returned = read();
+        assert_eq!(returned.0, initial.0);
+        assert_eq!(returned.2, initial.2);
+        assert_ne!(returned.1, initial.1);
+        assert_eq!(load_dispatch_snapshot(&d).unwrap().1, reservation_keys);
+
+        apply(&d, "c", "human", &[hand("claude")]).unwrap();
+        assert_eq!(read(), returned);
+
+        apply(&d, "c", "human", &[hand("gpt")]).unwrap();
+        let next = read();
+        assert_ne!(next.1, returned.1);
+        assert_eq!(next.2.as_deref(), Some("gpt"));
+        assert_eq!(load_dispatch_snapshot(&d).unwrap().1, reservation_keys);
+    }
+
+    #[test]
+    fn a_board_note_is_read_back_as_who_changed_what() {
+        use NotedChange::*;
+        let d = dir();
+        // The notes are the ones `apply` writes, so the reader cannot drift from the writer.
+        let note = apply(&d, "c", "claude", &[
+            Op::Take { task: "Fix the pager; then tidy up".into() },
+            Op::Take { task: "Write the test".into() },
+            Op::Done { task: "#2".into() },
+            Op::Block { task: "Publish the notes".into(), note: Some("needs the signing key".into()) },
+        ]).unwrap().unwrap();
+        assert_eq!(noted_changes(&note), Some((noted_name("claude").as_str(), vec![Took(1), Took(2), Finished(2), Blocked(3)])), "{note}");
+        let note = apply(&d, "c", "claude", &[Op::Hand { task: "#1".into(), to: "@gpt".into() }]).unwrap().unwrap();
+        assert_eq!(noted_changes(&note), Some((noted_name("claude").as_str(), vec![Handed { task: 1, to: noted_name("gpt") }])), "{note}");
+        let note = apply(&d, "c", "human", &[
+            Op::Reopen { task: "#2".into() },
+            Op::Priority { task: "#2".into(), priority: Priority::High },
+            Op::Add { title: "Something new".into(), owner: None, priority: Priority::Normal },
+        ]).unwrap().unwrap();
+        assert_eq!(noted_changes(&note), Some((noted_name("human").as_str(), vec![Reopened(2)])), "{note}");
+        // Every task finished, so the note closes with the other progress sentence.
+        let alone = dir();
+        let note = apply(&alone, "c", "gpt", &[Op::Done { task: "Only one. Progress: none".into() }]).unwrap().unwrap();
+        assert_eq!(noted_changes(&note), Some((noted_name("gpt").as_str(), vec![Finished(1)])), "{note}");
+        apply(&alone, "c", "gpt", &[Op::Drop { task: "#1".into() }]).unwrap();
+        // Notes that name no change by anyone, and text that is not a board note.
+        for other in [
+            "Tasks: Consilium reassigned #3 Fix the pager from Claude to ChatGPT because the previous owner is unavailable. Progress: 0 of 1 done (0%).",
+            "Tasks: The human staged 3 unassigned tasks. Progress: 0 of 3 done (0%).",
+            "Tasks: the shared board was updated on PC.",
+            "Claude took #4 elsewhere. Progress: 1 of 2 done (50%).",
+        ] {
+            assert_eq!(noted_changes(other), None, "{other}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(alone);
     }
 
     #[test]
@@ -2644,6 +4310,140 @@ mod tests {
     }
 
     #[test]
+    fn automatic_handoffs_record_workspace_keys_on_first_save_and_recovery() {
+        let root = dir();
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let d = store.dir();
+        let id = store.create("Managed handoff").unwrap().id;
+        let work = crate::chat_workspace::ensure(d, &id).unwrap();
+        let file = work.parent().unwrap().join("tasks.json");
+        let other = store.create("Original chat").unwrap().id;
+        apply(d, &other, "claude", &task_lines("TASK: take Review changes")).unwrap();
+        let before = load_stored(d).unwrap();
+        let expected: Vec<_> = before.records.keys().cloned().collect();
+        assert_eq!(expected.len(), 1);
+        let key = reassign_unavailable(d, &id, &["claude".into()], &["gpt".into()])
+            .unwrap().unwrap();
+        let evidence = || serde_json::from_slice::<WorkspaceTasks>(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(evidence().keys, expected);
+
+        // Reproduce an interrupted transfer whose workspace evidence cannot yet be saved.
+        save_stored(d, &before).unwrap();
+        std::fs::write(&file, b"{").unwrap();
+        assert!(reassign_unavailable(d, &id, &[], &[]).is_err());
+        assert_eq!(load_checked(d).unwrap(), before.board);
+        assert_eq!(std::fs::read(&file).unwrap(), b"{");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(reassign_unavailable(d, &id, &[], &[]).unwrap(), Some(key));
+        assert_eq!(evidence().keys, expected);
+        assert_eq!(load_checked(d).unwrap().tasks[0].owner.as_deref(), Some("gpt"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn managed_chats_accumulate_only_changed_record_keys_on_the_shared_board() {
+        let root = dir();
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let d = store.dir();
+        let id = store.create("Managed").unwrap().id;
+        let other = store.create("Another chat").unwrap().id;
+        stage_plan(d, &other, "Unrelated\nTake this\nFinish this", Priority::Normal).unwrap();
+        assert!(!root.join("chat-workspaces").join(&other).join("tasks.json").exists());
+
+        let work = crate::chat_workspace::ensure(d, &id).unwrap();
+        let file = work.parent().unwrap().join("tasks.json");
+        let (receipt, _) = stage_plan(d, &id, "Unrelated\nNew plan", Priority::Normal).unwrap();
+        assert_eq!(receipt, PlanReceipt { added: 1, skipped: 1 });
+        let (_, held) = apply_with_additions(d, &id, "gpt",
+            &task_lines("TASK: take #2\nTASK: done #3\nTASK: add Held task"), Additions::Hold).unwrap();
+        assert_eq!(held.count, 1);
+        apply(d, &id, "gpt", &task_lines("TASK: done #2\nTASK: add New request")).unwrap();
+        let evidence: WorkspaceTasks = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(evidence.version, 1);
+        assert_eq!(evidence.conversation, id);
+        let stored = load_stored(d).unwrap();
+        assert_eq!(stored.board.tasks.len(), 5);
+        let expected: Vec<_> = stored.records.values().filter(|record| record.task.title != "Unrelated")
+            .map(|record| record.key.clone()).collect();
+        assert_eq!(evidence.keys, expected);
+        assert_eq!(load(d, &other), stored.board);
+        assert!(!work.join("tasks.json").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn managed_followups_record_only_accepted_keys_and_fail_closed_on_invalid_evidence() {
+        let root = dir();
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let d = store.dir();
+        let id = store.create("Managed follow-ups").unwrap().id;
+        let work = crate::chat_workspace::ensure(d, &id).unwrap();
+        let file = work.parent().unwrap().join("tasks.json");
+        apply(d, &id, "gpt", &task_lines("TASK: take Review parser")).unwrap();
+        let initial = std::fs::read(&file).unwrap();
+        let ops = task_lines("TASK: add Cover invalid input\nTASK: add Cover invalid input!\nTASK: done #2");
+        let (_, held) = apply_with_additions(d, &id, "gpt", &ops, Additions::FollowUp).unwrap();
+        assert_eq!(held.count, 2);
+        let stored = load_stored(d).unwrap();
+        let expected: Vec<_> = stored.records.keys().cloned().collect();
+        let evidence: WorkspaceTasks = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(evidence.keys, expected);
+        assert_eq!(stored.board.tasks[1].status, Status::Todo);
+        assert!(stored.board.tasks[1].owner.is_none());
+        assert_ne!(initial, std::fs::read(&file).unwrap());
+        let before = std::fs::read(&file).unwrap();
+        let retry = task_lines("TASK: add COVER   INVALID INPUT");
+        assert!(apply_with_additions(d, &id, "gpt", &retry, Additions::FollowUp).unwrap().0.is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        std::fs::write(&file, "{").unwrap();
+        let next = task_lines("TASK: add Check unicode input");
+        assert!(apply_with_additions(d, &id, "gpt", &next, Additions::FollowUp).is_err());
+        assert_eq!(load_checked(d).unwrap(), stored.board);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn invalid_chat_task_evidence_is_preserved_and_prevents_a_partial_board_commit() {
+        let root = dir();
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let d = store.dir();
+        let id = store.create("Protected").unwrap().id;
+        let work = crate::chat_workspace::ensure(d, &id).unwrap();
+        let file = work.parent().unwrap().join("tasks.json");
+        stage_plan(d, &id, "Original", Priority::Normal).unwrap();
+        let before = load_checked(d).unwrap();
+        let missing = "offline:0000000000000001";
+        for invalid in [
+            "{".to_owned(),
+            serde_json::json!({"version":2,"conversation":id,"keys":[missing]}).to_string(),
+            serde_json::json!({"version":1,"conversation":"other","keys":[missing]}).to_string(),
+            serde_json::json!({"version":1,"conversation":id,"keys":["1"]}).to_string(),
+            serde_json::json!({"version":1,"conversation":id,"keys":[missing,missing]}).to_string(),
+        ] {
+            std::fs::write(&file, &invalid).unwrap();
+            assert!(apply(d, &id, "gpt", &task_lines("TASK: take #1")).is_err());
+            assert!(stage_plan(d, &id, "New task", Priority::Normal).is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+            assert_eq!(load_checked(d).unwrap(), before);
+        }
+        // A key left by an interrupted commit remains unresolved even after newer work.
+        let prior = serde_json::json!({"version":1,"conversation":id,"keys":[missing]});
+        std::fs::write(&file, prior.to_string()).unwrap();
+        apply(d, &id, "gpt", &task_lines("TASK: done #1")).unwrap();
+        let evidence: WorkspaceTasks = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(evidence.keys.len(), 2);
+        assert!(evidence.keys.iter().any(|key| key == missing));
+        let other = root.join("outside.json");
+        std::fs::hard_link(&file, &other).unwrap();
+        assert!(stage_plan(d, &id, "Another task", Priority::Normal).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), std::fs::read(&other).unwrap());
+        assert_eq!(load_checked(d).unwrap().tasks.len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn staging_a_plan_is_repeatable_and_keeps_tasks_unassigned() {
         let root = std::env::temp_dir().join(format!("consilium-plan-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -2710,7 +4510,7 @@ mod tests {
             next: 7,
         };
         replace(&d, "c", &original).unwrap();
-        let note = reassign_unavailable(
+        let transfer_key = reassign_unavailable(
             &d,
             "c",
             &["claude".into()],
@@ -2718,6 +4518,10 @@ mod tests {
         )
         .unwrap()
         .expect("active work is reassigned");
+        let note = transfer_key
+            .with_pending(&d, "c", |text| Ok(text.to_owned()))
+            .unwrap()
+            .expect("the transfer must have a pending receipt");
         let reassigned = load(&d, "c");
         let owners: Vec<_> = reassigned.tasks.iter().map(|task| task.owner.as_deref()).collect();
         assert_eq!(owners, vec![
@@ -2742,11 +4546,11 @@ mod tests {
                 &[],
             )
             .unwrap()
-            .as_deref(),
-            Some(note.as_str()),
+            .as_ref(),
+            Some(&transfer_key),
             "a retry finishes the saved publication even after ownership changed",
         );
-        acknowledge_reassignment(&d, "c", &note).unwrap();
+        acknowledge_reassignment(&d, "c", &transfer_key).unwrap();
         assert!(reassign_unavailable(
             &d,
             "c",
@@ -2756,6 +4560,540 @@ mod tests {
         .unwrap()
         .is_none(), "a repeated failover is idempotent");
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn checkpoint_survives_collision_before_transfer() {
+        check_checkpoint_after_collision(false);
+    }
+
+    #[test]
+    fn fresh_checkpoint_after_renumbering_survives_later_relabel() {
+        check_checkpoint_after_collision(true);
+    }
+
+    fn check_checkpoint_after_collision(fresh_dispatch: bool) {
+        let a = dir();
+        let b = dir();
+
+        let prepare = |d: &std::path::Path, title: &str| {
+            apply(
+                d,
+                "c",
+                "human",
+                &[Op::Add {
+                    title: title.into(),
+                    owner: Some("claude".into()),
+                    priority: Priority::Normal,
+                }],
+            )
+            .unwrap();
+
+            let issued = handoff::load_dispatch(d).unwrap();
+            let binding = handoff::issued_binding(&issued.bindings[&1], 1);
+            let event: crate::store::Event = serde_json::from_value(
+                serde_json::json!({
+                    "id": uuid::Uuid::new_v4().to_string(),
+                    "seq": 1, "ts": 1, "conversation": "c",
+                    "sender": "claude", "kind": "message", "to": [],
+                    "text": format!(
+                        "HANDOFF #1\nTask binding: {binding}\nRemaining steps: Resume original work\nEND HANDOFF"
+                    ),
+                    "via": null, "source_event": null,
+                }),
+            )
+            .unwrap();
+            (issued.keys[&1].clone(), event)
+        };
+
+        let (key_a, event_a) = prepare(&a, "Offline A");
+        let (key_b, event_b) = prepare(&b, "Offline B");
+        assert_ne!(key_a, key_b);
+
+        let from_a = snapshot(&a).unwrap();
+        let from_b = snapshot(&b).unwrap();
+        assert!(merge_snapshot(&a, &from_b).unwrap());
+        assert!(merge_snapshot(&b, &from_a).unwrap());
+
+        let merged = load_dispatch_snapshot(&a).unwrap();
+        assert_eq!(load_dispatch_snapshot(&b).unwrap(), merged);
+        let (_, keys) = merged;
+
+        // Use the replica whose original #1 has become #2.
+        let (d, original) = if keys[&2] == key_a {
+            assert_eq!(keys[&1], key_b);
+            (&a, event_a)
+        } else {
+            assert_eq!(keys[&2], key_b);
+            assert_eq!(keys[&1], key_a);
+            (&b, event_b)
+        };
+
+        // A later packet cannot reuse the old dispatch token
+        // under a number for which that token was never issued.
+        let mut relabelled = original.clone();
+        relabelled.id = uuid::Uuid::new_v4().to_string();
+        relabelled.seq = 2;
+        relabelled.ts = 2;
+        relabelled.text = original
+            .text
+            .replacen("HANDOFF #1\n", "HANDOFF #2\n", 1)
+            .replace("Resume original work", "Unrelated packet");
+        let mut events = vec![original];
+        let expected_steps = if fresh_dispatch {
+            let current = handoff::load_dispatch(d).unwrap();
+            assert_eq!(current.keys, keys);
+            let assignment = &current.bindings[&2];
+            let binding = handoff::issued_binding(assignment, 2);
+            let prior = handoff::issued_binding(assignment, 1);
+            assert_ne!(binding, prior);
+            assert!(events[0].text.contains(&format!("Task binding: {prior}\n")));
+            let mut fresh = events[0].clone();
+            fresh.id = uuid::Uuid::new_v4().to_string();
+            fresh.seq = 2;
+            fresh.ts = 2;
+            fresh.text = format!(
+                "HANDOFF #2\nTask binding: {binding}\nRemaining steps: Resume newer work\nEND HANDOFF"
+            );
+            events.push(fresh);
+            relabelled.seq = 3;
+            relabelled.ts = 3;
+            "Resume newer work"
+        } else {
+            "Resume original work"
+        };
+        events.push(relabelled);
+
+        let receipt = reassign_with_capacity(
+            d,
+            "c",
+            &["claude".into()],
+            &["gpt".into()],
+            &Default::default(),
+            Some(&events),
+        )
+        .unwrap()
+        .expect("transfer after reconciliation");
+
+        acknowledge_reassignment(d, "c", &receipt).unwrap();
+        assert!(!has_pending_reassignment(d, "c"));
+
+        let restored = handoff::load_dispatch(d).unwrap();
+        assert_eq!(restored.keys, keys);
+        let reserved = std::collections::HashSet::from([1, 2]);
+        let refs = handoff::owned(
+            &restored.board,
+            "gpt",
+            &reserved,
+            &restored.keys,
+            &restored.bindings,
+            &restored.incoming,
+        );
+
+        assert!(!refs.contains_key(&1));
+        assert!(handoff::for_granted(&refs, &[1], &events).is_empty());
+        let context = handoff::for_granted(&refs, &[2], &events);
+        assert!(context.contains("Handoff #2 from claude"));
+        assert!(context.contains(&format!("Remaining steps: {expected_steps}")));
+        if fresh_dispatch {
+            assert!(!context.contains("Resume original work"));
+        }
+        assert!(!context.contains("Unrelated packet"));
+        assert_eq!(context.matches("Remaining steps:").count(), 1);
+
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
+    }
+
+    #[test]
+    fn pending_reassignment_survives_real_replica_collision() {
+        let a = dir();
+        let b = dir();
+
+        // Both replicas independently create #1 and persist a real
+        // transfer before learning about the other replica.
+        let mut offline_checkpoints = Vec::new();
+        let mut prepare = |d: &std::path::Path, title: &str, target: &str| {
+            apply(
+                d,
+                "c",
+                "human",
+                &[Op::Add {
+                    title: title.into(),
+                    owner: Some("claude".into()),
+                    priority: Priority::Normal,
+                }],
+            )
+            .unwrap();
+
+            let (_, original_keys) = load_dispatch_snapshot(d).unwrap();
+            let outgoing_dispatch = handoff::load_dispatch(d).unwrap();
+            assert_eq!(outgoing_dispatch.keys, original_keys);
+            let binding = outgoing_dispatch.bindings[&1].clone();
+            let issued_token = handoff::issued_binding(&binding, 1);
+            let event: crate::store::Event = serde_json::from_value(serde_json::json!({
+                "id": format!("offline-{target}"),
+                "seq": 1, "ts": 1, "conversation": "c",
+                "sender": "claude", "kind": "message", "to": [],
+                "text": format!(
+                    "HANDOFF #1\nTask binding: {issued_token}\nRemaining steps: Resume {target}\nEND HANDOFF"
+                ),
+                "via": null, "source_event": null,
+            }))
+            .unwrap();
+            let saved = handoff::references(
+                std::slice::from_ref(&event),
+                "c",
+                &["claude".into()],
+            )
+            .latest("claude", &binding)
+            .expect("the original owner supplied a bound checkpoint");
+
+            let transfer = reassign_with_capacity(
+                d,
+                "c",
+                &["claude".into()],
+                &[target.into()],
+                &Default::default(),
+                Some(std::slice::from_ref(&event)),
+            )
+            .unwrap()
+            .expect("offline reassignment must create a receipt");
+
+            let (board, keys) = load_dispatch_snapshot(d).unwrap();
+            assert_eq!(board.tasks.len(), 1);
+            let task = board.tasks.into_iter().next().unwrap();
+            assert_eq!(task.id, 1);
+            assert_eq!(task.owner.as_deref(), Some(target));
+            let pending = load_pending_reassignment(d, "c").unwrap().unwrap();
+            offline_checkpoints.push(event);
+            assert!(pending.receipt_id.is_some());
+            assert_eq!(pending.changes.len(), 1);
+            assert_eq!(task.note.as_ref(), Some(&saved));
+            assert_eq!(pending.changes[0].note.as_ref(), Some(&saved));
+            assert_eq!(pending.publication_key(), transfer);
+            assert_eq!(pending.changes[0].task, 1);
+            assert_eq!(pending.changes[0].task_key.as_ref(), Some(&keys[&1]));
+            (keys[&1].clone(), task, transfer)
+        };
+
+        let (key_a, task_a, transfer_a) =
+            prepare(&a, "Offline task from replica A", "gpt");
+        let (key_b, task_b, transfer_b) =
+            prepare(&b, "Offline task from replica B", "gemini");
+        assert_ne!(key_a, key_b);
+        assert_ne!(task_a.note, task_b.note);
+
+        let from_a = snapshot(&a).unwrap();
+        let from_b = snapshot(&b).unwrap();
+        assert!(merge_snapshot(&a, &from_b).unwrap());
+        assert!(merge_snapshot(&b, &from_a).unwrap());
+
+        let merged = load_dispatch_snapshot(&a).unwrap();
+        assert_eq!(load_dispatch_snapshot(&b).unwrap(), merged);
+        let (board, keys) = &merged;
+        assert_eq!(board.tasks.len(), 2);
+
+        // Select the renumbered replica without assuming UUID ordering.
+        let (d, mut moved, untouched, original, unrelated) = if keys[&2] == key_a {
+            assert_eq!(keys[&1], key_b);
+            (&a, task_a, task_b, transfer_a, transfer_b)
+        } else {
+            assert_eq!(keys[&2], key_b);
+            assert_eq!(keys[&1], key_a);
+            (&b, task_b, task_a, transfer_b, transfer_a)
+        };
+
+        moved.id = 2;
+        assert_eq!(board.tasks.iter().find(|t| t.id == 2), Some(&moved));
+        assert_eq!(board.tasks.iter().find(|t| t.id == 1), Some(&untouched));
+
+        // The merged board has renumbered the task while the durable
+        // receipt still identifies its original display number.
+        let before_receipt = load_pending_reassignment(d, "c").unwrap().unwrap();
+        assert_eq!(before_receipt.changes.len(), 1);
+        assert_eq!(before_receipt.changes[0].task, 1);
+        assert_eq!(before_receipt.changes[0].task_key.as_ref(), Some(&keys[&2]));
+        assert_eq!(before_receipt.changes[0].note, moved.note);
+        assert_eq!(before_receipt.publication_key(), original);
+        assert!(before_receipt.note.contains("reassigned #1 "));
+        assert_ne!(keys[&1], keys[&2]);
+
+        let replacement_bytes = serde_json::to_vec(
+            board.tasks.iter().find(|task| task.id == 1).unwrap(),
+        )
+        .unwrap();
+
+        let current = reassign_unavailable(d, "c", &[], &[])
+            .unwrap()
+            .expect("renumbering must retain the pending transfer");
+        let corrected = load_pending_reassignment(d, "c").unwrap().unwrap();
+        assert_eq!(current, original);
+        assert_eq!(corrected.publication_key(), current);
+        assert_eq!(corrected.changes.len(), 1);
+        assert_eq!(corrected.changes[0].task, 2);
+        assert_eq!(corrected.changes[0].task_key.as_ref(), Some(&keys[&2]));
+        assert!(corrected.note.contains("#2"));
+        let change = &corrected.changes[0];
+        assert_eq!(change.from, "claude");
+        assert_eq!(Some(change.to.as_str()), moved.owner.as_deref());
+        assert_eq!(change.status, moved.status);
+        assert_eq!(change.updated, moved.updated);
+        assert_eq!(change.note, moved.note);
+        assert_ne!(change.note, untouched.note);
+        let replay_text = current
+            .with_pending(d, "c", |text| Ok(text.to_owned()))
+            .unwrap();
+        assert_eq!(replay_text.as_ref(), Some(&corrected.note));
+
+        let recovered = load_dispatch_snapshot(d).unwrap();
+        assert_eq!(recovered, merged);
+        let (replayed_board, replayed_keys) = &recovered;
+        let replacement = replayed_board.tasks.iter().find(|task| task.id == 1).unwrap();
+        assert_eq!(serde_json::to_vec(replacement).unwrap(), replacement_bytes);
+        assert_eq!(replayed_keys[&1], keys[&1]);
+        assert_eq!(replayed_keys[&2], keys[&2]);
+
+        let recovered_task = replayed_board.tasks.iter().find(|task| task.id == 2).unwrap();
+        assert_eq!(recovered_task.owner, moved.owner);
+        assert_eq!(recovered_task.note, moved.note);
+        assert!(recovered_task.note.is_some());
+        assert_ne!(recovered_task.note, replacement.note);
+        assert_eq!(corrected.publication_key(), before_receipt.publication_key());
+
+        // Exercise the engine's checkpoint lookup with both replica events.
+        let recipient = recovered_task.owner.as_deref().unwrap();
+        let reserved = std::collections::HashSet::from([2]);
+        let replayed_dispatch = handoff::load_dispatch(d).unwrap();
+        assert_eq!(&replayed_dispatch.board, replayed_board);
+        assert_eq!(&replayed_dispatch.keys, replayed_keys);
+        let refs = handoff::owned(
+            &replayed_dispatch.board,
+            recipient,
+            &reserved,
+            &replayed_dispatch.keys,
+            &replayed_dispatch.bindings,
+            &replayed_dispatch.incoming,
+        );
+        assert!(refs.contains_key(&2), "the recovered reservation must retain its checkpoint");
+        assert_eq!(offline_checkpoints.len(), 2);
+        assert!(handoff::for_granted(&refs, &[1], &offline_checkpoints).is_empty());
+
+        let context = handoff::for_granted(&refs, &[2], &offline_checkpoints);
+        assert!(context.contains("Handoff #2 from claude"));
+        assert!(context.contains(&format!("Remaining steps: Resume {recipient}")));
+        assert_eq!(context.matches("Remaining steps: Resume ").count(), 1);
+        assert!(!context.contains("Handoff #1 from claude"));
+
+        let path = reassignment_path(d, "c");
+        let durable = std::fs::read(&path).unwrap();
+        assert!(acknowledge_reassignment(d, "c", &unrelated).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), durable);
+
+        for _ in 0..2 {
+            assert_eq!(
+                reassign_unavailable(d, "c", &[], &[]).unwrap().as_ref(),
+                Some(&current)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), durable);
+            assert_eq!(load_dispatch_snapshot(d).unwrap(), merged);
+        }
+
+        acknowledge_reassignment(d, "c", &current).unwrap();
+        assert!(!has_pending_reassignment(d, "c"));
+
+        // Create a genuine successor and reject the preceding worker.
+        let successor = reassign_unavailable(
+            d,
+            "c",
+            &[moved.owner.clone().unwrap()],
+            &["claude".into()],
+        )
+        .unwrap()
+        .expect("a later transfer must have its own receipt");
+        assert_ne!(successor, current);
+        let successor_bytes = std::fs::read(&path).unwrap();
+        let stale: Result<Option<String>, _> = current.with_pending(d, "c", |_| {
+            panic!("a superseded worker reached the publication callback")
+        });
+        assert!(stale.is_err(), "a superseded publication key must be rejected");
+        assert_eq!(std::fs::read(&path).unwrap(), successor_bytes);
+        let retained = load_pending_reassignment(d, "c").unwrap().unwrap();
+        assert_eq!(retained.publication_key(), successor);
+        assert_eq!(
+            successor.with_pending(d, "c", |text| Ok(text.to_owned())).unwrap(),
+            Some(retained.note)
+        );
+        assert!(acknowledge_reassignment(d, "c", &current).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), successor_bytes);
+        acknowledge_reassignment(d, "c", &successor).unwrap();
+        assert!(!has_pending_reassignment(d, "c"));
+
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
+    }
+
+    #[test]
+    fn pending_reassignment_replay_follows_stable_identity_after_number_collision() {
+        let d = dir();
+        let task = |id| Task {
+            id,
+            title: format!("Task {id}"),
+            owner: Some("claude".into()),
+            status: Status::Doing,
+            priority: Priority::Normal,
+            effort: Effort::Normal,
+            note: None,
+            by: "claude".into(),
+            updated: 1,
+        };
+        replace(&d, "c", &Board { tasks: vec![task(1), task(2)], next: 3 }).unwrap();
+        let dispatch = crate::tasks::handoff::load_dispatch(&d).unwrap();
+        let keys = dispatch.keys;
+        // A saved receipt still names the old display number. Reconciliation
+        // has moved its record to #2 and a different record now occupies #1.
+        let pending = PendingReassignment {
+            receipt_id: Some(uuid::Uuid::new_v4().to_string()),
+            note: "Tasks: fixture reassignment".into(),
+            changes: vec![ReassignmentChange {
+                source_binding: Some(dispatch.bindings[&2].clone()),
+                source_revision: Some(source_revision(&d, 2)),
+                recipient_binding: None,
+                task: 1,
+                task_key: Some(keys[&2].clone()),
+                from: "claude".into(),
+                to: "gpt".into(),
+                status: Status::Doing,
+                note: None,
+                updated: 2,
+            }],
+        };
+        // Older receipts omit task_key when serialized. Neither an unbound
+        // receipt nor a mixed batch may move tasks or publish a stale note.
+        let mut legacy = pending.clone();
+        legacy.receipt_id = None;
+        legacy.changes[0].task_key = None;
+        let mut mixed = legacy.clone();
+        let mut valid = pending.changes[0].clone();
+        valid.task = 2;
+        mixed.changes.insert(0, valid);
+        let mut empty = pending.clone();
+        empty.changes.clear();
+        let before = load_dispatch_snapshot(&d).unwrap();
+        let path = reassignment_path(&d, "c");
+
+        let mut unbound_source = pending.clone();
+        unbound_source.changes[0].source_binding = None;
+        let mut unversioned = pending.clone();
+        unversioned.changes[0].source_revision = None;
+        for receipt in [empty, legacy, mixed, unbound_source, unversioned] {
+            save_pending_reassignment(&d, "c", &receipt).unwrap();
+            let saved = std::fs::read(&path).unwrap();
+            for _ in 0..2 {
+                let error = reassign_unavailable(&d, "c", &[], &[])
+                    .expect_err("invalid receipt must require review");
+                assert!(error.contains("manual review"), "{error}");
+                assert_eq!(load_dispatch_snapshot(&d).unwrap(), before);
+                assert_eq!(std::fs::read(&path).unwrap(), saved);
+            }
+        }
+
+        save_pending_reassignment(&d, "c", &pending).unwrap();
+        let transfer_key = reassign_unavailable(&d, "c", &[], &[])
+            .unwrap()
+            .expect("recover the renumbered task");
+        let receipt = transfer_key
+            .with_pending(&d, "c", |text| Ok(text.to_owned()))
+            .unwrap()
+            .expect("the transfer must have a pending receipt");
+        let recovered = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        assert_eq!(recovered.receipt_id, pending.receipt_id);
+        assert!(recovered.receipt_id.is_some());
+        let (after, current_keys) = load_dispatch_snapshot(&d).unwrap();
+        assert_eq!(current_keys, keys);
+        assert_eq!(
+            after.tasks.iter().find(|task| task.id == 1),
+            before.0.tasks.iter().find(|task| task.id == 1)
+        );
+        let moved = after.tasks.iter().find(|task| task.id == 2).unwrap();
+        assert_eq!(moved.owner.as_deref(), Some("gpt"));
+        assert_eq!(
+            receipt,
+            format!(
+                "Tasks: Consilium reassigned #2 Task 2 from {} to {} because the previous owner is unavailable. {}",
+                name("claude"),
+                name("gpt"),
+                after.progress()
+            )
+        );
+
+        let corrected = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        assert_eq!(corrected.changes.len(), 1);
+        assert_eq!(corrected.changes[0].task, 2);
+        assert_eq!(corrected.changes[0].task_key.as_ref(), Some(&keys[&2]));
+        assert_eq!(corrected.note, receipt);
+        let durable = std::fs::read(&path).unwrap();
+        // Renumbering preserves the transfer identity.
+        assert_eq!(pending.publication_key(), transfer_key);
+        // Matching text alone cannot acknowledge a marked receipt.
+        let mut unmarked = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        unmarked.receipt_id = None;
+        assert!(acknowledge_reassignment(&d, "c", &unmarked.publication_key()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), durable);
+
+        for _ in 0..2 {
+            assert_eq!(
+                reassign_unavailable(&d, "c", &[], &[]).unwrap().as_ref(),
+                Some(&transfer_key)
+            );
+            assert_eq!(load_dispatch_snapshot(&d).unwrap().0, after);
+            assert_eq!(std::fs::read(&path).unwrap(), durable);
+        }
+
+        // A separate planning operation changes the progress summary
+        // while this transfer is waiting for acknowledgement.
+        let (added, _) = stage_plan(
+            &d,
+            "c",
+            "Unrelated task during receipt recovery",
+            Priority::Normal,
+        )
+        .unwrap();
+        assert_eq!(added.added, 1);
+        let advanced = load_dispatch_snapshot(&d).unwrap();
+        assert_ne!(advanced.0.progress(), after.progress());
+        for _ in 0..2 {
+            let replay = reassign_unavailable(&d, "c", &[], &[]).unwrap();
+            assert_eq!(replay.as_ref(), Some(&transfer_key));
+            assert_eq!(load_dispatch_snapshot(&d).unwrap(), advanced);
+            assert_eq!(std::fs::read(&path).unwrap(), durable);
+        }
+
+        let mut successor = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        assert_eq!(successor.note, receipt);
+        let prior_id = successor.receipt_id.clone().unwrap();
+        acknowledge_reassignment(&d, "c", &transfer_key).unwrap();
+        assert!(!has_pending_reassignment(&d, "c"));
+
+        // Another worker completes the first transfer. A later transfer
+        // has identical wording but a different durable identity.
+        let next_id = uuid::Uuid::new_v4().to_string();
+        assert_ne!(next_id, prior_id);
+        successor.receipt_id = Some(next_id);
+        save_pending_reassignment(&d, "c", &successor).unwrap();
+        assert!(
+            acknowledge_reassignment(&d, "c", &transfer_key).is_err(),
+            "a stale worker must not acknowledge a newer receipt"
+        );
+        let retained = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        assert_eq!(retained.receipt_id, successor.receipt_id);
+        assert_eq!(retained.note, successor.note);
+        let latest = reassign_unavailable(&d, "c", &[], &[])
+            .unwrap()
+            .expect("newer transfer must remain recoverable");
+        acknowledge_reassignment(&d, "c", &latest).unwrap();
+        assert!(!has_pending_reassignment(&d, "c"));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -2795,6 +5133,85 @@ mod tests {
         assert_eq!(owners, vec!["gpt", "gemini"]);
         assert_eq!(copy.tasks[0].by, "claude-msi-agent47");
         assert_eq!(name("gemini-lukes-mbp"), "Gemini (lukes-mbp)");
+    }
+
+    #[test]
+    fn numbered_blockers_keep_separators_inside_the_reason() {
+        for sep in [" - ", " -- ", " — ", ": ", " because "] {
+            let reason = "cargo test -- --nocapture — failed: check #1 - missing file";
+            let arg = format!("#2{sep}{reason}");
+            assert_eq!(split_reason(&arg), ("#2".into(), Some(reason.into())), "{arg}");
+        }
+        // A title can itself contain a colon or a hyphen.
+        assert_eq!(split_reason("UI: editor - selection — needs review"),
+            ("UI: editor - selection".into(), Some("needs review".into())));
+    }
+
+    #[test]
+    fn checked_handoff_saves_the_same_recipient_as_the_mention() {
+        let d = dir();
+        let who = "qwen";
+        apply(&d, "chat", who, &task_lines("TASK: take Review docs\nTASK: take Repair parser")).unwrap();
+        let snapshot = handoff::load_dispatch(&d).unwrap();
+        let guard = CheckHandoff::Reserved {
+            id: 2, binding: handoff::issued_binding(&snapshot.bindings[&2], 2),
+        };
+        let ops = task_lines("TASK: hand #1 to @claude\nTASK: hand #2 to @ChatGPT");
+        let (change, held) = apply_reply(&d, "chat", who, &ops, Additions::Hold, Some(&guard)).unwrap();
+        let board = load(&d, "chat");
+        assert_eq!(held.count, 0);
+        assert_eq!(board.tasks[0], snapshot.board.tasks[0]);
+        let mentioned = crate::prompt::mentioned_agents("@ChatGPT");
+        assert_eq!(mentioned, ["gpt"]);
+        assert_eq!(change.checked_recipient.as_ref(), mentioned.first());
+        assert_eq!(board.tasks[1].owner, change.checked_recipient);
+        let (retry, held) = apply_reply(&d, "chat", who, &ops, Additions::Hold, Some(&guard)).unwrap();
+        assert!(retry.checked_recipient.is_none() && held.count == 1);
+        assert_eq!(load(&d, "chat").tasks, board.tasks);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn handoff_mentions_use_original_handles_even_when_owner_ids_differ() {
+        let text = "TASK: hand #1 to @ChatGPT\n```text\nTASK: give #2 to @claude\n```\nTASK: handoff #3 to @ChatGPT-Desk";
+        assert_eq!(handoff_targets(text).collect::<Vec<_>>(), ["@ChatGPT", "@ChatGPT-Desk"]);
+        assert_eq!(task_lines(text), task_lines("TASK: hand #1 to @gpt\nTASK: hand #3 to @gpt-desk"));
+    }
+
+    #[test]
+    fn handoff_aliases_keep_the_linked_computer_and_leave_unknown_handles_alone() {
+        let mut b = Board::default();
+        b.apply("claude", &Op::Take { task: "Check linked build".into() }, 1);
+        let hand = |to: &str| task_lines(&format!("TASK: hand #1 to {to}")).remove(0);
+        b.apply("claude", &hand("@ChatGPT-other-host"), 2).unwrap();
+        assert_eq!(b.tasks[0].owner.as_deref(), Some("gpt-other-host"));
+        localize(&mut b, "other-host", Some("here"));
+        assert_eq!(b.tasks[0].owner.as_deref(), Some("gpt"));
+        b.apply("gpt", &hand("@externalmodel-other-host"), 3).unwrap();
+        assert_eq!(b.tasks[0].owner.as_deref(), Some("externalmodel-other-host"));
+    }
+
+    #[test]
+    fn failed_check_without_cloud_blocks_only_the_reserved_row_with_the_full_reason() {
+        let d = dir();
+        let who = "qwen";
+        apply(&d, "chat", who, &task_lines("TASK: take Review docs\nTASK: take Repair parser")).unwrap();
+        let snapshot = handoff::load_dispatch(&d).unwrap();
+        let guard = CheckHandoff::Reserved {
+            id: 2, binding: handoff::issued_binding(&snapshot.bindings[&2], 2),
+        };
+        let failed = crate::local_focus::check_gave_up("cargo test -- --nocapture", 3, "missing file", Some(2));
+        let reply = crate::local_focus::hand_over(&failed, who, &snapshot.board, None, true, Some(&guard)).unwrap();
+        let (change, held) = apply_reply(&d, "chat", who, &task_lines(&reply), Additions::Hold, Some(&guard)).unwrap();
+        assert!(change.note.is_some() && held.count == 0, "{reply}");
+        assert!(change.checked_recipient.is_none());
+        let board = load(&d, "chat");
+        assert_eq!(board.tasks.len(), 2);
+        assert_eq!(board.tasks[0], snapshot.board.tasks[0]);
+        assert_eq!(board.tasks[1].status, Status::Blocked);
+        assert_eq!(board.tasks[1].note.as_deref(),
+            Some("beyond a local model: `cargo test -- --nocapture` fails 3 times: missing file"));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
@@ -2880,13 +5297,88 @@ mod tests {
         let add = task_lines("TASK: take Existing task");
         apply(&d, "chat", "gpt", &add).unwrap();
         let ops = task_lines("TASK: done #1\nTASK: add Optional future feature\nTASK: take Unrequested work");
-        let (note, held) = apply_with_additions(&d, "chat", "gpt", &ops, false).unwrap();
-        assert_eq!(held, 2);
+        let (note, held) = apply_with_additions(&d, "chat", "gpt", &ops, Additions::Hold).unwrap();
+        assert_eq!(held.count, 2);
         assert!(note.unwrap().contains("finished #1"));
         assert_eq!(load(&d, "chat").tasks.len(), 1);
         assert_eq!(load(&d, "chat").tasks[0].status, Status::Done);
-        assert!(apply_with_additions(&d, "chat", "gpt", &task_lines("TASK: add Newly assigned work"), true).unwrap().0.is_some());
+        assert!(apply_with_additions(&d, "chat", "gpt", &task_lines("TASK: add Newly assigned work"), Additions::Direct).unwrap().0.is_some());
         assert_eq!(load(&d, "chat").tasks.len(), 2);
+    }
+
+    #[test]
+    fn followups_are_unassigned_and_cannot_be_started_or_promoted_in_the_creating_reply() {
+        let d = dir();
+        apply(&d, "chat", "gpt", &task_lines("TASK: take Review parser")).unwrap();
+        let ops = task_lines("TASK: add Check invalid input\nTASK: take Compare unicode errors\nTASK: done Phantom finish\nTASK: blocked Phantom blocker - retry\nTASK: hand #2 to @claude\nTASK: priority #3 high\nTASK: done Check   invalid input\nTASK: take #99.\nTASK: done #1");
+        let (note, held) = apply_with_additions(&d, "chat", "gpt", &ops, Additions::FollowUp).unwrap();
+        assert!(note.unwrap().contains("follow-up to #1"));
+        assert_eq!(held.count, 6);
+        assert_eq!(held.reasons.len(), 3);
+        let board = load(&d, "chat");
+        assert_eq!(board.tasks.len(), 3);
+        assert_eq!(board.tasks[0].status, Status::Done);
+        assert!(board.tasks[1..].iter().all(|t| t.owner.is_none() && t.status == Status::Todo
+            && t.priority == Priority::Normal && t.by == "gpt"));
+        let more = task_lines("TASK: add Outside current work");
+        assert!(apply_with_additions(&d, "chat", "gpt", &more, Additions::FollowUp).unwrap().0.is_none());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn followups_need_an_unambiguous_existing_assignment_and_cannot_bootstrap_a_parent() {
+        let d = dir();
+        apply(&d, "chat", "human", &task_lines("TASK: add Original work")).unwrap();
+        let ops = task_lines("TASK: take #1\nTASK: add Independent work");
+        let (_, held) = apply_with_additions(&d, "chat", "gpt", &ops, Additions::FollowUp).unwrap();
+        assert_eq!(held.count, 1);
+        apply(&d, "chat", "gpt", &task_lines("TASK: take Other work")).unwrap();
+        let add = task_lines("TASK: add Follow-up");
+        let (note, held) = apply_with_additions(&d, "chat", "gpt", &add, Additions::FollowUp).unwrap();
+        assert!(note.is_none() && held.count == 1);
+        let ops = task_lines("TASK: take #2\nTASK: add Follow-up");
+        let (note, held) = apply_with_additions(&d, "chat", "gpt", &ops, Additions::FollowUp).unwrap();
+        assert!(note.unwrap().contains("follow-up to #2"));
+        assert_eq!(held.count, 0);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn addition_caps_cover_title_takes_across_replies_and_ignore_blocked_rows() {
+        let d = dir();
+        apply(&d, "chat", "gpt", &task_lines("TASK: take Current work\nTASK: blocked Existing blocker - waiting")).unwrap();
+        let ops = task_lines("TASK: add One\nTASK: take Two\nTASK: add Three\nTASK: add Four");
+        let (_, held) = apply_with_additions(&d, "chat", "gpt", &ops, Additions::FollowUp).unwrap();
+        assert_eq!(held.count, 1);
+        assert!(held.reasons[0].contains("three additions"));
+        let ops = task_lines("TASK: add Four\nTASK: add Five");
+        let (_, held) = apply_with_additions(&d, "chat", "gpt", &ops, Additions::FollowUp).unwrap();
+        assert_eq!(held.count, 1);
+        assert!(held.reasons[0].contains("five unfinished"));
+        assert_eq!(load(&d, "chat").tasks.len(), 6);
+        apply(&d, "chat", "human", &task_lines("TASK: add A\nTASK: add B\nTASK: add C\nTASK: add D")).unwrap();
+        assert_eq!(load(&d, "chat").tasks.len(), 10);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn retry_of_a_linked_followup_is_refused_but_similar_titles_are_only_hints() {
+        let a = dir();
+        let b = dir();
+        let start = task_lines("TASK: take Let AIs add new tasks to the board during existing work, with duplicate and flood protection");
+        apply(&a, "chat", "gpt", &start).unwrap();
+        let add = task_lines("TASK: add Allow AIs to add independent board tasks while existing work is in progress");
+        let (note, held) = apply_with_additions(&a, "chat", "gpt", &add, Additions::FollowUp).unwrap();
+        assert_eq!(held.count, 0);
+        assert!(note.unwrap().contains("possible duplicate of #1"));
+        merge_snapshot(&b, &snapshot(&a).unwrap()).unwrap();
+        let retry = task_lines("TASK: add ALLOW AIs to add independent board tasks while existing work is in progress!");
+        let (note, held) = apply_with_additions(&b, "elsewhere", "claude", &retry, Additions::Direct).unwrap();
+        assert!(note.is_none());
+        assert!(held.reasons[0].contains("already on the board as #2"));
+        assert_eq!(load(&b, "elsewhere").tasks.len(), 2);
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
     }
 
     #[test]
@@ -2936,7 +5428,7 @@ mod tests {
     fn housekeeping_merges_explicit_duplicates_but_preserves_conflicts_and_evidence() {
         let d = dir();
         let add = Op::Add { title: "Review link".into(), owner: Some("gpt".into()), priority: Priority::Normal };
-        for _ in 0..4 { apply(&d, "c1", "human", &[add.clone()]).unwrap(); }
+        for _ in 0..4 { apply(&d, "c1", "human", std::slice::from_ref(&add)).unwrap(); }
         apply(&d, "c1", "gpt", &task_lines("TASK: blocked #1 - Waiting on acceptance\nTASK: blocked #3 - Independent verification pending")).unwrap();
         apply(&d, "c1", "human", &task_lines("TASK: hand #2 to @claude")).unwrap();
         apply(&d, "c1", "claude", &task_lines("TASK: blocked #2 - Duplicate of #1.")).unwrap();
@@ -3233,6 +5725,8 @@ mod tests {
             remote.preferred_floor = 201;
             // Deliberately put the newer reopen after a full page of unrelated open tasks.
             remote.tasks = (0..MAX_TASKS).map(|index| ReplicaTask {
+                assignment: None,
+                checkpoint: None,
                 key: format!("remote:{:016x}", index + 1), preferred_id: index as u32 + 2,
                 task: saved_task(index as u32 + 2, &format!("Remote work {index}")),
                 revision: Revision { counter: old.revision.counter + index as u64 + 2, replica: "remote".into() },
@@ -3397,6 +5891,120 @@ mod dispatch_identity_tests {
     impl Drop for Temp {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
+    #[test]
+    fn older_doing_receipt_cannot_overwrite_a_same_owner_blocker() {
+        let temp = Temp::new();
+        let d = &temp.0;
+        apply(d, "c", "claude", &task_lines("TASK: take Review work")).unwrap();
+        let before = load_stored(d).unwrap();
+        let binding = handoff::load_dispatch(d).unwrap().bindings;
+        reassign_unavailable(d, "c", &["claude".into()], &["gpt".into()]).unwrap().unwrap();
+        let path = reassignment_path(d, "c");
+        let receipt = std::fs::read(&path).unwrap();
+        save_stored(d, &before).unwrap();
+        apply(d, "c", "claude", &task_lines("TASK: blocked #1 - Waiting for approval")).unwrap();
+        let blocked = load_stored(d).unwrap();
+        assert_eq!(blocked.board.tasks[0].status, Status::Blocked);
+        assert_eq!(handoff::load_dispatch(d).unwrap().bindings, binding);
+        for _ in 0..2 {
+            assert_eq!(reassign_unavailable(d, "c", &[], &[]).unwrap_err(), REASSIGNMENT_REVIEW);
+            assert_eq!(load_stored(d).unwrap(), blocked);
+            assert_eq!(std::fs::read(&path).unwrap(), receipt);
+        }
+    }
+
+    #[test]
+    fn invalid_reassignment_batch_preserves_board_and_receipt() {
+        let temp = Temp::new();
+        let d = temp.0.clone();
+        let task = |id, owner: &str| Task {
+            id,
+            title: format!("Task {id}"),
+            owner: Some(owner.into()),
+            status: Status::Doing,
+            priority: Priority::Normal,
+            effort: Effort::Normal,
+            note: None,
+            by: owner.into(),
+            updated: 1,
+        };
+        replace(
+            &d,
+            "c",
+            &Board {
+                tasks: vec![
+                    task(1, "claude"),
+                    task(2, "gemini"),
+                    Task { status: Status::Done, ..task(3, "claude") },
+                ],
+                next: 4,
+            },
+        )
+        .unwrap();
+        let before = load_stored(&d).unwrap();
+        let keys = dispatch_keys(&before).unwrap();
+
+        // Generate a real transfer, then reproduce the crash window
+        // between durable receipt creation and board persistence.
+        reassign_with_capacity(
+            &d,
+            "c",
+            &["claude".into()],
+            &["gpt".into()],
+            &std::collections::HashMap::new(),
+            Some(&[]),
+        )
+        .unwrap()
+        .expect("eligible recipient");
+        let valid = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        assert_eq!(valid.changes.len(), 1);
+        assert_eq!(valid.changes[0].task, 1);
+        let snapshot = || serde_json::to_value(load_checked(&d).unwrap()).unwrap();
+        let transferred = snapshot();
+        save_stored(&d, &before).unwrap();
+        let original = snapshot();
+        assert_ne!(original, transferred);
+
+        let mut wrong_owner = valid.changes[0].clone();
+        wrong_owner.task = 2;
+        wrong_owner.task_key = Some(keys[&2].clone());
+        let mut missing = wrong_owner.clone();
+        missing.from = "gemini".into();
+        missing.task_key = Some("missing-replica-record".into());
+        let mut duplicate = wrong_owner.clone();
+        duplicate.task_key = valid.changes[0].task_key.clone();
+
+        let mut completed = valid.changes[0].clone();
+        completed.task = 3;
+        completed.task_key = Some(keys[&3].clone());
+
+        for (reason, invalid) in [
+            ("completed task", completed),
+            ("missing stable record", missing),
+            ("duplicate stable record", duplicate),
+            ("incompatible owner", wrong_owner),
+        ] {
+            let mut pending = valid.clone();
+            pending.changes.push(invalid);
+            save_pending_reassignment(&d, "c", &pending).unwrap();
+            let path = reassignment_path(&d, "c");
+            let saved = std::fs::read(&path).unwrap();
+
+            for _ in 0..2 {
+                let result = reassign_unavailable(&d, "c", &[], &[]);
+                assert!(result.is_err(), "{reason}: {result:?}");
+                assert_eq!(snapshot(), original, "{reason}");
+                assert_eq!(std::fs::read(&path).unwrap(), saved, "{reason}");
+            }
+        }
+
+        // A valid receipt must still recover the original transfer.
+        save_pending_reassignment(&d, "c", &valid).unwrap();
+        assert!(reassign_unavailable(&d, "c", &[], &[]).unwrap().is_some());
+        assert_eq!(snapshot(), transferred);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn dispatch_keys_survive_replica_number_collisions() {
         let a = Temp::new();

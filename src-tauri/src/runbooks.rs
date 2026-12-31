@@ -78,6 +78,15 @@ fn read_in(directory: &Path, id: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
+/// The runbooks there are, for a handoff.
+pub(crate) fn names() -> Result<Vec<String>, String> {
+    list_in(&directory()?)
+}
+
+pub(crate) fn text(id: &str) -> Result<String, String> {
+    read_in(&directory()?, id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

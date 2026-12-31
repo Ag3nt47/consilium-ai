@@ -1,0 +1,5 @@
+.stale-name { display: block; overflow-wrap: anywhere; font-family: var(--mono); font-size: var(--k-type-2); }
+.stale-why { display: block; color: var(--k-dim); overflow-wrap: anywhere; }
+.stale-pick { display: flex; gap: var(--k-2); align-items: flex-start; }
+.stale-pick input { margin-top: 3px; }
+.stale-kept { display: grid; gap: var(--k-3); margin: 0; padding: 0; list-style: none; }

@@ -24,7 +24,7 @@ use serde::Serialize;
 /// How long a model server may take to load its weights before Turn On gives up.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// Memory kept free for macOS/Windows and Consilium on top of the model's own needs.
-const HEADROOM_MB: u64 = 768;
+pub(crate) const HEADROOM_MB: u64 = 768;
 /// When the weights' size is unknown, assume a small (3B, 4-bit) model.
 const DEFAULT_NEED_MB: u64 = 3 * 1024;
 /// How long a server group whose launcher exited by itself gets to end after SIGTERM before the
@@ -96,6 +96,30 @@ fn with_power<R>(f: impl FnOnce(&mut Power) -> R) -> R {
     with_power_in(&POWER, f)
 }
 
+/// Marks a test's made-up model as on, as if the person ran its server themselves, or as off.
+#[cfg(test)]
+pub(crate) fn test_power(id: &str, on: bool) {
+    with_power(|power| {
+        let key = format!("test:{id}");
+        if on {
+            power.servers.insert(key.clone(), Server { child: None, _registered: None, users: vec![id.into()] });
+            power.members.insert(id.into(), key);
+        } else {
+            power.members.remove(id);
+            power.servers.remove(&key);
+        }
+        crate::auto_power::global().release(id);
+    });
+}
+
+/// Marks a test's made-up model as on and owned by automatic fallback.
+#[cfg(test)]
+pub(crate) fn test_fallback_power(id: &str) {
+    let flag = AtomicBool::new(false);
+    let (published, _, _) = promote(id, &format!("test:{id}"), &flag, true);
+    assert!(published);
+}
+
 fn with_power_in<R>(lock: &Mutex<Option<Power>>, f: impl FnOnce(&mut Power) -> R) -> R {
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let power = guard.get_or_insert_with(Power::default);
@@ -144,6 +168,18 @@ impl Drop for Ending {
     }
 }
 
+/// AIs whose server ended by itself since the last `take_lost`: they are off now, though nobody
+/// switched them off.
+static LOST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn lost(users: &[String]) {
+    LOST.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(users);
+}
+
+pub(crate) fn take_lost() -> Vec<String> {
+    std::mem::take(&mut *LOST.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Forgets servers Consilium started that have since exited and switches every card that used
 /// one off together, so no card shows ON over a server that is gone.
 fn prune(power: &mut Power) {
@@ -173,7 +209,9 @@ fn prune(power: &mut Power) {
         if let Some(server) = power.servers.remove(&key) {
             for user in &server.users {
                 power.members.remove(user);
+                crate::auto_power::global().release(user);
             }
+            lost(&server.users);
             // The launcher has exited; anything left in its group goes too. The group stays
             // owned in `dying` until it is gone, and a later prune force-stops what ignored SIGTERM.
             if let Some(child) = server.child {
@@ -296,6 +334,13 @@ pub fn is_on(id: &str) -> bool {
 /// Whether `id` must sit out because it is a local model that is switched off.
 pub fn is_powered_off(id: &str) -> bool {
     controlled(id) && !is_on(id)
+}
+
+/// Keep manual-only and archived cards out of the standby queue, including saved old rankings.
+pub(crate) fn automatic_start_allowed(id: &str) -> bool {
+    !crate::red_team::specialist(id) && crate::customai::entry(id).is_none_or(|entry| {
+        !crate::red_team::specialist_entry(&entry) && !crate::model_archive::archived_entry(&entry)
+    })
 }
 
 /// "on", "off" or "starting" for a local model on this computer; None for every other AI.
@@ -425,15 +470,19 @@ fn script_model(text: &str) -> Option<PathBuf> {
 
 /// Memory this model needs: its weights plus a quarter for the context cache, and headroom.
 fn need_mb(launcher: Option<&Launcher>) -> u64 {
+    need_mb_with_headroom(launcher, HEADROOM_MB)
+}
+
+fn need_mb_with_headroom(launcher: Option<&Launcher>, headroom_mb: u64) -> u64 {
     let weights = match launcher {
         Some(Launcher::Program(p)) => std::fs::read_to_string(p)
             .ok()
             .and_then(|t| script_model(&t))
             .and_then(|m| std::fs::metadata(m).ok())
-            .map(|m| m.len() / (1024 * 1024)),
+            .map(|m| m.len() / (1024 * 1024) + crate::speculation::extra_mb(p)),
         _ => None,
     };
-    weights.map(|w| w + w / 4).unwrap_or(DEFAULT_NEED_MB) + HEADROOM_MB
+    weights.map(|w| w + w / 4).unwrap_or(DEFAULT_NEED_MB).saturating_add(headroom_mb)
 }
 
 fn available_mb() -> u64 {
@@ -463,22 +512,63 @@ pub(crate) fn top_apps(limit: usize) -> Vec<String> {
         .collect()
 }
 
-/// Whether the model's server answers at its address.
-async fn answers(base_url: &str) -> bool {
+/// A model-specific native probe is only appropriate for the usual local Ollama endpoint.
+fn local_ollama_model<'a>(base_url: &str, model: &'a str) -> Option<&'a str> {
+    let name = model.trim().to_ascii_lowercase();
+    (crate::ollama_down::is_ollama_here(base_url)
+        && reqwest::Url::parse(base_url).is_ok_and(|url| url.path().trim_end_matches('/') == "/v1")
+        && !name.is_empty() && !name.ends_with(":cloud") && !name.ends_with("-cloud"))
+        .then_some(model)
+}
+
+/// A valid list suffices for a generic server. A named local Ollama must have the requested tag.
+async fn answers(base_url: &str, ollama_model: Option<&str>) -> bool {
     let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(3)).build() else { return false };
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     match client.get(url).send().await {
-        Ok(response) if response.status().is_success() => response.json::<serde_json::Value>().await
-            .is_ok_and(|body| body.get("data").is_some_and(serde_json::Value::is_array)),
+        Ok(response) if response.status().is_success() => crate::web_answer::json::<serde_json::Value>(response).await
+            .is_ok_and(|body| body["data"].as_array().is_some_and(|list| {
+                ollama_model.is_none_or(|model| list.iter().any(|item| item["id"].as_str()
+                    .is_some_and(|id| crate::local_scout::canonical(id) == crate::local_scout::canonical(model))))
+            })),
         _ => false,
     }
+}
+
+/// A full inventory can take minutes on a busy disk. Ask for one model without loading it,
+/// pulling it or sending a chat. An empty running list alone proves nothing about that model.
+async fn ollama_model_ready(base_url: &str, model: &str) -> Option<()> {
+    #[derive(serde::Deserialize)]
+    struct Running { models: Vec<crate::ollama::OllamaTagModel> }
+
+    let root = base_url.trim_end_matches('/').strip_suffix("/v1")?;
+    let client = reqwest::Client::builder().user_agent("Consilium").no_proxy()
+        .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(90)).build().ok()?;
+    let get = |route: &str| client.get(format!("{root}/api/{route}")).timeout(crate::ollama::LOCAL_STATUS_TIMEOUT).send();
+    let (version, running) = tokio::join!(get("version"), get("ps"));
+    let (version, running) = (version.ok()?, running.ok()?);
+    if !version.status().is_success() || !running.status().is_success() { return None; }
+    let info = crate::web_answer::json::<serde_json::Value>(version).await.ok()?;
+    semver::Version::parse(info["version"].as_str()?).ok()?;
+    let running = crate::web_answer::json::<Running>(running).await.ok()?;
+    if running.models.iter().any(|tag| tag_matches(model, tag) && tag.size > 0 && !tag.digest.is_empty()) {
+        return Some(());
+    }
+    let response = client.post(format!("{root}/api/show")).json(&serde_json::json!({ "model": model })).send().await.ok()?;
+    if !response.status().is_success() { return None; }
+    let shown = crate::web_answer::json::<serde_json::Value>(response).await.ok()?;
+    (shown.get("error").is_none() && shown.get("remote_host").is_none() && shown.get("remote_model").is_none()
+        && shown["details"]["format"].as_str().is_some_and(|format| !format.is_empty())
+        && shown["model_info"]["general.architecture"].as_str().is_some_and(|family| !family.is_empty())
+        && shown["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "completion")))
+        .then_some(())
 }
 
 /// A slow or nonresponsive listener is not evidence that its address is vacant. Recheck an
 /// existing listener a bounded number of times before reporting it as not ready. Never launch
 /// another server over a socket that is accepting connections.
-async fn existing_server(base_url: &str) -> Result<bool, String> {
-    if answers(base_url).await {
+async fn existing_server(base_url: &str, ollama_model: Option<&str>, cancel: &AtomicBool) -> Result<bool, String> {
+    if answers(base_url, ollama_model).await {
         return Ok(true);
     }
     let url = reqwest::Url::parse(base_url).map_err(|_| "The configured local server address is invalid.")?;
@@ -488,9 +578,24 @@ async fn existing_server(base_url: &str) -> Result<bool, String> {
         Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => Ok(false),
         Ok(Ok(socket)) => {
             drop(socket);
+            if let Some(model) = ollama_model {
+                let cancelled = async {
+                    while !cancel.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                };
+                return tokio::select! {
+                    biased;
+                    _ = cancelled => Err("The model start was cancelled.".into()),
+                    ready = ollama_model_ready(base_url, model) => match ready {
+                        Some(()) => Ok(true),
+                        None => Err(format!("A server is already listening, but Consilium could not confirm that Ollama has {model} available. It was left running. Check the model name or retry when the disk is less busy.")),
+                    },
+                };
+            }
             for _ in 0..2 {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                if answers(base_url).await {
+                if answers(base_url, None).await {
                     return Ok(true);
                 }
             }
@@ -606,7 +711,7 @@ fn spawn(launcher: &Launcher) -> Result<std::process::Child, String> {
     let mut cmd = match launcher {
         Launcher::Program(p) => std::process::Command::new(p),
         Launcher::Ollama => {
-            let mut c = std::process::Command::new("ollama");
+            let mut c = std::process::Command::new(crate::local_health::installed("ollama").unwrap_or_else(|| "ollama".into()));
             c.arg("serve");
             if let Some(window) = crate::ollama::serve_window() {
                 c.env(crate::ollama::WINDOW_VARIABLE, window.to_string());
@@ -614,6 +719,7 @@ fn spawn(launcher: &Launcher) -> Result<std::process::Child, String> {
             c
         }
     };
+    cmd.envs(crate::speculation::variables(launcher));
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     {
@@ -750,7 +856,10 @@ pub fn turn_all_off(active: &[String], all: &[String]) -> Vec<BatchOutcome> {
 fn stop_running_servers(ids: &[String]) -> Vec<(String, String)> {
     let ports: Vec<(&String, u16)> = ids.iter().filter_map(|id| Some((id, restartable_port(id)?))).collect();
     let mut results: std::collections::BTreeMap<u16, Option<String>> = std::collections::BTreeMap::new();
-    let in_use = |port: u16| ports.iter().any(|(id, p)| *p == port && state(id).is_some_and(|state| state != "off"));
+    // Another Council section may still own a card on the same server.
+    let in_use = |port: u16| snapshot_cards().iter().any(|(entry, power)| {
+        *power != "off" && loopback_port(&entry.base_url) == Some(port)
+    });
     for (_, port) in &ports {
         if !in_use(*port) {
             results.entry(*port).or_insert_with(|| stop_server_on(*port, || in_use(*port)));
@@ -764,7 +873,7 @@ fn restartable_port(id: &str) -> Option<u16> {
     loopback_port(&crate::customai::entry(id)?.base_url)
 }
 
-fn loopback_port(base_url: &str) -> Option<u16> {
+pub(crate) fn loopback_port(base_url: &str) -> Option<u16> {
     let url = reqwest::Url::parse(base_url).ok()?;
     let host = url.host_str()?.trim_matches(['[', ']']);
     let local = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
@@ -1165,8 +1274,15 @@ fn model_memory(
     (identity, additional)
 }
 
+#[cfg(test)]
 fn shared_memory_plan(
     model: &str, on_models: &[String], tags: &[crate::ollama::OllamaTagModel], loaded: &[crate::ollama::OllamaTagModel], default_need: u64,
+) -> (u64, u64) {
+    shared_memory_plan_with_headroom(model, on_models, tags, loaded, default_need, HEADROOM_MB)
+}
+
+fn shared_memory_plan_with_headroom(
+    model: &str, on_models: &[String], tags: &[crate::ollama::OllamaTagModel], loaded: &[crate::ollama::OllamaTagModel], default_need: u64, headroom_mb: u64,
 ) -> (u64, u64) {
     let (identity, additional) = model_memory(model, tags, loaded, default_need);
     let mut seen = HashSet::from([identity]);
@@ -1174,10 +1290,10 @@ fn shared_memory_plan(
         let (identity, additional) = model_memory(other, tags, loaded, default_need);
         if seen.insert(identity) { reserved.saturating_add(additional) } else { reserved }
     });
-    (additional.saturating_add(HEADROOM_MB), reserved)
+    (additional.saturating_add(headroom_mb), reserved)
 }
 
-async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, cancel: &AtomicBool, fallback: bool, force: bool, freed: Vec<String>) -> Result<PowerReport, String> {
+async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, cancel: &AtomicBool, fallback: bool, force: bool, freed: Vec<String>, headroom_mb: u64) -> Result<PowerReport, String> {
     let _admission = SHARED_ADMISSION.lock().await;
     let id = entry.id.as_str();
     let name = entry.name.as_str();
@@ -1185,25 +1301,30 @@ async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, can
     if cancel.load(Ordering::SeqCst) { return Err(cancelled()); }
     let is_ollama = reqwest::Url::parse(&entry.base_url).ok().and_then(|url| url.port_or_known_default()) == Some(11434);
     if !force && (is_ollama || fallback) {
-        let default_need = need_mb(launcher_for(id).as_ref());
         let (need, reserved) = if is_ollama {
             let url = entry.base_url.trim_end_matches('/').trim_end_matches("/v1").trim_end_matches('/');
             let (tags, loaded) = tokio::join!(crate::ollama::list_models(Some(url)), crate::ollama::loaded_models(Some(url)));
-            if tags.is_err() && loaded.is_err() && !answers(&entry.base_url).await {
+            if tags.is_err() && loaded.is_err() && !answers(&entry.base_url, local_ollama_model(&entry.base_url, &entry.model)).await {
                 return Err("The existing Ollama server stopped responding during memory admission. No new server was started; retry when it recovers.".into());
             }
             let users: Vec<String> = with_power(|power| power.members.iter().filter(|(_, address)| address.as_str() == key)
                 .map(|(id, _)| id.clone()).collect());
             let models: Vec<String> = users.iter().filter_map(|id| crate::customai::entry(id)).map(|model| model.model).collect();
-            shared_memory_plan(&entry.model, &models, &tags.unwrap_or_default(), &loaded.unwrap_or_default(), default_need)
+            let default_need = need_mb(launcher_for(id).as_ref());
+            shared_memory_plan_with_headroom(&entry.model, &models, &tags.unwrap_or_default(), &loaded.unwrap_or_default(), default_need, headroom_mb)
         } else {
-            (default_need, 0)
+            (need_mb_with_headroom(launcher_for(id).as_ref(), headroom_mb), 0)
         };
         if cancel.load(Ordering::SeqCst) { return Err(cancelled()); }
         let free = available_mb();
         let avail = free.saturating_sub(reserved);
         if avail < need {
-            let detail = format!("{} needs about {:.1} GB of additional free memory. {:.1} GB is free and {:.1} GB is reserved for other switched-on models whose weights are not resident; {:.1} GB remains for this start. Consilium left the shared server and other models running.",
+            let reserve_note = if headroom_mb != HEADROOM_MB {
+                format!(" (includes {:.1} GB backup RAM reserve)", headroom_mb as f64 / 1024.0)
+            } else {
+                String::new()
+            };
+            let detail = format!("{} needs about {:.1} GB of additional free memory{reserve_note}. {:.1} GB is free and {:.1} GB is reserved for other switched-on models whose weights are not resident; {:.1} GB remains for this start. Consilium left the shared server and other models running.",
                 entry.name, need as f64 / 1024.0, free as f64 / 1024.0, reserved as f64 / 1024.0, avail as f64 / 1024.0);
             let apps = if fallback { Vec::new() } else { top_apps(5) };
             return Ok(report(id, "off", freed, need, free, Some(need - avail), apps, detail));
@@ -1222,24 +1343,39 @@ async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, can
 /// Turns a local model on: frees room if needed, starts its server and waits for it to answer.
 /// With `force`, it starts even when memory still looks short after freeing what it safely can.
 pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
-    turn_on_inner(id, force, false, true).await
+    turn_on_inner(id, force, false, true, HEADROOM_MB).await
 }
 
 /// Turn On for one model of a Turn On All: a model that is already on is never stopped to make
 /// room for the next one, so each model that fits stays on.
 pub async fn turn_on_keeping_others(id: &str) -> Result<PowerReport, String> {
-    turn_on_inner(id, false, false, false).await
+    turn_on_inner(id, false, false, false, HEADROOM_MB).await
 }
 
 /// Automatic standby must never displace a model the user already switched on.
 /// Claim ownership only if this start actually changes the card from off to on.
 pub(crate) async fn turn_on_for_fallback(id: &str) -> Result<PowerReport, String> {
-    turn_on_inner(id, false, true, false).await
+    turn_on_for_fallback_with_reserve(id, HEADROOM_MB).await
 }
 
-async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -> Result<PowerReport, String> {
+pub(crate) async fn turn_on_for_fallback_with_reserve(id: &str, min_free_ram_mb: u64) -> Result<PowerReport, String> {
+    turn_on_inner(id, false, true, false, min_free_ram_mb).await
+}
+
+async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool, headroom_mb: u64) -> Result<PowerReport, String> {
     if !controlled(id) {
         return Err("Only local models on this computer have an on/off switch.".into());
+    }
+    if let Some(entry) = crate::customai::entry(id) {
+        if crate::model_archive::archived_entry(&entry) {
+            return Err("This model is archived. Restore it from its Council card first.".into());
+        }
+        if fallback && crate::red_team::member_id(&entry).is_some() {
+            return Err("Red Team AI cards require an explicit start.".into());
+        }
+        if fallback && crate::red_team::specialist_entry(&entry) {
+            return Err("Blue Team AI cards require an explicit start.".into());
+        }
     }
     let cancel = with_power(|power| {
         if power.closing {
@@ -1268,21 +1404,22 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -
     let _guard = StartingGuard(id.to_string(), cancel.clone());
     let entry = crate::customai::entry(id).ok_or("unknown local model")?;
     let base_url = entry.base_url.clone();
+    let ollama_model = local_ollama_model(&base_url, &entry.model);
     let key = endpoint_key(&base_url);
     let cancelled_note = || format!("{} was turned off while it was starting, so it stays off.", entry.name);
 
     // A healthy existing server is shared. An occupied but temporarily slow address must
     // never trigger a duplicate launcher; only a confirmed vacant socket can be started.
-    let existing = existing_server(&base_url).await;
+    let existing = existing_server(&base_url, ollama_model, &cancel).await;
     if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
     if existing? {
-        return share_existing_server(&entry, &key, &cancel, fallback, force, Vec::new()).await;
+        return share_existing_server(&entry, &key, &cancel, fallback, force, Vec::new(), headroom_mb).await;
     }
 
     let launcher = launcher_for(id).ok_or_else(|| {
         format!("Consilium couldn't find how to start {}. Save a launcher for it (a script in ~/.local/bin ending in -server that passes --port), or start its server yourself and press Turn On again.", entry.name)
     })?;
-    let need = need_mb(Some(&launcher));
+    let need = need_mb_with_headroom(Some(&launcher), headroom_mb);
 
     // Make room: stop the other local model servers Consilium started.
     let mut freed = Vec::new();
@@ -1316,18 +1453,23 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -
     }
     if avail < need && !force {
         let short = need - avail;
+        let reserve_note = if headroom_mb != HEADROOM_MB {
+            format!(" (includes {:.1} GB backup RAM reserve)", headroom_mb as f64 / 1024.0)
+        } else {
+            String::new()
+        };
         return Ok(report(id, "off", freed, need, avail, Some(short), top_apps(5), format!(
-            "{} needs about {:.1} GB of free memory and {:.1} GB is free. Close an app you don't need, or choose Start anyway (the computer may slow down while it runs).",
+            "{} needs about {:.1} GB of free memory{reserve_note} and {:.1} GB is free. Close an app you don't need, or choose Start anyway (the computer may slow down while it runs).",
             entry.name, need as f64 / 1024.0, avail as f64 / 1024.0,
         )));
     }
 
     // Memory admission may take seconds. Recheck that nobody started an existing listener
     // meanwhile, before spawning anything ourselves.
-    let existing = existing_server(&base_url).await;
+    let existing = existing_server(&base_url, ollama_model, &cancel).await;
     if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
     if existing? {
-        return share_existing_server(&entry, &key, &cancel, fallback, force, freed).await;
+        return share_existing_server(&entry, &key, &cancel, fallback, force, freed, headroom_mb).await;
     }
     let capture = StartupCapture::new();
     // From here the process lives in this start's entry, where Turn Off, deletion and quitting
@@ -1342,7 +1484,7 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -
         tokio::time::sleep(Duration::from_secs(1)).await;
         // A listing may be from an external server that won a bind race. Inspect the owned
         // launcher after the request so an already-exited child cannot be published as its owner.
-        let ready = answers(&base_url).await;
+        let ready = answers(&base_url, ollama_model).await;
         match poll_pending(id, &cancel) {
             Pending::Cancelled(child) => {
                 if let Some(child) = child {
@@ -1356,10 +1498,10 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -
                 if cause == StartupFailure::AddressInUse {
                     // Another process may have bound the address between our final socket
                     // check and spawn. Adopt only a genuinely answering shared endpoint.
-                    let existing = existing_server(&base_url).await;
+                    let existing = existing_server(&base_url, ollama_model, &cancel).await;
                     if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
                     if matches!(existing, Ok(true)) {
-                        return share_existing_server(&entry, &key, &cancel, fallback, force, freed).await;
+                        return share_existing_server(&entry, &key, &cancel, fallback, force, freed, headroom_mb).await;
                     }
                 }
                 return Err(format!("{}'s server stopped while starting ({status}). {}", entry.name, cause.explanation()));
@@ -1575,6 +1717,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ollama_slow_inventory_checks_one_named_model_without_loading_it() {
+        use crate::test_support::scripted_http::{ok, serve};
+        use serde_json::json;
+        let server = serve(|path, body| match path {
+            "/api/version" => ok(json!({ "version": "0.40.13" })),
+            "/api/ps" => ok(json!({ "models": [] })),
+            "/api/show" if *body == json!({ "model": "qwen2.5-coder:7b" }) => ok(json!({
+                "details": { "format": "gguf" },
+                "model_info": { "general.architecture": "qwen2" },
+                "capabilities": ["completion", "tools"]
+            })),
+            _ => (503, String::new(), "{}".into()),
+        }).await;
+        let base = format!("{}/v1", server.url);
+        let model = "qwen2.5-coder:7b";
+        assert!(existing_server(&base, Some(model), &AtomicBool::new(false)).await.unwrap());
+        let seen = server.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[0].0, "/v1/models");
+        assert_eq!(seen[3].0, "/api/show");
+        // An installed model is not a resident one. Keep the default RAM reservation when
+        // its weights cannot be listed, including reservations made by other local cards.
+        let (need, reserved) = shared_memory_plan(model, &["other:3b".into()], &[], &[], need_mb(None));
+        assert!(need > need_mb(None) && reserved > 0);
+    }
+
+    #[tokio::test]
+    async fn ollama_running_proof_is_tag_specific_and_an_unready_listener_stays_occupied() {
+        use crate::test_support::scripted_http::{ok, serve};
+        use serde_json::json;
+        let server = serve(|path, _| match path {
+            "/v1/models" => ok(json!({ "data": [{ "id": "other" }] })),
+            "/api/version" => ok(json!({ "version": "0.40.13" })),
+            "/api/ps" => ok(json!({ "models": [{ "name": "coder:latest", "size": 1234567890, "digest": "resident" }] })),
+            _ => (404, String::new(), "{}".into()),
+        }).await;
+        let base = format!("{}/v1", server.url);
+        let cancel = AtomicBool::new(false);
+        assert!(existing_server(&base, Some("coder"), &cancel).await.unwrap());
+        assert_eq!(server.requests(), 3, "no show needed for an exact resident tag");
+        assert!(existing_server(&base, Some("coder:7b"), &cancel).await.unwrap_err().contains("already listening"));
+        assert!(server.seen.lock().unwrap().iter().any(|(path, body)| path == "/api/show" && body["model"] == "coder:7b"));
+    }
+
+    #[tokio::test]
+    async fn ollama_cancelled_start_does_not_wait_for_model_details() {
+        use crate::test_support::scripted_http::serve;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let off = cancel.clone();
+        let server = serve(move |_, _| {
+            off.store(true, Ordering::SeqCst);
+            (503, String::new(), "{}".into())
+        }).await;
+        let result = existing_server(&format!("{}/v1", server.url), Some("coder"), &cancel).await;
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert_eq!(server.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn ollama_health_or_unrelated_metadata_cannot_confirm_a_model() {
+        use crate::test_support::scripted_http::{ok, serve};
+        use serde_json::json;
+        let server = serve(|path, body| match path {
+            "/api/version" => ok(json!({ "version": "0.40.13" })),
+            "/api/ps" => ok(json!({ "models": [] })),
+            "/api/show" if body["model"] == "remote" => ok(json!({
+                "remote_host": "example.invalid", "details": { "format": "gguf" },
+                "model_info": { "general.architecture": "qwen2" }, "capabilities": ["completion"]
+            })),
+            _ => ok(json!({ "version": "0.40.13" })),
+        }).await;
+        for model in ["missing", "remote"] {
+            assert!(ollama_model_ready(&format!("{}/v1", server.url), model).await.is_none());
+        }
+        let unrelated = serve(|_, _| ok(json!({ "models": [] }))).await;
+        assert!(ollama_model_ready(&format!("{}/v1", unrelated.url), "coder").await.is_none());
+        assert_eq!(unrelated.requests(), 2, "no model name sent to an unrecognized listener");
+    }
+
+    #[test]
+    fn ollama_slow_probe_is_scoped_to_named_local_cards() {
+        let local = "http://127.0.0.1:11434/v1";
+        assert_eq!(local_ollama_model(local, "coder"), Some("coder"));
+        for model in ["", "model:cloud", "model:7b-cloud"] {
+            assert_eq!(local_ollama_model(local, model), None);
+        }
+        for base in ["http://192.168.1.2:11434/v1", "http://localhost:8080/v1", "http://localhost:11434/custom/v1"] {
+            assert_eq!(local_ollama_model(base, "coder"), None);
+        }
+    }
+
+    #[tokio::test]
     async fn an_existing_listener_is_rechecked_and_never_treated_as_vacant() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1596,13 +1830,13 @@ mod tests {
                 });
             }
         });
-        assert!(existing_server(&base).await.unwrap());
+        assert!(existing_server(&base, None, &AtomicBool::new(false)).await.unwrap());
         assert!(requests.load(Ordering::SeqCst) >= 2, "existing listener is probed again");
         server.abort();
         let _ = server.await;
         // Windows can report an uncertain/timed-out connection immediately after the socket
         // closes. Both a confirmed vacancy and a conservative refusal are valid here.
-        assert!(!matches!(existing_server(&base).await, Ok(true)), "a closed listener cannot be ready");
+        assert!(!matches!(existing_server(&base, None, &AtomicBool::new(false)).await, Ok(true)), "a closed listener cannot be ready");
     }
 
     #[tokio::test]
@@ -1620,7 +1854,7 @@ mod tests {
                 });
             }
         });
-        let error = existing_server(&base).await.unwrap_err();
+        let error = existing_server(&base, None, &AtomicBool::new(false)).await.unwrap_err();
         assert!(error.contains("already listening"));
         server.abort();
     }
@@ -1639,6 +1873,15 @@ mod tests {
     fn unknown_weights_assume_a_small_model_plus_headroom() {
         assert_eq!(need_mb(None), DEFAULT_NEED_MB + HEADROOM_MB);
         assert_eq!(need_mb(Some(&Launcher::Ollama)), DEFAULT_NEED_MB + HEADROOM_MB);
+        assert_eq!(need_mb_with_headroom(None, 4096), DEFAULT_NEED_MB + 4096);
+        assert_eq!(
+            shared_memory_plan_with_headroom("unknown", &[], &[], &[], need_mb(None), 4096),
+            (DEFAULT_NEED_MB + 4096, 0)
+        );
+        assert_eq!(
+            shared_memory_plan_with_headroom("unknown:7b", &[], &[], &[], need_mb(None), 4096),
+            (7 * 1024 + (7 * 1024) / 4 + 4096, 0)
+        );
     }
 
     #[test]

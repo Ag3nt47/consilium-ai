@@ -2,7 +2,6 @@ import { terminalName } from "./platform";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import QRCode from "qrcode";
 import { api, type ConnectorStatus, type MessagingSetup, type SignalSetupState, type SignalRelayStatus } from "./api";
 import { relayExpiry, signalStatus } from "./signal-status.mjs";
 
@@ -234,7 +233,7 @@ export function MessagingSettings({ status, onChanged }: { status?: ConnectorSta
   useEffect(() => {
     const uri = link?.phase === "linking" ? link.link_uri : null;
     if (!uri) return setQr(null);
-    QRCode.toDataURL(uri, { margin: 1, width: 240, errorCorrectionLevel: "M" })
+    import("qrcode").then(({ default: QRCode }) => QRCode.toDataURL(uri, { margin: 1, width: 240, errorCorrectionLevel: "M" }))
       .then(setQr)
       .catch(() => setQr(null));
   }, [link?.link_uri, link?.phase]);

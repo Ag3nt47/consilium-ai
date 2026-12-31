@@ -443,8 +443,9 @@ mod tests {
             let mut received = Vec::new();
             stream.read_to_end(&mut received).await.unwrap();
             assert_eq!(received, b"last native bytes");
-            assert_eq!(stream.write_all(b"late").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            // The end of the data is readable a moment before the worker closes the stream.
             finished.await.unwrap();
+            assert_eq!(stream.write_all(b"late").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         }).await.unwrap();
     }
 }

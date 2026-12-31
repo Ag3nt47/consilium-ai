@@ -1,0 +1,26 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_card",
+  "windows": [
+    {
+      "id": "card",
+      "component": "table",
+      "title": "A card",
+      "payload": {
+        "columns": [
+          "Name",
+          "Size"
+        ],
+        "rows": [
+          [
+            "a",
+            1
+          ],
+          [
+            "b"
+          ]
+        ]
+      }
+    }
+  ]
+}

@@ -180,6 +180,7 @@ function sanitizePane(value) {
     lastChangedAt: Math.max(0, Number(value?.lastChangedAt) || 0) || null,
     pendingActor: typeof value?.pendingActor === "string" && value.pendingActor ? value.pendingActor.slice(0, 80) : null,
     pendingAt: Math.max(0, Number(value?.pendingAt) || 0) || null,
+    ...(typeof value?.linked === "boolean" ? { linked: value.linked } : {}),
   };
 }
 
@@ -225,6 +226,10 @@ export function saveWorkspaceLayout(storage, conversation, layout) {
 }
 
 export function openWorkspacePane(layout, path, owner, title = null) {
+  return addWorkspacePane(layout, path, owner, title, owner === "human");
+}
+
+function addWorkspacePane(layout, path, owner, title, openedHere) {
   const normalized = normalizeWorkspacePath(path);
   if (!normalized) return layout;
   const panes = [...layout.panes];
@@ -233,6 +238,7 @@ export function openWorkspacePane(layout, path, owner, title = null) {
     const existing = panes[index];
     panes[index] = {
       ...existing,
+      ...(openedHere && existing.linked ? { linked: false } : {}),
       title: title || existing.title,
       owners: owner && !existing.owners.includes(owner) ? [...existing.owners, owner] : existing.owners,
     };
@@ -253,7 +259,8 @@ export function openWorkspacePane(layout, path, owner, title = null) {
 
 /** Records who says they changed a file. The next observed revision binds the claim to bytes. */
 export function declareWorkspaceChange(layout, path, actor, at, title = null) {
-  const opened = openWorkspacePane(layout, path, actor, title);
+  // A message from "human" can also come from a linked computer. Its event tells us which.
+  const opened = addWorkspacePane(layout, path, actor, title, false);
   const normalized = normalizeWorkspacePath(path);
   if (!normalized || !actor) return opened;
   return {
@@ -368,17 +375,90 @@ export function moveWorkspacePane(layout, path, offset) {
   return { ...layout, panes };
 }
 
-export function applyWorkspaceEvents(layout, events) {
+/**
+ * Records whether only a linked computer named a pane's file (true), so the file may not exist
+ * here, or someone on this computer did (false).
+ */
+function setPaneLinked(layout, path, linked) {
+  if (!layout.panes.some((pane) => pane.path === path && pane.linked !== linked)) return layout;
+  return {
+    ...layout,
+    panes: layout.panes.map((pane) => pane.path === path ? { ...pane, linked } : pane),
+  };
+}
+
+/**
+ * Whether it is still unknown which computer named a pane's file. True for panes saved before
+ * that was recorded, unless a person opened the file or it has been shown here.
+ */
+function paneOriginUnknown(pane) {
+  return pane.linked === undefined && !pane.fileRevision && !pane.owners.includes("human")
+    && workspaceTarget(pane.path).kind === "file";
+}
+
+/** Works out where older saved panes came from, using messages the layout has already applied. */
+function settleSavedPanes(layout, events) {
+  const unknown = new Set(layout.panes.filter(paneOriginUnknown).map((pane) => pane.path));
+  if (!unknown.size) return layout;
+  const origins = new Map();
+  for (const event of [...events].sort((left, right) => left.seq - right.seq)) {
+    if (event.kind !== "message" || !(event.seq <= layout.lastSeq)) continue;
+    for (const command of parseWorkspaceCommands(event.text)) {
+      if (!unknown.has(command.path)) continue;
+      if (command.action === "close") {
+        // Whatever opened the pane before this has no say in the one open now.
+        origins.delete(command.path);
+        continue;
+      }
+      // One message from this computer is enough to make the file its own.
+      origins.set(command.path, Boolean(event.source_event) && origins.get(command.path) !== false);
+    }
+  }
   let next = layout;
+  for (const [path, linked] of origins) next = setPaneLinked(next, path, linked);
+  return next;
+}
+
+/**
+ * What to show when a pane named by a linked computer has no file here, or null when the failure
+ * is something else and should be shown as it is. Both systems number "not found" 2, and Windows
+ * numbers a missing folder 3.
+ */
+export function linkedPaneMissingNotice(pane, error) {
+  if (!pane?.linked || !/\(os error [23]\)/.test(String(error ?? ""))) return null;
+  return `${pane.path} is on a linked computer and isn't in this computer's project folder. `
+    + "To see it here, open it in the workspace on that computer and choose Share.";
+}
+
+/**
+ * Opens the copy a linked computer shared. It takes the place of the pane that was waiting for
+ * that file, unless the file also exists here and that pane has already shown it.
+ */
+export function openLinkedCopy(layout, path, owner, title = null) {
+  const normalized = normalizeWorkspacePath(path);
+  const original = /^@linked\/[^/]+\/(.+)$/.exec(normalized ?? "")?.[1];
+  const waiting = layout.panes.find((pane) => pane.path === original && pane.linked && !pane.fileRevision);
+  const opened = openWorkspacePane(layout, path, owner, title);
+  return waiting ? closeWorkspacePane(opened, waiting.path) : opened;
+}
+
+export function applyWorkspaceEvents(layout, events) {
+  let next = settleSavedPanes(layout, events);
   let lastSeq = layout.lastSeq;
   for (const event of [...events].sort((left, right) => left.seq - right.seq)) {
     if (!Number.isFinite(event.seq) || event.seq <= layout.lastSeq) continue;
     lastSeq = Math.max(lastSeq, event.seq);
     if (event.kind !== "message") continue;
     for (const command of parseWorkspaceCommands(event.text)) {
-      next = command.action === "close"
-        ? closeWorkspacePane(next, command.path)
-        : declareWorkspaceChange(next, command.path, event.sender, event.ts, command.title);
+      if (command.action === "close") {
+        next = closeWorkspacePane(next, command.path);
+        continue;
+      }
+      const existing = next.panes.find((pane) => pane.path === command.path);
+      next = declareWorkspaceChange(next, command.path, event.sender, event.ts, command.title);
+      if (workspaceTarget(command.path).kind !== "file") continue;
+      if (!event.source_event) next = setPaneLinked(next, command.path, false);
+      else if (!existing || paneOriginUnknown(existing)) next = setPaneLinked(next, command.path, true);
     }
   }
   return lastSeq === next.lastSeq ? next : { ...next, lastSeq };
@@ -402,6 +482,13 @@ export function workspaceOverflowPanes(layout) {
 /** Whether the workspace has anything to draw: a pane, or the empty box a person opened. */
 export function workspaceIsOpen(layout) {
   return layout.panes.length > 0 || Boolean(layout.launcher);
+}
+
+/** What the Workspace button does: opens the workspace, or puts it away with its panes kept. */
+export function toggleWorkspace(layout) {
+  const visible = workspaceIsOpen(layout) && !layout.chatOnly;
+  if (!layout.panes.length) return { ...layout, launcher: !visible, chatOnly: false };
+  return { ...layout, chatOnly: visible };
 }
 
 /** Whether any pane is a project file, which needs the conversation's project folder. */

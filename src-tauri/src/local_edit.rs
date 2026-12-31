@@ -305,11 +305,12 @@ fn as_text(lines: &[&str], held: &mut bool) -> String {
     out.join("\n")
 }
 
-const REFUSED: &str = "[Consilium focus] The EDIT above changed nothing: ";
+const REFUSED: &str = "[Consilium focus] The EDIT in this message changed nothing: ";
 
-/// Added to a reply whose edit still can't be applied after the second try.
+/// For a reply whose edit still can't be applied after the second try (`work_check::with_note`
+/// places it, so an open block cannot swallow it).
 pub fn refused_note(why: &str) -> String {
-    format!("\n\n{REFUSED}{why}")
+    format!("{REFUSED}{why}")
 }
 
 /// Whether `reply` ends with an edit that was not applied, so it reports no finished work.

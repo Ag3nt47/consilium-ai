@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "obs",
+  "name": "OBS Studio",
+  "door": "remote-control",
+  "find": {
+    "windows": {
+      "names": [],
+      "locations": ["%ProgramFiles%\\obs-studio\\bin\\64bit\\obs64.exe"]
+    },
+    "macos": {
+      "names": [],
+      "locations": ["/Applications/OBS.app/Contents/MacOS/OBS"]
+    },
+    "linux": {
+      "names": ["obs"],
+      "locations": ["/var/lib/flatpak/exports/bin/com.obsproject.Studio"]
+    }
+  },
+  "version": { "args": [] },
+  "can": [
+    "switch scenes",
+    "start and stop recording or streaming",
+    "read what is live"
+  ],
+  "hand_over": {
+    "args": [],
+    "script": "there is no command form: OBS answers on obs-websocket (ws://127.0.0.1:4455) once the person switches it on under Tools, WebSocket Server Settings"
+  },
+  "result": "A reply to each request on the same connection. Recordings go where OBS's own settings say.",
+  "cautions": [
+    "OBS must be running with its WebSocket server switched on; it is off until the person turns it on.",
+    "The server's password is the person's: a script reads it from a place they choose, never from the conversation.",
+    "Starting a stream publishes it: ask before that every time."
+  ]
+}

@@ -1,0 +1,2 @@
+.guard-try input { flex: 1 1 18rem; min-width: 0; padding: var(--k-2) var(--k-3); border: 1px solid var(--k-edge); border-radius: var(--k-corner); background: var(--k-well); color: inherit; font: var(--k-type-3)/1.4 var(--mono, monospace); }
+.guard-verdict { margin: var(--k-2) 0 0; overflow-wrap: anywhere; }

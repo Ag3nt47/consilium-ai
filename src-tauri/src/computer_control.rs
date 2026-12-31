@@ -116,6 +116,13 @@ fn receipt_path(dir: &Path, conversation: &str, event_id: &str, index: usize) ->
     dir.join(format!("{}_{}_{index}", safe(conversation), safe(event_id)))
 }
 
+/// Whether this box is a window control action nobody has allowed, denied or started yet.
+pub(crate) fn waiting(events: &[Event], event: &Event, index: usize, block: &crate::runcmd::Block, started: &Path, conversation: &str) -> bool {
+    block.closed && block.lang == LANG && parse(&block.code).is_ok()
+        && !handled(events, &event.id, index)
+        && !receipt_path(started, conversation, &event.id, index).exists()
+}
+
 pub fn mark_started(
     dir: &Path,
     conversation: &str,
@@ -174,7 +181,7 @@ pub fn take(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Ac
 
 #[cfg(target_os = "macos")]
 pub async fn perform(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     action: Action,
     requester: String,
 ) -> Result<String, String> {
@@ -240,7 +247,7 @@ pub use windows::perform;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub async fn perform(
-    _window: tauri::WebviewWindow,
+    _window: tauri::Window,
     _action: Action,
     _requester: String,
 ) -> Result<String, String> {

@@ -30,19 +30,27 @@ pub const MAX_PULLED_IN: usize = 2;
 /// Sender of notes from Consilium itself that the AIs should see (shown to them as [Consilium]).
 pub const CONSILIUM: &str = "consilium";
 
+/// What follows an AI's name in the error posted when its turn failed. The scorecard counts
+/// failed turns by these words, so the two must not drift apart.
+pub(crate) const COULD_NOT_ANSWER: &str = " couldn't answer: ";
+
 /// An AI's answer, with the token counts its provider reported for it, or why it couldn't answer.
 pub type Reply = Pin<Box<dyn Future<Output = Result<CompletedReply, String>> + Send>>;
 
 /// Keeps successful work reserved until council has saved the reply and its task changes.
 pub struct CompletedReply {
     pub reply: Result<AgentReply, String>,
+    /// Set by the engine from the access used for this call, never from transcript text.
+    pub needs_project_folder: bool,
     pub workload: Option<crate::task_reservations::Lease>,
+    /// Trusted assignment at check time. Never recover this from model text.
+    pub check_handoff: Option<crate::tasks::CheckHandoff>,
     pub maintenance: Option<crate::cli_updates::Lease>,
 }
 
 impl From<AgentReply> for CompletedReply {
     fn from(reply: AgentReply) -> Self {
-        Self { reply: Ok(reply), workload: None, maintenance: None }
+        Self { reply: Ok(reply), needs_project_folder: false, workload: None, check_handoff: None, maintenance: None }
     }
 }
 
@@ -58,6 +66,10 @@ pub trait Host: Send + Sync + 'static {
     fn ask_review(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply {
         self.ask(agent, answer, rounds, events, cancel)
     }
+    /// Runs a harness the human started with `agent`, by itself: no other AI takes part in it.
+    fn ask_harness(&self, agent: &'static Agent, events: Vec<Event>, cancel: CancellationToken) -> Reply {
+        self.ask(agent, 1, 1, events, cancel)
+    }
     /// A new event was recorded.
     fn event(&self, e: &Event);
     /// Which AIs are working on an answer now, and the highest answer number among them.
@@ -65,6 +77,10 @@ pub trait Host: Send + Sync + 'static {
     /// Whether this AI is installed, so it can stand in for one that can't answer.
     fn installed(&self, agent: &'static Agent) -> bool;
     fn local_ai_priority(&self) -> Vec<String> { Vec::new() }
+    /// Whether a cloud AI is at or below the user's configured backup threshold (when > 0).
+    fn cloud_below_threshold(&self, _id: &str, _now: u64) -> bool { false }
+    /// Whether cloud AIs get the shorter form of a long conversation.
+    fn short_history(&self) -> bool { false }
     /// Whether a local model on this computer is switched off; tests supply their own.
     fn local_powered_off(&self, id: &str) -> bool {
         crate::localpower::is_powered_off(id)
@@ -95,9 +111,9 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Saves an answer's REMEMBER: lines to council memory; returns the note to show, if any.
     fn remember(&self, agent: &'static Agent, reply: &str) -> Option<String>;
-    /// Applies an answer's TASK: lines to the conversation's task board; returns the note to show.
-    fn tasks(&self, _agent: &'static Agent, _reply: &str, _event: &Event) -> Option<String> {
-        None
+    /// Apply TASK lines and report the recipient of any committed checked handoff.
+    fn tasks(&self, _agent: &'static Agent, _reply: &str, _event: &Event, _check: Option<&crate::tasks::CheckHandoff>) -> crate::tasks::TaskUpdate {
+        crate::tasks::TaskUpdate::default()
     }
     /// Carries out an answer's `LOCAL_AI:` lines (check, start, force, stop, clean up). `busy` are
     /// the AIs answering now; once `stop` is cancelled no further line is carried out. The future
@@ -132,6 +148,17 @@ pub trait Host: Send + Sync + 'static {
     fn extra_answers(&self, _extra: &HashMap<String, u32>, _pulled_in: usize) {}
     /// Persists actual dispatch requests while the generation lock still protects them.
     fn dispatches(&self, _dispatches: &Dispatches) {}
+    /// What optional features do with an answer that was posted (see `turn_hooks`). `stop` is
+    /// cancelled when the person stops the turn.
+    fn after_answer(&self, _agent: &'static Agent, _reply: &str, _event: &Event, _stop: &CancellationToken) -> crate::turn_hooks::After {
+        crate::turn_hooks::After::default()
+    }
+    /// Something about this turn that a feature may count (see `turn_facts`). Ids and numbers only.
+    fn fact(&self, _kind: &'static str, _fields: serde_json::Value) {}
+    /// Why this AI is not asked now, as the note to post, when the person's limits or this chat's
+    /// preset say so. `may_answer` asks the same without a note, for choosing who stands in.
+    fn sits_out(&self, _agent: &'static Agent) -> Option<String> { None }
+    fn may_answer(&self, _agent: &'static Agent) -> bool { true }
 }
 
 pub(crate) enum JoinResult {
@@ -170,6 +197,8 @@ struct State {
     dispatches: Dispatches,
     /// Native Signal receipts accepted by this turn, including those removed from its queue.
     peer_receipts: HashSet<String>,
+    /// AIs in this turn only to run a harness: apart from it they answer nothing until asked.
+    only_runs: HashSet<String>,
 
     /// An AI asked the human something: nobody starts a new answer until they reply.
     paused: bool,
@@ -190,6 +219,41 @@ struct State {
     policy_blocked: HashSet<String>,
 }
 
+impl State {
+    /// During a pause only a harness can run, even behind a held ordinary request.
+    /// finish_dispatch removes the selected request by identity, preserving the others.
+    fn next_dispatch(&self, id: &str) -> Option<&Dispatch> {
+        let queue = self.dispatches.get(id)?;
+        if self.paused {
+            queue.iter().find(|request| request.is_harness())
+        } else {
+            queue.front()
+        }
+    }
+
+    fn holds(&self, id: &str) -> bool {
+        self.paused && self.next_dispatch(id).is_none()
+    }
+
+    /// Leaves the AIs that are here only for a harness no answers for the discussion.
+    fn spend_answers_of_runs(&mut self, rounds: u32) {
+        for id in &self.only_runs {
+            let answered = self.answered.entry(id.clone()).or_default();
+            *answered = rounds.max(*answered);
+        }
+    }
+
+    /// Takes the harness runs waiting for `id` out of its queue and leaves the rest.
+    fn take_harness_runs(&mut self, id: &str) -> VecDeque<Dispatch> {
+        let Some(queue) = self.dispatches.remove(id) else { return VecDeque::new() };
+        let (runs, rest): (VecDeque<_>, VecDeque<_>) = queue.into_iter().partition(Dispatch::is_harness);
+        if !rest.is_empty() {
+            self.dispatches.insert(id.to_string(), rest);
+        }
+        runs
+    }
+}
+
 /// Each conversation's AIs whose failure has alerted the council, with the error: the same AI
 /// failing the same way again (a dead endpoint, turn after turn) raises no new alarm until it has
 /// answered once.
@@ -199,16 +263,19 @@ fn answered_again(conversation: &str, id: &str) {
     ALARMED.lock().unwrap().remove(&(conversation.to_string(), id.to_string()));
 }
 
-/// An AI couldn't answer because of a real error (not usage): tells every other AI that can
-/// answer, and brings them into the turn to work out why. At most one alarm a turn, and one per AI
-/// and error until that AI answers again, so a failing alarm round can't start another.
+/// How long the alarm waits for the check-up of the model it is about, so that the AIs it calls
+/// in read what was found. Most of a check takes a moment; a test question to a slow model does
+/// not, and is reported when it is done.
+const CHECK_FIRST: Duration = Duration::from_secs(6);
+
 /// Posts a check-up of a local model that failed to start or answer, so the council can see what
-/// is wrong and help. The check runs beside the turn and never holds it up.
-fn report_local_trouble(s: &Arc<Shared>, failed: &'static Agent) {
+/// is wrong and help. The check runs beside the turn; the receiver is told when it is posted.
+fn report_local_trouble(s: &Arc<Shared>, failed: &'static Agent) -> Option<tokio::sync::oneshot::Receiver<()>> {
     if !agents::is_local(failed) || s.cancel.is_cancelled() {
-        return;
+        return None;
     }
-    let Some(check) = s.host.local_trouble(failed) else { return };
+    let check = s.host.local_trouble(failed)?;
+    let (posted, wait) = tokio::sync::oneshot::channel();
     let shared = s.clone();
     tokio::spawn(async move {
         if let Some(note) = check.await {
@@ -216,7 +283,9 @@ fn report_local_trouble(s: &Arc<Shared>, failed: &'static Agent) {
                 late_note(&shared, &note);
             }
         }
+        let _ = posted.send(());
     });
+    Some(wait)
 }
 
 /// A local model has just come online: asks it the rule-book check beside the turn
@@ -239,6 +308,9 @@ fn late_note(s: &Shared, text: &str) {
     }
 }
 
+/// An AI couldn't answer because of a real error (not usage): tells every other AI that can
+/// answer, and brings them into the turn to work out why. At most one alarm a turn, and one per AI
+/// and error until that AI answers again, so a failing alarm round can't start another.
 fn alarm(s: &Arc<Shared>, failed: &'static Agent, why: &str) {
     let key = (s.turn.conversation.clone(), failed.id.to_string());
     let now = now_ms();
@@ -308,6 +380,9 @@ struct Shared {
     stop_record_pending: AtomicBool,
     stop_record_retry: tokio::sync::Mutex<()>,
     wake: Notify,
+    /// Held for reading by whoever still has a model to switch off after its last answer. The turn
+    /// ends when nobody holds it.
+    settling: tokio::sync::RwLock<()>,
     #[cfg(test)]
     before_worker_exit: Mutex<Option<WorkerExitGate>>,
 }
@@ -333,7 +408,8 @@ pub struct Progress {
 /// Whether `e` asks the council for a fresh round: the human's message, or a Consilium note
 /// addressed to the council (auto-continue, failed GitHub checks). Answers before it don't count.
 fn starts_turn(e: &Event) -> bool {
-    (e.sender == "human" && e.kind == "message") || (e.sender == CONSILIUM && e.kind == "system" && !e.to.is_empty())
+    (e.sender == "human" && e.kind == "message" && !e.harness)
+        || (e.sender == CONSILIUM && e.kind == "system" && !e.to.is_empty() && !crate::prompt::is_handoff_receipt(e))
 }
 
 pub fn progress(events: &[Event]) -> Progress {
@@ -342,10 +418,12 @@ pub fn progress(events: &[Event]) -> Progress {
 
 fn progress_after(events: &[Event], after: Option<u64>) -> Progress {
     let start = events.iter().rposition(starts_turn).map_or(0, |i| i + 1);
+    let harness_ids: HashSet<&str> = events.iter().filter(|e| e.harness).map(|e| e.id.as_str()).collect();
     let mut p = Progress::default();
     for e in events[start..].iter().filter(|e| after.is_none_or(|seq| e.seq > seq)) {
         // A namesake on another computer never uses this computer's answers or passes.
-        if e.sender == "human" || e.sender == CONSILIUM || e.via.is_some() {
+        if e.sender == "human" || e.sender == CONSILIUM || e.via.is_some()
+            || e.trigger.as_deref().is_some_and(|trigger| harness_ids.contains(trigger)) {
             continue;
         }
         if e.kind == "message" {
@@ -379,7 +457,7 @@ pub(crate) fn policy_blocks(events: &[Event]) -> HashSet<String> {
             && event.seen == context
             && agents::by_id(&event.sender).is_some_and(|agent| {
                 event.text.strip_prefix(&format!("{}: ", agent.name))
-                    .is_some_and(agents::is_codex_policy_block)
+                    .is_some_and(|why| agents::is_provider_policy_block(agent.id, why))
             })
     }).map(|event| event.sender.clone()).collect()
 }
@@ -462,6 +540,11 @@ impl Council {
         state.answered = done.answered.clone();
         state.passed = done.passed.clone();
         (state.extra, state.pulled_in) = allowance;
+        // An AI here only to run a harness has no answers of its own to give in the discussion.
+        state.only_runs = state.dispatches.iter()
+            .filter(|(_, queue)| !queue.is_empty() && queue.iter().all(Dispatch::is_harness))
+            .map(|(id, _)| id.clone()).collect();
+        state.spend_answers_of_runs(turn.rounds);
         // Everyone addressed, plus anyone who joined in before a restart cut the turn short.
         let mut who: Vec<(String, Option<u64>)> = turn.targets.iter().map(|t| (t.clone(), done.last.get(t).copied())).collect();
         for (a, seq) in &done.last {
@@ -516,6 +599,7 @@ impl Council {
             stop_record_pending: AtomicBool::new(false),
             stop_record_retry: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
+            settling: tokio::sync::RwLock::new(()),
             #[cfg(test)]
             before_worker_exit: Mutex::new(None),
         });
@@ -536,6 +620,9 @@ impl Council {
         spawn: &crate::engine::Spawn,
         admit: impl FnOnce(&Dispatches) -> Result<(), String>,
     ) -> JoinResult {
+        if message.harness {
+            return self.join_harness(message, targets, spawn);
+        }
         let s = &self.shared;
         let mut start = Vec::new();
         {
@@ -567,6 +654,21 @@ impl Council {
                     changed = true;
                 }
             }
+            // Rechecking an approval already queued for every recipient
+            // must preserve the active workers and their reply budgets.
+            if !changed
+                && !targets.is_empty()
+                && !dispatch.is_peer_receipt()
+                && crate::autocontinue::is_recoverable_auto_run_approval(message)
+                && !crate::cloud_review::invitation_for_dispatch(&events, &dispatch.id)
+                && targets.iter().all(|target| {
+                    dispatches.get(target).is_some_and(|queue| {
+                        queue.iter().any(|waiting| waiting.id == dispatch.id)
+                    })
+                })
+            {
+                return JoinResult::Joined;
+            }
             if let Some(proposed) = proposed {
                 if changed {
                     if let Err(error) = admit(&proposed) {
@@ -580,6 +682,8 @@ impl Council {
             st.answered.clear();
             st.extra.clear();
             st.passed.clear();
+            st.only_runs.retain(|id| !targets.contains(id));
+            st.spend_answers_of_runs(s.turn.rounds);
             st.pulled_in = 0;
             s.host.extra_answers(&st.extra, st.pulled_in);
             st.paused = false;
@@ -612,11 +716,58 @@ impl Council {
         JoinResult::Joined
     }
 
+    /// Adds a harness run to the active council. The AI it is for starts it now, or right after
+    /// the answer it is writing. The others keep their work, their answers left and any pause.
+    fn join_harness(&self, message: &Event, targets: &[String], spawn: &crate::engine::Spawn) -> JoinResult {
+        let s = &self.shared;
+        let mut start = Vec::new();
+        {
+            let mut st = s.state.lock().unwrap();
+            if st.closed || s.cancel.is_cancelled() || self.stop_record_pending() {
+                return JoinResult::Closed;
+            }
+            let dispatch = Dispatch::from(message);
+            let _ = crate::waiting::clear_agents(s.store.dir(), &s.turn.conversation, targets);
+            for target in targets {
+                let queue = st.dispatches.entry(target.clone()).or_default();
+                if queue.iter().any(|waiting| waiting.id == dispatch.id) {
+                    continue;
+                }
+                queue.push_back(dispatch.clone());
+                st.policy_blocked.remove(target);
+                if !st.live.contains(target) {
+                    // It is here for this run only, so what the others say asks nothing of it.
+                    st.extra.remove(target);
+                    st.only_runs.insert(target.clone());
+                    st.live.insert(target.clone());
+                    st.joined.insert(target.clone());
+                    start.push(target.clone());
+                }
+            }
+            st.spend_answers_of_runs(s.turn.rounds);
+            s.host.dispatches(&st.dispatches);
+        }
+        for target in start {
+            spawn(Box::pin(worker(s.clone(), target, Some(message.seq.saturating_sub(1)))));
+        }
+        s.wake.notify_waiters();
+        JoinResult::Joined
+    }
+
     /// Called with the engine's turn table locked so a replacement cannot overtake Stop.
     pub(crate) fn request_stop_record(&self) {
         let s = &self.shared;
         if !s.cancel.is_cancelled() {
             s.stop_record_pending.store(true, Ordering::Release);
+            // A desktop turn usually has no linked receipts. Close it immediately under
+            // the same state lock as admission, without waiting on a blocking worker.
+            // Contention or any receipt still goes through durable recording.
+            if let Ok(state) = s.state.try_lock() {
+                if state.peer_receipts.is_empty() {
+                    s.cancel.cancel();
+                    s.stop_record_pending.store(false, Ordering::Release);
+                }
+            }
         }
     }
 
@@ -753,6 +904,16 @@ impl Council {
         true
     }
 
+    /// The person restarts `id`: what `stop_agent` did for the rest of this turn is undone. The AI
+    /// is asked again by the message that follows. False while its stopped answer is still being
+    /// put away: a message that joins the turn at that moment would not reach it.
+    pub fn take_back(&self, id: &str) -> bool {
+        let mut st = self.shared.state.lock().unwrap();
+        if st.live.contains(id) { return false; }
+        if st.stopped.remove(id) { st.own_cancel.remove(id); }
+        true
+    }
+
     /// Runs the turn to its end.
     pub async fn run(&self) {
         let shared = self.shared.clone();
@@ -779,6 +940,7 @@ impl Council {
             }
             n.await;
         }
+        drop(shared.settling.write().await);
         let st = shared.state.lock().unwrap();
         if shared.turn.rounds > 1 && !shared.cancel.is_cancelled() {
             let note = if st.paused {
@@ -852,12 +1014,35 @@ fn worker(s: Arc<Shared>, id: String, last_seen: Option<u64>) -> Pin<Box<dyn Fut
     Box::pin(work(s, id, last_seen))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum AnswerOutcome {
     Finished,
-    Failed,
+    Failed(Option<Dispatch>),
+    Unavailable,
+    NeedsProjectFolder,
     PolicyBlocked,
     ReviewFailed,
+    HarnessFailed,
+}
+
+/// A rejected transfer must not clear a wait or wake its proposed recipient. Keep
+/// ordinary mentions separate until the board confirms who actually received the task.
+fn defer_handoff_mentions(text: &str, to: &mut Vec<String>) -> Vec<String> {
+    let mut deferred = Vec::new();
+    for target in crate::tasks::handoff_targets(text) {
+        for id in prompt::mentioned_agents(&target) {
+            if let Some(index) = to.iter().position(|agent| agent == &id) {
+                deferred.push(to.remove(index));
+            }
+        }
+    }
+    deferred
+}
+
+/// Whether `id` still has a question to answer, or an answer left in this turn.
+fn owes_an_answer(s: &Shared, id: &str) -> bool {
+    let st = s.state.lock().unwrap();
+    st.dispatches.contains_key(id) || st.answered.get(id).copied().unwrap_or(0) < s.turn.rounds + st.extra.get(id).copied().unwrap_or(0)
 }
 
 /// Answers until there is nothing new to react to; returns its outcome and newest read message.
@@ -874,7 +1059,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             if st.policy_blocked.contains(&id) {
                 return (AnswerOutcome::PolicyBlocked, last_seen);
             }
-            if s.cancel.is_cancelled() || st.paused || st.stopped.contains(&id) {
+            if s.cancel.is_cancelled() || st.holds(&id) || st.stopped.contains(&id) {
                 break;
             }
         }
@@ -882,12 +1067,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         if let Some(until) = s.bench.until(&id, now) {
             // A usage reading can arrive just after this AI's last answer. With nothing left to
             // answer it isn't sitting out, and a stand-in would only repeat its work.
-            let owes = {
-                let st = s.state.lock().unwrap();
-                let budget = rounds + st.extra.get(&id).copied().unwrap_or(0);
-                st.dispatches.contains_key(&id) || st.answered.get(&id).copied().unwrap_or(0) < budget
-            };
-            if !owes {
+            if !owes_an_answer(&s, &id) {
                 break;
             }
             note_as(
@@ -899,7 +1079,14 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     about(until - now)
                 ),
             );
-            outcome = AnswerOutcome::Failed;
+            outcome = AnswerOutcome::Unavailable;
+            break;
+        }
+        // What the person set about who may answer (see `limits::sits_out`).
+        let kept_out = if owes_an_answer(&s, &id) { s.host.sits_out(agent) } else { None };
+        if let Some(why) = kept_out {
+            note_as(&s, CONSILIUM, &why);
+            outcome = AnswerOutcome::Unavailable;
             break;
         }
         // Wait for something new from someone else, unless this is the first answer.
@@ -912,7 +1099,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     let mut st = s.state.lock().unwrap();
                     let budget = rounds + st.extra.get(&id).copied().unwrap_or(0);
                     let dispatched = st.dispatches.contains_key(&id);
-                    if st.paused || st.stopped.contains(&id) || (!dispatched && st.answered.get(&id).copied().unwrap_or(0) >= budget) {
+                    if st.holds(&id) || st.stopped.contains(&id) || (!dispatched && st.answered.get(&id).copied().unwrap_or(0) >= budget) {
                         break false;
                     }
                     if dispatched || st.latest.iter().any(|(who, seq)| who != &id && *seq > seen) {
@@ -935,37 +1122,47 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 break;
             }
         }
-        let (n, asked_in, mine, dispatch) = {
+        let (n, asked_in, mine, dispatch, later_runs) = {
             let mut st = s.state.lock().unwrap();
-            let dispatch = st.dispatches.get(&id).and_then(VecDeque::front).cloned();
+            // A different worker may have paused the turn since the wait above.
+            if st.holds(&id) || st.stopped.contains(&id) || s.cancel.is_cancelled() {
+                break;
+            }
+            let dispatch = st.next_dispatch(&id).cloned();
             let budget = rounds + st.extra.get(&id).copied().unwrap_or(0);
-            if st.answered.get(&id).copied().unwrap_or(0) >= budget {
+            let harness = dispatch.as_ref().is_some_and(Dispatch::is_harness);
+            if !harness && st.answered.get(&id).copied().unwrap_or(0) >= budget {
                 if dispatch.is_none() {
                     break;
                 }
                 // Exact dispatches can queue independent requests for the same worker.
                 st.answered.remove(&id);
             }
-            let n = st.answered.get(&id).copied().unwrap_or(0) + 1;
+            let n = if harness { 1 } else { st.answered.get(&id).copied().unwrap_or(0) + 1 };
             let generation = st.generation;
             st.thinking.push((id.clone(), n, generation));
             emit_thinking(&s, &st);
             let mine = st.own_cancel.entry(id.clone()).or_insert_with(|| s.cancel.child_token()).clone();
-            (n, st.generation, mine, dispatch)
+            let later_runs: HashSet<String> = st.dispatches.get(&id).into_iter().flatten()
+                .filter(|waiting| waiting.is_harness() && Some(*waiting) != dispatch.as_ref())
+                .map(|waiting| waiting.id.clone()).collect();
+            (n, st.generation, mine, dispatch, later_runs)
         };
         let mut events = s.store.load(&s.turn.conversation).unwrap_or_default();
         last_seen = Some(events.last().map_or(0, |e| e.seq));
         if let Some(dispatch) = &dispatch {
-            if dispatch.requires_exact_reply(&events) {
+            if dispatch.requires_history_cutoff(&events) {
                 events.retain(|event| event.seq <= dispatch.seq);
             }
         }
+        // A run still waiting for this AI has its own turn. Read now, it would be done twice.
+        events.retain(|event| !later_runs.contains(&event.id));
         let already_seen: HashSet<&str> = events
             .iter()
             .filter(|event| event.kind == "seen" && event.sender == id)
             .flat_map(|event| event.seen.iter().map(String::as_str))
             .collect();
-        let visible = prompt::visible_message_ids(&events, &id);
+        let visible = prompt::visible_message_ids(&events, &id, s.host.short_history());
         let newly_seen: Vec<String> = visible.iter()
             .filter(|message| !already_seen.contains(message.as_str()))
             .cloned()
@@ -988,10 +1185,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 s.host.event(&receipt);
             }
         }
+        let harness = dispatch.as_ref().is_some_and(Dispatch::is_harness);
         let request_context = policy_context(&events);
         // Delivery provenance comes from dispatch, even if the bounded transcript omitted it.
         // The human context used for receipts and deletion remains limited to visible requests.
         let trigger = dispatch.as_ref().map(|cause| cause.id.clone());
+        let approval = dispatch.as_ref().is_some_and(|cause| cause.is_recoverable_approval(&events));
         let cloud_review = trigger.as_deref().is_some_and(|id| crate::cloud_review::invitation_for_dispatch(&events, id));
         let human_context: Vec<String> = dispatch.iter()
             .filter(|cause| visible.contains(&cause.id))
@@ -1010,12 +1209,14 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         };
         let request = if cloud_review {
             s.host.ask_review(agent, n, rounds, events, mine)
+        } else if harness {
+            s.host.ask_harness(agent, events, mine)
         } else {
             s.host.ask(agent, n, rounds, events, mine)
         };
-        let (result, _workload, _maintenance) = match request.await {
-            Ok(completed) => (completed.reply, completed.workload, completed.maintenance),
-            Err(error) => (Err(error), None, None),
+        let (result, needs_project_folder, _workload, _maintenance, check_handoff) = match crate::live_runs::turn(s.store.dir(), &s.turn.conversation, &id, request).await {
+            Ok(completed) => (completed.reply, completed.needs_project_folder, completed.workload, completed.maintenance, completed.check_handoff.map(Arc::new)),
+            Err(error) => (Err(error), false, None, None, None),
         };
         // A malformed review response must be inert before WAIT/PASS parsing and before the
         // Store extracts REQUEST lines. Valid decisions retain their exact JSON payload.
@@ -1053,8 +1254,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     break;
                 }
                 // The WAIT text stays out of the chat and future prompts, but its provider usage
-                // remains part of the conversation's accounting.
-                if let Ok(e) = s.store.append_hidden_usage(&s.turn.conversation, &id, reply.usage) {
+                // remains part of the conversation's accounting. An approval
+                // also needs a durable outcome after the CI wait is cleared.
+                let receipt = s.store.append_hidden_usage_with_trigger(
+                    &s.turn.conversation, &id, reply.usage, trigger.filter(|_| approval),
+                );
+                if let Ok(e) = receipt {
                     s.host.event(&e);
                 }
                 let mut st = s.state.lock().unwrap();
@@ -1145,8 +1350,19 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 s.bench.clear(&id);
                 answered_again(&s.turn.conversation, &id);
                 let public_reply = if cloud_review { reply.text.clone() } else { crate::scoped_memory::strip_directives(&reply.text) };
-                let to = if cloud_review { vec![] } else { prompt::mentioned_agents(&public_reply) };
-                let displayed = if public_reply.trim().is_empty() { "Scoped memory request." } else { &public_reply };
+                // A reviewer can quote handles or task directives from the evidence.
+                // Keep them as text instead of starting another provider or changing the board.
+                let specialist = crate::red_team::specialist(&id);
+                let mut to = if cloud_review || specialist { vec![] } else { prompt::mentioned_agents(&public_reply) };
+                let deferred = if check_handoff.is_some() {
+                    defer_handoff_mentions(&public_reply, &mut to)
+                } else { vec![] };
+                let checked = check_handoff.is_some() && crate::tasks::handoff_targets(&public_reply).next().is_some();
+                let proposal;
+                let displayed = if checked {
+                    proposal = format!("{}{public_reply}", prompt::HANDOFF_PROPOSAL);
+                    &proposal
+                } else if public_reply.trim().is_empty() { "Scoped memory request." } else { &public_reply };
                 let Ok(ev) = s.store.append_answer_with_trigger(
                     &s.turn.conversation, &id, to.clone(), displayed, reply.usage, human_context, trigger,
                 )
@@ -1154,20 +1370,37 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     finish_thinking(&s, &mut s.state.lock().unwrap(), &id);
                     break;
                 };
+                // Share one answer, after the board records its decision. The saved
+                // answer stays inert if interrupted before the receipt is written.
+                let checked_note = if checked && !s.cancel.is_cancelled() && !cloud_review && !specialist {
+                    let update = update_tasks(&s, agent, &public_reply, &ev, &check_handoff).await;
+                    let remote = match update.checked_recipient {
+                        Some(id) if deferred.contains(&id) => { to.push(id); None }
+                        Some(id) if prompt::checked_remote_owner(&public_reply, &id) => Some(id),
+                        _ => None,
+                    };
+                    let note = update.note.as_deref().unwrap_or("[Consilium check] No handoff was saved.");
+                    s.store.append_handoff_note(&ev, note, task_context.clone(), remote)
+                        .inspect_err(|error| eprintln!("consilium: could not save handoff receipt: {error}")).ok()
+                } else { None };
                 s.host.event(&ev);
+                if let Some(note) = checked_note { s.host.event(&note); }
                 // A reply that finished after the turn was stopped (the human pressed Stop or
                 // deleted the message it answers) is kept as text, but its memory and TASK
                 // lines aren't acted on: a stop must win over work committed afterwards.
                 if !s.cancel.is_cancelled() && cloud_review {
                     s.host.review_reply(&ev);
                 }
-                if !s.cancel.is_cancelled() && !cloud_review {
+                if !s.cancel.is_cancelled() && !cloud_review && !specialist {
                     if let Some(note) = s.host.remember(agent, &public_reply) {
                         note_as(&s, &id, &note);
                     }
-                    if let Some(note) = s.host.tasks(agent, &public_reply, &ev) {
-                        if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
-                            s.host.event(&e);
+                    if !checked {
+                        let update = update_tasks(&s, agent, &public_reply, &ev, &check_handoff).await;
+                        if let Some(note) = update.note {
+                            if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
+                                s.host.event(&e);
+                            }
                         }
                     }
                     if let Some(note) = s.host.rulebooks(agent, &public_reply) {
@@ -1177,6 +1410,18 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                         note_as(&s, CONSILIUM, &note);
                     }
                     s.host.answered(agent, &public_reply);
+                    let after = s.host.after_answer(agent, &public_reply, &ev, &s.cancel);
+                    for note in after.notes {
+                        note_as(&s, CONSILIUM, &note);
+                    }
+                    for work in after.later {
+                        let shared = s.clone();
+                        tokio::spawn(async move {
+                            for note in work.await {
+                                late_note(&shared, &note);
+                            }
+                        });
+                    }
                     // Starting a model can take a minute; the turn goes on meanwhile.
                     let busy = s.state.lock().unwrap().live.iter().filter(|live| **live != id).cloned().collect();
                     if let Some(work) = s.host.local_ai(agent, &public_reply, busy, s.cancel.clone()) {
@@ -1196,15 +1441,20 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     // A local AI's explicit @mention wakes that participant in this conversation.
                     let _ = crate::waiting::clear_agents(s.store.dir(), &s.turn.conversation, &to);
                     // An answer begun before the human's newest message doesn't use up the
-                    // answers that message gave.
-                    if st.generation == asked_in {
+                    // answers that message gave. Nor does a harness run, which is no part of the
+                    // discussion and gives the others nothing to react to.
+                    if st.generation == asked_in && !harness {
                         *st.answered.entry(id.clone()).or_default() += 1;
                     }
                     finish_thinking(&s, &mut st, &id);
-                    st.latest.insert(id.clone(), ev.seq);
+                    if !harness {
+                        st.latest.insert(id.clone(), ev.seq);
+                    }
                     // A question for one Signal group can't suspend a separate request queued
                     // for the same worker by another group.
-                    if !ev.requests.is_empty() && !st.dispatches.contains_key(&id) {
+                    let separate_request = st.dispatches.get(&id).into_iter().flatten()
+                        .any(|waiting| !waiting.is_harness());
+                    if !harness && !ev.requests.is_empty() && !separate_request {
                         st.paused = true;
                     }
                     // @mentioned members get another answer, and join in if they aren't taking part.
@@ -1213,6 +1463,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     let mut allowance_changed = false;
                     for m in to.iter().filter(|m| {
                         **m != id
+                            && !harness
                             && s.turn.members.contains(m)
                             && agents::by_id(m).is_some()
                             && s.bench.until(m, now).is_none()
@@ -1255,13 +1506,32 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 note_as(&s, &id, &format!("Stopped {}.", agent.name));
                 break;
             }
-            Err(why) if agents::is_codex_policy_block(&why) => {
+            Err(why) if needs_project_folder => {
+                // Only the human can choose the folder. A repair task or a stand-in would
+                // repeat the same request without changing what this conversation can access.
+                if !crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id) {
+                    if let Ok(event) = s.store.append_error_with_trigger(
+                        &s.turn.conversation, &id, &format!("{}: {why}", agent.name), None, human_context, trigger,
+                    ) {
+                        s.host.event(&event);
+                    }
+                }
+                let mut st = s.state.lock().unwrap();
+                finish_dispatch(&s, &mut st, &id, dispatch.as_ref());
+                finish_thinking(&s, &mut st, &id);
+                outcome = AnswerOutcome::NeedsProjectFolder;
+                break;
+            }
+            Err(why) if agents::is_provider_policy_block(agent.id, &why) => {
                 let diagnostic = {
                     let mut st = s.state.lock().unwrap();
                     if st.generation == asked_in || s.store.load(&s.turn.conversation)
                         .is_ok_and(|events| policy_context(&events) == request_context)
                     {
                         st.policy_blocked.insert(id.clone());
+                    }
+                    if harness {
+                        finish_dispatch(&s, &mut st, &id, dispatch.as_ref());
                     }
                     finish_thinking(&s, &mut st, &id);
                     // Persist under join's lock: command output cannot clear an unrecorded block.
@@ -1280,7 +1550,14 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 break;
             }
             Err(why) => {
-                finish_thinking(&s, &mut s.state.lock().unwrap(), &id);
+                {
+                    let mut st = s.state.lock().unwrap();
+                    // A failed run is over. Left in the queue, another AI would take it.
+                    if harness {
+                        finish_dispatch(&s, &mut st, &id, dispatch.as_ref());
+                    }
+                    finish_thinking(&s, &mut st, &id);
+                }
                 let now = now_ms();
                 if let Some(until) = bench::usage_limit(&why, now) {
                     let when = match s.bench.bench(&id, until, bench::reset_reported(&why, now)) {
@@ -1302,17 +1579,30 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     let off_here = crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id);
                     if !off_here {
                         if let Ok(e) = s.store.append_error_with_trigger(
-                            &s.turn.conversation, &id, &format!("{} couldn't answer: {why}", agent.name), None, human_context, trigger,
+                            &s.turn.conversation, &id, &format!("{}{COULD_NOT_ANSWER}{why}", agent.name), None, human_context, trigger,
                         ) {
                             s.host.event(&e);
                         }
-                        if !cloud_review {
-                            alarm(&s, agent, &why);
-                            report_local_trouble(&s, agent);
+                        if !cloud_review && !crate::red_team::specialist(&id) {
+                            if let Some(posted) = report_local_trouble(&s, agent) {
+                                tokio::select! {
+                                    _ = tokio::time::timeout(CHECK_FIRST, posted) => {}
+                                    _ = s.cancel.cancelled() => {}
+                                }
+                            }
+                            if !harness {
+                                alarm(&s, agent, &why);
+                            }
                         }
                     }
                 }
-                outcome = if cloud_review { AnswerOutcome::ReviewFailed } else { AnswerOutcome::Failed };
+                outcome = if cloud_review {
+                    AnswerOutcome::ReviewFailed
+                } else if harness {
+                    AnswerOutcome::HarnessFailed
+                } else {
+                    AnswerOutcome::Failed(dispatch)
+                };
                 break;
             }
         }
@@ -1330,8 +1620,11 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
     loop {
         let (outcome, seen) = answer(s.clone(), id.clone(), last_seen).await;
         last_seen = seen;
-        if outcome == AnswerOutcome::Finished && !s.host.cloud_review_only() && s.host.resolve_agent(&id).is_some_and(|a| !agents::is_local(a)) {
-            switch_off_idle_locals(&s, &id);
+        if outcome == AnswerOutcome::Finished && !s.host.cloud_review_only()
+            && s.host.resolve_agent(&id).is_some_and(|a| !agents::is_local(a))
+            && !s.host.cloud_below_threshold(&id, now_ms()) {
+            let by = id.clone();
+            aside(&s, move |s| switch_off_idle_locals(s, &by)).await;
         }
         #[cfg(test)]
         {
@@ -1345,10 +1638,11 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             }
         }
         let mut power_on: Vec<&'static Agent> = Vec::new();
+        let (mut carry_on, mut not_run) = (false, false);
         let stand_in = {
             let mut st = s.state.lock().unwrap();
             // The human said something new while this AI was finishing: stay and read it.
-            if (outcome == AnswerOutcome::Finished
+            if (matches!(outcome, AnswerOutcome::Finished | AnswerOutcome::NeedsProjectFolder)
                 || (outcome == AnswerOutcome::PolicyBlocked && !st.policy_blocked.contains(&id)))
                 && !s.cancel.is_cancelled() && st.generation != generation
             {
@@ -1361,9 +1655,12 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             let dispatched = st.dispatches.contains_key(&id);
             let unread = dispatched
                 || last_seen.is_some_and(|seen| st.latest.iter().any(|(who, seq)| who != &id && *seq > seen));
-            if outcome == AnswerOutcome::Finished
+            // The failed harness was already removed. Preserve the order of every request
+            // behind it, including a lone ordinary message with no further harness.
+            let more_queued = dispatched && matches!(outcome, AnswerOutcome::NeedsProjectFolder | AnswerOutcome::HarnessFailed);
+            if (outcome == AnswerOutcome::Finished || more_queued)
                 && !s.cancel.is_cancelled()
-                && !st.paused
+                && !st.holds(&id)
                 && !st.stopped.contains(&id)
                 && (dispatched || st.answered.get(&id).copied().unwrap_or(0) < budget)
                 && unread
@@ -1373,20 +1670,30 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             }
             st.live.remove(&id);
             st.waiting.remove(&id);
-            if outcome == AnswerOutcome::Failed && !s.host.cloud_review_only() && st.live.is_empty() && !st.paused && !s.cancel.is_cancelled() {
+            // What another AI may take over never includes a harness run, which is for this AI.
+            let runs = if s.cancel.is_cancelled() { VecDeque::new() } else { st.take_harness_runs(&id) };
+            let tried = matches!(outcome, AnswerOutcome::Failed(_) | AnswerOutcome::HarnessFailed);
+            let owes = st.dispatches.contains_key(&id) || st.answered.get(&id).copied().unwrap_or(0) < budget;
+            let stand_in = if matches!(outcome, AnswerOutcome::Failed(_) | AnswerOutcome::Unavailable)
+                && (runs.is_empty() || owes) && !s.host.cloud_review_only() && !crate::red_team::specialist(&id)
+                && st.live.is_empty() && !st.paused && !s.cancel.is_cancelled() {
                 let now = now_ms();
                 // An AI switched off in this chat never stands in for one that couldn't answer.
                 let policy_blocked = st.policy_blocked.clone();
                 let local_priority = s.host.local_ai_priority();
                 let available = |a: &'static agents::Agent| {
+                    if agents::is_local(a) && !crate::localpower::automatic_start_allowed(a.id) {
+                        return false;
+                    }
                     let ready_for_fallback = local_priority.is_empty() || if agents::is_local(a) {
                         !s.host.local_powered_off(a.id) && s.bench.local_unavailable_until(a.id, now).is_none()
                     } else {
-                        !s.bench.measured_exhausted(a.id, now)
+                        !s.bench.measured_exhausted(a.id, now) && !s.host.cloud_below_threshold(a.id, now)
                     };
                     ready_for_fallback && !policy_blocked.contains(a.id) && s.bench.until(a.id, now).is_none()
                         && s.host.installed(a)
                         && !crate::switched::is_off(s.store.dir(), &s.turn.conversation, a.id)
+                        && s.host.may_answer(a)
                 };
                 let unjoined: Vec<&'static agents::Agent> = s
                     .turn
@@ -1434,11 +1741,35 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
                 }
             } else {
                 None
+            };
+            if !runs.is_empty() {
+                // The answer before a waiting run failed, or the run before it: this one still
+                // gets its try, unless the AI can't answer at all.
+                let here = !st.stopped.contains(&id) && !crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id);
+                carry_on = here && tried && !st.policy_blocked.contains(&id) && s.bench.until(&id, now_ms()).is_none();
+                not_run = here && !carry_on;
+                if carry_on {
+                    // A stand-in has already taken any work it can. Do not retry the
+                    // failed question here or lose later messages mixed with the runs.
+                    let queue = st.dispatches.entry(id.clone()).or_default();
+                    if let AnswerOutcome::Failed(Some(failed)) = outcome {
+                        queue.retain(|waiting| waiting != &failed);
+                    }
+                    queue.extend(runs);
+                    queue.make_contiguous().sort_by_key(|waiting| waiting.seq);
+                    st.live.insert(id.clone());
+                }
+                s.host.dispatches(&st.dispatches);
             }
+            stand_in
         };
+        if not_run {
+            note_as(&s, CONSILIUM, &format!("{} can't answer now, so the harness waiting for it did not run. Run it again later or choose another AI.", agent.name));
+        }
         match stand_in {
             Some(Some(a)) => {
                 note_as(&s, CONSILIUM, &format!("{} is taking {}'s turn.", a.name, agent.name));
+                s.host.fact("stand_in", serde_json::json!({ "failed": id, "agent": a.id }));
                 tokio::spawn(worker(s.clone(), a.id.to_string(), None));
             }
             Some(None) => {
@@ -1450,6 +1781,9 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             tokio::spawn(power_on_stand_in(s.clone(), Some(id.clone()), power_on));
         }
         s.wake.notify_waiters();
+        if carry_on {
+            continue;
+        }
         break;
     }
 }
@@ -1469,6 +1803,7 @@ fn power_on_candidates(
         .filter(|&a| {
             agents::is_local(a)
                 && s.host.local_powered_off(a.id)
+                && crate::localpower::automatic_start_allowed(a.id)
                 && s.bench.local_unavailable_until(a.id, now).is_none()
                 && s.bench.until(a.id, now).is_none()
                 && !policy_blocked.contains(a.id)
@@ -1483,10 +1818,12 @@ fn power_on_candidates(
 fn cloud_ready(s: &Shared, policy_blocked: &HashSet<String>, a: &'static Agent, now: u64) -> bool {
     !agents::is_local(a)
         && !s.bench.measured_exhausted(a.id, now)
+        && !s.host.cloud_below_threshold(a.id, now)
         && s.bench.until(a.id, now).is_none()
         && !policy_blocked.contains(a.id)
         && s.host.installed(a)
         && !crate::switched::is_off(s.store.dir(), &s.turn.conversation, a.id)
+        && s.host.may_answer(a)
 }
 
 fn move_dispatches(st: &mut State, s: &Shared, from: &str, to: &str) {
@@ -1499,6 +1836,26 @@ fn move_dispatches(st: &mut State, s: &Shared, from: &str, to: &str) {
         }
         s.host.dispatches(&st.dispatches);
     }
+}
+
+/// Runs a step that waits for a lock, a disk or a process where waiting holds up nobody else. On
+/// the threads that carry the answers it would stop every other conversation as well.
+async fn aside<T: Send + 'static>(s: &Arc<Shared>, step: impl FnOnce(&Shared) -> T + Send + 'static) -> T {
+    let shared = s.clone();
+    match tokio::task::spawn_blocking(move || step(&shared)).await {
+        Ok(done) => done,
+        // A failure in the step is one of this turn, as when it ran here.
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        // The app is ending, and this turn with it.
+        Err(_) => std::future::pending().await,
+    }
+}
+
+async fn update_tasks(
+    s: &Arc<Shared>, agent: &'static Agent, reply: &str, event: &Event, check: &Option<Arc<crate::tasks::CheckHandoff>>,
+) -> crate::tasks::TaskUpdate {
+    let (reply, event, check) = (reply.to_string(), event.clone(), check.clone());
+    aside(s, move |s| s.host.tasks(agent, &reply, &event, check.as_deref())).await
 }
 
 fn power_name(s: &Shared, id: &str) -> String {
@@ -1571,7 +1928,7 @@ async fn power_on_stand_in(s: Arc<Shared>, failed: Option<String>, candidates: V
         if stop.is_cancelled() || s.host.local_powered_off(a.id)
             || crate::switched::is_chat_off(s.store.dir(), &s.turn.conversation, a.id) {
             drop(starting);
-            s.host.power_off_local(a.id);
+            aside(&s, |s| s.host.power_off_local(a.id)).await;
             break;
         }
         confirm_rule_books(&s, a);
@@ -1599,7 +1956,7 @@ async fn power_on_stand_in(s: Arc<Shared>, failed: Option<String>, candidates: V
         };
         if let Some(c) = recovered {
             drop(starting);
-            if s.host.power_off_local(a.id) {
+            if aside(&s, |s| s.host.power_off_local(a.id)).await {
                 note_as(&s, CONSILIUM, &format!("{} can answer again, so Consilium switched {} back off.", c.name, a.name));
             }
             if direct {
@@ -1614,6 +1971,7 @@ async fn power_on_stand_in(s: Arc<Shared>, failed: Option<String>, candidates: V
                 |failed| format!("{} is on and is taking {}'s turn.", a.name, power_name(&s, failed)),
             );
             note_as(&s, CONSILIUM, &note);
+            let _settling = s.settling.read().await;
             worker(s.clone(), a.id.to_string(), None).await;
             drop(starting);
             let cloud_back = {
@@ -1621,7 +1979,7 @@ async fn power_on_stand_in(s: Arc<Shared>, failed: Option<String>, candidates: V
                 let now = now_ms();
                 s.turn.members.iter().filter_map(|m| s.host.resolve_agent(m)).any(|c| cloud_ready(&s, &st.policy_blocked, c, now))
             };
-            if cloud_back && s.host.power_off_local(a.id) {
+            if cloud_back && aside(&s, |s| s.host.power_off_local(a.id)).await {
                 note_as(&s, CONSILIUM, &format!("A cloud AI can answer again, so Consilium switched {} back off.", a.name));
             }
             return;
@@ -1701,7 +2059,9 @@ mod tests {
         installed: HashSet<&'static str>,
         locals: Vec<&'static Agent>,
         local_priority: Vec<String>,
+        cloud_below: HashSet<&'static str>,
         ci_wait_error: Option<String>,
+        needs_project_folder: bool,
         off_locals: Arc<Mutex<HashSet<String>>>,
         power_results: HashMap<String, Result<(), String>>,
         #[allow(clippy::type_complexity)]
@@ -1739,6 +2099,12 @@ mod tests {
             self.asked.lock().unwrap().push((agent.id.to_string(), answer));
             let usage = self.usage;
             let r = (self.script)(agent.id, answer, &events).map(|text| AgentReply { text, usage, model: None }).map(CompletedReply::from);
+            let r = match r {
+                Err(error) if self.needs_project_folder => Ok(CompletedReply {
+                    reply: Err(error), needs_project_folder: true, workload: None, check_handoff: None, maintenance: None,
+                }),
+                other => other,
+            };
             let d = self.delay.get(agent.id).copied().unwrap_or(10);
             let gate = self.wait_for_gpt.clone().filter(|_| agent.id == "claude");
             let answer_gate = self.answer_gates.iter().find(|gate| gate.agent == agent.id && gate.answer == answer).cloned();
@@ -1775,6 +2141,9 @@ mod tests {
         }
         fn local_ai_priority(&self) -> Vec<String> {
             self.local_priority.clone()
+        }
+        fn cloud_below_threshold(&self, id: &str, _now: u64) -> bool {
+            self.cloud_below.contains(id)
         }
         fn local_powered_off(&self, id: &str) -> bool {
             self.off_locals.lock().unwrap().contains(id)
@@ -1837,7 +2206,9 @@ mod tests {
             care: false,
             locals: vec![],
             local_priority: vec![],
+            cloud_below: Default::default(),
             ci_wait_error: None,
+            needs_project_folder: false,
             off_locals: Default::default(),
             power_results: HashMap::new(),
             power_hook: None,
@@ -1854,6 +2225,124 @@ mod tests {
         let c = store.create("t").unwrap().id;
         store.append(&c, "human", "message", vec![], "hello").unwrap();
         (store, c)
+    }
+
+    #[tokio::test]
+    async fn checked_handoff_wakes_only_the_saved_local_recipient() {
+        use crate::tasks::{self, handoff, CheckHandoff};
+        use Offer::*;
+        #[derive(Clone, Copy, Debug)]
+        enum Offer { Explicit(&'static str), Automatic, Ambiguous, AmbiguousRemote, Reassigned }
+        struct Trial {
+            inner: Fake,
+            store: Arc<Store>,
+            binding: String,
+            offer: Offer,
+        }
+
+        impl Host for Trial {
+            fn resolve_agent(&self, id: &str) -> Option<&'static Agent> { self.inner.resolve_agent(id) }
+            fn ask(&self, agent: &'static Agent, n: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply {
+                let board = tasks::load(self.store.dir(), &events[0].conversation);
+                let reply = self.inner.ask(agent, n, rounds, events, cancel);
+                let guard = agents::is_local(agent).then(|| match self.offer {
+                    Ambiguous | AmbiguousRemote => CheckHandoff::Unresolved,
+                    _ => CheckHandoff::Reserved { id: 2, binding: self.binding.clone() },
+                });
+                Box::pin(async move {
+                    let mut done = reply.await?;
+                    if let (Some(check), Ok(answer)) = (&guard, &mut done.reply) {
+                        if let Some(text) = crate::local_focus::hand_over(
+                            &answer.text, agent.id, &board, Some("gpt"), true, Some(check),
+                        ) {
+                            answer.text = text;
+                        }
+                    }
+                    done.check_handoff = guard;
+                    Ok(done)
+                })
+            }
+            fn tasks(&self, agent: &'static Agent, text: &str, event: &Event, check: Option<&CheckHandoff>) -> tasks::TaskUpdate {
+                tasks::apply_reply(self.store.dir(), &event.conversation, agent.id, &tasks::task_lines(text),
+                    tasks::additions::Additions::Hold, check).unwrap().0
+            }
+            fn event(&self, _: &Event) {}
+            fn thinking(&self, _: Vec<String>, _: u32) {}
+            fn installed(&self, agent: &'static Agent) -> bool { self.inner.installed(agent) }
+            fn remember(&self, _: &'static Agent, _: &str) -> Option<String> { None }
+        }
+
+        let local = power_fixture("hostlocal");
+        for (offer, stale, expected) in [
+            (Explicit("@ChatGPT"), false, Some("gpt")),
+            (Explicit("@gpt"), false, Some("gpt")),
+            (Explicit("@ChatGPT"), true, None),
+            (Explicit("@ChatGPT-other-host"), false, Some("gpt-other-host")),
+            (Explicit("@ChatGPT-other-host"), true, None),
+            (Automatic, false, Some("gpt")),
+            (Automatic, true, None),
+            (Ambiguous, false, None),
+            (AmbiguousRemote, false, None),
+            (Reassigned, false, Some("gemini")),
+        ] {
+            let (store, c) = setup();
+            tasks::apply(store.dir(), &c, local.id, &tasks::task_lines("TASK: take First\nTASK: take Second")).unwrap();
+            let snapshot = handoff::load_dispatch(store.dir()).unwrap();
+            let binding = handoff::issued_binding(&snapshot.bindings[&2], 2);
+            if matches!(offer, Reassigned) {
+                tasks::apply(store.dir(), &c, "human", &tasks::task_lines("TASK: hand #2 to @gemini")).unwrap();
+            }
+            if stale {
+                for owner in ["gemini", local.id] {
+                    tasks::apply(store.dir(), &c, "human", &tasks::task_lines(&format!("TASK: hand #2 to @{owner}"))).unwrap();
+                }
+            }
+            for waiter in ["gpt", "claude"] {
+                crate::waiting::set_ci(store.dir(), &c, waiter, "abc1234").unwrap();
+            }
+            let inner = powered_fake(move |id, _, _| Ok(if id == local.id {
+                match offer {
+                    Explicit(recipient) => format!("TASK: hand #1 to @claude\nTASK: hand #2 to {recipient}"),
+                    AmbiguousRemote => "TASK: hand #2 to @ChatGPT-other-host\n@gpt-other-host please take it".into(),
+                    _ => "BEYOND: the check still fails".into(),
+                }
+            } else { "acknowledged".into() }), &[local], &[]);
+            let host = Arc::new(Trial { inner, store: store.clone(), binding, offer });
+            let turn = Turn { conversation: c.clone(), targets: ids(&[local.id]), rounds: 1,
+                members: ids(&[local.id, "gpt", "claude"]) };
+            tokio::time::timeout(HANG_LIMIT, run(turn, store.clone(), Arc::new(Bench::new()), host.clone(),
+                CancellationToken::new())).await.unwrap();
+            let board = tasks::load(store.dir(), &c);
+            assert_eq!(board.tasks[0], snapshot.board.tasks[0]);
+            assert_eq!(board.tasks[1].owner.as_deref(), Some(expected.unwrap_or(local.id)));
+            let wake = expected == Some("gpt");
+            assert!(store.is_waiting(&c, "claude"));
+            assert_eq!(store.is_waiting(&c, "gpt"), !wake, "{offer:?}");
+            let events = store.load(&c).unwrap();
+            let saved = events.iter().find(|e| e.sender == local.id && e.kind == "message").unwrap();
+            assert!(saved.to.is_empty(), "{offer:?}: {:?}", saved.to);
+            if !matches!(offer, Explicit(_) | AmbiguousRemote) {
+                assert!(!saved.text.lines().any(|line| line.starts_with('@')), "{}", saved.text);
+            }
+            assert_eq!(events.iter().filter(|e| e.sender == local.id && e.kind == "message").count(), 1);
+            assert_eq!(progress(&events).answered.get(local.id), Some(&1), "a receipt must not reset the turn");
+            let owner = prompt::handoff_receipt(saved, &events).unwrap_or_default();
+            let remote = prompt::mentioned_on(&saved.text, "other-host", &owner);
+            assert_eq!(remote, if expected == Some("gpt-other-host") { ids(&["gpt"]) } else { vec![] },
+                "linked dispatch for {offer:?}, stale={stale}");
+            let calls = host.inner.asked.lock().unwrap().iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            assert_eq!(calls, if wake { ids(&[local.id, "gpt"]) } else { ids(&[local.id]) });
+            std::fs::remove_dir_all(store.dir()).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_check_defers_handoff_mentions_but_keeps_independent_questions() {
+        let text = "@gemini check the log\nTASK: hand #1 to @claude\nTASK: hand #2 to @gpt\n@gpt please take it";
+        let mut to = prompt::mentioned_agents(text);
+        let deferred = defer_handoff_mentions(text, &mut to);
+        assert_eq!(to, ["gemini"]);
+        assert_eq!(deferred, ["claude", "gpt"]);
     }
 
     fn ids(v: &[&str]) -> Vec<String> {
@@ -1968,7 +2457,7 @@ mod tests {
                 self.inner.event(event);
             }
 
-            fn tasks(&self, agent: &'static Agent, text: &str, _event: &Event) -> Option<String> {
+            fn tasks(&self, agent: &'static Agent, text: &str, _event: &Event, _check: Option<&crate::tasks::CheckHandoff>) -> crate::tasks::TaskUpdate {
                 self.assert_reserved();
                 let note = crate::tasks::apply(
                     self.store.dir(), &self.conversation, agent.id,
@@ -1980,7 +2469,7 @@ mod tests {
                 );
                 self.assert_reserved();
                 self.checked.lock().unwrap().push("tasks saved");
-                note
+                crate::tasks::TaskUpdate { note, checked_recipient: None }
             }
 
             fn thinking(&self, agents: Vec<String>, round: u32) {
@@ -2020,6 +2509,63 @@ mod tests {
         let next = crate::task_reservations::reserve(&host.dir, |_| Ok(vec![host.claim()]))
             .unwrap().expect("processed reply released its lease");
         drop(next);
+        std::fs::remove_dir_all(store.dir()).unwrap();
+    }
+
+    /// Updating the board and switching a model off wait for locks and processes. One thread carries
+    /// every answer here, so a step that waited on it would find that nothing else moves meanwhile.
+    #[tokio::test]
+    async fn waiting_for_the_board_or_a_model_holds_up_no_other_answer() {
+        struct Waits {
+            inner: Fake,
+            beats: Arc<std::sync::atomic::AtomicUsize>,
+            moved: Mutex<Vec<(&'static str, bool)>>,
+        }
+        impl Waits {
+            fn wait(&self, what: &'static str) {
+                let before = self.beats.load(std::sync::atomic::Ordering::SeqCst);
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                let moved = loop {
+                    if self.beats.load(std::sync::atomic::Ordering::SeqCst) > before + 2 { break true; }
+                    if std::time::Instant::now() > until { break false; }
+                    std::thread::sleep(Duration::from_millis(2));
+                };
+                self.moved.lock().unwrap().push((what, moved));
+            }
+        }
+        impl Host for Waits {
+            fn ask(&self, agent: &'static Agent, n: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply {
+                self.inner.ask(agent, n, rounds, events, cancel)
+            }
+            fn event(&self, _: &Event) {}
+            fn thinking(&self, _: Vec<String>, _: u32) {}
+            fn installed(&self, _: &'static Agent) -> bool { true }
+            fn remember(&self, _: &'static Agent, _: &str) -> Option<String> { None }
+            fn auto_power(&self) -> &crate::auto_power::Registry { self.inner.auto_power() }
+            fn tasks(&self, _: &'static Agent, _: &str, _: &Event, _: Option<&crate::tasks::CheckHandoff>) -> crate::tasks::TaskUpdate {
+                self.wait("board");
+                crate::tasks::TaskUpdate::default()
+            }
+            fn power_off_local(&self, id: &str) -> bool {
+                self.wait("model");
+                self.inner.auto_power.release_if_idle(id)
+            }
+        }
+        let (store, conversation) = setup();
+        let beats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let beating = beats.clone();
+        let heart = tokio::spawn(async move {
+            loop {
+                beating.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let host = Arc::new(Waits { inner: fake(|_, _, _| Ok("Done.".into())), beats, moved: Mutex::default() });
+        host.inner.auto_power.claim("qwen");
+        let turn = Turn { conversation, targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt"]) };
+        tokio::time::timeout(HANG_LIMIT, run(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new())).await.unwrap();
+        heart.abort();
+        assert_eq!(*host.moved.lock().unwrap(), [("board", true), ("model", true)]);
         std::fs::remove_dir_all(store.dir()).unwrap();
     }
 
@@ -2273,6 +2819,240 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_harness_run_joins_a_discussion_and_changes_nothing_in_it() {
+        // The run mentions an AI and asks something itself; neither reaches the discussion.
+        let start = |paused: bool| {
+            let (store, c) = setup();
+            store.append(&c, "human", "message", vec!["gpt".into()], "Talk it over").unwrap();
+            let mut host = fake(|id, _, _| Ok(match id {
+                "claude" => "Done. @gemini look too\nREQUEST: Ship it?",
+                _ => "My view",
+            }.into()));
+            host.delay.insert("claude", 50);
+            let host = Arc::new(host);
+            let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 2, members: ids(&["gpt", "claude", "gemini"]) };
+            let council = Council::new(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new());
+            council.shared.state.lock().unwrap().paused = paused;
+            let run = store.append_harness_run(&c, "claude", "@claude Check the save flow").unwrap();
+            assert!(council.join(&run, &ids(&["claude"]), &|task| { tokio::spawn(task); }));
+            (store, c, host, council, run)
+        };
+        let times = |host: &Fake, id: &str| host.asked.lock().unwrap().iter().filter(|(asked, _)| asked == id).count();
+        let answered = |store: &Store, c: &str, run: &Event| store.load(c).unwrap().iter()
+            .any(|e| e.sender == "claude" && e.trigger.as_deref() == Some(run.id.as_str()));
+
+        // An AI's question to the human holds the discussion, and the run goes ahead.
+        let (store, c, host, council, run) = start(true);
+        council.run().await;
+        assert!(answered(&store, &c, &run));
+        assert_eq!((times(&host, "claude"), times(&host, "gpt"), times(&host, "gemini")), (1, 0, 0));
+        assert!(council.shared.state.lock().unwrap().paused, "the question still waits for the human");
+
+        // A message for somebody else, while Claude is at it, asks nothing of Claude.
+        let (store, c, host, council, run) = start(false);
+        let other = store.append(&c, "human", "message", vec!["gpt".into()], "@gpt and the docs").unwrap();
+        assert!(council.join(&other, &ids(&["gpt"]), &|task| { tokio::spawn(task); }));
+        council.run().await;
+        assert!(answered(&store, &c, &run));
+        assert_eq!((times(&host, "claude"), times(&host, "gemini")), (1, 0));
+        assert!(times(&host, "gpt") >= 1);
+        assert!(!council.shared.state.lock().unwrap().paused, "the run's own question pauses nobody");
+    }
+
+    #[tokio::test]
+    async fn a_failed_harness_run_goes_to_no_other_ai_and_a_failed_answer_keeps_the_run_behind_it() {
+        // Alone in the turn, the run fails: no stand-in, no alarm, one try.
+        let (store, c) = setup();
+        let run = store.append_harness_run(&c, "claude", "@claude Check the save flow").unwrap();
+        let host = Arc::new(fake(|_, _, _| Err("the program crashed".into())));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["gpt", "claude", "gemini"]) };
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(),
+            None, (HashMap::new(), 0), HashMap::from([("claude".into(), VecDeque::from([Dispatch::from(&run)]))]), None);
+        council.run().await;
+        assert_eq!(*host.asked.lock().unwrap(), [("claude".to_string(), 1)]);
+
+        // An ordinary answer fails with a run queued behind it: another AI takes the question,
+        // and Claude still runs the harness.
+        let (store, c) = setup();
+        let ask = store.append(&c, "human", "message", vec!["claude".into()], "Explain this").unwrap();
+        let run = store.append_harness_run(&c, "claude", "@claude Check the save flow").unwrap();
+        let host = Arc::new(fake(|id, _, events| match (id, events.last().is_some_and(|e| e.harness)) {
+            ("claude", false) => Err("a plain failure".into()),
+            (id, harness) => Ok(format!("{id} {harness}")),
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["gpt", "claude"]) };
+        let queue = VecDeque::from([Dispatch::from(&ask), Dispatch::from(&run)]);
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(),
+            None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+        council.run().await;
+        let answers: Vec<_> = store.load(&c).unwrap().into_iter().filter(|e| e.sender != "human" && e.kind == "message").collect();
+        let by = |id: &str| answers.iter().filter(|e| e.trigger.as_deref() == Some(id)).map(|e| e.sender.as_str()).collect::<Vec<_>>();
+        assert_eq!(by(&run.id), ["claude"]);
+        assert!(!by(&ask.id).contains(&"claude"));
+    }
+
+    #[tokio::test]
+    async fn a_queued_harness_keeps_an_ordinary_human_approval_pending() {
+        let (store, c) = setup();
+        let ask = store.append(&c, "human", "message", ids(&["claude"]), "Check the invoice").unwrap();
+        let run = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+        let host = Arc::new(fake(|_, _, events| {
+            Ok(if events.last().is_some_and(|event| event.harness) {
+                "The formatting is consistent".into()
+            } else {
+                "REQUEST: Approve the invoice?".into()
+            })
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude"]) };
+        let queue = VecDeque::from([Dispatch::from(&ask), Dispatch::from(&run)]);
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host, CancellationToken::new(),
+            None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+        council.run().await;
+        assert!(council.shared.state.lock().unwrap().paused);
+    }
+
+    #[tokio::test]
+    async fn a_failed_harness_still_services_a_single_ordinary_dispatch() {
+        let (store, c) = setup();
+        let run = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+        let ask = store.append(&c, "human", "message", ids(&["claude"]), "Check the invoice").unwrap();
+        let host = Arc::new(fake(|_, _, events| {
+            if events.last().is_some_and(|event| event.harness) {
+                Err("formatter unavailable".into())
+            } else {
+                Ok("Checked".into())
+            }
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude"]) };
+        let queue = VecDeque::from([Dispatch::from(&run), Dispatch::from(&ask)]);
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(),
+            None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+        tokio::time::timeout(Duration::from_secs(5), council.run()).await.unwrap();
+        assert_eq!(host.asked.lock().unwrap().len(), 2);
+        let events = store.load(&c).unwrap();
+        assert!(events.iter().any(|e| e.kind == "error" && e.trigger.as_deref() == Some(run.id.as_str())));
+        assert!(events.iter().any(|e| e.kind == "message" && e.trigger.as_deref() == Some(ask.id.as_str())));
+    }
+
+    #[tokio::test]
+    async fn a_harness_usage_limit_leaves_only_the_ordinary_message_for_a_stand_in() {
+        let (store, c) = setup();
+        let run = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+        let ask = store.append(&c, "human", "message", ids(&["claude"]), "Check the invoice").unwrap();
+        let host = Arc::new(fake(|id, _, _| match id {
+            "claude" => Err("Claude AI usage limit reached|9999999999".into()),
+            _ => Ok("Checked".into()),
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude", "gpt"]) };
+        let queue = VecDeque::from([Dispatch::from(&run), Dispatch::from(&ask)]);
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(),
+            None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+        tokio::time::timeout(Duration::from_secs(5), council.run()).await.unwrap();
+        assert_eq!(*host.asked.lock().unwrap(), [("claude".into(), 1), ("gpt".into(), 1)]);
+        let events = store.load(&c).unwrap();
+        let replies: Vec<_> = events.iter().filter(|e| e.kind == "message" && e.sender == "gpt")
+            .map(|e| e.trigger.as_deref()).collect();
+        assert_eq!(replies, [Some(ask.id.as_str())]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_question_does_not_suppress_the_next_question_after_a_harness() {
+        let (store, c) = setup();
+        let first = store.append(&c, "human", "message", ids(&["claude"]), "Check the invoice").unwrap();
+        let run = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+        let last = store.append(&c, "human", "message", ids(&["claude"]), "Check the receipt").unwrap();
+        let fail_once = std::sync::atomic::AtomicBool::new(true);
+        let host = Arc::new(fake(move |_, _, _| {
+            if fail_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                Err("invoice unavailable".into())
+            } else {
+                Ok("Checked".into())
+            }
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude"]) };
+        let queue = VecDeque::from([Dispatch::from(&first), Dispatch::from(&run), Dispatch::from(&last)]);
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(),
+            None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+        tokio::time::timeout(Duration::from_secs(5), council.run()).await.unwrap();
+        assert_eq!(host.asked.lock().unwrap().len(), 3);
+        let events = store.load(&c).unwrap();
+        let replies: Vec<_> = events.iter().filter(|e| e.kind == "message" && e.sender == "claude")
+            .map(|e| e.trigger.as_deref()).collect();
+        assert_eq!(replies, [Some(run.id.as_str()), Some(last.id.as_str())]);
+    }
+
+    #[tokio::test]
+    async fn a_harness_behind_a_paused_or_failed_question_runs_once_without_retrying_the_question() {
+        for paused in [true, false] {
+            let (store, c) = setup();
+            let ask = store.append(&c, "human", "message", ids(&["claude"]), "Check the invoice").unwrap();
+            let run = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+            let host = Arc::new(fake(|_, _, events| {
+                if events.last().is_some_and(|event| event.harness) {
+                    Ok("Formatted".into())
+                } else {
+                    Err("invoice unavailable".into())
+                }
+            }));
+            let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude"]) };
+            let queue = VecDeque::from([Dispatch::from(&ask), Dispatch::from(&run)]);
+            let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(),
+                None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+            council.shared.state.lock().unwrap().paused = paused;
+            tokio::time::timeout(Duration::from_secs(5), council.run()).await.unwrap();
+            assert_eq!(host.asked.lock().unwrap().len(), if paused { 1 } else { 2 });
+            let events = store.load(&c).unwrap();
+            assert_eq!(events.iter().filter(|e| e.kind == "message" && e.trigger.as_deref() == Some(run.id.as_str())).count(), 1);
+            let st = council.shared.state.lock().unwrap();
+            assert_eq!(st.paused, paused);
+            if paused {
+                assert_eq!(st.dispatches["claude"], VecDeque::from([Dispatch::from(&ask)]));
+            } else {
+                assert!(!st.dispatches.contains_key("claude"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_harness_preserves_the_ordinary_message_waiting_behind_it() {
+        let (store, c) = setup();
+        let first = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+        let second = store.append_harness_run(&c, "claude", "Review the margins").unwrap();
+        let ask = store.append(&c, "human", "message", ids(&["claude"]), "Check the invoice").unwrap();
+        let first_id = first.id.clone();
+        let host = Arc::new(fake(move |_, _, events| {
+            if events.last().is_some_and(|e| e.id == first_id) {
+                Err("formatter unavailable".into())
+            } else {
+                Ok("Checked".into())
+            }
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude"]) };
+        let queue = VecDeque::from([Dispatch::from(&first), Dispatch::from(&second), Dispatch::from(&ask)]);
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host, CancellationToken::new(),
+            None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+        council.run().await;
+        let events = store.load(&c).unwrap();
+        for request in [ask, second] {
+            assert_eq!(events.iter().filter(|e| e.sender == "claude" && e.kind == "message"
+                && e.trigger.as_deref() == Some(request.id.as_str())).count(), 1);
+        }
+    }
+
+    #[test]
+    fn discussion_progress_survives_a_harness_request_and_reply() {
+        let (store, c) = setup();
+        let answer = store.append(&c, "claude", "message", vec![], "The invoice matches").unwrap();
+        let run = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+        store.append_answer_with_trigger(&c, "claude", vec![], "Formatting checked", None,
+            vec![run.id.clone()], Some(run.id)).unwrap();
+
+        let saved = progress(&store.load(&c).unwrap());
+        assert_eq!(saved.answered, HashMap::from([("claude".into(), 1)]));
+        assert_eq!(saved.last, HashMap::from([("claude".into(), answer.seq)]));
+    }
+
+    #[tokio::test]
     async fn seen_receipts_are_compact_and_not_repeated_on_the_next_turn() {
         let (store, c) = setup();
         let first_message = store.load(&c).unwrap()[0].id.clone();
@@ -2320,6 +3100,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_direct_specialist_review_does_not_wake_the_regular_council() {
+        let (store, c) = setup();
+        let blue = "fixture-blue-failure";
+        crate::customai::test_member(crate::customai::CustomAi {
+            id: blue.into(), name: "Reviewer".into(), model: "blueteam-gguf:latest".into(),
+            local: true, base_url: "http://localhost:11434/v1".into(), host: None, launcher: None,
+        });
+        crate::localpower::test_power(blue, true);
+        let host = Arc::new(fake(move |id, _, _| {
+            assert_eq!(id, blue, "a failed specialist must not hand the review to another provider");
+            Err("reviewer unavailable".into())
+        }));
+        let events = go_with_members(&store, &c, host.clone(), &[blue], &[blue, "gpt", "claude"], 1, Arc::new(Bench::new())).await;
+        crate::localpower::test_power(blue, false);
+        assert_eq!(*host.asked.lock().unwrap(), vec![(blue.to_string(), 1)]);
+        assert!(events.iter().any(|event| event.sender == blue && event.kind == "error"));
+        assert!(!events.iter().any(|event| event.sender == CONSILIUM && !event.to.is_empty()));
+    }
+
+    #[tokio::test]
     async fn a_real_error_alerts_the_others_once_and_not_again_until_it_answers() {
         let (store, c) = setup();
         let f = Arc::new(fake(|id, _, _| match id {
@@ -2349,6 +3149,42 @@ mod tests {
         let ev = go(&store, &c, f, &["claude"], 1, Arc::new(Bench::new())).await;
         assert_eq!(ev.iter().filter(|e| e.sender == CONSILIUM && e.text.contains("couldn't answer")).count(), 1);
         assert_eq!(ev.iter().filter(|e| e.kind == "error").count(), 2, "both failures are still shown");
+    }
+
+    #[tokio::test]
+    async fn missing_folder_shows_one_error_without_repair_task_or_stand_in_and_allows_a_new_request() {
+        let (store, c) = setup();
+        let mut host = fake(|id, _, _| {
+            assert_eq!(id, "gemini");
+            Err("Antigravity denied a tool call. Denied actions include read_file. Choose + Add project folder.".into())
+        });
+        host.needs_project_folder = true;
+        let host = Arc::new(host);
+        let bench = Arc::new(Bench::new());
+        let events = go(&store, &c, host.clone(), &["gemini"], 3, bench.clone()).await;
+        assert_eq!(*host.asked.lock().unwrap(), vec![("gemini".into(), 1)]);
+        let errors: Vec<_> = events.iter().filter(|e| e.kind == "error").collect();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].text.contains("+ Add project folder"));
+        assert!(!events.iter().any(|e| e.sender == CONSILIUM && (!e.to.is_empty() || e.text.contains("TASK:"))));
+        assert!(said(&events).is_empty() && policy_blocks(&events).is_empty());
+        assert!(bench.until("gemini", now_ms()).is_none());
+
+        store.append(&c, "human", "message", vec![], "try again").unwrap();
+        let host = Arc::new(fake(|_, _, _| Ok("fresh answer".into())));
+        let events = go(&store, &c, host, &["gemini"], 1, bench).await;
+        assert_eq!(said(&events), vec![("gemini".into(), "fresh answer".into())]);
+    }
+
+    #[tokio::test]
+    async fn unclassified_provider_text_cannot_suppress_the_council_alarm() {
+        let (store, c) = setup();
+        let host = Arc::new(fake(|id, _, _| match id {
+            "gemini" => Err("Antigravity denied a tool call. Denied actions include read_file. Choose + Add project folder.".into()),
+            _ => Ok("checking".into()),
+        }));
+        let events = go(&store, &c, host, &["gemini"], 1, Arc::new(Bench::new())).await;
+        assert!(events.iter().any(|e| e.sender == CONSILIUM && e.text.contains("TASK:")));
     }
 
     #[tokio::test]
@@ -2456,6 +3292,20 @@ mod tests {
                 assert_eq!(said(&events).iter().any(|(_, text)| text == "fresh answer"), !command_report);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn claude_policy_blocks_do_not_bench_repair_or_replace_the_provider() {
+        let (store, c) = setup();
+        let host = Arc::new(fake(|_, _, _| Err("Claude declined this request under its cyber safety policy.".into())));
+        let bench = Arc::new(Bench::new());
+        let events = go(&store, &c, host.clone(), &["claude"], 1, bench.clone()).await;
+        assert!(policy_blocks(&events).contains("claude"));
+        assert_eq!(host.asked.lock().unwrap().len(), 1);
+        assert!(!events.iter().any(|e| e.text.contains("TASK:") || e.text.contains("taking over")));
+        assert!(bench.until("claude", now_ms()).is_none());
+        store.append(&c, "human", "message", vec![], "different question").unwrap();
+        assert!(policy_blocks(&store.load(&c).unwrap()).is_empty());
     }
 
     #[tokio::test]
@@ -2622,7 +3472,7 @@ mod tests {
         let spare = local("rankfixturespare");
         let mut host = fake(move |id, _, events| match id {
             "gpt" => Err("quota exceeded".into()),
-            id if id == preferred.id => Err("connection refused".into()),
+            id if id == preferred.id => Err(format!("Local: {}", crate::apiagent::UNREACHABLE)),
             id if id == fallback.id => {
                 assert!(events.iter().any(|event| event.sender == "human" && event.text == "hello"));
                 Ok("Continued on the next local model".into())
@@ -2748,6 +3598,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloud_below_threshold_activates_local_backup_even_when_cloud_could_answer() {
+        let (store, c) = setup();
+        let top = power_fixture("thresholdbackup");
+        let mut fake_host = powered_fake(move |id, _, _| match id {
+            "gpt" => Err("quota exceeded".into()),
+            id if id == top.id => Ok("backup took over".into()),
+            _ => panic!("cloud below threshold should not be asked as stand-in: {id}"),
+        }, &[top], &[top]);
+        fake_host.cloud_below.insert("claude");
+        fake_host.cloud_below.insert("gemini");
+        let host = Arc::new(fake_host);
+        let ev = go_with_members(&store, &c, host.clone(), &["gpt"], &[top.id, "gpt", "claude", "gemini"], 1, Arc::new(Bench::new())).await;
+        assert_eq!(*host.power_log.lock().unwrap(), vec![format!("on {}", top.id)]);
+        assert_eq!(said(&ev), [(top.id.to_string(), "backup took over".to_string())]);
+        assert!(host.auto_power.owns(top.id));
+    }
+
+    #[tokio::test]
     async fn the_council_is_told_what_ails_a_local_model_and_its_local_ai_lines_are_acted_on() {
         // Notes written beside the turn: wait until `wanted` of them are there.
         async fn notes(store: &Arc<Store>, c: &str, wanted: usize) -> Vec<String> {
@@ -2786,6 +3654,19 @@ mod tests {
         let ev = go_with_members(&store, &c, Arc::new(host), &["gpt"], &[top.id, spare.id, "gpt"], 1, Arc::new(Bench::new())).await;
         assert!(ev.iter().any(|e| e.text == format!("{} couldn't be switched on: its server didn't answer", top.name)));
         assert_eq!(notes(&store, &c, 1).await, [format!("Local AI check: {}", top.name)], "only the one that failed");
+        std::fs::remove_dir_all(store.dir()).unwrap();
+
+        // One that fails to answer: the AIs called in to help are asked once the findings are posted.
+        let (store, c) = setup();
+        let failing = power_fixture("carefixturefailing");
+        let mut host = fake(move |id, _, _| if id == failing.id { Err("the reply broke off".into()) } else { Ok("Looking into it.".into()) });
+        host.care = true;
+        let locals = [failing];
+        host.locals = locals.to_vec();
+        let ev = go_with_members(&store, &c, Arc::new(host), &[failing.id], &[failing.id, "gpt"], 1, Arc::new(Bench::new())).await;
+        let at = |starts: &str| ev.iter().position(|e| e.sender == CONSILIUM && e.text.starts_with(starts)).unwrap_or_else(|| panic!("no {starts}: {ev:?}"));
+        assert!(at("Local AI check") < at("@gpt: "));
+        assert!(said(&ev).iter().any(|(id, _)| id == "gpt"));
         std::fs::remove_dir_all(store.dir()).unwrap();
 
         // Without the app behind it (the default host), nothing extra is said.
@@ -2924,7 +3805,7 @@ mod tests {
         let top = power_fixture("powerfixtureunranked");
         let mut host = powered_fake(|id, _, _| match id {
             "gpt" => Err("quota exceeded".into()),
-            _ => Err("connection refused".into()),
+            _ => Err(format!("Local: {}", crate::apiagent::UNREACHABLE)),
         }, &[top], &[top]);
         host.local_priority.clear();
         let host = Arc::new(host);

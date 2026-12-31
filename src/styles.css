@@ -607,9 +607,9 @@ code {
 
 .agent {
   display: grid;
-  /* dot | name | PC share | state. Fixed columns so the optional PC share can't push the
-     state into the dot column and overlap the rows below. */
-  grid-template-columns: 12px minmax(0, 1fr) 7ch 10ch;
+  /* dot | name | PC share | state. Placed by column, so a missing PC share can't push the state
+     into the dot column; the last two take only what they show, and the name has the rest. */
+  grid-template-columns: 12px minmax(0, 1fr) fit-content(7ch) fit-content(10ch);
   align-items: center;
   column-gap: 8px;
   background: var(--panel);
@@ -1000,6 +1000,8 @@ code {
   font-weight: 700;
 }
 
+.stopped-note { padding: 0 2px 4px; }
+
 .btn.wide {
   width: 100%;
 }
@@ -1070,7 +1072,7 @@ code {
 }
 
 .project-workspace-address-entry {
-  flex: 1 1 220px;
+  flex: 1 1 130px;
   min-width: 120px;
   max-width: 520px;
   display: flex;
@@ -1174,6 +1176,17 @@ code {
   background: #fff;
 }
 
+.project-workspace-web-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+
 .project-workspace-address-note,
 .project-workspace-needs-folder {
   margin: 0;
@@ -1203,11 +1216,14 @@ code {
   min-height: 42px;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
   background: color-mix(in srgb, var(--panel) 92%, transparent);
 }
+
+.project-workspace-head .btn { flex: 0 0 auto; white-space: nowrap; }
 
 .project-workspace-head > div:first-child {
   min-width: 0;
@@ -1427,6 +1443,17 @@ code {
   height: 100%;
   border: 0;
   background: white;
+}
+
+.project-workspace-preview[data-kind="html"] {
+  display: flex;
+  flex-direction: column;
+}
+
+.project-workspace-preview[data-kind="html"] > iframe {
+  flex: 1 1 0;
+  min-height: 0;
+  height: auto;
 }
 
 /* What the workspace shows keeps its own colours: the app's theme stops at the workspace's own
@@ -2329,7 +2356,6 @@ pre {
 .activity-task { color: color-mix(in srgb, var(--activity) 55%, var(--text)); }
 .activity-agent, .activity-task { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .activity-task .typed { white-space: inherit; }
-.activity-round { margin-top: 4px; font-size: 11px; }
 .agent-progress { min-width: 0; min-height: 0; max-block-size: 197px; display: flex; flex-direction: column; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius); padding: 8px 10px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); }
 .agent-progress-list { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .agent-progress-list:focus-visible,
@@ -2812,6 +2838,39 @@ pre {
   line-height: 1.5;
 }
 
+.cleanup-notice {
+  position: fixed;
+  right: 16px;
+  bottom: 76px;
+  z-index: 31;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  max-width: min(420px, calc(100vw - 32px));
+  box-sizing: border-box;
+  padding: 12px 14px;
+  background: var(--panel-raised);
+  color: var(--text);
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  box-shadow: 0 6px 24px #0003;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.cleanup-notice strong { display: block; color: var(--accent); margin-bottom: 3px; }
+.cleanup-notice[data-state="failed"] { border-color: var(--danger, #e77a67); }
+.cleanup-notice[data-state="failed"] strong { color: var(--danger, #e77a67); }
+.cleanup-notice button {
+  color: inherit;
+  background: transparent;
+  border: none;
+  font-size: 20px;
+  line-height: 1;
+  padding: 2px 5px;
+  cursor: pointer;
+}
 .toast {
   position: fixed;
   bottom: 24px;
@@ -3482,6 +3541,32 @@ pre {
   border-top: 1px solid var(--border);
 }
 
+.local-ai-backup-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 13px;
+}
+
+.local-ai-backup-fields {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0 6px;
+}
+
+.local-ai-backup-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.local-ai-backup-field select {
+  max-width: 17rem;
+}
+
 .local-ai-practice-result {
   margin: 0;
   white-space: pre-wrap;
@@ -3519,10 +3604,8 @@ pre {
   border-color: #f2b90f;
 }
 
-.local-ai-scout-row.fit-too_big,
-.local-ai-scout-row.fit-not_for_chat {
-  opacity: .6;
-}
+.local-ai-scout-row.fit-too_big .local-ai-scout-fit { color: var(--danger); }
+.local-ai-split { grid-column: 1 / -1; color: var(--accent); }
 
 .local-ai-scout-name {
   display: flex;
@@ -3541,11 +3624,44 @@ pre {
   grid-column: 1;
 }
 
-.local-ai-scout-row > .btn,
-.local-ai-scout-current {
+.local-ai-scout-actions {
+  display: grid;
+  justify-items: end;
+  gap: 6px;
   grid-column: 2;
   grid-row: 1 / span 2;
   white-space: nowrap;
+}
+.local-ai-scout-actions .link { font-size: 12px; }
+
+.model-transfer { color: var(--text); overflow-wrap: anywhere; }
+.model-transfer::backdrop { background: #03070dba; backdrop-filter: blur(6px); }
+.model-transfer:not([open]) { display: none; }
+.model-storage-card {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.model-storage-card .link { font-size: 11.5px; }
+.model-card-actions { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.archived-models, .red-team-list {
+  display: grid;
+  flex: none;
+  gap: 5px;
+  max-height: min(26vh, 240px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  list-style: none;
+  margin: 0;
+  padding: 2px;
 }
 
 .local-ai-preferences button[aria-disabled="true"] {
@@ -4272,7 +4388,6 @@ button.attachment {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
   min-width: 0;
-  width: 7ch;
   text-align: right;
   transition: color 0.4s ease;
 }
@@ -4899,6 +5014,8 @@ button.attachment {
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.95), 0 0 0 1px #ff1f4b;
   text-shadow: none !important;
 }
+/* Not above an open dialog, though: there they would cover its text and buttons. */
+[data-theme="netrunner"] .app:has(.modal-backdrop) .request { z-index: auto; }
 
 [data-theme="netrunner"] .request * {
   text-shadow: none !important;
@@ -5183,6 +5300,18 @@ button.attachment {
   .material-head { align-items: flex-start; flex-wrap: wrap; }
   .material-actions { width: 100%; margin-left: 0; }
 }
+/* The chat column is narrow whenever a card is pinned or the workspace is open, whatever the
+   window's width, so these rows fold by the room they have and their buttons never break a word. */
+.material-head { flex-wrap: wrap; }
+.material-title { flex: 1 1 10ch; }
+.material-actions { flex-wrap: wrap; justify-content: flex-end; }
+.command-head { flex-wrap: wrap; }
+.command-actions { flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
+.request-actions { max-width: 100%; }
+.request-response { flex-wrap: wrap; max-width: 100%; }
+.request-response input { flex: 1 1 120px; width: auto; min-width: 0; max-width: 240px; }
+:is(.material-actions, .command-actions, .request-actions) button { flex: none; white-space: nowrap; }
+.workspace-line-badge { white-space: nowrap; }
 [data-theme="netrunner"] .material-card { border-radius: 0; box-shadow: 0 0 16px color-mix(in srgb, var(--accent) 18%, transparent); }
 
 /* Multi-Computer Link & Peer Sync (Mac & Windows) */
@@ -5547,6 +5676,8 @@ button.attachment {
   gap: 6px;
   flex-wrap: nowrap;
   min-height: 0;
+  /* Without this the bar gives up height to a full page and its contents run off the window. */
+  flex-shrink: 0;
 }
 .topbar .title-block {
   flex-direction: row;
@@ -5763,7 +5894,7 @@ button.attachment {
 
 @container council (max-width: 230px) {
   /* Narrow sidebar: the state drops under the name so the name keeps its room. */
-  .agent { grid-template-columns: 12px minmax(0, 1fr) 7ch; }
+  .agent { grid-template-columns: 12px minmax(0, 1fr) fit-content(7ch); }
   .agent-name, .agent-kind { white-space: normal; overflow-wrap: anywhere; }
   .usage-reset { flex-basis: 100%; }
   .agent-state,
@@ -5776,8 +5907,11 @@ button.attachment {
 /* Shared task checklist in the sidebar. */
 /* Shared task checklist: a small clipboard at the top right of the chat. Hovering peeks at it,
    clicking keeps it open, Esc closes it. */
+.workspace-toggle.on { border-color: var(--accent); }
+/* With the workspace open, the task button stays over the chat and off the workspace's own buttons. */
 .task-float-anchor { position: relative; height: 0; z-index: 25; flex-shrink: 0; }
-.task-float { position: absolute; top: 8px; right: 22px; display: flex; flex-direction: column; align-items: flex-end; }
+.app:has(.modal-backdrop) .task-float-anchor { z-index: auto; }
+.task-float { position: absolute; top: 8px; right: calc(var(--beside-workspace, 0%) + 22px); display: flex; flex-direction: column; align-items: flex-end; }
 .task-chip { position: relative; display: flex; align-items: center; gap: 5px; padding: 5px 9px; border-radius: 999px; border: 1px solid var(--border); background: color-mix(in srgb, var(--bg-2) 82%, transparent); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); color: inherit; cursor: pointer; font-size: 11.5px; line-height: 1; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25); }
 .task-chip:hover, .task-float.pinned .task-chip { border-color: var(--accent); }
 .task-chip-count { font-variant-numeric: tabular-nums; opacity: 0.85; }
@@ -5902,7 +6036,46 @@ button.attachment {
 .sidebar .agents, .sidebar .sidebar-actions { flex-shrink: 0; }
 .conv { font-size: clamp(12px, 0.9vw + 4px, 13.5px); }
 .agent-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.linked-council { display: flex; flex-direction: column; gap: 5px; max-height: 160px; overflow-y: auto; flex-shrink: 0; }
+.council-section { position: relative; flex: none; min-width: 0; margin: 0 1px; }
+.council-section-heading { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.switchblade-version { color: var(--accent); font-size: .88em; font-weight: 500; white-space: nowrap; letter-spacing: 0; }
+.switchblade-updates { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 6px 0 12px; }
+.switchblade-updates label.toggle { display: flex; flex: 1 1 100%; flex-direction: row; align-items: center; gap: 8px; margin: 0; }
+.switchblade-updates label.toggle input { flex: none; width: auto; margin: 0; }
+.switchblade-updates small { color: var(--muted); flex: 1 1 185px; overflow-wrap: anywhere; }
+.update-repository { width: min(430px, 91vw); padding: 20px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); color: var(--text); }
+.update-repository::backdrop { background: #0008; }
+.update-repository form, .update-repository label { display: grid; gap: 12px; }
+.update-repository :is(h3, p) { margin: 0; }
+.update-repository input { width: 100%; min-width: 0; padding: 8px; }
+.update-repository small { color: var(--muted); }
+.pinned-local-model { width: 100%; text-align: left; color: var(--text); cursor: pointer; overflow-wrap: anywhere; }
+.pinned-local-model:is(:hover, :focus-visible) { border-color: var(--accent); }
+.council-section-panel:not([popover]) { position: static; box-shadow: none; margin-top: 3px; }
+.sidebar .agents:has(.council-section) { overflow-y: auto; overflow-x: hidden; }
+.sidebar .agents:has(.council-section) .agent-list { min-height: 90px; }
+.council-section .council-section-toggle {
+  flex: 1 1 auto;
+  flex-wrap: nowrap; gap: 4px; letter-spacing: .04em;
+  width: 100%; margin: 0; padding: 7px 9px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  font-family: inherit; background: var(--bg-2); cursor: pointer;
+}
+.council-section-toggle:is(:hover, [aria-expanded="true"]) { color: var(--text); border-color: var(--accent); }
+.council-section-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.council-section-toggle[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 9%, var(--bg-2)); }
+.council-section-toggle::after { flex-basis: 0; }
+.council-section-toggle .council-divider-status { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.council-section-arrow, .council-section-pin { order: 2; font-size: 13px; }
+.council-section-toggle[aria-pressed="true"] .council-section-arrow { display: none; }
+.council-section-panel {
+  position: absolute; z-index: 8; inset: auto 0 100%; max-height: min(38vh, 300px); overflow-y: auto;
+  overscroll-behavior: contain; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: linear-gradient(var(--bg-2), var(--bg-2)), var(--bg); box-shadow: 0 5px 20px #0005;
+}
+.council-section-panel[data-below="true"] { inset-block: 100% auto; }
+.council-section-panel:popover-open { position: fixed; margin: 0; right: auto; color: var(--text); }
+.app:is([data-menu="hidden"], [data-menu="hover"]:not([data-menu-out])) .council-section-panel { visibility: hidden; }
+.council-section-panel .linked-council-row:first-child { border-top: none; }
 .linked-council-row { border-top: 1px solid var(--border); padding: 4px 2px; font-size: 12px; overflow-wrap: anywhere; }
 .linked-council-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .linked-council-actions small { flex: 1 1 100%; }
@@ -6086,8 +6259,57 @@ button.attachment {
    means a long council never squeezes the conversation list below its own share. */
 .sidebar .agents.many { flex: 1 1 0; }
 .agent-list.scrolls { max-height: none; }
-/* The council's two groups. Each divider is a labelled rule; the local one carries the switch
-   for every local AI at once. */
+/* Red Team AI stays visible when the ordinary Council scrolls. */
+.red-team {
+  flex: none;
+  min-width: 0;
+  margin: 3px 1px;
+  border-radius: var(--radius-sm);
+  border: 1px solid #ef4444bd;
+  background: color-mix(in srgb, #e31b35 7%, var(--panel));
+  box-shadow: 0 0 9px #ef233c42, inset 0 0 11px #ef233c16;
+}
+.red-team .red-team-toggle {
+  width: 100%;
+  cursor: pointer;
+  padding: 7px 9px;
+  margin: 0;
+  background: transparent;
+  border: 0;
+  border-radius: inherit;
+  font-family: inherit;
+}
+.red-team-toggle:hover { background: #ef233c12; }
+.red-team-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.red-team .council-divider-label, .red-team .council-section-arrow { color: color-mix(in srgb, #ff374f 64%, var(--text)); }
+.red-team .council-section-arrow { order: 2; font-size: 13px; }
+.red-team .council-divider::after { background: #ef444469; }
+.red-team-list { padding: 3px 5px 6px; flex: 1 1 auto; min-height: 0; }
+.red-team-list > :is(ol, ul) { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.red-team-list .model-storage-card { border-color: #ef44444a; }
+.red-team-name { display: flex; align-items: baseline; gap: 5px; line-height: 1.3; min-width: 0; }
+.red-team-rank { color: var(--muted); font-variant-numeric: tabular-nums; }
+.red-team-harness { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 7px; }
+.red-team-harness .red-team-name { margin-right: auto; }
+.red-team-harness .catalog-pilot, .red-team-harness small:last-child { flex-basis: 100%; }
+.red-team-list > .section-label { margin: 6px 0 3px; }
+.red-team-list .red-team-local { display: flex; flex-wrap: wrap; gap: 4px 7px; align-items: center; padding: 4px 6px; }
+.red-team-local .link { margin-left: auto; }
+.red-team-actions { display: flex; flex-wrap: wrap; justify-content: space-around; gap: 4px 8px; margin: 3px 5px 7px; }
+.red-team-actions .link { font-size: 11.5px; }
+.red-team:has(.red-team-toggle[aria-expanded="true"]) { display: flex; flex-direction: column; min-height: 200px; flex: 0 1 auto; }
+.red-team > div:not([hidden]) { display: flex; flex-direction: column; min-height: 0; align-items: stretch; }
+.sidebar .agents:has(.red-team-toggle[aria-expanded="true"]) {
+  min-height: 110px; flex: 1 1 0; overflow-y: auto; scrollbar-width: thin; scroll-padding-top: 32px;
+}
+.sidebar .agents:has(.red-team-toggle[aria-expanded="true"]) .agent-list { flex: 1 1 72px; min-height: 46px; overflow-y: auto; }
+.red-team .red-team-scan { margin: 3px 8px 7px; font-size: 11.5px; }
+.blue-team .blue-team-toggle {
+  border-color: #449effb0; background: color-mix(in srgb, #176cdb 8%, var(--panel));
+}
+.blue-team .council-divider-label, .blue-team .council-section-arrow { color: color-mix(in srgb, #409eff 72%, var(--text)); }
+.blue-team-panel { border-color: #449eff88; }
+.red-team-panel { border-color: #ef444488; }
 .council-divider { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; margin-top: 2px; font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .council-divider::after { content: ""; flex: 1 1 12px; order: 1; height: 1px; background: var(--border); }
 .council-divider-label { font-weight: 600; white-space: nowrap; }
@@ -6144,8 +6366,9 @@ button.attachment {
 /* Usage meters and the reset line always stay visible: when space runs out the council list
    scrolls (level 4) rather than collapsing every card to its name. */
 .sidebar[data-fit="3"] .agent, .sidebar[data-fit="4"] .agent { padding: 3px 8px; }
-.sidebar[data-fit="4"] .agents { flex: 1 1 auto; min-height: 60px; }
-.sidebar[data-fit="4"] .agent-list { flex: 0 1 auto; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; }
+.sidebar[data-fit="4"] .agents { flex: 1 1 auto; min-height: 95px; overflow-y: auto; overflow-x: hidden; }
+.sidebar[data-fit="4"] .agent-list { flex: 0 1 auto; min-height: 90px; overflow-y: auto; scrollbar-gutter: stable; }
+.sidebar[data-fit="4"] .system-status { margin-block: 0; }
 
 /* An AI that is out of usage: its Ask chip is switched off and dimmed until its limit resets. */
 .chip.chip-exhausted { opacity: 0.5; text-decoration: line-through; }
@@ -7634,7 +7857,7 @@ button.attachment {
   white-space: nowrap;
 }
 .reconnect-sync-icon { color: var(--accent); font-size: 14px; line-height: 1; }
-.reconnect-sync-syncing .reconnect-sync-icon { animation: reconnect-sync-spin 1.1s linear infinite; }
+:is(.reconnect-sync-syncing, .reconnect-sync-slow) .reconnect-sync-icon { animation: reconnect-sync-spin 1.1s linear infinite; }
 .reconnect-sync-complete { border-color: color-mix(in srgb, #22c55e 60%, var(--border)); }
 .reconnect-sync-complete .reconnect-sync-icon { color: #22c55e; animation: none; }
 .reconnect-sync-failed { border-color: #ef4444; color: #fecaca; background: color-mix(in srgb, #ef4444 14%, var(--panel-raised)); }
@@ -7667,9 +7890,9 @@ button.attachment {
 }
 [data-theme="retro84"] .reconnect-sync-icon { color: #ffd166; }
 @media (prefers-reduced-motion: reduce) {
-  .reconnect-sync-syncing .reconnect-sync-icon { animation: none; }
+  :is(.reconnect-sync-syncing, .reconnect-sync-slow) .reconnect-sync-icon { animation: none; }
 }
-[data-effects="off"] .reconnect-sync-syncing .reconnect-sync-icon { animation: none; }
+[data-effects="off"] :is(.reconnect-sync-syncing, .reconnect-sync-slow) .reconnect-sync-icon { animation: none; }
 
 /* Netrunner and Retro '84: the project chooser's boxes draw in from a line. The first level's line
    rises up from "Choose GitHub project", then opens leftwards into the box; each deeper level's line
@@ -7882,3 +8105,24 @@ button.attachment {
 .window-bridge-ask > button {
   flex: none;
 }
+
+/* Windows full screen: the window controls slide in at the top edge (src/FullScreen.tsx). */
+.full-screen-controls {
+  position: fixed;
+  inset: 0 0 auto 0;
+  z-index: 10030;
+  display: flex;
+  align-items: stretch;
+  height: 36px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  transform: translateY(-100%);
+  visibility: hidden;
+}
+.full-screen-controls.shown { transform: none; visibility: visible; }
+.full-screen-controls span { flex: 1; align-self: center; padding: 0 14px; font-size: 12px; }
+.full-screen-controls button { width: 46px; border: 0; border-radius: 0; background: transparent; color: inherit; font-size: 14px; }
+.full-screen-controls button:hover { background: color-mix(in srgb, currentColor 14%, transparent); }
+.full-screen-controls button.close:hover { background: #c42b1c; color: #fff; }
+@media (prefers-reduced-motion: no-preference) { .full-screen-controls { transition: transform 0.16s ease, visibility 0.16s; } }

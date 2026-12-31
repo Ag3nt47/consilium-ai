@@ -1,0 +1,77 @@
+openapi: 3.0.3
+info:
+  title: "Pets */ for tests"
+  version: "1"
+servers:
+  - url: https://{place}.example.org/v1/
+    variables: { place: { default: pets } }
+  - url: http://pets.example.org   # not encrypted, so it is not offered
+paths:
+  /pets:
+    parameters:
+      - { name: X-Trace, in: header, schema: { type: string } }
+    get:
+      operationId: listPets
+      summary: Lists the pets
+      parameters:
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: tag, in: query, schema: { type: array, items: { type: string } } }
+      responses:
+        "200":
+          description: fine
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Pet" } }
+    post:
+      operationId: listPets   # the same id twice
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/NewPet" } }
+      responses:
+        "201": { $ref: "#/components/responses/One" }
+  /pets/{pet-id}:
+    get:
+      parameters: [{ $ref: "#/components/parameters/PetId" }]
+      responses:
+        "200": { $ref: "#/components/responses/One" }
+    delete:
+      operationId: class
+      parameters: [{ $ref: "#/components/parameters/PetId" }]
+      responses: { "204": { description: gone } }
+  /photos:
+    post:
+      requestBody:
+        required: true
+        content: { image/png: { schema: { type: string, format: binary } } }
+      responses: { "204": { description: fine } }
+  /broken/{id}:
+    get:
+      responses: { "200": { description: fine } }
+components:
+  parameters:
+    PetId: { name: pet-id, in: path, required: true, description: "Which pet", schema: { type: string } }
+  responses:
+    One:
+      description: one pet
+      content: { application/json: { schema: { $ref: "#/components/schemas/Pet" } } }
+  schemas:
+    Kind: { type: string, enum: [cat, "dog\"; stop()"] }
+    NewPet:
+      type: object
+      required: [name, kind]
+      properties:
+        name: { type: string, description: "Its name */ stop()" }
+        kind: { $ref: "#/components/schemas/Kind" }
+        born: { type: integer, nullable: true }
+    Pet:
+      allOf:
+        - $ref: "#/components/schemas/NewPet"
+        - type: object
+          required: [id]
+          properties:
+            id: { type: string }
+            parent: { $ref: "#/components/schemas/Pet" }
+    Notes: { type: object, additionalProperties: { type: string } }
+  securitySchemes:
+    key: { type: apiKey, in: header, name: X-Api-Key }

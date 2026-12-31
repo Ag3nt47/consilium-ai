@@ -79,12 +79,12 @@ pub fn load_reconciled(
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let events = store.load(conversation)?;
     let handled = handled_references(&events);
+    let mut looked_again = false;
 
     for event in &events {
         if event.kind != "message"
             || event.sender == "human"
             || event.sender == CONSILIUM
-            || event.via.is_some()
         {
             continue;
         }
@@ -94,6 +94,7 @@ pub fn load_reconciled(
             if handled.contains(&runcmd::reference(&event.id, index)) {
                 continue;
             }
+            // A linked AI's box has a receipt only if the person ran it on this computer.
             // Claims precede receipts and remain held until result persistence finishes.
             if !runcmd::was_started(receipts, conversation, &event.id, index)
                 || running(&event.id, index)
@@ -101,6 +102,7 @@ pub fn load_reconciled(
                 continue;
             }
             // A result may have been saved since the initial load, before claim release.
+            looked_again = true;
             let current = store.load(conversation)?;
             if !runcmd::handled(&current, &event.id, index) {
                 let text = runcmd::unknown_outcome_note(&event.id, index);
@@ -114,7 +116,9 @@ pub fn load_reconciled(
         }
     }
 
-    store.load(conversation)
+    // Nearly always no command was in question, and then a long chat is read once. What somebody
+    // else adds meanwhile reaches the window as it happens.
+    if looked_again { store.load(conversation) } else { Ok(events) }
 }
 
 /// Keep the active claim through execution and result persistence. On failure,
@@ -141,6 +145,10 @@ where
     }
     result
 }
+
+#[cfg(test)]
+#[path = "conversation_open_cost_tests.rs"]
+mod open_cost_tests;
 
 #[cfg(test)]
 mod tests {
@@ -244,7 +252,7 @@ mod tests {
             guard,
             || {
                 executions.set(executions.get() + 1);
-                assert!(runcmd::is_running(&f.command.id, 0));
+                assert!(runcmd::is_running(&f.conversation, &f.command.id, 0));
                 assert!(runcmd::was_started(
                     &f.receipts(),
                     &f.conversation,
@@ -260,12 +268,12 @@ mod tests {
             |outcome| {
                 persistences.set(persistences.get() + 1);
                 assert_eq!(outcome, "executed outcome");
-                assert!(runcmd::is_running(&f.command.id, 0));
+                assert!(runcmd::is_running(&f.conversation, &f.command.id, 0));
                 Err("injected result-save failure".to_owned())
             },
             || {
                 reconciliations.set(reconciliations.get() + 1);
-                assert!(!runcmd::is_running(&f.command.id, 0));
+                assert!(!runcmd::is_running(&f.conversation, &f.command.id, 0));
                 assert!(runcmd::was_started(
                     &f.receipts(),
                     &f.conversation,
@@ -276,7 +284,7 @@ mod tests {
                     &f.store,
                     &f.receipts(),
                     &f.conversation,
-                    runcmd::is_running,
+                    |id, index| runcmd::is_running(&f.conversation, id, index),
                     |text| f.save_note(text),
                 )
                 .unwrap();
@@ -294,7 +302,7 @@ mod tests {
         assert_eq!(executions.get(), 1);
         assert_eq!(persistences.get(), usize::from(!execution_fails));
         assert_eq!(reconciliations.get(), 1, "reconcile before returning");
-        assert!(!runcmd::is_running(&f.command.id, 0));
+        assert!(!runcmd::is_running(&f.conversation, &f.command.id, 0));
         assert!(runcmd::was_started(
             &f.receipts(),
             &f.conversation,
@@ -459,6 +467,21 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(f.count_notes(&events), 0);
         assert!(runcmd::handled(&events, &f.command.id, 0));
+    }
+
+    #[test]
+    fn a_linked_command_started_here_without_a_result_gets_the_unknown_note() {
+        let f = Fixture::new();
+        let linked = f.store.append_imported_with_trigger(
+            &f.conversation, "claude", "message", vec![], &f.command.text,
+            Some("MSI-AGENT47".into()), Some("ev:peer-node/original-1".into()), None, None,
+        ).unwrap();
+        let note = runcmd::unknown_outcome_note(&linked.id, 0);
+        assert!(!f.reconcile().iter().any(|e| e.text == note), "never started here");
+        runcmd::mark_started(&f.receipts(), &f.conversation, &linked.id, 0).unwrap();
+        for _ in 0..2 {
+            assert_eq!(f.reconcile().iter().filter(|e| e.text == note).count(), 1);
+        }
     }
 
     #[test]

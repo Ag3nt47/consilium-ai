@@ -179,7 +179,11 @@ impl Reservation {
             return Err("the selected Windows stage has an unexpected asset name".into());
         }
         let staged_version = version(&next)?;
-        let build = captured_build(&data, &staged_version)?;
+        let release = super::release_stage::read(&data, &next, &staged_version)?;
+        let build = match &release {
+            Some(receipt) => receipt.build.clone(),
+            None => captured_build(&data, &staged_version)?,
+        };
         if &build != expected {
             return Err("the staged Windows build changed before reservation".into());
         }
@@ -201,6 +205,12 @@ impl Reservation {
                 || digest(&asset)? != selected_digest
             {
                 return Err("the selected Windows stage changed while being reserved".to_string());
+            }
+            if let Some(receipt) = &release {
+                receipt.verify(&data, &build, &file_name.to_string_lossy(), &selected_digest)?;
+                if super::release_stage::read(&data, &dir, &build.version)?.as_ref() != Some(receipt) {
+                    return Err("The installer source changed during reservation.".into());
+                }
             }
             let reservation = Self {
                 asset,
@@ -440,6 +450,15 @@ mod tests {
         .unwrap();
         let asset = next.join(name);
         std::fs::write(&asset, bytes).unwrap();
+        if name == "Consilium-Windows-Setup.exe" {
+            std::fs::write(data.join("update-source.json"), r#"{"repository":"alice/app"}"#).unwrap();
+            let hash = digest(&asset).unwrap();
+            let receipt = crate::update::release_stage::Receipt {
+                repository: "alice/app".into(), build: build.clone(), asset: name.into(),
+                download_sha256: hash.clone(), payload_sha256: hash,
+            };
+            std::fs::write(next.join("RELEASE.json"), serde_json::to_vec(&receipt).unwrap()).unwrap();
+        }
         asset
     }
 
@@ -540,6 +559,17 @@ mod tests {
             reservation.dir.parent().unwrap(),
             &data.0.join("UPDATE")
         ));
+    }
+
+    #[test]
+    fn changing_repository_during_installer_reservation_refuses_the_handoff() {
+        let data = Scratch::new();
+        let selected = stage(&data.0, "Consilium-Windows-Setup.exe", b"installer", &build(2));
+        let result = Reservation::reserve_with(&data.0, &selected, &build(2), |_| {
+            std::fs::write(data.0.join("update-source.json"), r#"{"repository":"bob/app"}"#).unwrap();
+            Ok(())
+        });
+        assert!(result.is_err());
     }
 
     #[test]

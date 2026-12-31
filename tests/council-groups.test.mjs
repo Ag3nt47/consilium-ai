@@ -1,12 +1,70 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { councilGroups, localPowerSwitches } from "../src/council-groups.mjs";
+import { councilGroups, localPowerSwitches, redTeamLocalModels } from "../src/council-groups.mjs";
 
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const power = readFileSync(new URL("../src/localpower.tsx", import.meta.url), "utf8");
 const api = readFileSync(new URL("../src/api.ts", import.meta.url), "utf8");
 const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+
+test("Red Team connects to catalogue harnesses and configured local models even when switched off", () => {
+  const section = readFileSync(new URL("../src/RedTeamSection.tsx", import.meta.url), "utf8");
+  assert.deepEqual(councilGroups([]).redTeam, []);
+  assert.match(app, /harnessAgents = councilList\.ordered\.filter\(harnessPilotReady\)/);
+  assert.match(section, /CatalogPilot/);
+  assert.match(section, /redTeamLocalModels\(agents, archives\)/);
+  assert.doesNotMatch(section, /Reference only|red_team\.json/);
+
+  const members = ["llama3", "Llama", "DeepSeek-R1-8B", "Qwen Coder", "Phi"].map((name) => ({
+    id: name.toLowerCase().replace(/[^a-z0-9]/g, ""), name, member: true, local_model: true, local_power: "off", available: false,
+  }));
+  const cloud = { id: "cloud", member: true, available: true };
+  assert.deepEqual(redTeamLocalModels([cloud, ...members]), members);
+  assert.deepEqual(redTeamLocalModels([cloud]), []);
+
+  const qwen = { id: "qwen", local_model: true, member: true, local_power: "starting", ollama_tag: "qwen" };
+  const alias = { ...qwen, id: "alias", member: false, ollama_tag: "registry.ollama.ai/library/Qwen:latest" };
+  const spare = { ...alias, id: "spare", local_power: "off", ollama_tag: "phi:mini" };
+  const remote = { id: "remote", member: true, local_model: true, available: false };
+  const special = { ...qwen, id: "special", red_team: "private", ollama_tag: "private-tag" };
+  assert.deepEqual(redTeamLocalModels([alias, qwen, special, remote, spare], [{ model: "qwen:latest", folder: "/ext", bytes: 1 }]), [remote, spare]);
+  assert.deepEqual(redTeamLocalModels([alias, qwen, special, remote, spare]), [qwen, remote, spare]);
+});
+
+test("Blue, Red and regular Council membership are exclusive, including archives", () => {
+  const blue = "hf.co/joker4747/blueteam-gguf:Q4_K_M";
+  const groups = councilGroups([
+    { id: "gpt" },
+    { id: "general", local_model: true, name: "BlueTeam 1.5B", ollama_tag: "llama3" },
+    { id: "blue", local_model: true, ollama_tag: blue, local_power: "on" },
+    { id: "red", local_model: true, red_team: "private", ollama_tag: blue },
+    { id: "archive", local_model: true, ollama_tag: "blueteam-gguf" },
+  ], [{ model: "blueteam-gguf:latest", folder: "/external", bytes: 20 }]);
+  assert.deepEqual(groups.ordered.map((a) => a.id), ["gpt", "general"]);
+  assert.deepEqual(groups.blueTeam.map((a) => a.id), ["blue"]);
+  assert.deepEqual(groups.redTeam.map((a) => a.id), ["red"]);
+  assert.equal(groups.archived[0].blue_team, "blueteam-gguf");
+  assert.equal(localPowerSwitches(groups.local, null).total, 0);
+});
+
+test("archived models keep a card, separate from the live list and ordinary power buttons", () => {
+  const members = [
+    { id: "cloud" },
+    { id: "local", local_model: true, local_power: "off" },
+    { id: "special", local_model: true, red_team: "private", local_power: "off" },
+    { id: "moved", name: "Coder", local_model: true, ollama_tag: "registry.ollama.ai/library/coder", local_power: "off" },
+    { id: "remote", local_model: true, local_power: null },
+  ];
+  const saved = ["coder:latest", "private-archive", "other:7b"].map((model) => ({ model, red_team: model === "private-archive" ? "private" : undefined, folder: "/external", bytes: 10 }));
+  const groups = councilGroups(members, saved);
+  assert.deepEqual(groups.ordered.map((m) => m.id), ["cloud", "local", "remote"]);
+  assert.deepEqual(groups.redTeam.map((m) => m.id), ["special"]);
+  assert.equal(localPowerSwitches(groups.local, null).total, 1);
+  assert.deepEqual(groups.archived.map((m) => m.name), ["Coder", "private-archive", "other:7b"]);
+  assert.equal(groups.archived[1].red_team, "private");
+  assert.equal(councilGroups(members).local.some((m) => m.id === "moved"), true);
+});
 
 test("cloud AIs come first and local AIs follow, each keeping its own order", () => {
   const members = [
@@ -51,7 +109,8 @@ test("a local AI on another computer has no switch here", () => {
 });
 
 test("the council draws cards, focus and dividers from the grouped order", () => {
-  assert.match(app, /const councilList = councilGroups\(members\);/);
+  assert.match(app, /councilGroups\(configuredMembers, storage\.archives\)/);
+  assert.match(app, /const members = councilList\.ordered;/);
   assert.match(app, /councilFocus\(councilList\.ordered\.map\(/);
   assert.match(app, /councilList\.ordered\.map\(\(a, index\) => \{/);
   assert.match(app, /<LocalPowerDivider\s+agents=\{councilList\.local\}/);

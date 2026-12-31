@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permissions for Consilium's main window",
-  "windows": [
+  "description": "Permissions for Consilium's own page, not for web pages shown beside it",
+  "webviews": [
     "main"
   ],
   "permissions": [
@@ -11,7 +11,10 @@
       "identifier": "opener:allow-open-url",
       "allow": [
         {
-          "url": "https://github.com/Ag3nt47/consilium-ai/*"
+          "url": "https://github.com/*/*/releases*"
+        },
+        {
+          "url": "https://github.com/*/*/actions/*"
         },
         {
           "url": "https://codex-reset.com/"
@@ -44,13 +47,10 @@
           "url": "https://github.com/AsamK/signal-cli/*"
         },
         {
+          "url": "https://github.com/noqter/QUANT"
+        },
+        {
           "url": "https://anonrouter.ai"
-        },
-        {
-          "url": "https://github.com/Ag3nt47/Angerona-Mini-Scanner/releases/latest"
-        },
-        {
-          "url": "https://github.com/Ag3nt47/Optimus/releases/latest"
         },
         {
           "url": "https://github.com/morluto/rea"
@@ -65,10 +65,19 @@
           "url": "https://github.com/Niko1221/Strata/releases/latest"
         },
         {
-          "url": "https://github.com/LizardByte/Sunshine"
+          "url": "https://github.com/SunshineStream/Sunshine"
         },
         {
           "url": "https://github.com/VirtualDrivers/Virtual-Display-Driver"
+        },
+        {
+          "url": "https://github.com/cisco-ai-defense/skill-scanner"
+        },
+        {
+          "url": "https://github.com/cisco-ai-defense/mcp-scanner"
+        },
+        {
+          "url": "https://github.com/anthropics/sandbox-runtime"
         }
       ]
     },

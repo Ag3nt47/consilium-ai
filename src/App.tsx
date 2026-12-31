@@ -1,12 +1,17 @@
 import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
-import { CardWriting, CardWritingView, TypedText, useCardTyping } from "./typed";
+import { CleanupNotifications } from "./CleanupNotifications";
+import { CardWriting, CardWritingView, useCardTyping } from "./typed";
 import { NETRUNNER_CONTENT_START_MS, NETRUNNER_REVEAL_ACTIVE_MS, netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
+import { skillResult } from "./skill-result.mjs";
+import { SkillResultCard } from "./SkillResultCard";
+import McpCallBox, { isMcpCall } from "./McpCallBox";
 import { CommandEditDialog } from "./CommandEditDialog";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
+import { manualKeys, pollCommandKeys, runTracked, type ManualRun } from "./command-runs.mjs";
 import { peerCloudReviewProof, type PeerCloudReviewProof } from "./peer-review-proof.mjs";
 import { rememberCardHeights } from "./card-height-memory.mjs";
 import { createHoverExpand } from "./hover-expand.mjs";
@@ -24,7 +29,8 @@ import { expireReconnectStatus, shouldAnnounceReconnect } from "./reconnect-stat
 import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { councilFocus, followCouncilFocus } from "./council-focus.mjs";
 import { taskOwnership } from "./task-ownership.mjs";
-import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
+import { FullScreenButton, FullScreenControls } from "./FullScreen";
+import { OS, dictationHint, paletteKey, paletteKeyWords, searchKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -63,7 +69,7 @@ import {
   type StagedUpdate,
   type TokenUsageReport,
   type TurnState,
-  type UpdateDownloadStatus,
+  type UpdateDownloadStatus, type SwitchbladeStatus,
   type UsageWindow,
   type ModelChoice,
   type LinkStatus,
@@ -73,23 +79,50 @@ import {
 } from "./api";
 import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpower";
 import { councilGroups } from "./council-groups.mjs";
+import { ArchivedLocals, useModelStorage } from "./ModelStorage";
+import { RedTeamSection } from "./RedTeamSection";
+import { CouncilSection } from "./CouncilSection";
+import { BlueTeamContents } from "./BlueTeamContents";
+import { TransferMark, type TransferState } from "./TransferMark";
+import { bluePilots, blueReady } from "./blue-team.mjs";
+import { HARNESS_KEY, assignPilot, pilotsFor, readHarnesses, withBuiltIns, type Harness } from "./council-harnesses";
+import { HarnessIcon } from "./HarnessIcon";
+import { PILOT_ACTION, PilotOptions, pilotLabel } from "./PilotPicker";
+import "./council-harnesses.css";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
-import { RuleBooks } from "./RuleBooks";
+import { LocalWorkLogSwitch } from "./LocalWorkLogSwitch";
+import "./mission.css";
+import { later } from "./later";
+import "./side-by-side.css";
+import { shiftButton } from "./night-shift.mjs";
+import { missionStatus } from "./mission.mjs";
+import { ApprovalInboxButton } from "./ApprovalInboxButton";
+import { useMissions, useNightShift, useWaitingApprovals } from "./panel-hooks";
+import { CatchUpButton, CatchUpPanel, useCatchUp } from "./CatchUp";
+import { OllamaCard } from "./OllamaCard";
+import { keepTabInDialog } from "./modal-focus.mjs";
+import { answerTargets, badge, type WaitingItem } from "./approval-inbox.mjs";
+import { GuidesSwitch, ShortHistorySwitch } from "./GuidesSwitch";
+import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
+import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
+import { LocalThinkingSwitch } from "./LocalThinking";
+import { MeaningSearchSettings } from "./MeaningSearch";
+import { ScorecardButton } from "./ScorecardButton";
 import { ProcessInventoryView } from "./ProcessInventoryView";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, startsInterrupt, voiceOn } from "./voice";
 import { onSpecialistVoice, refreshVoicePacks, VoiceDirector } from "./voice-packs";
-import { VoicePackPrompt, VoicePacksSettings } from "./VoicePacksSettings";
+import { VoicePackPrompt } from "./VoicePackPrompt";
 import { azureSpeechRegion } from "./azure-speech";
-import { VoiceSettings } from "./voicesettings";
-import { TrainingPacks } from "./TrainingPacks";
-import { MemoryInspector } from "./MemoryInspector";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
 import { FOLDER_HOVER_CLOSE_MS, FOLDER_HOVER_OPEN_MS, UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
 import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "./update-menu-prompts.mjs";
-import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
+import { checkForUpdate, nextUpdateCheckDelay, getUpdateRepository, setUpdateRepository, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
+import { UpdateRepository } from "./UpdateRepository";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
 import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
+import { addBelow, createDeliver, putBack } from "./deliver.mjs";
+import { OPEN_DIALOG, UNSAVED_EDIT, mayInterrupt, type HeldWork } from "./may-interrupt.mjs";
 import { installHoverTips } from "./tooltip";
 import { buildFeatureRequest, FEATURE_DESCRIPTION_MAX, FEATURE_NAME_MAX, wrappedFocusIndex } from "./feature-request.mjs";
 import { composerRoundCount, composerTargetIds, isFullCouncilSelection } from "./composer-routing.mjs";
@@ -98,10 +131,17 @@ import { MessagingIndicator, MessagingSettings } from "./messaging";
 import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
 import { LinkIndicator, LinkSettings } from "./link";
 import { ConversationList } from "./ConversationList";
+import { ConversationSearch } from "./ConversationSearch";
+import { ActivityFeed } from "./ActivityFeed";
+import { StopButton, StoppedNote, useStopState } from "./StopButton";
+import { ResearchMenu } from "./ResearchMenu";
+import { MenuButtons, MenuReturn, useSideMenu } from "./SideMenu";
+import "./side-menu.css";
+import { messageElementId } from "./conversation-search.mjs";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
-import { ToolsSettings } from "./tools";
 import { MaterialCard } from "./MaterialCard";
 import { CardReveal, RevealOnArrival, commandRevealOutcomes, commandRevealReceipt, createCardArrivals, nestedRevealStyle, type CardArrivals, type CommandRevealState } from "./CardReveal";
+import { commandDisclosure } from "./command-disclosure.mjs";
 import { ChatAttachments } from "./ChatAttachments";
 import { ChatQuickHints } from "./ChatQuickHints";
 import { isMaterialLanguage } from "./materials.mjs";
@@ -109,36 +149,62 @@ import { CiBadge, ProjectVersions } from "./projects";
 import { useCommandProgress, useMessageProgress } from "./LiveProgress";
 import { StatusBoxCard, StatusDock } from "./StatusBox";
 import { isStatusLanguage } from "./status-boxes.mjs";
-import { ACTION_PREFIX, CHANGE_ACTION, actionLine, isWidgetLanguage } from "./genui.mjs";
-import { WidgetActionLine, WidgetCard, WidgetStage, useWidgetHub } from "./WidgetCard";
+import { ACTION_PREFIX, CHANGE_ACTION, actionLine, isWidgetEditLanguage, isWidgetLanguage } from "./genui.mjs";
+import { WidgetActionLine, WidgetCard, WidgetEditCard, WidgetStage, useWidgetHub } from "./WidgetCard";
+import { SCENE_ACTION_PREFIX, isSceneLanguage } from "./scene.mjs";
+import { SceneActionLine, SceneChip, useAureliaScenes } from "./SceneChip";
 import { TaskBoardPanel } from "./tasks";
 import { WindowBridgeContext } from "./WindowBridge";
 import { aisForWindow, computerForWindow, runningForWindow, tasksForWindow, type BridgeSources } from "./window-bridge.mjs";
 import { estimate as estimateProgress, liveProgress } from "./live-progress.mjs";
-import { RepoDrawer } from "./repo";
-import { BranchesDrawer } from "./branches";
-import { CustomAiForm } from "./customai";
-import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme } from "./demo";
+import { demoData } from "./demo-data";
+import { DEMO_TOUR, IN_SHELL, playDemo, takeDemoReturn } from "./demo-guard.mjs";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
-import { workspaceIsOpen } from "./workspace-state.mjs";
+import { toggleWorkspace, workspaceIsOpen } from "./workspace-state.mjs";
 import { autoRunBoxPlace } from "./autorun-box.mjs";
-import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
+import { activityColorGroup } from "./activity-colors.mjs";
 import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "./agent-progress.mjs";
+import { useFeatureHub } from "./features/hub";
+import { FeatureDrawers, FeaturePanels, FeatureSettings, FeatureSettingsPanes, FeatureSlot } from "./features/Slots";
+import { SettingsNav } from "./features/SettingsNav";
+import { openConversation } from "./features/paged-chats/api";
+import { addedBefore } from "./features/paged-chats/pages.mjs";
 import { explainabilityRow } from "./explainability-rows.mjs";
-import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
+import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeStyled } from "./chat-highlights.mjs";
 import {
   EXPLAINABILITY_SETTLE_MS,
   createSlotFloorState,
   nextSlotFloor,
+  observeExplainabilitySlot,
   slotMinBlockSize,
   type SlotFloorState,
 } from "./explainability-layout.mjs";
+// Last, so that it keeps the last word over the panels' own styles.
+import "./styles.css";
 
+const demoTour = DEMO_TOUR !== null;
+const { demoAddAi = false, demoDraft = "", demoRuleBooks = false, demoSettings = false, demoTheme = null } = demoData() ?? {};
+const ApprovalInbox = later(() => import("./ApprovalInbox").then((module) => module.ApprovalInbox));
+const BranchesDrawer = later(() => import("./branches").then((module) => module.BranchesDrawer));
+const CustomAiForm = later(() => import("./customai").then((module) => module.CustomAiForm));
+const DemoDirector = later(() => import("./DemoDirector").then((module) => module.DemoDirector));
+const MemoryInspector = later(() => import("./MemoryInspector").then((module) => module.MemoryInspector));
+const MissionPanel = later(() => import("./MissionPanel").then((module) => module.MissionPanel));
+const NightShiftPanel = later(() => import("./NightShift").then((module) => module.NightShiftPanel));
+const RepoDrawer = later(() => import("./repo").then((module) => module.RepoDrawer));
+const RuleBooks = later(() => import("./RuleBooks").then((module) => module.RuleBooks));
+const ToolsSettings = later(() => import("./tools").then((module) => module.ToolsSettings));
+const TrainingPacks = later(() => import("./TrainingPacks").then((module) => module.TrainingPacks));
+const VoicePacksSettings = later(() => import("./VoicePacksSettings").then((module) => module.VoicePacksSettings));
+const VoiceSettings = later(() => import("./voicesettings").then((module) => module.VoiceSettings));
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
 const WINDOW_CONTROL = (OS === "mac" || OS === "windows") && IN_APP;
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
+const AppHarness = lazy(() => import("./AppHarness"));
+const CouncilHarnesses = lazy(() => import("./CouncilHarnesses"));
+const McpServers = lazy(() => import("./McpServers"));
 const ModulesPanel = lazy(() => import("./ModulesPanel"));
 const AgentRoster = lazy(() => import("./AgentRoster"));
 
@@ -194,6 +260,8 @@ function loadPrefs(): Prefs {
 // Where the human was before a screen update reloaded the page (read once, at load). It stays
 // saved until this screen confirms it started, so a rolled-back swap still restores it.
 const RESUME = IN_APP ? peekResume(sessionStorage) : null;
+// Back from the demo: the conversation and unsent message that were open when it started.
+const BACK = IN_APP && !RESUME ? takeDemoReturn() : null;
 
 function savePrefs(p: Prefs) {
   try {
@@ -388,20 +456,18 @@ function formatTokens(n: number): string {
   return num(n);
 }
 
-/** A line of text with `inline code` spans and @participant mentions rendered cleanly. */
+/** A line of text with `inline code` spans, **bold** and @participant mentions rendered cleanly. */
 type InlineProgress = { visible: number; cursor: boolean };
 
 function Inline({ text, agents = [], writingDelay, progress }: { text: string; agents?: readonly AgentInfo[]; writingDelay?: number; progress?: InlineProgress }) {
-  const tokens = tokenizeInline(text, agents);
-  if (writingDelay !== undefined && tokens.length === 1 && tokens[0].type === "text") {
+  const tokens = tokenizeStyled(text, agents);
+  if (writingDelay !== undefined && tokens.length === 1 && tokens[0].type === "text" && !tokens[0].bold) {
     return <CardWriting text={tokens[0].text} enabled delay={writingDelay} />;
   }
   const render = (length: number) => {
-    let offset = 0;
-    return tokens.map((tok, i) => {
+    const drawn = tokens.map((tok, i) => {
         const codeMark = tok.type === "code" ? 1 : 0;
-        const shown = tok.text.slice(0, Math.max(0, length - offset - codeMark));
-        offset += tok.text.length + 2 * codeMark;
+        const shown = tok.text.slice(0, Math.max(0, length - tok.at - codeMark));
         if (!shown) return null;
         if (tok.type === "code") return <code key={i}>{shown}</code>;
         if (tok.type === "mention") {
@@ -418,6 +484,7 @@ function Inline({ text, agents = [], writingDelay, progress }: { text: string; a
         }
         return shown;
     });
+    return drawn.map((part, i) => part !== null && tokens[i].bold ? <strong key={i}>{part}</strong> : part);
   };
   if (progress && (progress.visible < text.length || progress.cursor)) {
     return <CardWritingView full={render(text.length)} visible={render(progress.visible)} cursor={progress.cursor} />;
@@ -480,6 +547,36 @@ function requestText(line: string): string | null {
   return /^\s*REQUEST:\s*(\S.*)$/i.exec(line)?.[1].trim() ?? null;
 }
 
+/** One line of a message that the request scans act on: a REQUEST or a WITHDRAW, and which line it is. */
+type RequestLine = { line: number; request: string; withdrawal?: undefined } | { line: number; withdrawal: string; request?: undefined };
+
+/**
+ * The REQUEST and WITHDRAW lines of one message, read once. Three scans below run for every event
+ * that arrives, and each cut every message of the conversation into lines again: about 70 ms an
+ * event at 5,000 long messages. A message's text is not changed after it is written, so its lines
+ * are kept beside it for as long as the message itself is, and the text is compared in case one
+ * ever is. The table hangs on this function, not beside it, because
+ * tests/request-tray-replay.test.mjs lifts these functions out of the file by name.
+ */
+function requestLines(event: ChatEvent): readonly RequestLine[] {
+  const self = requestLines as typeof requestLines & { kept?: WeakMap<ChatEvent, { text: string; lines: readonly RequestLine[] }> };
+  const kept = (self.kept ??= new WeakMap());
+  const known = kept.get(event);
+  if (known && known.text === event.text) return known.lines;
+  const lines: RequestLine[] = [];
+  for (const [line, text] of event.text.split(/\r?\n/).entries()) {
+    const withdrawal = /^\s*WITHDRAW:\s*(.+)$/i.exec(text)?.[1].trim();
+    if (withdrawal) {
+      lines.push({ line, withdrawal });
+      continue;
+    }
+    const request = requestText(text);
+    if (request) lines.push({ line, request });
+  }
+  kept.set(event, { text: event.text, lines });
+  return lines;
+}
+
 /**
  * Stable identity of the ordinary local requests that should wake an already-enabled Auto-run
  * chat. Depending on the request keys, rather than only whether one exists, also wakes when one
@@ -504,8 +601,7 @@ function localAutoApprovalSignature(
     if (event.ts < freshAfter || event.source_event) continue;
     if (memberIds && !memberIds.includes(event.sender)) continue;
     let requestIndex = 0;
-    for (const [index, line] of event.text.split(/\r?\n/).entries()) {
-      const request = requestText(line);
+    for (const { line: index, request } of requestLines(event)) {
       if (!request) continue;
       const structured = event.requests?.[requestIndex++] === request;
       const key = requestKey(event.id, index);
@@ -524,6 +620,30 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
   const peerReviewOutcomes = new Map<string, PeerCloudReviewProof>();
   // Who asked each waiting request (sender and computer), so an AI only withdraws its own.
   const asker = new Map<string, string>();
+  // Display order breaks equal timestamps by source ID. Replay local decisions in journal
+  // order so an earlier denial or withdrawal wins even if an approval was displayed first.
+  if (events.some((event, index) => index > 0 && event.seq < events[index - 1].seq)
+      && events.some((event) => event.sender === "consilium" && !event.via
+        && event.text.startsWith("Auto-continue: auto-approved") && event.text.includes("Auto-approval request refs: "))) {
+    events = events.slice().sort((a, b) => a.seq - b.seq);
+  }
+  // Exact local receipts can arrive before their referenced requests.
+  const localApprovals = new Map<string, ChatEvent[]>();
+  const resolveLocalApproval = (refKey: string) => {
+    const entry = waitingByRef.get(refKey);
+    const receipts = localApprovals.get(refKey);
+    if (!entry || !receipts) return;
+    localApprovals.delete(refKey);
+    if (out.has(entry.key) || requiresHumanApproval(entry.request)) return;
+    if (!receipts.some((receipt) =>
+      receipt.to.includes(entry.sender))) return;
+    const keys = waiting.get(entry.request);
+    const position = keys?.indexOf(entry.key) ?? -1;
+    if (!keys || position < 0) return;
+    keys.splice(position, 1);
+    if (!keys.length) waiting.delete(entry.request);
+    out.set(entry.key, "approved");
+  };
   const resolvePeerApproval = (sourceKey: string) => {
     const entry = waitingBySource.get(sourceKey);
     if (!entry || requiresHumanApproval(entry.request) || out.has(entry.key)) return;
@@ -588,29 +708,34 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
     // Explicit human-only, install, and elevation requests still require a real human approval.
     if (e.sender === "consilium" && !e.via && e.text.startsWith("Auto-continue")) {
       const prefix = "Auto-approval request refs: ";
-      const refsLine = e.text.split(/\r?\n/).find((line) => line.startsWith(prefix));
-      if (refsLine !== undefined) {
+      const receiptLines = e.text.split(/\r?\n/);
+      // Both exact and legacy receipts must be local and addressed.
+      if (e.kind !== "system" || e.source_event != null || e.via != null
+          || !Array.isArray(e.to) || e.to.length === 0
+          || !/^Auto-continue: auto-approved(?: because Auto-run this chat is on)?:$/.test(receiptLines[0])) continue;
+      // A damaged reference marker must never fall back to text matching.
+      const markers = receiptLines.filter((line) =>
+        /^\s*Auto(?:-|\s+)approval\b/i.test(line));
+      if (markers.length > 0) {
+        if (markers.length !== 1 || !markers[0].startsWith(prefix)) continue;
         let refs: unknown;
         try {
-          refs = JSON.parse(refsLine.slice(prefix.length));
+          refs = JSON.parse(markers[0].slice(prefix.length));
         } catch {
           continue;
         }
-        if (!Array.isArray(refs)) continue;
+        // Validate every reference before resolving any request.
+        if (!Array.isArray(refs) || refs.length === 0 || !refs.every((ref) =>
+          Array.isArray(ref) && ref.length === 2
+          && typeof ref[0] === "string" && ref[0].trim().length > 0
+          && Number.isSafeInteger(ref[1]) && ref[1] >= 0)) continue;
         for (const ref of refs) {
-          if (!Array.isArray(ref) || ref.length !== 2) continue;
           const [eventId, index] = ref;
-          if (typeof eventId !== "string" || !Number.isSafeInteger(index) || index < 0) continue;
-          const entry = waitingByRef.get(requestKey(eventId, index));
-          if (!entry || requiresHumanApproval(entry.request)) continue;
-          if (e.to.length && !e.to.includes(entry.sender)) continue;
-          const keys = waiting.get(entry.request);
-          if (!keys) continue;
-          const position = keys.indexOf(entry.key);
-          if (position < 0) continue;
-          keys.splice(position, 1);
-          if (!keys.length) waiting.delete(entry.request);
-          out.set(entry.key, "approved");
+          const refKey = requestKey(eventId, index);
+          const receipts = localApprovals.get(refKey) ?? [];
+          receipts.push(e);
+          localApprovals.set(refKey, receipts);
+          resolveLocalApproval(refKey);
         }
         continue;
       }
@@ -618,7 +743,10 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
         const request = /^Approved:\s*(.+)$/.exec(line.trim())?.[1].trim();
         if (!request || requiresHumanApproval(request)) continue;
         const keys = waiting.get(request);
-        const position = keys?.findIndex((key) => asker.get(key)?.endsWith("|")) ?? -1;
+        const position = keys?.findIndex((key) => {
+          const owner = asker.get(key);
+          return owner?.endsWith("|") && e.to.includes(owner.slice(0, -1));
+        }) ?? -1;
         if (!keys || position < 0) continue;
         const [key] = keys.splice(position, 1);
         out.set(key, "approved");
@@ -630,8 +758,7 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
     if (e.sender !== "human") {
       const me = `${e.sender}|${e.via ?? ""}`;
       let requestIndex = 0;
-      for (const [line, text] of e.text.split(/\r?\n/).entries()) {
-        const withdrawal = /^\s*WITHDRAW:\s*(.+)$/i.exec(text)?.[1].trim();
+      for (const { line, request, withdrawal } of requestLines(e)) {
         if (withdrawal) {
           for (const [request, keys] of [...waiting]) {
             if (!withdraws(withdrawal, request)) continue;
@@ -645,16 +772,19 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
           }
           continue;
         }
-        const request = requestText(text);
         if (!request) continue;
         const key = requestKey(e.id, line);
         const entry = { key, request, sender: e.sender };
         // A local auto-approval ref can never settle a same-worded request from another device.
-        if (!e.via) waitingByRef.set(requestKey(e.id, requestIndex), entry);
+        const localKey = e.via || e.source_event ? null : requestKey(e.id, requestIndex);
         const sourceKey = e.via && e.source_event ? requestKey(e.source_event, requestIndex) : null;
         requestIndex++;
         asker.set(key, me);
         waiting.set(request, [...(waiting.get(request) ?? []), key]);
+        if (localKey !== null) {
+          waitingByRef.set(localKey, entry);
+          resolveLocalApproval(localKey);
+        }
         if (sourceKey) {
           waitingBySource.set(sourceKey, entry);
           if (peerApprovals.has(sourceKey) || peerReviewOutcomes.has(sourceKey)) resolvePeerApproval(sourceKey);
@@ -685,8 +815,7 @@ function pendingRequests(events: ChatEvent[], answered: Map<string, RequestResol
   for (const e of events) {
     if ((e.seq <= afterSeq && e.ts < freshAfter) || (e.kind !== "message" && e.kind !== "error") || e.sender === "human") continue;
     let requestIndex = 0;
-    for (const [line, text] of e.text.split(/\r?\n/).entries()) {
-      const request = requestText(text);
+    for (const { line, request } of requestLines(e)) {
       if (!request) continue;
       const structured = e.requests?.[requestIndex++] === request;
       // The historical migration floor must not discard a fresh structured request on a
@@ -716,9 +845,10 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
     (original.kind === "message" || original.kind === "error")
     ? fencedBlocks(original.text)[receipt.blockIndex]
     : undefined;
+  const originalShell = originalFence?.closed ? shellName(originalFence.lang) : null;
   const output = receipt ? {
     outcome: receipt.outcome,
-    label: originalFence?.closed && shellName(originalFence.lang) === "PowerShell" ? "PowerShell" : "Command output",
+    label: originalShell ?? "Command output",
     exitCode: receipt.exitCode,
     elapsedSeconds: receipt.elapsedSeconds,
   } : undefined;
@@ -728,6 +858,8 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
   const prose = lines.map((line, index) => fenceAt.has(index) || inside.has(index) ? "" : line);
   const proseText = prose.join("\n");
   const written = useCardTyping(proseText, writing && netrunner, NETRUNNER_CONTENT_START_MS);
+  const card = useMemo(() => skillResult(event), [event]);
+  if (card) return <SkillResultCard card={card} />;
   let proseOffset = 0;
   const inlineProgress = (index: number, content: string): InlineProgress | undefined => {
     if (!writing || !netrunner) return undefined;
@@ -744,7 +876,10 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
           const fence = fences[fi];
           if (fence.closed && isStatusLanguage(fence.lang)) return <StatusBoxCard key={i} source={fence.code} at={event.ts} />;
           if (fence.closed && isWidgetLanguage(fence.lang)) return <WidgetCard key={i} source={fence.code} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
+          if (fence.closed && isWidgetEditLanguage(fence.lang)) return <WidgetEditCard key={i} source={fence.code} eventId={event.id} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
+          if (fence.closed && isSceneLanguage(fence.lang)) return <SceneChip key={i} source={fence.code} conversation={event.conversation} />;
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
+          if (isMcpCall(fence)) return <McpCallBox key={i} event={event} code={fence.code} index={fi} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
             actions={WINDOW_CONTROL && isLocalControlRequest(event) ? controls : undefined} />;
           const commandOutput = fence.closed && fence.lang === "text" ? output : undefined;
@@ -760,16 +895,22 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
               </details>
             );
           }
-          const powerShellPrompt = event.sender !== "human" && fence.closed && shellName(fence.lang) === "PowerShell";
-          const promptOutcome = powerShellPrompt ? commands?.collapse.prompts.get(commandKey) : undefined;
+          const promptShell = event.sender !== "human" && fence.closed ? shellName(fence.lang) : null;
+          const promptOutcome = commands?.collapse.prompts.get(commandKey);
+          const powerShellPrompt = promptShell === "PowerShell";
           const promptRunning = powerShellPrompt && !event.via && !promptOutcome && commands?.running.has(commandKey);
-          const outputOutcome = commandOutput?.label === "PowerShell" && commands?.collapse.outputs.has(event.id)
-            ? commandOutput.outcome
-            : undefined;
-          const outcome = outputOutcome ?? promptOutcome ?? (promptRunning ? "running" : undefined);
+          const disclosure = commandDisclosure({
+            promptShell,
+            promptOutcome,
+            running: commands?.running.has(commandKey),
+            outputShell: commandOutput ? originalShell : null,
+            outputOutcome: commandOutput?.outcome,
+            collapseOutput: commands?.collapse.outputs.has(event.id),
+          });
+          const outcome = disclosure?.outcome ?? (promptRunning ? "running" : undefined);
           if (!outcome) return box;
 
-          const label = outputOutcome ? "PowerShell output" : "PowerShell command";
+          const label = disclosure?.label ?? "PowerShell command";
           const status = outcome === "running" ? "Running…" : outcome === "success" ? "Succeeded" : outcome === "failed" ? "Failed" : "Finished";
           return (
             <details key={i} className="command-disclosure">
@@ -780,6 +921,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         }
         if (inside.has(i)) return null;
         if (event.sender === "human" && line.includes(ACTION_PREFIX)) return <div key={i}><WidgetActionLine text={line} /></div>;
+        if (event.sender === "human" && line.includes(SCENE_ACTION_PREFIX)) return <div key={i}><SceneActionLine text={line} /></div>;
         if (/^\s*\(command ref [^\s#)]+#\d+\)\s*$/.test(line)) return null;
         const add = /^\s*ADD_AI:\s*(.*)$/i.exec(line);
         if (add && add[1].trim()) {
@@ -907,6 +1049,8 @@ type CommandActions = {
   running: Set<string>;
   outcomes: Map<string, "success" | "failed">;
   run: (eventId: string, index: number) => void;
+  /** Opens the native review for a linked computer's AI's box, then runs it here. */
+  runLinked: (eventId: string, index: number) => void;
   edit: (eventId: string, index: number, fence: Fence, opener: HTMLButtonElement) => void;
   deny: (eventId: string, index: number, sender: string) => void;
   /** Whether "Always run" can be offered for this AI's boxes (it has Full capacity). */
@@ -977,6 +1121,11 @@ function canEditCommand(event: ChatEvent, fence: Fence): boolean {
   return event.sender !== "human" && event.sender !== "consilium" && !event.via && fence.closed && runsOn(fence.lang, OS);
 }
 
+/** A linked computer's AI's box that this system can run, after a native review. */
+function canRunLinked(event: ChatEvent, fence: Fence): boolean {
+  return event.sender !== "human" && event.sender !== "consilium" && !!event.via && fence.closed && runsOn(fence.lang, OS);
+}
+
 /** A fenced code block. Shell blocks from an AI get Run and Deny; every block gets Copy. */
 /** A small â†“ in the corner of a box whose content scrolls; jumps to its end, hides once there. */
 function ScrollEndButton({ target }: { target: { current: HTMLElement | null } }) {
@@ -1019,8 +1168,8 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output, net
   const [copied, setCopied] = useState(false);
   const preRef = useRef<HTMLPreElement>(null);
   const shell = shellName(fence.lang);
-  // Only a box written for this computer, by an AI on this computer, can run here; any other box
-  // says where it belongs and keeps Copy.
+  // A box from an AI on this computer gets Run. One from a linked computer's AI says where it came
+  // from, and offers Run here (reviewed natively every time) when this system can run it.
   const elsewhere = shell ? (event.via && event.sender !== "human" ? event.via : !runsOn(fence.lang, OS) ? shellSystem(fence.lang) : null) : null;
   const key = `${event.id}#${index}`;
   const state = actions?.handled.get(key);
@@ -1071,7 +1220,7 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output, net
               )}
               {actions.autoRunChat && !actions.chatAutoRun && (
                 <button type="button" className="btn small-btn autorun-chat" disabled={running} onClick={() => actions.autoRunChat?.(event.id, index)}
-                  title="Run every command box in this chat without asking, after a warning. Only this chat; new chats start with it off.">
+                  title="Run eligible command boxes automatically in this chat, after a warning.">
                   Auto-run this chat
                 </button>
               )}
@@ -1079,6 +1228,11 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output, net
                 Deny
               </button>
             </>
+          ) : canRunLinked(event, fence) ? (
+            <button type="button" className="btn small-btn approve" disabled={running} onClick={() => actions.runLinked(event.id, index)}
+              data-chat-hint={`Review this command from ${event.via}, then run it on this computer.`}>
+              {running ? "Reviewing or running…" : "Run here…"}
+            </button>
           ) : null)}
           <button type="button" className="btn small-btn copy" onClick={copy}
             data-chat-hint={output ? "Copy this command output." : shell ? "Copy the command to paste into your own terminal" : "Copy this code block."}>
@@ -1234,6 +1388,11 @@ function TrayControl({ item, controls }: {
   );
 }
 
+/** How long the mouse rests on the folded request tray before it opens, so passing over it does nothing. */
+const TRAY_PEEK_MS = 180;
+/** The tray grows upwards, which puts its buttons under a still mouse. They take no clicks until it has settled. */
+const TRAY_ARM_MS = 450;
+
 /** The waiting requests and commands, one at a time, pinned above the message box. */
 function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, autoApprovalKeys, autoApproves, arrivals, reveal, writing, netrunner }: {
   items: PendingItem[];
@@ -1259,12 +1418,61 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   const [collapsed, setCollapsed] = useState(autoRun);
   // Follow auto-run when it is switched on or off; the ▴/▾ button still overrides it until then.
   useEffect(() => setCollapsed(autoRun), [autoRun]);
+  // While folded, resting the mouse on the tray opens it until the mouse leaves; ▴ keeps it open.
+  const [peek, setPeek] = useState(false);
+  const [armed, setArmed] = useState(false);
+  const over = useRef(false);
+  const peekTimer = useRef(0);
+  const inner = useRef<HTMLDivElement>(null);
+  useEffect(() => () => window.clearTimeout(peekTimer.current), []);
+  useEffect(() => {
+    const leaveWindow = () => {
+      over.current = false;
+      window.clearTimeout(peekTimer.current);
+      if (!inner.current?.contains(document.activeElement)) setPeek(false);
+    };
+    document.documentElement.addEventListener("mouseleave", leaveWindow);
+    window.addEventListener("blur", leaveWindow);
+    return () => {
+      document.documentElement.removeEventListener("mouseleave", leaveWindow);
+      window.removeEventListener("blur", leaveWindow);
+    };
+  }, []);
+  useEffect(() => {
+    setArmed(false);
+    if (!peek) return;
+    const timer = window.setTimeout(() => setArmed(true), TRAY_ARM_MS);
+    return () => window.clearTimeout(timer);
+  }, [peek]);
+  const open = !collapsed || peek;
+  const enter = (event: React.PointerEvent) => {
+    if (event.pointerType === "touch") return;
+    over.current = true;
+    window.clearTimeout(peekTimer.current);
+    if (collapsed) peekTimer.current = window.setTimeout(() => setPeek(true), TRAY_PEEK_MS);
+  };
+  const leave = () => {
+    over.current = false;
+    window.clearTimeout(peekTimer.current);
+    // Someone typing an answer keeps the tray open until they click elsewhere.
+    if (!inner.current?.contains(document.activeElement)) setPeek(false);
+  };
+  const toggle = () => {
+    window.clearTimeout(peekTimer.current);
+    setPeek(false);
+    setCollapsed((c) => !c);
+  };
   const item = items[index];
+  // A focused action can disappear when its request is answered without dispatching blur. If the
+  // pointer has also left, reconcile the temporary opening with the real focus owner.
+  useEffect(() => {
+    if (!over.current && !inner.current?.contains(document.activeElement)) setPeek(false);
+  }, [item?.key]);
   if (!item) return null;
   const from = senderName(item.event.sender, agents);
   const many = items.length > 1;
   return (
-    <div className={`request-tray${collapsed ? " collapsed" : ""}`} role="region" aria-label="Waiting requests">
+    <div className={`request-tray${open ? "" : " collapsed"}`} role="region" aria-label="Waiting requests" onPointerEnter={enter} onPointerLeave={leave}>
       <div className="request-tray-head">
         <span className="request-tray-count" aria-live="polite">
           {items.length} waiting
@@ -1276,12 +1484,13 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index - 1)} title="Previous waiting request" aria-label="Previous request">‹</button>
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index + 1)} title="Next waiting request" aria-label="Next request">›</button>
         <button type="button" className="btn small-btn" onClick={() => onShow(item)} title="Scroll the chat to this request so you can read the message around it">Show in chat</button>
-        <button type="button" className="btn small-btn" onClick={() => setCollapsed((c) => !c)} title={collapsed ? "Show the request" : "Hide the request; the count stays"} aria-expanded={!collapsed}>
+        <button type="button" className="btn small-btn" onClick={toggle} title={collapsed ? "Keep the request open" : "Hide the request; the count stays"} aria-expanded={open}>
           {collapsed ? "▴" : "▾"}
         </button>
       </div>
-      <div className="request-tray-expansion" data-open={!collapsed ? "true" : "false"} aria-hidden={collapsed}>
-        <div className="request-tray-expansion-inner" inert={collapsed ? true : undefined}>
+      <div className="request-tray-expansion" data-open={open ? "true" : "false"} aria-hidden={!open}>
+        <div ref={inner} className="request-tray-expansion-inner" inert={!collapsed || (peek && armed) ? undefined : true}
+          onBlur={(event) => { if (!over.current && !event.currentTarget.contains(event.relatedTarget)) setPeek(false); }}>
           {item.kind === "request" && (
             <div className="request request-tray-body">
               <div className="request-tray-text"><span className="request-label">REQUEST:</span> <Inline text={item.text} agents={agents} /></div>
@@ -1320,6 +1529,7 @@ function agentState(a: AgentInfo): "ready" | "signin" | "missing" | "benched" {
 function isExhausted(a: AgentInfo): boolean {
   if (isLocalOffline(a)) return false;
   if (agentState(a) === "benched") return true;
+  if (a.id === "gemini" && a.gemini_lowest_retry) return false;
   const u = a.usage;
   if (!u) return false;
   return (u.overall?.remaining_percent ?? u.remaining_percent) <= 0;
@@ -1508,8 +1718,11 @@ function resetTime(ts: number): string {
 }
 
 /** Hovering the card previews its settings. Activating the member name opens them for interaction. */
-function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
-  agent: AgentInfo;
+function CouncilControlTree({ name, label, menuLabel, description, card, children, onClose, pickerOpen }: {
+  name: string;
+  label?: React.ReactNode;
+  menuLabel?: string;
+  description?: string;
   card: React.RefObject<HTMLDivElement | null>;
   children: React.ReactNode;
   onClose?: () => void;
@@ -1537,6 +1750,9 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
   const place = useCallback(() => {
     const rect = card.current?.getBoundingClientRect();
     if (!rect || !trigger.current) return;
+    // A preview for a scrolled-away harness must not capture the next row’s Run action.
+    const list = menuLabel && card.current?.closest(".harness-rows")?.getBoundingClientRect();
+    if (list && (rect.bottom <= list.top || rect.top >= list.bottom)) return close();
     const width = Math.min(244, window.innerWidth - 24);
     const height = panel.current?.getBoundingClientRect().height ?? 170;
     const side = rect.right + 8 + width <= window.innerWidth - 12 ? "right" : "left";
@@ -1544,7 +1760,7 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
     const top = Math.max(12, Math.min(rect.top, window.innerHeight - height - 12));
     setPosition((previous) => previous?.left === left && previous.top === top && previous.side === side
       ? previous : { left, top, side });
-  }, [card]);
+  }, [card, close, menuLabel]);
 
   const leave = useCallback((event: { pointerType: string; relatedTarget: EventTarget | null }) => {
     if (event.pointerType === "touch") return;
@@ -1552,6 +1768,7 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
     if (mode !== "hover") return;
     const next = event.relatedTarget;
     if (next instanceof Node && (card.current?.contains(next) || panel.current?.contains(next))) return;
+    if (next instanceof Element && next.closest(".harness-row-trigger")) return close();
     timer.current = window.setTimeout(close, FOLDER_HOVER_CLOSE_MS);
   }, [card, clearTimer, close, mode]);
 
@@ -1561,7 +1778,11 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
     const enter = (event: PointerEvent) => {
       if (event.pointerType === "touch") return;
       clearTimer();
-      if (!mode) timer.current = window.setTimeout(() => setMode("hover"), FOLDER_HOVER_OPEN_MS);
+      if (!mode) timer.current = window.setTimeout(() => {
+        // Expanding or scrolling a list can place another row under a stationary
+        // mouse. Never cover the menu a keyboard or click already opened.
+        if (!document.querySelector('.council-control-popover[data-active="true"]')) setMode("hover");
+      }, FOLDER_HOVER_OPEN_MS);
     };
     element.addEventListener("pointerenter", enter);
     element.addEventListener("pointerleave", leave);
@@ -1605,14 +1826,14 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
       if (restoreFocus) trigger.current?.focus();
     };
     window.addEventListener("pointerdown", dismissOutside);
-    if (mode === "active") window.addEventListener("focusin", dismissOutside);
+    if (mode === "active" || menuLabel) window.addEventListener("focusin", dismissOutside);
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("pointerdown", dismissOutside);
       window.removeEventListener("focusin", dismissOutside);
       window.removeEventListener("keydown", onKey);
     };
-  }, [mode, card, close, pickerOpen]);
+  }, [mode, card, close, pickerOpen, menuLabel]);
 
   return (
     <>
@@ -1620,9 +1841,17 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
         ref={trigger}
         type="button"
         className="council-name-trigger"
-        aria-label={`${agent.name} settings`}
+        aria-label={menuLabel ?? `${name} settings`}
+        aria-description={description}
+        aria-haspopup={menuLabel ? "menu" : undefined}
         aria-expanded={!!mode}
         aria-controls={position ? panelId : undefined}
+        onKeyDown={(event) => {
+          if (menuLabel && event.key === "ArrowDown") {
+            event.preventDefault();
+            event.currentTarget.click();
+          }
+        }}
         onClick={() => {
           clearTimer();
           if (mode === "active") close();
@@ -1632,20 +1861,21 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
           }
         }}
       >
-        {agent.name}
+        {label ?? name}
       </button>
       {mode && position && createPortal(
         <div
           ref={panel}
           className="council-control-popover"
+          data-active={mode === "active"}
           data-side={position.side}
           style={{ left: position.left, top: position.top }}
           onPointerEnter={clearTimer}
           onPointerLeave={leave}
           onPointerDown={() => { if (mode === "hover") setMode("active"); }}
         >
-          <div id={panelId} className="council-control-panel folder-panel" role="group" aria-label={`${agent.name} settings`}>
-            <div className="folder-panel-head"><CardWriting text={`${agent.name} settings`} enabled={document.documentElement.dataset.effects !== "off"} delay={150} /></div>
+          <div id={panelId} className="council-control-panel folder-panel" role="group" aria-label={`${name} settings`}>
+            <div className="folder-panel-head"><CardWriting text={`${name} settings`} enabled={document.documentElement.dataset.effects !== "off"} delay={150} /></div>
             <div className="council-control-list">{children}</div>
           </div>
         </div>,
@@ -1655,8 +1885,44 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
   );
 }
 
+/** Harness rows share the Council's hover, keyboard, touch and flyout placement behavior. */
+function HarnessRow({ harness, agents: ready, open, versionMark }: {
+  versionMark?: React.ReactNode;
+  harness: Harness;
+  agents: AgentInfo[];
+  open: (agent?: string) => void;
+}) {
+  const card = useRef<HTMLDivElement>(null);
+  const agents = pilotsFor(harness, ready);
+  const runner = agents.find((a) => a.id === harness.agent);
+  const runnerState = runner ? (runner.local_power === "off" ? "Off" : runner.local_power === "starting" ? "Starting…" : "") : "";
+  const runnerLabel = runner ? `${runner.name}${runnerState ? ` (${runnerState})` : ""}` : "";
+  return <div ref={card} role="listitem" className="harness-row-trigger">
+    <CouncilControlTree name={harness.name} card={card} menuLabel={pilotLabel(harness.name)}
+      description={runnerLabel || (harness.agent ? "AI unavailable" : "No pilot assigned")} label={<>
+      <HarnessIcon id={harness.id} />
+      <span className="council-control-text">
+        <b>{harness.name}{harness.kind === "builtin" && versionMark}</b>
+        <small><span className="pilot-action">{harness.kind === "builtin" ? "Free · Local AIs" : PILOT_ACTION}</span>
+          {runner ? ` · ${runnerLabel}` : harness.agent ? " · AI unavailable" : ""}</small>
+      </span>
+      <span className="council-control-caret" aria-hidden="true">›</span>
+    </>}>
+      <PilotOptions agents={agents} name={harness.name} value={harness.agent} choose={open}>
+        <button type="button" role="menuitem" tabIndex={-1} className="council-control-action" onClick={() => open()}>
+          <span className="council-control-icon update" aria-hidden="true">▶</span>
+          <span className="council-control-text"><b>Run or manage…</b>
+            <small>{runnerLabel || (harness.agent ? "AI unavailable" : "No ready pilot assigned")}</small></span>
+        </button>
+        <div className="harness-pilot-heading">{PILOT_ACTION}</div>
+      </PilotOptions>
+    </CouncilControlTree>
+  </div>;
+}
+
 function AgentDot({
   agent,
+  transfer,
   onSetup,
   onUpdate,
   onRetry,
@@ -1696,6 +1962,7 @@ function AgentDot({
   onControlsClose?: () => void;
   pickerOpen?: boolean;
   localPriority?: { position: number; favorite: boolean };
+  transfer?: TransferState;
 }) {
   const card = useRef<HTMLDivElement>(null);
   const state = agentState(agent);
@@ -1744,7 +2011,8 @@ function AgentDot({
             <span className="visually-hidden">{localPriority.favorite ? "Favorite. " : ""}Backup position {localPriority.position}. </span>
           </span>
         )}
-        {controls ? <CouncilControlTree agent={agent} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>{controls}</CouncilControlTree> : agent.name}
+        {controls ? <CouncilControlTree name={agent.name} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>{controls}</CouncilControlTree> : agent.name}
+        <TransferMark state={transfer} />
         {exhausted && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">
             Exhausted
@@ -1952,22 +2220,7 @@ function useExplainabilitySlotStability(
       }
     }
 
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(apply);
-    ro.observe(el);
-    Array.from(el.children).forEach((child) => ro.observe(child));
-    const mo = new MutationObserver((records) => {
-      for (const record of records) {
-        record.addedNodes.forEach((node) => node instanceof Element && ro.observe(node));
-        record.removedNodes.forEach((node) => node instanceof Element && ro.unobserve(node));
-      }
-      apply();
-    });
-    mo.observe(el, { childList: true });
-    return () => {
-      ro.disconnect();
-      mo.disconnect();
-    };
+    return observeExplainabilitySlot(el, apply);
   }, [ref, active, conversation]);
 
   useEffect(() => () => {
@@ -2035,15 +2288,71 @@ function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
   );
 }
 
-function EthernetDetail({ ethernet }: { ethernet: WifiStatus["ethernet"] }) {
-  if (!ethernet) return <p className="muted small">Ethernet status isn’t available on this computer.</p>;
-  if (!ethernet.connected) return <p className="muted small">Ethernet isn’t connected.</p>;
+function EthernetRecoveryControl() {
+  const [status, setStatus] = useState<Awaited<ReturnType<typeof api.ethernetRecoveryStatus>> | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [adapterId, setAdapterId] = useState("");
+
+  useEffect(() => {
+    let mounted = true;
+    void api.ethernetRecoveryStatus()
+      .then((next) => { if (mounted) setStatus(next); })
+      .catch(() => { /* Older backends do not expose the helper. */ });
+    return () => { mounted = false; };
+  }, []);
+
+  if (!status?.supported) return null;
+  const adapters = status.adapters ?? [];
+  const canRemove = status.installed || status.needs_cleanup;
+  const canInstall = adapters.some((adapter) => adapter.id === adapterId);
+  const change = async () => {
+    if (!canRemove && !canInstall) return;
+    setBusy(true);
+    setError("");
+    try {
+      setStatus(canRemove
+        ? await api.ethernetRecoveryRemove()
+        : await api.ethernetRecoveryInstall(adapterId));
+    } catch (reason) {
+      setError(String(reason));
+      await api.ethernetRecoveryStatus().then(setStatus, () => {});
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="pc-detail-action">
+      <p className="muted small" role="status">{error || status.detail}</p>
+      {!canRemove && adapters.length > 0 && (
+        <label>
+          Ethernet adapter
+          <select value={adapterId} onChange={(event) => setAdapterId(event.currentTarget.value)} disabled={busy}>
+            <option value="">Choose an adapter</option>
+            {adapters.map((adapter) => <option key={adapter.id} value={adapter.id}>{adapter.label}</option>)}
+          </select>
+        </label>
+      )}
+      <button type="button" className="secondary" disabled={busy || (!canRemove && !canInstall)} onClick={() => void change()}>
+        {busy ? "Waiting for Windows…" : status.installed ? "Remove automatic recovery" : status.needs_cleanup ? "Clean up incomplete recovery" : "Allow automatic recovery once"}
+      </button>
+      {!canRemove && canInstall && <p className="muted small">Windows asks for administrator permission to enable the selected adapter automatically.</p>}
+    </div>
+  );
+}
+
+function EthernetDetail({ ethernet, recoveryDetail }: { ethernet: WifiStatus["ethernet"]; recoveryDetail?: string }) {
+  if (!ethernet) return <><p className="muted small">Ethernet status isn’t available on this computer.</p><EthernetRecoveryControl /></>;
+  if (!ethernet.connected) return <><p className="muted small">{recoveryDetail || "Ethernet isn’t connected."}</p><EthernetRecoveryControl /></>;
   const rate = ethernet.link_mbps;
   return (
-    <dl className="pc-detail-grid">
-      <dt>Status</dt><dd>Connected</dd>
-      <dt>Link rate</dt><dd>{typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? `${Math.round(rate)} Mbps` : "not reported"}</dd>
-    </dl>
+    <>
+      <dl className="pc-detail-grid">
+        <dt>Status</dt><dd>Connected</dd>
+        <dt>Link rate</dt><dd>{typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? `${Math.round(rate)} Mbps` : "not reported"}</dd>
+      </dl>
+      <EthernetRecoveryControl />
+    </>
   );
 }
 
@@ -2190,7 +2499,7 @@ function SystemStatusBox({ pressure, wifi, names, linkStatus }: { pressure: Syst
       <div className="section-label">Wi-Fi</div>
       <WifiDetail wifi={wifi} />
       <div className="section-label">Ethernet</div>
-      <EthernetDetail ethernet={wifi?.ethernet} />
+      <EthernetDetail ethernet={wifi?.ethernet} recoveryDetail={wifi?.ethernet_recovery_detail} />
       {pressure && (
         <>
           <div className="section-label">How Consilium is adapting</div>
@@ -2366,7 +2675,7 @@ const TranscriptRow = memo(function TranscriptRow({
     <Fragment>
     <RevealOnArrival arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} readyToReveal={readyForArrival} activeDuration={netrunnerReveal ? NETRUNNER_REVEAL_ACTIVE_MS : undefined}>
       {(active, waiting) => e.kind === "message" ? (
-        <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
+        <article key={e.id} id={messageElementId(e.id)} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
           data-reveal="message" data-reveal-active={active ? "true" : undefined}
           data-reveal-waiting={waiting ? "true" : undefined}
           data-reveal-speaker={e.sender === "human" ? "human" : e.sender === "consilium" ? "system" : "ai"}>
@@ -2517,6 +2826,8 @@ const DraftBox = memo(
   ),
 );
 
+const NO_CHAT_TO_ATTACH = "Couldn't attach: open a conversation first.";
+
 function folderName(path: string) {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
@@ -2567,6 +2878,8 @@ export default function App() {
   const conversationReads = useRef({ issued: 0, applied: 0, list: [] as Conversation[] });
   const [current, setCurrent] = useState<string | null>(null);
   const [events, setEvents] = useState<ChatEvent[]>([]);
+  const eventsRef = useRef(events);
+  eventsRef.current = events;
   const cardArrivals = useMemo(createCardArrivals, [current]);
   const cardArrivalsRef = useRef(cardArrivals);
   const pendingSentReveal = useRef<{ conversation: string; id: string; acceptedAt: number } | null>(null);
@@ -2582,8 +2895,10 @@ export default function App() {
   const [turn, setTurn] = useState<TurnState | null>(null);
   const [activities, setActivities] = useState<Record<string, AgentActivity>>({});
   const draftBox = useRef<DraftHandle>(null);
-  const [draftEmpty, setDraftEmpty] = useState(!(IN_APP ? RESUME?.draft ?? "" : demoDraft).trim());
+  const [draftEmpty, setDraftEmpty] = useState(!(IN_APP ? RESUME?.draft ?? BACK?.draft ?? "" : demoDraft).trim());
   const setDraft = useCallback((text: string) => draftBox.current?.set(text), []);
+  /** Text a card or a window offers for the message box: it never replaces what is there. */
+  const offerDraft = useCallback((text: string) => setDraft(addBelow(draftBox.current?.get() ?? "", text)), [setDraft]);
   // The reply arrow on a message: addresses its sender (an AI on this computer) and quotes it in
   // the prompt box, keeping whatever was already typed below the quote.
   const replyTo = useCallback((e: ChatEvent) => {
@@ -2629,6 +2944,9 @@ export default function App() {
   };
   const agentNames = useMemo(() => Object.fromEntries(agents.map((a) => [a.id, a.name])), [agents]);
   const [error, setError] = useState<string | null>(null);
+  // Everything the window sends goes through this one: a second click joins the first, a failure
+  // puts back what was taken, and it is shown (deliver.mjs).
+  const [deliver] = useState(() => createDeliver(setError));
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
   const [showLocalAiPreferences, setShowLocalAiPreferences] = useState(false);
   const [showRuleBooks, setShowRuleBooks] = useState(!IN_APP && demoRuleBooks);
@@ -2636,6 +2954,25 @@ export default function App() {
   const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
   const [showAgentRoster, setShowAgentRoster] = useState(false);
+  const [harnesses, setHarnesses] = useState(() => withBuiltIns(readHarnesses()));
+  const harnessRows = useRef<HTMLDivElement>(null);
+  const previousHarnessCount = useRef(harnesses.length);
+  useLayoutEffect(() => {
+    const rows = harnessRows.current;
+    if (rows && harnesses.length > previousHarnessCount.current) rows.scrollTop = rows.scrollHeight;
+    previousHarnessCount.current = harnesses.length;
+  }, [harnesses.length]);
+  const [harnessPanel, setHarnessPanel] = useState<string | null>(null);
+  const [harnessSaveError, setHarnessSaveError] = useState("");
+  function saveHarnesses(next: Harness[]) {
+    setHarnesses(next);
+    try {
+      localStorage.setItem(HARNESS_KEY, JSON.stringify(next.filter((h) => h.kind !== "builtin" || h.agent)));
+      setHarnessSaveError("");
+    } catch {
+      setHarnessSaveError("Couldn’t save changes on this computer. They will last until this window reloads.");
+    }
+  }
   const [showFeatureRequest, setShowFeatureRequest] = useState(false);
   const [featureName, setFeatureName] = useState("");
   const [featureDescription, setFeatureDescription] = useState("");
@@ -2643,7 +2980,7 @@ export default function App() {
   const [featureRequestBusy, setFeatureRequestBusy] = useState(false);
   const featureRequestTrigger = useRef<HTMLButtonElement>(null);
   const [quickSummonAvailable, setQuickSummonAvailable] = useState(false);
-  const [addPanel, setAddPanel] = useState<"choose" | "ai" | "device" | null>(!IN_APP && demoAddAi ? "ai" : null);
+  const [addPanel, setAddPanel] = useState<"choose" | "ai" | "device" | "harness" | null>(!IN_APP && demoAddAi ? "ai" : null);
   const addTrigger = useRef<HTMLButtonElement>(null);
   const focusAddHeading = useCallback((heading: HTMLHeadingElement | null) => {
     heading?.focus({ preventScroll: true });
@@ -2658,6 +2995,20 @@ export default function App() {
   const [budgetWarning, setBudgetWarning] = useState<{ id: string; text: string; message: string } | null>(null);
   const budgetCheck = useRef(false);
   const [showPalette, setShowPalette] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
+  const [showInbox, setShowInbox] = useState(false);
+  const inbox = useWaitingApprovals();
+  const [showCatchUp, setShowCatchUp] = useState(false);
+  const catchUp = useCatchUp();
+  useEffect(() => {
+    document.addEventListener("keydown", keepTabInDialog);
+    return () => document.removeEventListener("keydown", keepTabInDialog);
+  }, []);
+  const [showMission, setShowMission] = useState(false);
+  const mission = useMissions(current);
+  const [showNight, setShowNight] = useState(false);
+  const night = useNightShift();
+  const waitingHere = inbox.waiting?.groups.find((group) => group.conversation === current)?.items.length ?? 0;
   // Voice chat: whether replies are being read aloud right now, and what the recogniser is hearing.
   const [speakingAgent, setSpeakingAgent] = useState<string | null>(null);
   const [speakingName, setSpeakingName] = useState<string | null>(null);
@@ -2690,6 +3041,40 @@ export default function App() {
   const [memoryDirty, setMemoryDirty] = useState(false);
   const knownMembers = useRef<string[] | null>(null);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [repository, setRepository] = useState<string | null>(null);
+  const [chooseRepository, setChooseRepository] = useState(false);
+  const sourceRevision = useRef(0);
+  useEffect(() => {
+    if (!IN_APP) return;
+    let active = true;
+    const revision = sourceRevision.current;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let pending = false;
+    const current = () => active && revision === sourceRevision.current;
+    const loadSource = () => {
+      if (pending || !current()) return;
+      clearTimeout(retry);
+      pending = true;
+      api.getUpdateRepository().then((repo) => {
+        if (!current()) return;
+        window.removeEventListener("online", loadSource);
+        setUpdateRepository(repo);
+        setRepository(getUpdateRepository());
+        if (retry) setUpdateNote("");
+      }).catch((e) => {
+        if (!current()) return;
+        setUpdateNote(String(e));
+        retry = setTimeout(loadSource, 5 * 60_000);
+      }).finally(() => { pending = false; });
+    };
+    window.addEventListener("online", loadSource);
+    loadSource();
+    return () => {
+      active = false;
+      clearTimeout(retry);
+      window.removeEventListener("online", loadSource);
+    };
+  }, []);
   const [updateNote, setUpdateNote] = useState<string>("");
   const [toast, setToast] = useState<string | null>(null);
   const [reconnectSync, setReconnectSync] = useState<Record<string, ReconnectSyncStatus>>({});
@@ -2726,6 +3111,8 @@ export default function App() {
   const [staged, setStaged] = useState<StagedUpdate | null>(null);
   const [downloadStatus, setDownloadStatus] = useState<UpdateDownloadStatus>({ active: false, version: "" });
   const [updating, setUpdating] = useState(false);
+  const [switchBlade, setSwitchBlade] = useState<SwitchbladeStatus | null>(null);
+  const [checkingSwitchBlade, setCheckingSwitchBlade] = useState(false);
   const [stagedUi, setStagedUi] = useState<{ version: string } | null>(null);
   const [requestingStatus, setRequestingStatus] = useState(false);
   const [requestingUpdate, setRequestingUpdate] = useState(false);
@@ -2849,10 +3236,10 @@ export default function App() {
     api.uiUpdateAvailable().then(setStagedUi).catch(() => undefined);
     if (IN_APP) api.offlineUpdateStatus().then(setOfflineUpdates).catch(() => undefined);
     // A linked computer is installing an update: look for the release now, so this one follows.
-    api.releaseCheckRequested()
+    if (repository) api.releaseCheckRequested()
       .then((now) => (now ? checkForUpdate(true, updateHooks).then(setUpdate) : undefined))
       .catch(() => undefined);
-  }, [updateHooks]);
+  }, [repository, updateHooks]);
   useEffect(() => {
     pollStaged();
     const t = setInterval(pollStaged, 4000);
@@ -2873,6 +3260,28 @@ export default function App() {
     const t = window.setInterval(poll, downloadingUpdate ? 500 : 4000);
     return () => window.clearInterval(t);
   }, [downloadingUpdate]);
+
+  // SwitchBlade updates by itself, apart from Consilium, so its version can change while the app runs.
+  const switchBladeActive = checkingSwitchBlade || (switchBlade !== null && switchBlade.state !== "idle");
+  useEffect(() => {
+    const poll = () => api.switchbladeStatus().then(setSwitchBlade).catch(() => undefined);
+    poll();
+    const t = window.setInterval(poll, switchBladeActive ? 1000 : 15_000);
+    return () => window.clearInterval(t);
+  }, [switchBladeActive]);
+  const checkSwitchBlade = async () => {
+    // Nothing is contacted before a repository is connected, so ask for one first.
+    if (!repository) return checkNow();
+    setCheckingSwitchBlade(true);
+    try {
+      setSwitchBlade(await api.checkSwitchbladeUpdate());
+    } catch {
+      // The status says why.
+      await api.switchbladeStatus().then(setSwitchBlade).catch(() => undefined);
+    } finally {
+      setCheckingSwitchBlade(false);
+    }
+  };
 
   // Screen-only update: swap the page in place; the AIs' work carries on untouched.
   // The resume point is saved before the swap, so the new screen can reopen the same
@@ -2904,19 +3313,29 @@ export default function App() {
   // moment, with no dialog open and nothing half-typed outside the draft. The open conversation
   // and the draft come back after the reload.
   const lastActivity = useRef(Date.now());
-  const autoApply = useRef<() => void>(() => undefined);
-  autoApply.current = () => {
+  /** What the person would lose or be pulled away from right now (may-interrupt.mjs). */
+  const heldWork = useRef(() => ({}) as Required<HeldWork>);
+  heldWork.current = () => {
     const active = document.activeElement as HTMLElement | null;
     const editable = active && (active.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName));
+    return {
+      draft: draftBox.current?.get() ?? "",
+      attachments: pending.length,
+      sending: deliver.sending(),
+      unsavedEdits: document.querySelectorAll(UNSAVED_EDIT).length,
+      dialogOpen: Boolean(document.querySelector(OPEN_DIALOG)),
+      editingOther: Boolean(editable && !active!.hasAttribute("data-draft")),
+      capturing: voiceRef.current || Boolean(heard) || speakingAgent !== null,
+    };
+  };
+  const autoApply = useRef<() => void>(() => undefined);
+  autoApply.current = () => {
     const ready = readyToApply({
+      ...heldWork.current(),
       enabled: prefs.autoApplyUi,
       staged: Boolean(stagedUi) && !staged,
       updating,
-      dialogOpen: Boolean(document.querySelector('[aria-modal="true"]')),
-      editingOther: Boolean(editable && !active!.hasAttribute("data-draft")),
       reading: !followRef.current,
-      attachments: pending.length,
-      capturing: voiceRef.current || Boolean(heard) || speakingAgent !== null,
       idleMs: Date.now() - lastActivity.current,
     });
     if (!ready || autoApplySkipped.current === (stagedUi?.version ?? "")) return;
@@ -3054,10 +3473,10 @@ export default function App() {
       await api.tasksApply(conversation, op);
     },
     say: (text) => {
-      draftBox.current?.set(text);
+      offerDraft(text);
       draftBox.current?.focus();
     },
-  }), []);
+  }), [offerDraft]);
   const [reducedMotion, setReducedMotion] = useState(() => typeof window !== "undefined"
     && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
   useEffect(() => {
@@ -3238,6 +3657,9 @@ export default function App() {
             ...nextCouncil,
             local_ai_favorite: current.local_ai_favorite,
             local_ai_fallback_order: current.local_ai_fallback_order,
+            auto_local_backup: current.auto_local_backup,
+            local_backup_min_free_ram_mb: current.local_backup_min_free_ram_mb,
+            local_backup_cloud_below_percent: current.local_backup_cloud_below_percent,
           };
         });
         // Usage probes take several seconds; they update the meters when done without holding up
@@ -3361,7 +3783,7 @@ export default function App() {
       void azureSpeechRegion();
       if (IN_APP) void refreshVoicePacks().catch(() => undefined);
       // After a screen update, reopen the conversation the human had open.
-      const first = list.find((c) => c.id === RESUME?.conversation) ?? list[0] ?? (await api.create());
+      const first = list.find((c) => c.id === (RESUME?.conversation ?? BACK?.conversation)) ?? list[0] ?? (await api.create());
       if (!list.length) await refreshList();
       setCurrent(first.id);
     }).catch((e) => setError(`Couldn't load your conversations: ${e}. Sending a message will try again.`));
@@ -3411,6 +3833,10 @@ export default function App() {
       if (e.kind === "message" && e.sender !== "human") pollStaged();
       // A note from Consilium (an AI ran out of usage, or is back, or council on/off changed) changes the AIs' status.
       if (e.sender === "consilium") {
+        if (e.kind === "system" && e.text.startsWith("Model fallback:")) {
+          setToast(e.text);
+          setTimeout(() => setToast((current) => current === e.text ? null : current), 8000);
+        }
         refreshAgents();
         if (currentRef.current) api.switchedOff(currentRef.current).then(setOffHere).catch(() => setOffHere([]));
       }
@@ -3487,11 +3913,16 @@ export default function App() {
     });
     const un4 = onReconnectFocus(async (focus) => {
       const list = await refreshList().catch(() => [] as Conversation[]);
-      if (disposed || !list.some((conversation) => conversation.id === focus.conversation)) return;
-      if (currentRef.current !== focus.conversation) {
-        setCurrent(focus.conversation);
-        setToast("Reconnected and opened the newest synced chat.");
+      const newest = list.find((conversation) => conversation.id === focus.conversation);
+      if (disposed || !newest || currentRef.current === newest.id) return;
+      // Opening another chat drops its attachments and unsaved workspace edits, so with anything
+      // in hand the person is told and stays where they are.
+      if (!mayInterrupt(heldWork.current())) {
+        showReconnectToast(`Reconnected. The newest synced chat is “${newest.title}”.`, 6500);
+        return;
       }
+      setCurrent(newest.id);
+      showReconnectToast("Reconnected and opened the newest synced chat.", 3500);
     });
     const lastReconnectSeen = new Map<string, number>();
     const showReconnectToast = (message: string, delay: number) => {
@@ -3549,17 +3980,17 @@ export default function App() {
   // Checks GitHub at launch and every 30 minutes (5 while a pushed version awaits its release); a newer release is downloaded and staged, and
   // with automatic install on (Settings → Updates) Consilium installs it and restarts by itself.
   useEffect(() => {
-    if (!prefs.autoUpdate) return;
+    if (!prefs.autoUpdate || !repository) return;
     let lastCheck = 0;
     let checking = false;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const check = () => {
+    const check = (onStartup = false) => {
       if (checking || disposed) return;
       clearTimeout(timer);
       checking = true;
       lastCheck = Date.now();
-      void checkForUpdate(false, updateHooks)
+      void checkForUpdate(false, updateHooks, onStartup)
         .then((result) => { if (!disposed) setUpdate(result); })
         .catch(() => undefined)
         .finally(() => {
@@ -3570,7 +4001,7 @@ export default function App() {
     const onResume = () => {
       if (document.visibilityState === "visible" && Date.now() - lastCheck >= 30_000) check();
     };
-    check();
+    check(true);
     window.addEventListener("focus", onResume);
     window.addEventListener("online", onResume);
     document.addEventListener("visibilitychange", onResume);
@@ -3581,7 +4012,7 @@ export default function App() {
       window.removeEventListener("online", onResume);
       document.removeEventListener("visibilitychange", onResume);
     };
-  }, [prefs.autoUpdate, updateHooks]);
+  }, [prefs.autoUpdate, repository, updateHooks]);
 
   useEffect(() => {
     setPendingSnapshotWindow(null);
@@ -3593,8 +4024,7 @@ export default function App() {
     if (!current) return;
     let disposed = false;
     const newest = beginTranscriptRead(current);
-    api.load(current)
-      .then((loaded) => {
+    const show = (loaded: ChatEvent[]) => {
         if (disposed || currentRef.current !== current) return;
         loaded = orderConversationEvents(loaded);
         // A newer read (the replay reload) already applied: keep it, it honours deletions.
@@ -3612,7 +4042,20 @@ export default function App() {
         }
         setPendingSnapshotWindow(current);
         setRequestFloor(initializeRequestFloor(current, loaded));
-      })
+    };
+    // The older messages of a conversation that opened with its newest ones. What is drawn stays.
+    const addOlder = (older: ChatEvent[]) => {
+      // A newer read of the whole conversation leaves nothing to add.
+      if (!newest()) return;
+      const before = eventsRef.current, after = mergeConversationEvents(older, before);
+      const above = addedBefore(before, after);
+      cardArrivals.remember(older);
+      seenCountRef.current += after.length - before.length;
+      setEvents((previous) => mergeConversationEvents(older, previous.filter((event) => event.conversation === current)));
+      if (before.length) setWindowStart((start) => start + above);
+      else setPendingSnapshotWindow(current);
+    };
+    openConversation(current, { first: show, rest: addOlder, wanted: () => !disposed && currentRef.current === current })
       .catch((e) => {
         if (!disposed && currentRef.current === current) setError(String(e));
       });
@@ -3852,8 +4295,13 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
+        setShowPalette(false);
+        setShowSearch((shown) => !shown);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowSearch(false);
         setShowPalette((prev) => {
           if (!prev) {
             setPaletteQuery("");
@@ -3873,7 +4321,19 @@ export default function App() {
 
   const meta = conversations.find((c) => c.id === current);
   const projectWorkspace = useProjectWorkspace(current, events);
-  const projectWorkspaceRoot = meta?.workspace ?? council?.default_workspace ?? null;
+  const chosenRoot = meta?.workspace ?? council?.default_workspace ?? null;
+  const [chatFolder, setChatFolder] = useState<{ id: string; path: string } | null>(null);
+  const needsFolder = Boolean(meta && council && !chosenRoot);
+  useEffect(() => {
+    setChatFolder(null);
+    if (!current || !needsFolder) return;
+    let active = true;
+    api.chatWorkFolder(current).then((path) => {
+      if (active && path) setChatFolder({ id: current, path });
+    }).catch((e) => { if (active) setError(String(e)); });
+    return () => { active = false; };
+  }, [current, needsFolder]);
+  const projectWorkspaceRoot = chosenRoot ?? (chatFolder?.id === current ? chatFolder.path : null);
   const projectWorkspaceScopeRef = useRef({ conversation: current, root: projectWorkspaceRoot });
   projectWorkspaceScopeRef.current = { conversation: current, root: projectWorkspaceRoot };
   // The workspace is also the box for web pages and maps, which need no project folder.
@@ -3912,6 +4372,8 @@ export default function App() {
     window.addEventListener("pointerup", stop, { once: true });
   };
   const busy = turn?.state === "running" && turn.conversation === current;
+  const { state: stopState, stop: stopChat } = useStopState(current, busy, events[events.length - 1]?.id);
+  const runningMission = mission.missions.find((item) => item.state === "working");
   // Every AI answers at the same time, so several can be thinking at once.
   const thinkingIds = busy ? (turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : []) : [];
   const progressPeers = linkStatus?.enabled ? linkStatus.peers : [];
@@ -3927,6 +4389,7 @@ export default function App() {
       name: senderName(id, agents),
       nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "thinking",
+      at: activity?.updated_at,
       ...explainabilityRow(task, percent, activity, "Thinking"),
     })),
     ...peerProgress.map(({ id, node, computer, activity, task, percent }) => ({
@@ -3934,6 +4397,7 @@ export default function App() {
       name: `${senderName(id, agents)} (${computer})`,
       nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "working",
+      at: activity?.updated_at,
       ...explainabilityRow(task, percent, activity, "Working"),
     })),
   ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.colorLabel) }));
@@ -3946,23 +4410,52 @@ export default function App() {
     [events, thinkingKey],
   );
   const readyIds = useMemo(() => new Set(agents.filter((a) => a.available).map((a) => a.id)), [agents]);
-  const members = useMemo(() => agents.filter((a) => a.member), [agents]);
+  const configuredMembers = useMemo(() => agents.filter((a) => a.member), [agents]);
+  const storage = useModelStorage(refreshAgentsAfterPower);
+  const [localPins, setLocalPins] = useState<{ name: string; model: string }[]>([]);
+  useEffect(() => {
+    let active = true;
+    api.pinnedLocalModels().then((pins) => {
+      if (active && Array.isArray(pins)) setLocalPins(pins);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, []);
+  const councilList = useMemo(() => councilGroups(configuredMembers, storage.archives), [configuredMembers, storage.archives]);
+  const members = councilList.ordered;
+  const regularArchives = councilList.archived.filter((item) => !item.blue_team && !item.red_team);
+  const archivedLocalCount = regularArchives.length;
+  const pinnedTag = (tag?: string) => tag?.toLowerCase().replace(/:latest$/, "");
+  const pendingPins = localPins.filter((pin) =>
+    !councilList.local.some((a) => pinnedTag(a.ollama_tag) === pinnedTag(pin.model))
+    && !regularArchives.some((item) => pinnedTag(item.model) === pinnedTag(pin.model)));
+  const scrollCouncil = councilList.ordered.length + archivedLocalCount + pendingPins.length >= 5;
   const localAiFavorite = council?.local_ai_favorite ?? null;
   const localAiOrder = council?.local_ai_fallback_order ?? [];
-  const orderedLocalAis = orderLocalAis(members.filter((agent) => agent.local_model), localAiFavorite, localAiOrder);
+  const autoLocalBackup = council?.auto_local_backup ?? true;
+  const localBackupMinFreeRamMb = council?.local_backup_min_free_ram_mb ?? 768;
+  const localBackupCloudBelowPercent = council?.local_backup_cloud_below_percent ?? 0;
+  const orderedLocalAis = orderLocalAis(councilList.local, localAiFavorite, localAiOrder);
   const localAiPositions = new Map(orderedLocalAis.map((agent, index) => [agent.id, index + 1]));
 
-  async function saveLocalAiPreferences(favorite: string | null, order: string[]) {
+  async function saveLocalAiPreferences(
+    favorite: string | null,
+    order: string[],
+    options?: { autoBackup?: boolean; minFreeRamMb?: number; cloudBelowPercent?: number },
+  ) {
     const knownLocalAis = new Set(agents.filter((agent) => agent.local_model).map((agent) => agent.id));
     const next = await api.setLocalAiPreferences(
       favorite && knownLocalAis.has(favorite) ? favorite : null,
       order.filter((id) => knownLocalAis.has(id)),
+      options,
     );
     localAiPreferencesRevision.current += 1;
     setCouncil((current) => current ? {
       ...current,
       local_ai_favorite: next.local_ai_favorite,
       local_ai_fallback_order: next.local_ai_fallback_order,
+      auto_local_backup: next.auto_local_backup,
+      local_backup_min_free_ram_mb: next.local_backup_min_free_ram_mb,
+      local_backup_cloud_below_percent: next.local_backup_cloud_below_percent,
     } : next);
   }
 
@@ -4064,7 +4557,8 @@ export default function App() {
       setOpenModelPicker(id);
       setOpenAccessPicker(null);
       setPickerAnchorRect(el.getBoundingClientRect());
-      if (!modelChoices[id]) {
+      // Refresh after a CLI update, account change or a failed/empty catalog read.
+      if (!loadingModels[id]) {
         setLoadingModels((prev) => ({ ...prev, [id]: true }));
         api.listModels(id)
           .then((choices) => setModelChoices((prev) => ({ ...prev, [id]: choices })))
@@ -4114,7 +4608,9 @@ export default function App() {
         setPickerAnchorRect(null);
       }
     }
-    function handleScrollOrResize() {
+    function handleScrollOrResize(e: Event) {
+      // A live Codex catalog can overflow the model menu; scrolling its choices must not close it.
+      if (e.type === "scroll" && e.target instanceof Element && e.target.closest(".picker-popover")) return;
       setOpenModelPicker(null);
       setOpenAccessPicker(null);
       setPickerAnchorRect(null);
@@ -4252,26 +4748,30 @@ export default function App() {
       }
       return;
     }
-    // Enter used to do nothing at all when no conversation was open (for example when the list
-    // failed to load at startup). Open the newest one, or start one, and send there instead.
-    let id = current;
-    if (!id) {
-      try {
-        const list = await refreshList();
-        id = (list[0] ?? (await api.create())).id;
-        setCurrent(id);
-      } catch (e) {
-        setError(`Couldn't send: no conversation is open, and opening one failed (${e}). Your message is still in the box.`);
-        return;
-      }
-    }
     setError(null);
+    // Taken before anything is waited for, so a second Enter finds an empty box.
     const files = pending;
     setDraft("");
     setPending([]);
+    let id = current;
+    // Attachments stay with the conversation they were made in.
+    const filesFit = () => !files.length || id === currentRef.current;
     // If the app's engine doesn't answer, say so instead of leaving the box empty and silent.
     const slow = window.setTimeout(() => setError("Your message is taking unusually long to send. It will appear here once Consilium accepts it."), 15000);
-    try {
+    await deliver(async () => {
+      // Enter used to do nothing at all when no conversation was open (for example when the list
+      // failed to load at startup). Open the newest one, or start one, and send there instead.
+      // A message sent while that is under way waits for the same conversation.
+      id ??= await deliver.once("open-chat", async () => {
+        try {
+          const list = await refreshList();
+          const opened = (list[0] ?? (await api.create())).id;
+          setCurrent(opened);
+          return opened;
+        } catch (e) {
+          throw new Error(`Couldn't send: no conversation is open, and opening one failed (${e}). Your message is still in the box.`);
+        }
+      });
       const { to, useLocalFallback } = composerTargets();
       ownSendRef.current = true;
       const message = await api.send(
@@ -4279,14 +4779,15 @@ export default function App() {
       );
       showSentMessage(message);
       setError((e) => (e?.startsWith("Your message is taking") ? null : e));
-    } catch (e) {
-      ownSendRef.current = false;
-      setDraft(text);
-      setPending(files);
-      setError(String(e));
-    } finally {
-      window.clearTimeout(slow);
-    }
+    }, {
+      back: () => {
+        ownSendRef.current = false;
+        setDraft(putBack(draftBox.current?.get() ?? "", text));
+        if (filesFit()) setPending((since) => [...files, ...since]);
+      },
+      failed: (why) => filesFit() ? why : `${why.replace(/[.\s]+$/, "")}. Your message is back in the box. Its files belong to the other conversation: attach them again there.`,
+    });
+    window.clearTimeout(slow);
   }
 
   async function launchModule(prompt: string, attachments: Attachment[]) {
@@ -4301,40 +4802,49 @@ export default function App() {
     }
   }
 
+  async function launchHarness(agent: string, prompt: string) {
+    if (!current || current !== currentRef.current) throw new Error("Open a conversation first.");
+    ownSendRef.current = true;
+    try {
+      const message = await api.runCouncilHarness(current, agent, prompt);
+      showSentMessage(message);
+    } catch (error) {
+      ownSendRef.current = false;
+      throw error;
+    }
+  }
+
   // Ask every council member, even ones not selected in the composer. During an active turn this
   // joins the work without interrupting it; while idle it starts one short parallel status turn.
   async function requestStatus() {
     if (!current || !members.length || requestingStatus) return;
     setRequestingStatus(true);
     setError(null);
-    try {
+    return deliver(async () => {
       await api.send(
         current,
         "Status request: Each AI, report only your own work now. Include what is done, what is in progress, any blocker, uncommitted changes, and your next step. Be concise and do not duplicate another AI's report.",
         members.map((member) => member.id),
         1,
       );
-    } catch (e) {
-      setError(`Couldn't request status: ${e}`);
-    } finally {
-      setRequestingStatus(false);
-    }
+    }, { key: "status-request", failed: (why) => `Couldn't request status: ${why}` }).finally(() => setRequestingStatus(false));
   }
 
   // Request Update: install what's already built, or else ask the council to find, build and stage the next one.
   // Every linked computer is asked to update too, first, since installing here quits the app.
   async function requestUpdate() {
     if (updating || requestingUpdate) return;
-    const peers = await api.requestPeerUpdate().catch((e) => {
-      setError(`Couldn't ask the linked computers to update: ${e}`);
-      return 0;
-    });
-    if (staged) return updateNow();
-    if (stagedUi) return applyUi();
-    if (!current || !members.length) return;
+    if (!repository && !staged && !stagedUi) return setChooseRepository(true);
     setRequestingUpdate(true);
     setError(null);
-    try {
+    return deliver(async () => {
+      const peers = await api.requestPeerUpdate().catch((e) => {
+        setError(`Couldn't ask the linked computers to update: ${e}`);
+        return 0;
+      });
+      if (staged) return updateNow();
+      if (stagedUi) return applyUi();
+      if (!current || !members.length) return;
       await api.send(
         current,
         (peers
@@ -4346,11 +4856,7 @@ export default function App() {
         members.map((member) => member.id),
         1,
       );
-    } catch (e) {
-      setError(`Couldn't request an update: ${e}`);
-    } finally {
-      setRequestingUpdate(false);
-    }
+    }, { key: "update-request", failed: (why) => `Couldn't request an update: ${why}` }).finally(() => setRequestingUpdate(false));
   }
 
   // The update button's hover menu: focus on chosen projects, or review every GitHub project.
@@ -4394,7 +4900,8 @@ export default function App() {
 
   async function attachPaths(paths: string[]) {
     const conversation = current;
-    if (!conversation || !paths.length) return;
+    if (!paths.length) return;
+    if (!conversation) return setError(NO_CHAT_TO_ATTACH);
     const result = await attachPathBatch(
       paths,
       (path) => api.attachFiles(conversation, [path]),
@@ -4409,7 +4916,11 @@ export default function App() {
   }
 
   async function attachPicked() {
-    attachPaths(await api.pickFiles());
+    try {
+      await attachPaths(await api.pickFiles());
+    } catch (e) {
+      setError(`Couldn't attach files: ${e}`);
+    }
   }
 
   // Pasted files (a screenshot, say) are attached; pasted text goes into the message as usual.
@@ -4437,19 +4948,22 @@ export default function App() {
   attachPastedRef.current = attachPasted;
 
   async function attachPasted(files: File[]) {
-    if (!current) return;
+    if (!current) { setError(NO_CHAT_TO_ATTACH); return false; }
+    let all = true;
     for (const f of files) {
       try {
         const data = Array.from(new Uint8Array(await f.arrayBuffer()));
         const name = f.name && f.name !== "image.png" ? f.name : `pasted-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.${f.type.split("/")[1] || "png"}`;
-        if (current !== currentRef.current) return;
+        if (current !== currentRef.current) return false;
         const a = await api.attachData(current, name, data);
-        if (current !== currentRef.current) return;
+        if (current !== currentRef.current) return false;
         setPending((p) => [...p, a]);
       } catch (e) {
         setError(`Couldn't attach ${f.name || "the pasted file"}: ${e}`);
+        all = false;
       }
     }
+    return all;
   }
 
   async function attachClipboardImage() {
@@ -4510,15 +5024,17 @@ export default function App() {
   // Attachments belong to the conversation they were made in.
   useEffect(() => setPending([]), [current]);
 
-  // A click in a widget (WidgetCard.tsx) goes to the AI that drew it, as one typed line.
-  useWidgetHub(events, (action, _widget, author) => {
-    if (!current) throw new Error("No conversation is open.");
+  // A click in a widget (WidgetCard.tsx) goes to the AI that drew it, as one typed line. So does
+  // an answer given in the widget's window on the Aurelia HUD, which may belong to a
+  // conversation that is not the one open: `conversation` then says which.
+  useWidgetHub(events, (action, _widget, author, conversation = current ?? undefined) => {
+    if (!conversation) throw new Error("No conversation is open.");
     // An answer goes to the AI that asked. A change request goes to whoever you are asking in
     // the message box, so any of them can take the card on.
     const to = action.action !== CHANGE_ACTION && author && agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
-    ownSendRef.current = true;
-    return api.send(current, actionLine(action), to, 1).then(showSentMessage);
-  });
+    if (conversation === currentRef.current) ownSendRef.current = true;
+    return api.send(conversation, actionLine(action), to, 1).then(showSentMessage);
+  }, (sender) => senderName(sender, agents));
 
   // A spoken message is sent as soon as the human pauses.
   sendTextRef.current = (text: string) => {
@@ -4530,6 +5046,13 @@ export default function App() {
   };
 
   const voice = useMemo(() => voiceOn(events), [events]);
+  // A `scene` fence goes to the Aurelia HUD (SceneChip.tsx). A choice made there comes back to
+  // the AI that drew the scene, in the conversation it belongs to, as one typed line.
+  useAureliaScenes(events, current, voice, (conversation, line, author) => {
+    const to = agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
+    if (conversation === currentRef.current) ownSendRef.current = true;
+    return api.send(conversation, line, to, 1).then(showSentMessage);
+  });
   const playbackSpectrum = usePlaybackSpectrum(voice, current);
   const dictation = useLocalDictation(voice && canListen);
   voiceRef.current = voice;
@@ -4636,6 +5159,22 @@ export default function App() {
     }
   }
 
+  // An answer from the inbox, for any conversation. It goes through the command the item's own card
+  // uses, so the back end reads the stored message again and refuses what was already answered.
+  function decideWaiting(conversation: string, item: WaitingItem, approved: boolean): Promise<unknown> {
+    const { to, useLocalFallback } = answerTargets(item, members.map((member) => member.id));
+    if (item.kind === "request") {
+      return api.send(conversation, decisionText(item.text, approved), to, 1, false, [], useLocalFallback, requestKey(item.event, item.index));
+    }
+    if (item.kind === "tool") {
+      return approved ? api.runMcpCall(conversation, item.event, item.index) : api.denyMcpCall(conversation, item.event, item.index);
+    }
+    if (item.kind !== "command") return Promise.reject(new Error("Open its conversation to review window control."));
+    return approved
+      ? api.runCommand(conversation, item.event, item.index)
+      : api.send(conversation, deniedText(senderName(item.sender, agents), item.event, item.index), members.some((m) => m.id === item.sender) ? [item.sender] : [], 1);
+  }
+
   // A custom response resolves the request just like Approve/Deny, while preserving the exact
   // question and response in the append-only conversation history.
   async function respondToRequest(key: string, request: string, requester: string, response: string) {
@@ -4660,34 +5199,43 @@ export default function App() {
   // sends the output to the AI that suggested it. Deny tells that AI not to run it.
   // "Auto-run this chat": on only in chats where the human accepted its warning (auto_run.rs).
   const [chatAutoRun, setChatAutoRunState] = useState(false);
+  const [chatFullCapacity, setChatFullCapacity] = useState(false);
+  const autoRunProject = meta?.workspace;
   // The chat whose auto-run setting has arrived. Until it matches `current` the request tray stays
   // hidden, so switching into an auto-run chat never flashes the tray open before it minimizes.
   const [chatAutoRunFor, setChatAutoRunFor] = useState<string | null>(null);
   // The box that asked for auto-run, or `{}` when it was asked from the composer with no box waiting.
   // `anchor` is the composer button it was asked from, so the warning can open out of that button.
-  const [autoRunAsk, setAutoRunAsk] = useState<{ eventId?: string; index?: number; anchor?: { right: number; top: number } } | null>(null);
+  const [autoRunAsk, setAutoRunAsk] = useState<{ eventId?: string; index?: number; anchor?: { right: number; top: number }; fullCapacityWorkspace?: string } | null>(null);
   const autoRunPlace = autoRunAsk?.anchor
     ? autoRunBoxPlace(autoRunAsk.anchor, { width: window.innerWidth, height: window.innerHeight })
     : null;
   useEffect(() => {
     setChatAutoRunState(false);
+    setChatFullCapacity(false);
     setChatAutoRunFor(null);
     setAutoRunAsk(null);
     if (!current) return;
     let live = true;
     api.chatAutoRun(current)
-      .then((on) => { if (live) setChatAutoRunState(on); })
+      .then(({ on, full_capacity }) => {
+        if (!live) return;
+        setChatAutoRunState(on);
+        setChatFullCapacity(full_capacity);
+      })
       .catch(() => {})
       .finally(() => { if (live) setChatAutoRunFor(current); });
     return () => { live = false; };
-  }, [current]);
+  }, [current, autoRunProject]);
   const confirmAutoRun = () => {
     const ask = autoRunAsk;
     setAutoRunAsk(null);
     if (!current || !ask) return;
-    api.setChatAutoRun(current, true)
-      .then((on) => {
+    api.setChatAutoRun(current, true, ask.fullCapacityWorkspace)
+      .then(({ on, full_capacity }) => {
+        if (current !== currentRef.current) return;
         setChatAutoRunState(on);
+        setChatFullCapacity(full_capacity);
         if (ask.eventId !== undefined && ask.index !== undefined) commandActions.run(ask.eventId, ask.index);
       })
       .catch((err) => setError(`Couldn't turn on auto-run: ${err}`));
@@ -4695,30 +5243,42 @@ export default function App() {
   const stopAutoRun = () => {
     if (!current) return;
     api.setChatAutoRun(current, false)
-      .then((on) => setChatAutoRunState(on))
+      .then(({ on, full_capacity }) => {
+        if (current !== currentRef.current) return;
+        setChatAutoRunState(on);
+        setChatFullCapacity(full_capacity);
+      })
       .catch((err) => setError(`Couldn't turn off auto-run: ${err}`));
   };
-  const [runningCommands, setRunningCommands] = useState<Set<string>>(() => new Set());
-  // Boxes the backend is running right now, including ones auto-run started without a Run click
-  // (runcmd::running_keys). Poll during auto-run or a manual invocation; the latter can then
-  // distinguish a submitted command from a confirmed running command.
-  const [backendRunning, setBackendRunning] = useState<Set<string>>(() => new Set());
-  useCommandProgress(events);
+  const [manualCommandRuns, setManualCommandRuns] = useState<ManualRun[]>([]);
+  const runningCommands = useMemo(
+    () => manualKeys(manualCommandRuns, current),
+    [manualCommandRuns, current],
+  );
+  const [backendSnapshot, setBackendSnapshot] = useState<{
+    conversation: string;
+    keys: Set<string>;
+  } | null>(null);
+  useCommandProgress(current, events);
   useMessageProgress(current, events, (sender) => senderName(sender, agents));
   const autoRunOn = !!council?.auto_run_commands || chatAutoRun;
   const monitorCommands = autoRunOn || runningCommands.size > 0;
+  const backendRunning = useMemo(
+    () => monitorCommands && backendSnapshot?.conversation === current && backendSnapshot
+      ? backendSnapshot.keys : new Set<string>(),
+    [current, monitorCommands, backendSnapshot],
+  );
   useEffect(() => {
-    setBackendRunning(new Set());
-    if (!current || !monitorCommands) return;
-    let live = true;
-    const poll = () => api.runningCommands()
-      .then((keys) => {
-        if (live) setBackendRunning((prev) => (prev.size === keys.length && keys.every((k) => prev.has(k)) ? prev : new Set(keys)));
-      })
-      .catch(() => {});
-    poll();
-    const timer = window.setInterval(poll, 2000);
-    return () => { live = false; window.clearInterval(timer); };
+    setBackendSnapshot(null);
+    const conversation = current;
+    if (!conversation || !monitorCommands) return;
+    return pollCommandKeys(conversation, api.runningCommands, (keys) => {
+      setBackendSnapshot((previous) =>
+        previous?.conversation === conversation &&
+        previous.keys.size === keys.length &&
+        keys.every((key) => previous.keys.has(key))
+          ? previous : { conversation, keys: new Set(keys) });
+    }, 2000);
   }, [current, monitorCommands]);
   const busyCommands = useMemo(
     () => (backendRunning.size ? new Set([...runningCommands, ...backendRunning]) : runningCommands),
@@ -4832,18 +5392,21 @@ export default function App() {
         setCommandEdit({ conversation: current, eventId, index, code: fence.code, shell, opener });
       }
     },
+    runLinked: (eventId: string, index: number) => {
+      if (!current) return;
+      const key = `${eventId}#${index}`;
+      setError(null);
+      runTracked(setManualCommandRuns, current, key,
+        () => api.runLinkedCommand(current, eventId, index))
+        .catch((e) => setError(String(e)));
+    },
     run: (eventId: string, index: number) => {
       if (!current) return;
       const key = `${eventId}#${index}`;
       setError(null);
-      setRunningCommands((r) => new Set(r).add(key));
-      api.runCommand(current, eventId, index)
-        .catch((e) => setError(String(e)))
-        .finally(() => setRunningCommands((r) => {
-          const next = new Set(r);
-          next.delete(key);
-          return next;
-        }));
+      runTracked(setManualCommandRuns, current, key,
+        () => api.runCommand(current, eventId, index))
+        .catch((e) => setError(String(e)));
     },
     deny: (eventId: string, index: number, sender: string) => {
       if (!current) return;
@@ -4980,6 +5543,39 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [windowStart]);
 
+  // A search result the human opened. The message may be in another conversation that is still
+  // loading, or in the part of this one that is not drawn, so the jump waits for it to be on the
+  // page and gives up quietly after a few seconds.
+  const [searchJump, setSearchJump] = useState<{ conversation: string; event: string; until: number } | null>(null);
+  function openSearchResult(conversation: string, event: string | null) {
+    if (conversation !== current) setCurrent(conversation);
+    setSearchJump(event ? { conversation, event, until: Date.now() + 6000 } : null);
+  }
+  useEffect(() => {
+    if (!searchJump) return;
+    if (Date.now() > searchJump.until) {
+      setSearchJump(null);
+      return;
+    }
+    if (current !== searchJump.conversation) return;
+    const at = events.findIndex((e) => e.id === searchJump.event);
+    if (at < 0) return;
+    const start = startForIndex(windowStart, at);
+    followRef.current = false;
+    if (start !== windowStart) {
+      setWindowStart(start);
+      return;
+    }
+    const el = document.getElementById(messageElementId(searchJump.event));
+    if (!el) return;
+    setSearchJump(null);
+    el.scrollIntoView({ behavior: "auto", block: "center" });
+    el.classList.remove("search-flash");
+    void el.offsetWidth;
+    el.classList.add("search-flash");
+    window.setTimeout(() => el.classList.remove("search-flash"), 1600);
+  }, [searchJump, current, events, windowStart]);
+
   function focusTray(index: number) {
     const n = pendingItems.length;
     if (!n) return;
@@ -5033,9 +5629,11 @@ export default function App() {
   }
 
   async function newConversation() {
-    const c = await api.create();
-    await refreshList();
-    setCurrent(c.id);
+    return deliver(async () => {
+      const c = await api.create();
+      await refreshList();
+      setCurrent(c.id);
+    }, { key: "new-chat", failed: (why) => `Couldn't open a new conversation. ${why}` });
   }
 
   async function exportCurrent() {
@@ -5051,16 +5649,19 @@ export default function App() {
   }
 
   // Deleting asks first in an in-app dialog (confirm() isn't reliably shown in the app window).
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  // It keeps the conversation it was opened for: another one may open behind it.
+  const [confirmDelete, setConfirmDelete] = useState<{ id: string; title: string } | null>(null);
   function deleteCurrent() {
-    if (current && meta) setConfirmDelete(true);
+    if (current && meta) setConfirmDelete({ id: current, title: meta.title });
   }
   async function deleteConfirmed() {
-    setConfirmDelete(false);
-    if (!current || !meta) return;
+    if (!confirmDelete) return;
+    const { id } = confirmDelete;
+    setConfirmDelete(null);
     try {
-      await api.remove(current);
+      await api.remove(id);
       const list = await refreshList();
+      if (currentRef.current !== id) return;
       if (list.length) setCurrent(list[0].id);
       else newConversation();
     } catch (e) {
@@ -5108,10 +5709,7 @@ export default function App() {
       const removed = await api.removeAll(operationId);
       const peerCount = deleteAllPlan.peers.length;
       const summary = `${removed} conversation${removed === 1 ? "" : "s"} deleted`;
-      await newConversation().catch((e) => {
-        setError(`Couldn't open a new conversation. ${e}`);
-        void refreshList().catch(() => undefined);
-      });
+      if (!(await newConversation()).ok) void refreshList().catch(() => undefined);
       resetDeleteAll();
       setToast(peerCount ? `${summary} here. Deletion requested on ${peerCount} linked computer${peerCount === 1 ? "" : "s"}.` : summary);
       setTimeout(() => setToast(null), 2500);
@@ -5189,10 +5787,16 @@ export default function App() {
   }
 
   async function checkNow(): Promise<string> {
+    if (!repository) {
+      setChooseRepository(true);
+      return "Choose your own GitHub repository to enable update checks.";
+    }
+    const revision = sourceRevision.current;
     setUpdateNote("Checking…");
     let note: string;
     try {
       const u = await checkForUpdate(true, updateHooks);
+      if (revision !== sourceRevision.current) return "";
       setUpdate(u);
       note = !u ? "You're up to date."
         : u.unreleased ? `Version ${u.latest} is on GitHub but has no installer yet (you have ${u.current}). Build it from source, or ask the AIs to publish a release.`
@@ -5200,7 +5804,7 @@ export default function App() {
     } catch (error) {
       note = `Couldn't check GitHub for updates: ${String(error)}`;
     }
-    setUpdateNote(note);
+    if (revision === sourceRevision.current) setUpdateNote(note);
     return note;
   }
 
@@ -5213,10 +5817,24 @@ export default function App() {
     downloading: downloadingVersion,
     available: update ? { version: update.latest, unreleased: Boolean(update.unreleased) } : null,
   });
+  async function openUpdateLink(url: string) {
+    const revision = sourceRevision.current;
+    try {
+      if (!repository || !url.startsWith(`https://github.com/${repository}/`) ||
+          await api.getUpdateRepository() !== repository || revision !== sourceRevision.current) {
+        throw new Error("Choose your current GitHub repository in Settings → Updates first.");
+      }
+      await openUrl(url);
+    } catch (e) {
+      if (revision === sourceRevision.current) setError(String(e));
+    }
+  }
+
   async function useOneUpdate() {
     if (oneUpdate.action === "install") return requestUpdate();
-    if (oneUpdate.action === "open" && update) return void openUrl(update.url);
+    if (oneUpdate.action === "open" && update) return void openUpdateLink(update.url);
     if (oneUpdate.action !== "check") return;
+    if (!repository) return setChooseRepository(true);
     // As Request App Update does: the linked computers look for the update too.
     void api.requestPeerUpdate().catch(() => 0);
     const note = await checkNow();
@@ -5278,8 +5896,8 @@ export default function App() {
       }
       const ok = confirm(
         `Full capacity: every AI becomes Unrestricted in ${folder} and any conversation's own project folder. ` +
-          "They can run native shell commands, install software and change files there without asking first. " +
-          "Administrator/root elevation still requires a fresh REQUEST for one exact command and the normal OS prompt.\n\nContinue?",
+          "They can run native shell commands, change files and install project dependencies there without asking first. " +
+          "Administrator commands and installs outside the project require exact approval.\n\nContinue?",
       );
       if (!ok) return;
       await api.setDefaultWorkspace(folder);
@@ -5418,8 +6036,10 @@ export default function App() {
 
   async function clearFolder() {
     if (!current) return;
-    await api.setWorkspace(current, null);
-    refreshList();
+    return deliver(async () => {
+      await api.setWorkspace(current, null);
+      await refreshList();
+    }, { key: "clear-folder", failed: (why) => `Couldn't remove the folder: ${why}` });
   }
 
   async function setupAgent(a: AgentInfo, action?: "install" | "signin" | "update") {
@@ -5443,8 +6063,45 @@ export default function App() {
     setTargets((t) => (t.includes(id) ? t.filter((x) => x !== id) : [...t, id]));
   };
 
+  // The features (src/features) see the window through this one call; nothing else here knows them.
+  const withFeatures = useFeatureHub({
+    inApp: IN_APP, conversation: current, agents, members, council, workspace: projectWorkspaceRoot, busy, speaking: thinkingIds,
+    facts: {
+      waiting: inbox.waiting?.total ?? 0,
+      mission: runningMission ? missionStatus(runningMission, { busy, waiting: waitingHere }).text : null,
+      night: shiftButton(night.view)?.replace("Night shift: ", "") ?? null,
+      nightRunning: night.view?.running ?? false,
+      catchUp: catchUp.offer !== null,
+      discuss, autoRun: autoRunOn, workspaceOpen: projectWorkspaceVisible,
+      linkOn: linkStatus?.enabled ?? false,
+      linkConnected: linkStatus?.peers.filter((peer) => peer.connected).length ?? 0,
+      linkPaired: linkStatus?.peers.length ?? 0,
+      update: update?.latest ?? null,
+      theme: prefs.theme,
+    },
+    commands: () => paletteCommands,
+    openers: {
+      "local-ais": () => setShowLocalAiPreferences(true), "rule-books": () => setShowRuleBooks(true),
+      "agent-roster": () => setShowAgentRoster(true), harnesses: () => setHarnessPanel(""),
+    },
+    offerDraft: (text) => { offerDraft(text); draftBox.current?.focus(); },
+    attachFiles: async (files) => { if (!await attachPastedRef.current(files)) throw new Error("It could not be added to the message."); },
+    send: async (text, to) => {
+      if (!current) throw new Error("Open a conversation first.");
+      ownSendRef.current = true;
+      showSentMessage(await api.send(current, text, to ?? composerTargets().to, 1));
+    },
+    fail: setError,
+    toast: (message) => { setToast(message); window.setTimeout(() => setToast((now) => (now === message ? null : now)), 5000); },
+  });
   const paletteCommands = useMemo(() => [
     { id: "new-conv", name: "New Conversation", hint: "Start a fresh topic", run: () => { newConversation(); } },
+    { id: "waiting", name: "Waiting for You", hint: `Requests, commands and tool calls in every conversation${inbox.waiting?.total ? ` (${badge(inbox.waiting.total)})` : ""}`, run: () => { inbox.refresh(); setShowInbox(true); } },
+    { id: "catch-up", name: "Catch Me Up", hint: "What finished, failed and changed in the last 24 hours, from saved records", run: () => { inbox.refresh(); setShowCatchUp(true); } },
+    { id: "mission", name: "Mission", hint: "Give the council one job, with a checked end, a report and undo", run: () => { if (current) setShowMission(true); } },
+    { id: "night-shift", name: "Night Shift", hint: "A list of jobs the council does while you are away, each checked, reviewed and kept on a branch", run: () => setShowNight(true) },
+    { id: "workspace", name: "Workspace", hint: "Open or close the workspace beside the chat: files, web pages, maps, AI-built windows", run: () => { if (current) projectWorkspace.update(toggleWorkspace); } },
+    { id: "search", name: "Search Every Conversation", hint: `Find a message in any conversation (${searchKeyWords})`, run: () => setShowSearch(true) },
     { id: "status", name: "Request Council Status", hint: "Ask every AI for its current work and next step", run: () => { requestStatus(); } },
     { id: "branches", name: "AI Branches & Worktrees", hint: "Review, merge or discard isolated copies made by Full-capacity AIs", run: () => setBranchesOpen(true) },
     { id: "repo", name: "Inspect a GitHub repo", hint: "Sandboxed clone and report: languages, licence, build files, risks", run: () => setRepoOpen(true) },
@@ -5467,7 +6124,8 @@ export default function App() {
     { id: "theme-glass", name: "Theme: GlassOS", hint: "Translucent spatial panes and liquid glass", run: () => setPrefs((p) => ({ ...p, theme: "glass" })) },
     { id: "theme-retro84", name: "Theme: Retro '84", hint: "Synthwave CRT, neon frames and terminal readouts", run: () => setPrefs((p) => ({ ...p, theme: "retro84" })) },
     { id: "theme-netrunner", name: "Theme: Netrunner", hint: "Tactical cyberdeck HUD and dense telemetry", run: () => setPrefs((p) => ({ ...p, theme: "netrunner" })) },
-  ], [current, discuss, members, openUsage, requestingStatus]);
+  // Every value the commands above read when they run, or they act on an old one.
+  ], [council, current, discuss, inbox.refresh, inbox.waiting, members, openUsage, pressure, requestingStatus, turn]);
 
   // Spoken commands: "Consilium, open settings", "Computer, open Safari", "Consilium, stop".
   // Returns false for ordinary speech, which goes to the AIs as a message.
@@ -5524,28 +6182,73 @@ export default function App() {
 
   const sidebarRef = useRef<HTMLElement | null>(null);
   useSidebarFit(sidebarRef);
+  const sideMenu = useSideMenu(sidebarRef);
   // The council list rests on the top-most AI that is working, or else on the top-most one that
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
-  // Cloud AIs are drawn first and local AIs after them, under their own divider.
-  const councilList = councilGroups(members);
+  const readyInChat = (a: AgentInfo) => a.available && !isExhausted(a) && !isLocalOffline(a) && !offHere.includes(a.id);
+  const harnessPilotReady = (a: AgentInfo) => !isExhausted(a) && !offHere.includes(a.id) && (a.available || isLocalOffline(a));
+  const harnessAgents = councilList.ordered.filter(harnessPilotReady);
+  const pilots = {
+    agents: harnessAgents, saved: harnesses, error: harnessSaveError,
+    assign: (h: Harness, agent: string) => saveHarnesses(assignPilot(harnesses, h, agent)),
+  };
+  const switchBladeBusy = checkingSwitchBlade || (switchBlade && switchBlade.state !== "idle");
+  const switchBladeState: TransferState | null = switchBlade?.state === "downloading" ? "downloading"
+    : switchBladeBusy ? "checking" : switchBlade?.error ? "failed" : null;
+  const switchBladeVersion = switchBlade?.version ?? council?.super_harness_version;
+  const switchBladeMark = <>
+    {switchBladeVersion && <span className="switchblade-version"> v{switchBladeVersion}</span>}
+    <TransferMark state={switchBladeState} detail={switchBladeState === "failed" ? switchBlade?.error ?? undefined :
+      switchBladeState === "downloading" ? "Downloading SwitchBlade" : undefined} />
+  </>;
+  const switchBladeUpdates = <div className="switchblade-updates">
+    <button type="button" className="btn small-btn" disabled={!!switchBladeBusy}
+      title="Check for a newer SwitchBlade release and install it, with no restart"
+      onClick={() => void checkSwitchBlade()}>Check for updates</button>
+    <small role="status">{switchBladeState === "downloading" ? `Downloading SwitchBlade ${switchBlade?.latest ?? ""}…`
+      : switchBladeBusy ? "Checking for updates…"
+      : switchBlade?.error ? switchBlade.error
+      : !repository ? "Connect your GitHub repository in Settings → Updates to update SwitchBlade."
+      : `${switchBlade?.checked_at ? "SwitchBlade is up to date. " : ""}${council?.auto_update_switchblade ?? true
+        ? "Newer releases install by themselves, with no restart." : "Automatic SwitchBlade updates are off."}`}</small>
+    <label className="toggle">
+      <input
+        type="checkbox"
+        checked={council?.auto_update_switchblade ?? true}
+        onChange={(e) => {
+          const on = e.target.checked;
+          api.setAutoUpdateSwitchblade(on).then(() => setCouncil((c) => (c ? { ...c, auto_update_switchblade: on } : c)))
+            .catch((err) => setError(`Couldn't update setting: ${err}`));
+        }}
+      />
+      Update SwitchBlade automatically
+    </label>
+  </div>;
+  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h} agents={harnessAgents} versionMark={switchBladeMark} open={(agent) => {
+    if (agent !== undefined && h.agent !== agent) pilots.assign(h, agent);
+    setHarnessPanel(h.id);
+  }} />;
   const councilFocusId = councilFocus(councilList.ordered.map((a) => ({
     id: a.id,
     working: busy && (turn?.agents?.includes(a.id) ?? (turn?.agent === a.id)),
-    resting: !a.available || isExhausted(a) || isLocalOffline(a) || offHere.includes(a.id),
+    resting: !readyInChat(a),
   })));
   useCouncilFocus(councilListRef, councilFocusId, prefs.effects && !reducedMotion, councilList.ordered.map((a) => a.id).join(","));
 
+  const allCommands = useMemo(() => (showPalette ? withFeatures(paletteCommands) : paletteCommands), [paletteCommands, showPalette, withFeatures]);
+  useEffect(() => { document.querySelector(".palette-item.active")?.scrollIntoView({ block: "nearest" }); }, [paletteIndex, showPalette]);
   const filteredCommands = useMemo(() => {
     const q = paletteQuery.trim().toLowerCase();
-    if (!q) return paletteCommands;
-    return paletteCommands.filter((c) => c.name.toLowerCase().includes(q) || (c.hint && c.hint.toLowerCase().includes(q)));
-  }, [paletteCommands, paletteQuery]);
+    if (!q) return allCommands;
+    return allCommands.filter((c) => c.name.toLowerCase().includes(q) || (c.hint && c.hint.toLowerCase().includes(q)));
+  }, [allCommands, paletteQuery]);
   // The AIs offered as "Ask" chips: the council's members, less the local ones that are off.
   const askChips = members.filter((a) => !isLocalOffline(a));
 
   return (
-    <div className="app" data-backdrop={prefs.backdrop.enabled ? prefs.backdrop.mode : undefined}>
+    <div className="app" data-backdrop={prefs.backdrop.enabled ? prefs.backdrop.mode : undefined}
+      data-menu={sideMenu.mode} data-menu-out={sideMenu.out || undefined}>
       <ChatQuickHints key={current ?? ""} />
       {prefs.backdrop.enabled && prefs.backdrop.mode !== "stealth" && (
         <Suspense fallback={null}>
@@ -5570,9 +6273,24 @@ export default function App() {
             </span>
           )}
         </div>
-        <button title="Start a new, empty conversation with the council" className="btn primary wide" onClick={newConversation}>
-          + New conversation
+        <MenuButtons menu={sideMenu} />
+        <div className="menu-pair">
+        <button title="Start a new, empty conversation with the council" aria-label="New conversation" className="btn primary wide" onClick={newConversation}>
+          + New chat
         </button>
+        <button
+          type="button"
+          className="btn wide search-conversations"
+          title={`Find a message in any conversation (${searchKeyWords})`}
+          onClick={() => setShowSearch(true)}
+          aria-label="Search conversations"
+        >
+          Search
+        </button>
+        </div>
+        <CatchUpButton offer={catchUp.offer} onOpen={() => { inbox.refresh(); setShowCatchUp(true); }} onDismiss={catchUp.dismiss} />
+        <ApprovalInboxButton total={inbox.waiting?.total ?? 0} onOpen={() => { inbox.refresh(); setShowInbox(true); }} />
+        <FeatureSlot name="sidebar-attention" />
         <ConversationList conversations={conversations} current={current} onSelect={setCurrent} onSyncChanged={refreshList} />
         <button
           type="button"
@@ -5583,7 +6301,7 @@ export default function App() {
         >
           Delete all conversations…
         </button>
-        <div className={`agents${members.length >= 5 ? " many" : ""}`}>
+        <div className={`agents${scrollCouncil ? " many" : ""}`}>
           <div className="section-label">
             Council
             <span>
@@ -5612,7 +6330,7 @@ export default function App() {
               </button>
             </span>
           </div>
-          <div className={`agent-list${members.length >= 5 ? " scrolls" : ""}`} ref={councilListRef}>
+          <div className={`agent-list${scrollCouncil ? " scrolls" : ""}`} ref={councilListRef}>
           {councilList.ordered.map((a, index) => {
             const isWorking = busy && (turn?.agents?.includes(a.id) ?? (turn?.agent === a.id));
             const activity = activities[a.id];
@@ -5629,7 +6347,7 @@ export default function App() {
             const localPosition = localAiPositions.get(a.id);
             return (
               <Fragment key={a.id}>
-              {councilList.local.length > 0 && index === 0 && councilList.cloud.length > 0 && (
+              {(councilList.local.length > 0 || archivedLocalCount > 0) && index === 0 && councilList.cloud.length > 0 && (
                 <div className="council-divider" role="group" aria-label="Cloud AIs">
                   <span className="council-divider-label">Cloud AIs</span>
                 </div>
@@ -5645,6 +6363,7 @@ export default function App() {
               <div data-council-member={a.id} style={{ opacity: off ? 0.55 : 1, minWidth: 0 }}>
                 <AgentDot
                   agent={a}
+                  transfer={a.ollama_tag ? storage.transferFor(a.ollama_tag) : undefined}
                   onSetup={setupAgent}
                   onUpdate={(agent) => setupAgent(agent, "update")}
                   onRetry={retryAgent}
@@ -5659,7 +6378,7 @@ export default function App() {
                   load={agentLoad}
                   localPriority={localPosition === undefined ? undefined : {
                     position: localPosition,
-                    favorite: a.id === localAiFavorite,
+                    favorite: a.id === localAiFavorite || localPins.some((pin) => pinnedTag(pin.model) === pinnedTag(a.ollama_tag)),
                   }}
                   pickerOpen={openModelPicker === a.id || openAccessPicker === a.id}
                   onControlsClose={() => {
@@ -5739,7 +6458,7 @@ export default function App() {
                           left: pickerAnchorRect.right + 8 + 240 <= window.innerWidth
                             ? pickerAnchorRect.right + 8
                             : Math.max(10, pickerAnchorRect.left - 240),
-                          top: Math.max(10, Math.min(pickerAnchorRect.top - 10, window.innerHeight - 280)),
+                          top: Math.max(10, Math.min(pickerAnchorRect.top - 10, window.innerHeight - Math.min(460, window.innerHeight - 20) - 10)),
                           zIndex: 1000,
                           background: "var(--panel, #1e1e24)",
                           border: "1px solid var(--border, #333)",
@@ -5748,6 +6467,8 @@ export default function App() {
                           padding: "8px",
                           minWidth: "180px",
                           maxWidth: "240px",
+                          maxHeight: "min(460px, calc(100vh - 20px))",
+                          overflowY: "auto",
                           display: "flex",
                           flexDirection: "column",
                           gap: "4px",
@@ -5764,6 +6485,7 @@ export default function App() {
                           style={{
                             display: "flex",
                             alignItems: "center",
+                                flexShrink: 0,
                             justifyContent: "space-between",
                             padding: "4px 6px",
                             borderRadius: "4px",
@@ -5790,6 +6512,7 @@ export default function App() {
                               style={{
                                 display: "flex",
                                 alignItems: "center",
+                                flexShrink: 0,
                                 justifyContent: "space-between",
                                 padding: "4px 6px",
                                 borderRadius: "4px",
@@ -5880,9 +6603,40 @@ export default function App() {
               </Fragment>
             );
           })}
+          <ArchivedLocals items={regularArchives} divider={!councilList.local.length} recover={storage.recover} transferFor={storage.transferFor} />
+          {pendingPins.length > 0 && !councilList.local.length && !archivedLocalCount &&
+            <div className="council-divider"><span className="council-divider-label">Local AIs</span></div>}
+          {pendingPins.map((pin) => <button type="button" key={pin.model} className="model-storage-card pinned-local-model"
+            title={pin.model + " · Check model fit and storage"} onClick={() => setShowLocalAiPreferences(true)}>
+            <strong><span className="agent-favorite-star" role="img" aria-label="Starred local model">★</span> {pin.name}
+              <TransferMark state={storage.transferFor(pin.model)} /></strong>
+            <small className="muted">Pending setup · Check fit</small>
+          </button>)}
           </div>
-          {linkedCouncil.length > 0 && <div className="linked-council" aria-label="Linked council controls">
-            <div className="section-label">Linked council</div>
+          <RedTeamSection agents={agents} archives={councilList.archived} recover={storage.recover} move={storage.move}
+            pilots={pilots} openHarness={setHarnessPanel}
+            transferFor={storage.transferFor}
+            conversation={current} onChanged={refreshAgentsAfterPower} onError={setError} />
+          <CouncilSection kind="blue-team" label="Blue Team AI"
+            count={bluePilots(councilList.blueTeam).filter(blueReady).length + " ready"}>
+            <BlueTeamContents agents={councilList.blueTeam} archives={councilList.archived} recover={storage.recover}
+              transferFor={storage.transferFor}
+              conversation={current} onChanged={refreshAgentsAfterPower} onError={setError} busy={busy}
+              onRun={async (id, prompt) => {
+                const reviewer = councilList.blueTeam.find((a) => a.id === id);
+                if (!current || current !== currentRef.current || busy || !reviewer || !blueReady(reviewer) || !readyInChat(reviewer)) {
+                  throw new Error("Choose a ready Blue Team model enabled in this chat.");
+                }
+                ownSendRef.current = true;
+                try {
+                  showSentMessage(await api.send(current, prompt, [id], 1, false, [], false));
+                } catch (e) {
+                  ownSendRef.current = false;
+                  throw e;
+                }
+              }} />
+          </CouncilSection>
+          {linkedCouncil.length > 0 && <CouncilSection key={current} kind="linked-council" label="Linked Council" count={linkedCouncil.length}>
             {linkedCouncil.map(({ node, agent, computer }) => {
               const state = linkedSwitches.find((item) => item.node === node && item.agent === agent);
               const pending = state?.applied === null && !state.needs_new_request;
@@ -5895,14 +6649,22 @@ export default function App() {
                     <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, state.on)}>Retry</button>
                     {state.on && <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, false)}>Stop</button>}
                   </> : <>
-                    <small className="muted">{state?.needs_new_request ? "Pairing changed. Choose a new switch." : state ? state.applied ? `${state.on ? "Start" : "Stop"} confirmed` : "Switch declined" : "Chat switch unknown"}</small>
+                    <small className={state ? "muted" : "visually-hidden"}>{state?.needs_new_request ? "Pairing changed. Choose a new switch." : state ? state.applied ? `${state.on ? "Start" : "Stop"} confirmed` : "Switch declined" : "Chat switch unknown"}</small>
                     <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, false)} aria-label={`Stop ${agent} on ${computer} in this chat`}>Stop</button>
                     <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, true)} aria-label={`Start ${agent} on ${computer} in this chat`}>Start</button>
                   </>}
                 </div>
               </div>;
             })}
-          </div>}
+          </CouncilSection>}
+          <CouncilSection kind="harness-list" label="Harnesses" count={harnesses.length}
+            action={<button type="button" className="link" aria-haspopup="dialog" onClick={() => setHarnessPanel("")}>＋ Add</button>}>
+            <div role="list" aria-label="Built-in harnesses">{harnessRow(harnesses[0])}</div>
+            {harnesses.length > 1 && <div ref={harnessRows} className="harness-rows" role="list" aria-label="Saved harnesses">
+              {harnesses.slice(1).map(harnessRow)}
+            </div>}
+          </CouncilSection>
+          <div className="council-links">
           {council && (
             <button
               type="button"
@@ -5918,6 +6680,8 @@ export default function App() {
           <button type="button" className="link" aria-haspopup="dialog" onClick={() => setShowAgentRoster(true)}>
             Agent Roster
           </button>
+          <FeatureSlot name="council-links" />
+          </div>
         </div>
         <div className="sidebar-foot">
         <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} linkStatus={linkStatus} />
@@ -5925,9 +6689,10 @@ export default function App() {
           <button type="button" className="btn ghost small-btn" title="Cycle the performance backdrop (Ctrl+Shift+M)"
             onClick={cycleBackdrop}>{backdropModes[prefs.backdrop.mode]}</button>
         )}
+        <FeatureSlot name="sidebar-foot" />
         <div className="sidebar-actions">
-          <button className="btn ghost" ref={addTrigger} onClick={() => setAddPanel("choose")} aria-haspopup="dialog" aria-label="Add an AI or device">
-            Add <span aria-hidden="true">🤖 💻</span>
+          <button className="btn ghost" ref={addTrigger} onClick={() => setAddPanel("choose")} aria-haspopup="dialog" aria-label="Add an AI, device or harness">
+            Add
           </button>
           <button
             title="Run installed optional workflows through the council"
@@ -5935,7 +6700,7 @@ export default function App() {
             onClick={() => setShowModules(true)}
             aria-haspopup="dialog"
           >
-            Modules <span aria-hidden="true">◇</span>
+            Modules
           </button>
           <button
             title="Theme, default folder, access level, shared memory, terminal command and updates"
@@ -5959,7 +6724,9 @@ export default function App() {
         className={`main ${wallpaper && prefs.bingWallpaper && !prefs.backdrop.enabled ? "has-wallpaper" : ""}`}
         style={wallpaper && prefs.bingWallpaper ? ({ "--bing-wallpaper": `url(${wallpaper.data_url})` } as React.CSSProperties) : undefined}
       >
+        <FullScreenControls />
         <header className="topbar">
+          <MenuReturn menu={sideMenu} />
           <div className="title-block">
             {meta
               ? <ConversationTitle key={meta.id} title={meta.title} rename={(title) => void saveTitle(meta.id, title)} />
@@ -5971,7 +6738,7 @@ export default function App() {
                     <b>{folderName(meta.workspace)}</b>
                   </span>
                   <button title="Pick a different project folder for this conversation" className="link" onClick={chooseFolder}>change</button>
-                  <button title="Stop using a project folder; the AIs only chat" className="link" onClick={clearFolder}>remove</button>
+                  <button title="Return to the default folder or this chat’s own files" className="link" onClick={clearFolder}>remove</button>
                 </>
               ) : council?.default_workspace ? (
                 <>
@@ -5981,43 +6748,18 @@ export default function App() {
                   <button title="Pick a different project folder for this conversation" className="link" onClick={chooseFolder}>use another folder</button>
                 </>
               ) : (
-                <button className="link" onClick={chooseFolder} title="Let the AIs work in a folder, according to each one's access">
-                  + Add project folder
-                </button>
+                <>
+                  {projectWorkspaceRoot && <span className="folder" title={projectWorkspaceRoot}>Chat files</span>}
+                  <button className="link" onClick={chooseFolder} title="Let the AIs work in a folder, according to each one's access">
+                    + Add project folder
+                  </button>
+                </>
               )}
               <ProjectVersions workspace={council?.default_workspace ?? meta?.workspace ?? null} />
               <CiBadge workspace={meta?.workspace ?? council?.default_workspace ?? null} />
             </div>
           </div>
           <div className="topbar-actions">
-            {current && (
-              <button
-                type="button"
-                className={`btn ghost compact-action workspace-toggle${projectWorkspaceVisible ? " on" : ""}`}
-                onClick={() => {
-                  if (!projectWorkspace.layout.panes.length) {
-                    // Opens or closes the empty box, where a web address, a map or a file is chosen.
-                    projectWorkspace.update((layout) => ({ ...layout, launcher: !layout.launcher, chatOnly: false }));
-                  } else {
-                    projectWorkspace.update((layout) => ({ ...layout, chatOnly: !layout.chatOnly }));
-                  }
-                }}
-                title={!projectWorkspace.layout.panes.length
-                  ? "Open a web page, a map or a project file beside the conversation"
-                  : projectWorkspace.layout.chatOnly
-                  ? "Restore the Project Workspace beside chat"
-                  : "Give chat the full window; keep workspace panes ready"}
-              >
-                <span className="topbar-action-icon" aria-hidden="true">▦</span>
-                <span className="topbar-action-label">
-                  {!projectWorkspace.layout.panes.length
-                    ? "Workspace"
-                    : projectWorkspace.layout.chatOnly
-                    ? `Show workspace (${projectWorkspace.layout.panes.length})`
-                    : `Chat full width (${projectWorkspace.layout.panes.length})`}
-                </span>
-              </button>
-            )}
             <div className="topbar-status">
               {Object.values(reconnectSync).map((status) => (
                 <span
@@ -6027,10 +6769,11 @@ export default function App() {
                   role="status"
                 >
                   <span className="reconnect-sync-icon" aria-hidden="true">{status.phase === "failed" ? "!" : status.phase === "waiting" ? "…" : "↻"}</span>
-                  <span>{status.peer}: {status.phase === "syncing" ? "Syncing…" : status.phase === "waiting" ? "Waiting to reconnect" : status.phase === "complete" ? "Sync complete" : "Sync failed"}</span>
+                  <span>{status.peer}: {status.phase === "syncing" ? "Syncing…" : status.phase === "slow" ? "Still syncing…" : status.phase === "waiting" ? "Waiting to reconnect" : status.phase === "complete" ? "Sync complete" : "Sync failed"}</span>
                 </span>
               ))}
-              <ReleaseBuildBadge onFinished={() => void checkForUpdate(true, updateHooks).then(setUpdate).catch(() => undefined)} />
+              {repository && <ReleaseBuildBadge key={repository} repository={repository}
+                onFinished={() => void checkForUpdate(true, updateHooks).then(setUpdate).catch(() => undefined)} />}
               <MessagingIndicator />
               <LinkIndicator onConnectedCount={prefs.backdrop.enabled && prefs.backdrop.mode === "rain" ? setMeshPeers : undefined} onStatus={setLinkStatus} />
               {wallpaper && prefs.bingWallpaper && wallpaper.title && (
@@ -6041,6 +6784,7 @@ export default function App() {
                   🖼️
                 </span>
               )}
+              <FeatureSlot name="topbar-status" />
               <button
                 className="link hover-faint palette-key"
                 onClick={() => {
@@ -6074,6 +6818,7 @@ export default function App() {
                 <span className="topbar-action-icon" aria-hidden="true">⟳</span>
                 <span className="topbar-action-label">Restart</span>
               </button>
+              <FullScreenButton />
               <button
                 title="Open the audit log: every approval, request, update, council change, phone message and error, newest first"
                 className={`btn ghost compact-action ${auditOpen ? "on" : ""}`}
@@ -6102,6 +6847,7 @@ export default function App() {
                 <span className="topbar-action-icon" aria-hidden="true">⑂</span>
                 <span className="topbar-action-label">Branches</span>
               </button>
+              <FeatureSlot name="topbar-tools" />
               <button
                 title="Copy the whole conversation to the clipboard as Markdown"
                 className="btn ghost compact-action"
@@ -6137,12 +6883,15 @@ export default function App() {
           <RepoDrawer
             onClose={() => setRepoOpen(false)}
             onAsk={(text) => {
-              setDraft(text);
+              offerDraft(text);
               setRepoOpen(false);
             }}
           />
         )}
-        <div className="task-float-anchor">
+        <FeatureDrawers />
+        <div className="task-float-anchor" style={projectWorkspaceVisible
+          ? ({ "--beside-workspace": `${100 - projectWorkspace.layout.chatPercent}%` } as CSSProperties)
+          : undefined}>
           <TaskBoardPanel
             key={current}
             conversation={current}
@@ -6163,16 +6912,40 @@ export default function App() {
           >
             <div className={`autorun-root${autoRunPlace && autoRunPlace.link !== null ? " linked" : ""}`}>
             <div className="autorun-dialog">
-              <h3>Turn on Auto-run and auto-approve?</h3>
+              <h3>{chatAutoRun ? "Auto-run and auto-approve settings" : "Turn on Auto-run and auto-approve?"}</h3>
               <p>
-                Cloud AI command boxes in this chat will run right away, including commands that delete files,
-                rewrite git history, install software or need admin rights. Active local AIs can automatically run
-                ordinary commands; risky commands, Git pushes and branch switches, installs and administrator actions wait for review.
+                In chats this computer owns, eligible cloud command boxes can run automatically, including commands that delete files or rewrite Git history.
+                Software installs outside the project and administrator actions wait for review.
+                For active local AIs, risky commands, Git pushes and branch switches also wait for review.
               </p>
               <p>
-                With auto-continue enabled, Consilium also approves ordinary REQUEST prompts for you
-                after the AI turn. This setting applies only to this chat on this computer.
+                With auto-continue enabled, the computer that owns the chat can approve ordinary REQUEST prompts after the AI turn.
+                In linked chats, eligible new command boxes can run on the computer that wrote them when Full capacity is enabled there. Commands that require review wait there.
               </p>
+              {autoRunProject ? (
+                <label className="toggle">
+                  <input
+                    type="checkbox"
+                    checked={autoRunAsk.fullCapacityWorkspace === autoRunProject}
+                    onChange={(e) => setAutoRunAsk({ ...autoRunAsk, fullCapacityWorkspace: e.target.checked ? autoRunProject : undefined })}
+                  />
+                  <span>
+                    Full capacity for this chat
+                    <small>Give this chat's AIs unrestricted file and shell access on this computer, starting in {autoRunProject}.</small>
+                    <small>Open this chat on a linked computer to select its project folder and grant access there.</small>
+                  </span>
+                </label>
+              ) : (
+                <p>
+                  Full capacity requires a project folder for this chat on this computer.
+                  Each linked computer needs its own approval.{" "}
+                  <button type="button" className="link choose-project" onClick={() => {
+                    setAutoRunAsk(null);
+                    void chooseFolder();
+                  }}>Choose project folder</button>
+                  {" "}Then reopen Auto-run to review access.
+                </p>
+              )}
               <p>
                 Anything that reaches this chat can propose a command, such as a pasted log or a web page an AI
                 reads, and eligible commands can run without you seeing them first. Only this chat is affected: every new chat
@@ -6181,7 +6954,7 @@ export default function App() {
               <div className="autorun-buttons">
                 <button type="button" className="btn deny" onClick={() => setAutoRunAsk(null)}>Cancel</button>
                 <button type="button" className="btn approve" onClick={confirmAutoRun}>
-                  {autoRunAsk.eventId !== undefined ? "Turn on and run this box" : "Turn on auto-run"}
+                  {chatAutoRun ? "Save" : autoRunAsk.eventId !== undefined ? "Turn on and run this box" : "Turn on auto-run"}
                 </button>
               </div>
             </div>
@@ -6233,7 +7006,7 @@ export default function App() {
         )}
         <section className="chat-column" aria-label="Conversation and Explainability">
         <StatusDock events={events} nameOf={(sender) => senderName(sender, agents)}
-          onSay={(text) => { draftBox.current?.set(text); draftBox.current?.focus(); }} />
+          onSay={(text) => { offerDraft(text); draftBox.current?.focus(); }} />
         <WidgetStage />
         <section className="messages" ref={messagesRef} onScroll={onMessagesScroll}>
           {!events.length && (
@@ -6289,6 +7062,7 @@ export default function App() {
               decide={rowDecide} respondToRequest={rowRespond} replyTo={replyTo} deleteMessage={rowDelete}
               bringIn={rowBringIn} setError={setError} />
           ))}
+          {current && <LiveDrafts key={current} conversation={current} agents={agents} colorOf={participantColor} />}
           {awayFromLatest && (
             <div className="jump-latest-wrap">
               <button type="button" className="jump-latest" onClick={scrollToLatest} title="Jump to the newest message" aria-label="Jump to the newest message">
@@ -6304,37 +7078,8 @@ export default function App() {
             <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}
               style={leadActivityColor ? ({ "--activity": leadActivityColor } as CSSProperties) : undefined}>
               <span className="pulse" aria-hidden="true" />
-              <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
-                <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
-                {activityLines.length > 0 ? (
-                  <div className="activity-lines">
-                    {activityLines.map((activity) => {
-                      const description = activity.detail ? `${activity.label} · ${activity.detail}` : activity.label;
-                      return (
-                        <span
-                          key={`${current}:${activity.key}`}
-                          className="activity-line"
-                          style={{ "--activity": activity.group.color } as CSSProperties}
-                          title={`${activity.name} · ${activity.group.label} · ${description}`}
-                          role="status"
-                        >
-                          <span className="visually-hidden">{activity.name} · {description}{activity.percent != null && ` · ${activity.percent}%`}</span>
-                          <span className="activity-agent" aria-hidden="true" style={{ color: activity.nameColor }}>{activity.name}</span>
-                          <span aria-hidden="true">{" · "}</span>
-                          <span className="activity-task" aria-hidden="true">
-                            <TypedText text={description} enabled />
-                          </span>{activity.percent != null && <>{" "}<span className="activity-percent" aria-hidden="true">{activity.percent}%</span></>}
-                        </span>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <span role="status"><span className="visually-hidden">Working</span><span aria-hidden="true"><TypedText text="Working" enabled /></span></span>
-                )}
-                {busy && turn && turn.rounds > 1 && (
-                  <div className="activity-round">round {turn.round} of {turn.rounds}</div>
-                )}
-              </div>
+              <ActivityFeed key={current} lines={activityLines}
+                round={busy && turn && turn.rounds > 1 ? `round ${turn.round} of ${turn.rounds}` : null} />
             </div>
           )}
         </div>
@@ -6345,6 +7090,7 @@ export default function App() {
               {error}
             </div>
           )}
+          <StoppedNote state={stopState} busy={busy} />
           {pendingItems.length > 0 && (council?.auto_run_commands || chatAutoRunFor === current) && (
             <RequestTray
               key={current ?? ""}
@@ -6395,6 +7141,41 @@ export default function App() {
                 Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
               </button>
             )}
+            {current && (
+              <button type="button" className={`btn small-btn mission-open${runningMission ? " on" : ""}`} onClick={() => setShowMission(true)}
+                title={runningMission ? runningMission.goal : "Give the council one job and come back to a report of what is proved and what is not"}>
+                {runningMission ? `Mission: ${missionStatus(runningMission, { busy, waiting: waitingHere }).text}` : "Mission"}
+              </button>
+            )}
+            {shiftButton(night.view) && (
+              <button type="button" className={`btn small-btn mission-open${night.view?.running ? " on" : ""}`} onClick={() => setShowNight(true)}
+                title="What the council did and does while you are away">{shiftButton(night.view)}</button>
+            )}
+            {current && (
+              <button type="button" className={`btn small-btn workspace-toggle${projectWorkspaceVisible ? " on" : ""}`}
+                aria-pressed={projectWorkspaceVisible} onClick={() => projectWorkspace.update(toggleWorkspace)}
+                title={projectWorkspaceVisible
+                  ? "Close the workspace; what is open in it stays ready"
+                  : "Open the workspace beside the chat: project files, web pages, maps and windows the AIs build"}>
+                Workspace{projectWorkspace.layout.panes.length > 0 ? ` (${projectWorkspace.layout.panes.length})` : ""}
+              </button>
+            )}
+            <ResearchMenu
+              agents={agents}
+              conversations={conversations}
+              current={current}
+              workspace={meta?.workspace ?? null}
+              ready={agents.length > 0 && conversations.length > 0}
+              send={(conversation, text, to) => {
+                if (conversation === currentRef.current) ownSendRef.current = true;
+                return api.send(conversation, text, to, 1).then((sent) => {
+                  showSentMessage(sent);
+                  return sent?.id;
+                });
+              }}
+              onOpenMessage={openSearchResult}
+            />
+            <FeatureSlot name="composer-actions" />
             <button
               ref={featureRequestTrigger}
               type="button"
@@ -6405,8 +7186,9 @@ export default function App() {
               }}
               title="Describe a new button or feature and send it to the council to build"
               aria-haspopup="dialog"
+              aria-label="Add Button/Feature"
             >
-              <span aria-hidden="true">＋</span> Add Button/Feature
+              <span aria-hidden="true">＋</span> <span className="roomy">Add Button/</span>Feature
             </button>
             <UpdateMenu
               workspace={meta?.workspace ?? council?.default_workspace ?? null}
@@ -6421,12 +7203,28 @@ export default function App() {
               className={`btn small update-control update-control-${oneUpdate.tone}`}
               disabled={!oneUpdate.action || requestingUpdate}
               onClick={() => void useOneUpdate()}
-              title={oneUpdate.title}
+              title={!repository && oneUpdate.action === "check" ? "Choose your GitHub repository for updates" : oneUpdate.title}
             >
               <UpdateEmblem phase={oneUpdate.emblem} version={downloadingVersion} />
               <span>{oneUpdate.label}</span>
             </button>
             </UpdateMenu>
+            {current && chatAutoRun && (
+              <button
+                type="button"
+                className="btn small"
+                onClick={(event) => {
+                  const button = event.currentTarget.getBoundingClientRect();
+                  setAutoRunAsk({
+                    anchor: { right: button.right, top: button.top },
+                    fullCapacityWorkspace: chatFullCapacity ? autoRunProject ?? undefined : undefined,
+                  });
+                }}
+                title="Change this chat's Full capacity setting"
+              >
+                {chatFullCapacity ? "Full capacity on" : "Auto-run settings"}
+              </button>
+            )}
             {current && chatAutoRun && (
               <button
                 type="button"
@@ -6550,10 +7348,10 @@ export default function App() {
           <div className="composer-row">
             <DraftBox
               ref={draftBox}
-              initial={IN_APP ? RESUME?.draft ?? "" : demoDraft}
+              initial={IN_APP ? RESUME?.draft ?? BACK?.draft ?? "" : demoDraft}
               onEmptyChange={setDraftEmpty}
               onSend={() => sendRef.current()}
-              onPasteFiles={(files) => attachPastedRef.current(files)}
+              onPasteFiles={(files) => void attachPastedRef.current(files)}
             />
             <div className="send-buttons">
               <div className="composer-input-tools">
@@ -6576,18 +7374,15 @@ export default function App() {
                   📋
                 </button>
               </div>
-              {busy && (
-                <button
-                  className="btn stop"
-                  onClick={() => {
-                    speakerRef.current?.stop();
-                    if (current) api.stop(current);
-                  }}
-                  title="Stop the AIs now"
-                >
-                  Stop
-                </button>
-              )}
+              <StopButton
+                state={stopState}
+                busy={busy}
+                stop={(everywhere) => {
+                  speakerRef.current?.stop();
+                  return stopChat(everywhere);
+                }}
+                onError={(e) => setError(String(e))}
+              />
               <button
                 className="btn primary"
                 onClick={() => void send()}
@@ -6606,6 +7401,16 @@ export default function App() {
       {showModules && (
         <Suspense fallback={null}>
           <ModulesPanel conversation={current} launch={launchModule} close={() => setShowModules(false)} />
+        </Suspense>
+      )}
+      {(addPanel === "harness" || harnessPanel !== null) && (
+        <Suspense fallback={null}>
+          <CouncilHarnesses pilots={pilots} save={saveHarnesses}
+            versionMark={switchBladeMark} switchBladeUpdates={switchBladeUpdates}
+            initial={harnessPanel ?? ""} conversation={current} workspace={projectWorkspaceRoot} busy={busy}
+            launch={launchHarness}
+            back={addPanel === "harness" ? () => setAddPanel("choose") : undefined}
+            close={addPanel === "harness" ? closeAddPanel : () => setHarnessPanel(null)} />
         </Suspense>
       )}
       {showAgentRoster && (
@@ -6743,14 +7548,20 @@ export default function App() {
           </form>
         </div>
       )}
+      {storage.dialog}
       {showLocalAiPreferences && (
         <LocalAiPreferences
           agents={orderedLocalAis}
           favorite={localAiFavorite}
           order={localAiOrder}
           customOrder={localAiOrder.length > 0}
+          autoBackup={autoLocalBackup}
+          minFreeRamMb={localBackupMinFreeRamMb}
+          cloudBelowPercent={localBackupCloudBelowPercent}
           onSave={saveLocalAiPreferences}
           onScout={() => api.scoutLocalModels()}
+          onMove={storage.move}
+          archiveError={storage.error}
           onAdopt={adoptLocalModel}
           onPractice={startPracticeRun}
           onPracticeReport={() => api.practiceReport()}
@@ -6758,10 +7569,23 @@ export default function App() {
         />
       )}
       {showRuleBooks && <RuleBooks conversation={current} onClose={() => setShowRuleBooks(false)} />}
+      {demoTour && <DemoDirector />}
+      {chooseRepository && <UpdateRepository current={repository} close={() => setChooseRepository(false)}
+        saved={(repo) => {
+          sourceRevision.current++;
+          setUpdateRepository(repo);
+          setRepository(getUpdateRepository());
+          setUpdate(null);
+          setStaged(null);
+          setInstallerRequest(null);
+          setDownloadError("");
+          setUpdateNote(repo ? "Update repository verified." : "GitHub update checks disconnected.");
+        }} />}
       {showSettings && !showRuleBooks && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
             <h2 id="settings-dialog-title">Settings</h2>
+            <SettingsNav onClose={() => setShowSettings(false)} />
             <div className="settings-grid">
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-appearance">
                 <h3 id="settings-appearance">Appearance</h3>
@@ -6797,6 +7621,11 @@ export default function App() {
               />
               Show persona and advanced chat controls
             </label>
+            <LiveRepliesSwitch
+              on={council?.live_replies ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, live_replies: on } : c))}
+              onError={setError}
+            />
             <label className="toggle">
               <input
                 type="checkbox"
@@ -6846,13 +7675,14 @@ export default function App() {
                 )}
               </div>
             )}
+              <FeatureSettings pane="appearance" />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-access">
                 <h3 id="settings-access">AI permissions</h3>
                 <div className="section-label">AI access</div>
             <p className="muted small">
-              Applies in the conversation's project folder, or the default folder below. Without either, every AI is
-              chat-only.
+              Applies in the conversation's project folder or the default folder below. In automatic chat folders,
+              access is capped at Edit. Chat-only AIs stay chat-only.
             </p>
             <label className="access-row">
               <span className="agent-name">Every AI</span>
@@ -6927,6 +7757,22 @@ export default function App() {
               {terminalName} commands an AI posts run by themselves and the output goes back to it, with no Run click.
               Risky, administrator and install commands still wait for review. Local AI Git pushes wait too.
             </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.super_harness ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setSuperHarness(on).then(() => setCouncil((c) => (c ? { ...c, super_harness: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Use SwitchBlade{switchBladeMark} automatically with local AIs
+            </label>
+            <p className="muted small">
+              Solve supported calculations locally and add short guidance for coding, reasoning and writing.
+              You can still run SwitchBlade from Harnesses when this is off. See the Local AI work log for diagnostics when logging is on.
+            </p>
+            {switchBladeUpdates}
             <label className="toggle">
               <input
                 type="checkbox"
@@ -7008,6 +7854,26 @@ export default function App() {
               AI's next reply are saved to <code>logs/handovers.jsonl</code> in Consilium's data folder, with keys and tokens masked.
               Nothing is uploaded. <code>scripts/curate-handovers.mjs</code> turns the log into training pairs for you to review.
             </p>
+            <LocalWorkLogSwitch
+              on={council?.local_work_log ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, local_work_log: on } : c))}
+              onError={setError}
+            />
+            <LocalThinkingSwitch
+              on={council?.local_thinking ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, local_thinking: on } : c))}
+              onError={setError}
+            />
+            <LocalShapedRepliesSwitch
+              on={council?.local_shaped_replies ?? false}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, local_shaped_replies: on } : c))}
+              onError={setError}
+            />
+            <MeaningSearchSettings
+              on={council?.meaning_search ?? false}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, meaning_search: on } : c))}
+              onError={setError}
+            />
             <div className="section-label">Rule books</div>
             <p className="muted small">
               The standards your AIs work to: coding, Git and CI, security, UI, verification and more. Local AIs get the core rules with
@@ -7016,9 +7882,20 @@ export default function App() {
             <div className="row">
               <button type="button" className="btn" aria-haspopup="dialog" onClick={() => setShowRuleBooks(true)}>Rule books…</button>
             </div>
+              <FeatureSettings pane="access" />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-council">
                 <h3 id="settings-council">Council and automation</h3>
+            <GuidesSwitch
+              on={council?.guides_on_demand ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, guides_on_demand: on } : c))}
+              onError={setError}
+            />
+            <ShortHistorySwitch
+              on={council?.short_history ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, short_history: on } : c))}
+              onError={setError}
+            />
                 <div className="section-label">Council memory</div>
             <p className="muted small">
               Notes every AI receives in every conversation. They add to it with a REMEMBER: line; you can edit or clear it
@@ -7039,7 +7916,8 @@ export default function App() {
                 Save memory
               </button>
             </div>
-            <MemoryInspector conversation={current} agents={members.length ? members : agents} />
+            {/* This panel asks the app directly, so it is left out while the demo plays in the app. */}
+            {!(IN_SHELL && demoTour) && <MemoryInspector conversation={current} agents={members.length ? members : agents} />}
             <div className="section-label">Auto-continue</div>
             <label className="toggle">
               <input type="checkbox" checked={council?.auto_continue ?? true} onChange={(e) => toggleAutoContinue(e.target.checked)} />
@@ -7090,6 +7968,7 @@ export default function App() {
                 })}
               </ul>
             )}
+              <FeatureSettings pane="council" />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-tools">
                 <h3 id="settings-tools">Tools and terminal</h3>
@@ -7097,7 +7976,9 @@ export default function App() {
             <Suspense fallback={null}>
               <OfflineSkills copyText={copyText} />
               <EnvironmentAudit key={current ?? ""} conversation={current ?? undefined} />
+              <McpServers />
               <NetworkDisplays />
+              <AppHarness pilots={pilots} />
             </Suspense>
             <ToolsSettings
               ais={members.map((a) => ({ id: a.id, name: a.name }))}
@@ -7119,14 +8000,17 @@ export default function App() {
               <span className="muted small">{cli ? (cli.installed ? `Installed: ${cli.path}` : "Not installed yet") : ""}</span>
             </div>
             {cli?.note && <pre className="cli-note small">{cli.note}</pre>}
+              <FeatureSettings pane="tools" />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-voice-packs">
                 <h3 id="settings-voice-packs">Voice &amp; audio packs</h3>
                 <VoicePacksSettings agents={members.length ? members : agents} preview={(agent, name) => speakerRef.current?.preview(agent, name)} />
+              <FeatureSettings pane="voice-packs" />
               </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-model-packs">
                 <h3 id="settings-model-packs">Model packs &amp; offline training</h3>
                 <TrainingPacks events={events} conversation={current} onModelChanged={refreshAgents} />
+              <FeatureSettings pane="model-packs" />
               </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-connections">
                 <h3 id="settings-connections">Connections</h3>
@@ -7136,6 +8020,7 @@ export default function App() {
             <VoiceSettings agents={members.length ? members : agents} preview={(agent, name) => speakerRef.current?.preview(agent, name)} />
             <div className="section-label">Multi-Computer Sync (Mac &amp; Windows)</div>
             <LinkSettings />
+              <FeatureSettings pane="connections" />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-application">
                 <h3 id="settings-application">App and updates</h3>
@@ -7145,7 +8030,22 @@ export default function App() {
                 ? `Press ${OS === "mac" ? "Command+Option" : "Ctrl+Alt"}+Space to bring Consilium forward and focus the current draft.`
                 : "The global quick-summon shortcut is unavailable on this computer."}
             </p>
+            <div className="section-label">Demo</div>
+            <p className="muted small">
+              Watch Consilium build a 3D T. rex for a video game, or make a short anime film, start to finish. The conversation is scripted; every card, button and file in it is the app itself. Nothing you have here is touched, and the AIs' own work carries on.
+            </p>
+            <button type="button" className="btn" onClick={() => playDemo(currentRef.current, draftBox.current?.get() ?? "")}>
+              ▶ Play the demo
+            </button>{" "}
+            <button type="button" className="btn" onClick={() => playDemo(currentRef.current, draftBox.current?.get() ?? "", "anime")}>
+              ▶ Play the anime demo
+            </button>
             <div className="section-label">Updates</div>
+            <div className="row wrap">
+              <span className="muted small">{repository ?? "No update repository connected"}</span>
+              <button className="btn ghost" disabled={updating || downloadingUpdate || requestingInstallers}
+                onClick={() => setChooseRepository(true)}>{repository ? "Change repository" : "Connect my repository"}</button>
+            </div>
             <label className="toggle">
               <input
                 type="checkbox"
@@ -7211,7 +8111,7 @@ export default function App() {
               >
                 {updating ? "Updating…" : staged ? `Update Now · ${staged.version}` : "Update Now"}
               </button>
-              <button title="Open the list of all Consilium releases on GitHub" className="link" onClick={() => openUrl(RELEASES_URL)}>
+              <button title="Open the releases in your GitHub repository" className="link" disabled={!repository} onClick={() => void openUpdateLink(RELEASES_URL)}>
                 All releases
               </button>
               <span className="muted update-status">
@@ -7221,10 +8121,10 @@ export default function App() {
             </div>
             {downloadError && <p className="error small" role="status">{downloadError}</p>}
             <div className="row wrap">
-              <button className="btn ghost" disabled={requestingInstallers} onClick={() => void buildInstallers()}>
+              <button className="btn ghost" disabled={requestingInstallers || !repository} onClick={() => void buildInstallers()}>
                 {requestingInstallers ? "Requesting installer builds…" : "Build draft installers"}
               </button>
-              <button className="link" onClick={() => openUrl("https://github.com/Ag3nt47/consilium-ai/actions/workflows/release.yml")}>
+              <button className="link" disabled={!repository} onClick={() => void openUpdateLink(`https://github.com/${repository}/actions/workflows/release.yml`)}>
                 Installer builds
               </button>
             </div>
@@ -7267,10 +8167,12 @@ export default function App() {
               Conversations stay on this computer. CLI agents use their provider's existing sign-in.
               Optional API-agent keys are stored locally.
             </p>
+              <FeatureSettings pane="application" />
             <Suspense fallback={null}>
               <UpgradeProgress />
             </Suspense>
             </section>
+              <FeatureSettingsPanes />
             </div>
             <div className="row end settings-footer">
               <button title="Close Settings" className="btn primary" onClick={() => setShowSettings(false)}>
@@ -7292,6 +8194,10 @@ export default function App() {
             <button className="btn ghost add-choice" onClick={() => setAddPanel("device")}>
               <span aria-hidden="true">💻</span> Connect a device
               <small>Pair a Windows or Mac computer and test the connection.</small>
+            </button>
+            <button className="btn ghost add-choice" onClick={() => setAddPanel("harness")}>
+              <span aria-hidden="true">🧰</span> Add New Harnesses
+              <small>Add a workflow or app to the Council and choose a cloud or local AI to run it.</small>
             </button>
             <div className="row end"><button className="btn ghost" onClick={closeAddPanel}>Cancel</button></div>
           </div>
@@ -7505,23 +8411,23 @@ export default function App() {
           </div>
         </div>
       )}
-      {confirmDelete && meta && (
-        <div className="modal-backdrop" onClick={() => setConfirmDelete(false)}>
+      {confirmDelete && (
+        <div className="modal-backdrop" onClick={() => setConfirmDelete(null)}>
           <div
             className="modal confirm-modal"
             role="alertdialog"
             aria-labelledby="confirm-delete-title"
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
-              if (e.key === "Escape") setConfirmDelete(false);
+              if (e.key === "Escape") setConfirmDelete(null);
             }}
           >
             <h2 id="confirm-delete-title">Delete this conversation?</h2>
             <p>
-              <strong>{meta.title}</strong> and all of its messages will be deleted permanently. This can't be undone.
+              <strong>{confirmDelete.title}</strong> and all of its messages will be deleted permanently. This can't be undone.
             </p>
             <div className="confirm-actions">
-              <button className="btn" autoFocus onClick={() => setConfirmDelete(false)} title="Keep the conversation">
+              <button className="btn" autoFocus onClick={() => setConfirmDelete(null)} title="Keep the conversation">
                 Cancel
               </button>
               <button className="btn danger" onClick={deleteConfirmed} title="Delete the conversation permanently">
@@ -7826,6 +8732,8 @@ export default function App() {
               </div>
             ) : null}
             <div className="row end">
+              <FeatureSlot name="usage-actions" />
+              <ScorecardButton conversation={current} members={members} agents={agents} />
               <button title="Close the Usage panel" className="btn primary" onClick={() => setShowUsage(false)}>
                 Done
               </button>
@@ -7833,6 +8741,30 @@ export default function App() {
           </div>
         </div>
       )}
+      {showInbox && (
+        <ApprovalInbox waiting={inbox.waiting} failed={inbox.failed} agents={agents} onDecide={decideWaiting} onRefresh={inbox.refresh}
+          onShow={(conversation, event) => { setShowInbox(false); openSearchResult(conversation, event); }} onClose={() => setShowInbox(false)} />
+      )}
+      {showCatchUp && (
+        <CatchUpPanel offer={catchUp.offer} waiting={inbox.waiting?.total ?? 0} agents={agents}
+          onShow={(conversation, event) => { setShowCatchUp(false); catchUp.dismiss(); openSearchResult(conversation, event); }}
+          onWaiting={() => { setShowCatchUp(false); catchUp.dismiss(); inbox.refresh(); setShowInbox(true); }}
+          onClose={() => { setShowCatchUp(false); catchUp.dismiss(); }} />
+      )}
+      {showMission && current && (
+        <MissionPanel key={current} conversation={current} missions={mission.missions} failed={mission.failed} agents={agents}
+          targets={composerTargets().to} workspace={meta?.workspace ?? null} autoRun={autoRunOn} busy={busy} waiting={waitingHere}
+          onRefresh={mission.refresh} onWaiting={() => { setShowMission(false); inbox.refresh(); setShowInbox(true); }}
+          onNight={() => { setShowMission(false); setShowNight(true); }} onClose={() => setShowMission(false)} />
+      )}
+      {showNight && (
+        <NightShiftPanel key={current ?? ""} conversation={current} workspace={meta?.workspace ?? null} view={night.view} failed={night.failed} agents={agents}
+          onRefresh={night.refresh} onOpen={(id) => { setShowNight(false); setCurrent(id); }} onClose={() => setShowNight(false)} />
+      )}
+      {showSearch && (
+        <ConversationSearch agents={agents} current={current} onOpen={openSearchResult} onClose={() => setShowSearch(false)} />
+      )}
+      <FeaturePanels />
       {showPalette && (
         <div className="palette-backdrop" onClick={() => setShowPalette(false)}>
           <div className="palette-modal" onClick={(e) => e.stopPropagation()}>
@@ -7878,7 +8810,7 @@ export default function App() {
                       cmd.run();
                       setShowPalette(false);
                     }}
-                    onMouseEnter={() => setPaletteIndex(idx)}
+                    onMouseMove={() => setPaletteIndex(idx)}
                   >
                     <span>{cmd.name}</span>
                     {cmd.hint && <small>{cmd.hint}</small>}
@@ -7889,7 +8821,16 @@ export default function App() {
           </div>
         </div>
       )}
+      <OllamaCard conversation={current} onChanged={refreshAgentsAfterPower}
+        onAsk={current ? (text) => {
+          // The AIs that need Ollama cannot answer this one.
+          const to = composerTargets().to.filter((id) => !agents.some((agent) => agent.id === id && agent.local_power));
+          if (!to.length) return Promise.reject(new Error("Choose a cloud AI in the message box first."));
+          ownSendRef.current = true;
+          return api.send(current, text, to, 1).then(showSentMessage);
+        } : null} />
       {toast && <div className="toast">{toast}</div>}
+      {IN_APP && <CleanupNotifications />}
     </div>
   );
 }

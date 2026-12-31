@@ -7,6 +7,8 @@ export interface WorkspacePane {
   lastChangedAt: number | null;
   pendingActor: string | null;
   pendingAt: number | null;
+  /** True when only a linked computer named the file, so it may not exist here. Absent when unknown. */
+  linked?: boolean;
 }
 
 export interface WorkspaceLayout {
@@ -40,6 +42,7 @@ export function workspacePaneLabel(path: string): string;
 export function workspaceMapEmbedUrl(target: { latitude: number; longitude: number; zoom: number }): string;
 export function workspaceAddressFromEntry(raw: unknown): string | null;
 export function workspaceIsOpen(layout: WorkspaceLayout): boolean;
+export function toggleWorkspace(layout: WorkspaceLayout): WorkspaceLayout;
 export function workspaceHasFiles(layout: WorkspaceLayout): boolean;
 export function normalizeWorkspacePath(raw: unknown): string | null;
 export function parseWorkspaceCommands(text: string): WorkspaceCommand[];
@@ -53,6 +56,8 @@ export function recordWorkspaceRevision(layout: WorkspaceLayout, path: string, r
 export function closeWorkspacePane(layout: WorkspaceLayout, path: string): WorkspaceLayout;
 export function resolveWorkspacePane(layout: WorkspaceLayout, requested: string, resolved: string): WorkspaceLayout;
 export function moveWorkspacePane(layout: WorkspaceLayout, path: string, offset: number): WorkspaceLayout;
-export function applyWorkspaceEvents(layout: WorkspaceLayout, events: Array<{ seq: number; ts?: number; kind: string; sender: string; text: string }>): WorkspaceLayout;
+export function applyWorkspaceEvents(layout: WorkspaceLayout, events: Array<{ seq: number; ts?: number; kind: string; sender: string; text: string; source_event?: string | null }>): WorkspaceLayout;
+export function linkedPaneMissingNotice(pane: WorkspacePane, error: string | null): string | null;
+export function openLinkedCopy(layout: WorkspaceLayout, path: string, owner: string, title?: string | null): WorkspaceLayout;
 export function visibleWorkspacePanes(layout: WorkspaceLayout): WorkspacePane[];
 export function workspaceOverflowPanes(layout: WorkspaceLayout): WorkspacePane[];

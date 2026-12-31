@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, Window};
 use tauri_plugin_dialog::{
     DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
 };
@@ -95,6 +95,11 @@ static REVIEWING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn initialize(app: AppHandle) {
     let _ = APP.set(app);
+}
+
+/// The running app, for the parts of it that show a dialog without a command of the window.
+pub(crate) fn app() -> Option<&'static AppHandle> {
+    APP.get()
 }
 
 fn waiting() -> &'static Mutex<HashMap<String, Waiting>> {
@@ -363,7 +368,7 @@ impl Drop for ReviewGuard {
 }
 
 async fn confirm(
-    window: &WebviewWindow,
+    window: &Window,
     identity: &ProcessIdentity,
     destination: &str,
     peer: Option<&str>,
@@ -389,7 +394,7 @@ async fn confirm(
 }
 
 async fn native_confirm(
-    window: &WebviewWindow,
+    window: &Window,
     title: &str,
     detail: String,
     action: &str,
@@ -417,7 +422,7 @@ async fn native_confirm(
 }
 
 async fn confirm_policy(
-    window: &WebviewWindow,
+    window: &Window,
     proposal: &Proposal,
     destination: &str,
     peer: Option<&str>,
@@ -701,7 +706,7 @@ async fn approved_stop(
 /// Only the app's main native window can originate a human stop request. A remote host still
 /// reviews the precise instance independently before its own native process operation.
 pub(crate) async fn request_stop(
-    window: WebviewWindow,
+    window: Window,
     node: Option<String>,
     target: ProcessTarget,
 ) -> Result<ActionResult, String> {
@@ -762,7 +767,7 @@ pub(crate) async fn request_stop(
 }
 
 pub(crate) async fn request_policy(
-    window: WebviewWindow,
+    window: Window,
     node: Option<String>,
     action: PolicyAction,
     subject: PolicySubject,
@@ -912,7 +917,7 @@ async fn review_remote_policy(
         Ok(Err(error)) => return failed(&error),
         Err(error) => return failed(&error.to_string()),
     }
-    let Some(window) = APP.get().and_then(|app| app.get_webview_window("main")) else {
+    let Some(window) = APP.get().and_then(|app| app.get_window("main")) else {
         return failed("The owning computer has no native review window.");
     };
     if !review.current() {
@@ -967,7 +972,7 @@ async fn review_remote_stop(
             "The process changed or exited before review. Refresh the process inventory.",
         );
     }
-    let Some(window) = APP.get().and_then(|app| app.get_webview_window("main")) else {
+    let Some(window) = APP.get().and_then(|app| app.get_window("main")) else {
         return failed("The owning computer has no native review window.");
     };
     if !review.current() {

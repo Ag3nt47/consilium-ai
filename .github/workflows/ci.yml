@@ -47,8 +47,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15-intel, windows-latest]
-    runs-on: ${{ matrix.os }}
+        os: [ubuntu-22.04, macos-26-intel, windows-latest]
+    # If GitHub cannot allocate Intel hardware, a rerun uses the Apple Silicon pool.
+    runs-on: ${{ matrix.os == 'macos-26-intel' && github.run_attempt > 1 && 'macos-26' || matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -70,8 +71,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15-intel, windows-latest]
-    runs-on: ${{ matrix.os }}
+        os: [ubuntu-22.04, macos-26-intel, windows-latest]
+    # If GitHub cannot allocate Intel hardware, a rerun uses the Apple Silicon pool.
+    runs-on: ${{ matrix.os == 'macos-26-intel' && github.run_attempt > 1 && 'macos-26' || matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -93,6 +95,9 @@ jobs:
       - name: Voice playback and interruption
         if: runner.os == 'Windows' || runner.os == 'macOS'
         run: node --test tests/voice-playback.test.mjs
+      - name: Mesh VPN diagnostics and undo
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        run: node --test tests/mesh-vpn-repair.test.mjs
       - name: Tests
         working-directory: src-tauri
         run: cargo test --locked

@@ -12,7 +12,7 @@
 //! probe of each kind runs at a time, and results are cached by
 //! cost: a few seconds for cheap probes, a minute for `system_profiler`, which takes seconds.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,45 @@ mod ethernet;
 mod windows_radio;
 #[cfg(any(target_os = "linux", test))]
 mod linux_radio;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct BackupWifiProfile {
+    pub interface_id: String,
+    pub name: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct BackupWifiOption {
+    pub profile: BackupWifiProfile,
+    pub adapter: String,
+}
+
+pub(crate) fn backup_wifi_profiles() -> Result<Vec<BackupWifiOption>, String> {
+    #[cfg(windows)]
+    return windows_radio::profiles();
+    #[cfg(not(windows))]
+    Err("The saved Wi-Fi profile picker is available on Windows.".into())
+}
+
+#[cfg(windows)]
+pub(crate) fn wired_connected() -> Option<bool> {
+    ethernet::probe().map(|status| status.connected)
+}
+
+#[cfg(windows)]
+pub(crate) fn join_backup_wifi(
+    profile: &BackupWifiProfile,
+    authorized: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    let outcome = windows_radio::join(profile, authorized);
+    if !authorized.is_cancelled() {
+        *RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()) = outcome.as_ref().err().cloned();
+        if matches!(outcome, Ok(true)) {
+            *WIFI_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+    outcome
+}
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 pub struct EthernetStatus {
@@ -43,14 +82,16 @@ pub struct WifiStatus {
     pub ethernet: Option<EthernetStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ethernet_recovery_detail: Option<String>,
 }
 
 impl WifiStatus {
     fn off() -> Self {
-        Self { connected: false, percent: 0, rssi_dbm: None, link_mbps: None, ethernet: None, recovery_detail: None }
+        Self { connected: false, percent: 0, rssi_dbm: None, link_mbps: None, ethernet: None, recovery_detail: None, ethernet_recovery_detail: None }
     }
     fn from_dbm(dbm: i32, link_mbps: Option<f64>) -> Self {
-        Self { connected: true, percent: quality_from_dbm(dbm), rssi_dbm: Some(dbm), link_mbps, ethernet: None, recovery_detail: None }
+        Self { connected: true, percent: quality_from_dbm(dbm), rssi_dbm: Some(dbm), link_mbps, ethernet: None, recovery_detail: None, ethernet_recovery_detail: None }
     }
 }
 
@@ -85,6 +126,7 @@ type Cached<T> = Option<(Instant, Duration, T)>;
 static WIFI_CACHE: Mutex<Cached<WifiStatus>> = Mutex::new(None);
 static WIFI_PROBING: Mutex<()> = Mutex::new(());
 static RECOVERY_DETAIL: Mutex<Option<String>> = Mutex::new(None);
+static ETHERNET_RECOVERY_DETAIL: Mutex<Option<String>> = Mutex::new(None);
 static ETHERNET_CACHE: Mutex<Cached<Option<EthernetStatus>>> = Mutex::new(None);
 static ETHERNET_PROBING: Mutex<()> = Mutex::new(());
 
@@ -105,6 +147,7 @@ pub fn sample() -> WifiStatus {
     if !status.connected {
         status.recovery_detail = RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()).clone();
     }
+    status.ethernet_recovery_detail = ETHERNET_RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()).clone();
     status
 }
 
@@ -132,15 +175,72 @@ pub(crate) fn recover_radio_power(
     outcome
 }
 
+/// Enable one administratively disabled physical Ethernet service while a saved peer is offline.
+/// Platform adapters never request elevation themselves: Windows returns access denied and macOS
+/// reports the one-time administrator setup requirement unless Consilium is already authorized.
+/// A successful setter is always followed by an OS readback before the route dialler is woken.
+pub(crate) fn recover_ethernet_power(
+    authorized: tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    let outcome = ethernet::recover(&authorized);
+    if !authorized.is_cancelled() {
+        *ETHERNET_RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()) = outcome.as_ref().err().cloned();
+        if matches!(outcome, Ok(true)) {
+            *ETHERNET_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
+    outcome
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_ethernet_adapters() -> Result<Vec<crate::ethernet_helper::Adapter>, String> {
+    ethernet::windows_adapters()
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_failback_adapters(enrolled: uuid::Uuid) -> Option<Vec<uuid::Uuid>> {
+    ethernet::windows_failback_adapters(enrolled)
+}
+
 /// Turns on the default macOS Wi-Fi interface through Apple's public CoreWLAN
 /// API. The caller decides whether mesh recovery is warranted; this function
 /// never turns a radio off, never changes the joined network, and verifies the
 /// resulting power state before reporting success.
+const RADIO_VERIFY_ATTEMPTS: usize = 8;
+
+#[allow(dead_code)]
+fn recover_radio_with(
+    authorized: &tokio_util::sync::CancellationToken,
+    mut power_on: impl FnMut() -> Result<bool, String>,
+    mut enable: impl FnMut() -> Result<(), String>,
+    mut wait: impl FnMut(),
+) -> Result<bool, String> {
+    if authorized.is_cancelled() {
+        return Err("Automatic Wi-Fi recovery is no longer enabled".into());
+    }
+    if power_on()? {
+        return Ok(false);
+    }
+    if authorized.is_cancelled() {
+        return Err("Automatic Wi-Fi recovery was cancelled before changing the radio".into());
+    }
+    enable()?;
+    for _ in 0..RADIO_VERIFY_ATTEMPTS {
+        wait();
+        if authorized.is_cancelled() {
+            return Err("Automatic Wi-Fi recovery was cancelled while verifying the radio".into());
+        }
+        if power_on()? {
+            return Ok(true);
+        }
+    }
+    Err("Automatic Wi-Fi recovery did not verify that Wi-Fi turned on; use System Settings".into())
+}
+
 #[cfg(target_os = "macos")]
 fn recover_macos_radio_power(
     authorized: &tokio_util::sync::CancellationToken,
 ) -> Result<bool, String> {
-    const VERIFY_ATTEMPTS: usize = 8;
     const VERIFY_PAUSE: Duration = Duration::from_millis(250);
 
     if authorized.is_cancelled() {
@@ -151,28 +251,21 @@ fn recover_macos_radio_power(
     let client = unsafe { objc2_core_wlan::CWWiFiClient::sharedWiFiClient() };
     let interface = unsafe { client.interface() }
         .ok_or("Automatic Wi-Fi recovery could not identify the Mac Wi-Fi interface")?;
-    if unsafe { interface.powerOn() } {
-        return Ok(false);
-    }
-    if authorized.is_cancelled() {
-        return Err("Automatic Wi-Fi recovery was cancelled before changing the radio".into());
-    }
-    // SAFETY: `true` is enable-only. CoreWLAN owns the NSError out-parameter
-    // represented by the binding's Result and retains it on failure.
-    unsafe { interface.setPower_error(true) }.map_err(|error| {
-        format!("Automatic Wi-Fi recovery failed: {error:?}; turn on Wi-Fi in System Settings")
-    })?;
-    for _ in 0..VERIFY_ATTEMPTS {
-        std::thread::sleep(VERIFY_PAUSE);
-        if authorized.is_cancelled() {
-            return Err("Automatic Wi-Fi recovery was cancelled while verifying the radio".into());
-        }
+    recover_radio_with(
+        authorized,
         // SAFETY: Read-only CoreWLAN state query on the same interface object.
-        if unsafe { interface.powerOn() } {
-            return Ok(true);
-        }
-    }
-    Err("Automatic Wi-Fi recovery did not verify that Wi-Fi turned on; use System Settings".into())
+        || Ok(unsafe { interface.powerOn() }),
+        || {
+            // SAFETY: `true` is enable-only. CoreWLAN owns the NSError out-parameter
+            // represented by the binding's Result and retains it on failure.
+            unsafe { interface.setPower_error(true) }.map_err(|error| {
+                format!(
+                    "Automatic Wi-Fi recovery failed: {error:?}; turn on Wi-Fi in System Settings"
+                )
+            })
+        },
+        || std::thread::sleep(VERIFY_PAUSE),
+    )
 }
 
 /// Cache lookup plus single-flight probing; split out so tests can count probe calls.
@@ -200,7 +293,7 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
     run_with_timeout(program, args, PROBE_TIMEOUT)
 }
 
-/// Runs a tool with stdout captured, killing and reaping it if it outlives `timeout`.
+/// Runs a tool with stdout captured, ending it with all it started if it outlives `timeout`.
 #[allow(dead_code)]
 fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
     run_tool(program, args, timeout, None)
@@ -210,45 +303,14 @@ fn run_tool(
     program: &str, args: &[&str], timeout: Duration,
     authorized: Option<&tokio_util::sync::CancellationToken>,
 ) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
     // nmcli state labels must be stable across desktop locales.
     if program == "nmcli" { cmd.env("LC_ALL", "C"); }
     if authorized.is_some_and(|token| token.is_cancelled()) { return None; }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = cmd.spawn().ok()?;
-    // Drain stdout on its own thread so a large report can't fill the pipe and stall the child.
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline && !authorized.is_some_and(|token| token.is_cancelled()) => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    // On timeout the reader is left to finish by itself: a helper the tool spawned could still
-    // hold the pipe open, and joining would block this worker again.
-    let status = status?;
-    let out = reader.join().ok()?;
-    status.success().then(|| String::from_utf8_lossy(&out).into_owned())
+    let limits = crate::one_shot::Limits { time: timeout, keep: crate::one_shot::ANSWER, stop: authorized };
+    let out = crate::one_shot::run_blocking(cmd, limits).ok()?;
+    out.success().then(|| out.stdout.text())
 }
 
 #[cfg(target_os = "macos")]
@@ -345,7 +407,7 @@ fn parse_netsh(text: &str) -> Option<WifiStatus> {
     let percent = percent.min(100);
     // Inverse of the quality mapping, so the tooltip can still show an approximate dBm.
     let dbm = i32::from(percent) / 2 - 100;
-    Some(WifiStatus { connected: true, percent, rssi_dbm: Some(dbm), link_mbps: rate, ethernet: None, recovery_detail: None })
+    Some(WifiStatus { connected: true, percent, rssi_dbm: Some(dbm), link_mbps: rate, ethernet: None, recovery_detail: None, ethernet_recovery_detail: None })
 }
 
 /// `/proc/net/wireless`: `wlan0: 0000   54.  -56.  -256 ...` (level in dBm on modern drivers).
@@ -373,6 +435,69 @@ fn parse_iw_rate(text: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_recovery_does_not_write_when_wifi_is_already_on() {
+        let authorized = tokio_util::sync::CancellationToken::new();
+        let enable_calls = std::cell::Cell::new(0);
+        let outcome = recover_radio_with(
+            &authorized,
+            || Ok(true),
+            || {
+                enable_calls.set(enable_calls.get() + 1);
+                Ok(())
+            },
+            || {},
+        );
+
+        assert_eq!(outcome, Ok(false));
+        assert_eq!(enable_calls.get(), 0);
+    }
+
+    #[test]
+    fn radio_recovery_enables_and_verifies_a_mocked_wifi_state_change() {
+        let authorized = tokio_util::sync::CancellationToken::new();
+        let powered = std::cell::Cell::new(false);
+        let enable_calls = std::cell::Cell::new(0);
+        let read_calls = std::cell::Cell::new(0);
+        let outcome = recover_radio_with(
+            &authorized,
+            || {
+                read_calls.set(read_calls.get() + 1);
+                Ok(powered.get())
+            },
+            || {
+                enable_calls.set(enable_calls.get() + 1);
+                powered.set(true);
+                Ok(())
+            },
+            || {},
+        );
+
+        assert_eq!(outcome, Ok(true));
+        assert_eq!(enable_calls.get(), 1);
+        assert_eq!(read_calls.get(), 2);
+    }
+
+    #[test]
+    fn radio_recovery_bounds_mocked_state_verification() {
+        let authorized = tokio_util::sync::CancellationToken::new();
+        let read_calls = std::cell::Cell::new(0);
+        let wait_calls = std::cell::Cell::new(0);
+        let outcome = recover_radio_with(
+            &authorized,
+            || {
+                read_calls.set(read_calls.get() + 1);
+                Ok(false)
+            },
+            || Ok(()),
+            || wait_calls.set(wait_calls.get() + 1),
+        );
+
+        assert!(outcome.unwrap_err().contains("did not verify"));
+        assert_eq!(wait_calls.get(), RADIO_VERIFY_ATTEMPTS);
+        assert_eq!(read_calls.get(), RADIO_VERIFY_ATTEMPTS + 1);
+    }
 
     #[test]
     fn quality_follows_the_windows_mapping() {
@@ -451,6 +576,7 @@ mod tests {
         let wifi_only = serde_json::to_value(&status).unwrap();
         assert_eq!(wifi_only["ethernet"], serde_json::Value::Null);
         status.ethernet = Some(EthernetStatus { connected: false, link_mbps: None });
+        status.ethernet_recovery_detail = Some("one-time permission required".into());
         let disconnected = serde_json::to_value(&status).unwrap();
         assert_eq!(
             disconnected["ethernet"],
@@ -458,6 +584,7 @@ mod tests {
         );
         assert_eq!(disconnected["connected"], wifi_only["connected"]);
         assert_eq!(disconnected["percent"], wifi_only["percent"]);
+        assert_eq!(disconnected["ethernet_recovery_detail"], "one-time permission required");
     }
 
     #[cfg(unix)]

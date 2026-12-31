@@ -48,6 +48,13 @@ mod probe_status;
 #[path = "link_compute_routes.rs"]
 mod compute_routes;
 
+#[path = "link_hybrid.rs"]
+pub(crate) mod hybrid;
+
+#[cfg(windows)]
+#[path = "link_wired_failback.rs"]
+mod wired_failback;
+
 pub const PORT: u16 = 8470;
 const HEARTBEAT: Duration = Duration::from_millis(1500);
 const DEAD_AFTER_MS: u64 = 4_000;
@@ -79,6 +86,32 @@ const AI_STATUS_FRAME_LIMIT: u64 = 16 * 1024;
 /// gets a bounded enable attempt while ordinary PeerLink authentication keeps
 /// retrying; flapping hardware never creates a hot loop.
 const RADIO_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
+#[cfg(any(windows, test))]
+const WIRED_LOSS_DEBOUNCE: Duration = Duration::from_secs(5);
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WiredLoss {
+    saw_carrier: bool,
+    down_since: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl WiredLoss {
+    fn observe(&mut self, connected: Option<bool>, now: Instant) -> bool {
+        match connected {
+            Some(true) => {
+                self.saw_carrier = true;
+                self.down_since = None;
+            }
+            Some(false) if self.saw_carrier => {
+                return now.duration_since(*self.down_since.get_or_insert(now)) >= WIRED_LOSS_DEBOUNCE;
+            }
+            _ => self.down_since = None,
+        }
+        false
+    }
+}
 
 /// The authenticated protocol consumes bytes independently of the physical transport.
 pub trait LinkIo: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -566,6 +599,8 @@ pub struct LinkConfig {
     pub node_id: String,
     pub name: String,
     pub peers: Vec<Peer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_wifi: Option<crate::wifi::BackupWifiProfile>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -574,6 +609,8 @@ pub struct PeerView {
     pub name: String,
     pub connected: bool,
     pub supports_lan_notes: bool,
+    /// Whether the current session has the post-quantum layer (see `hybrid`).
+    pub hybrid: bool,
     pub route: Option<String>,
     pub local_interface: Option<String>,
     pub route_evidence: Option<RouteEvidence>,
@@ -700,6 +737,8 @@ enum Wire {
     PairStart { node_id: String, name: String, port: u16, spake: String },
     PairConfirm { mac: String },
     Sealed { from: String, n: String, c: String },
+    /// Only in a session that agreed on it (see `hybrid`).
+    Hybrid { c: String },
 }
 
 #[derive(Clone, Copy)]
@@ -714,6 +753,25 @@ struct Pending {
     expires_ms: u64,
     failures: u32,
     busy: bool,
+}
+
+enum SessionAdmission {
+    Reconnect { generation: u64, _pending: oneshot::Sender<()> },
+    #[cfg(any(windows, test))]
+    WiredFailback { generation: u64 },
+}
+
+impl SessionAdmission {
+    fn allows(&self, state: Option<&PeerState>) -> bool {
+        let Some(state) = state else { return false };
+        match self {
+            Self::Reconnect { generation, .. } => state.generation == *generation && state.tx.is_none(),
+            #[cfg(any(windows, test))]
+            // The peer can close Wi-Fi after replying on Ethernet, before we publish the
+            // replacement. Ordinary closure preserves the generation. Stop advances it.
+            Self::WiredFailback { generation } => state.generation == *generation,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -731,6 +789,8 @@ struct PeerState {
     outbox: VecDeque<PeerPacket>,
     supports_lan_notes: bool,
     supports_voice_frames: bool,
+    /// Whether the current session has the post-quantum layer.
+    hybrid: bool,
     cleanup_clock: Option<CleanupClock>,
     /// From the peer's latest heartbeat: Signal is running there, and when it was last used.
     signal_on: bool,
@@ -1017,6 +1077,10 @@ struct Inner {
     running: Mutex<Option<CancellationToken>>,
     // Single-flight across startup, reconnect retries and overlapping service generations.
     radio_recovery: tokio::sync::Mutex<Option<Instant>>,
+    #[cfg(windows)]
+    backup_wifi: tokio::sync::watch::Sender<Option<crate::wifi::BackupWifiProfile>>,
+    #[cfg(windows)]
+    wifi_fallback: Arc<tokio::sync::Mutex<()>>,
     /// Counts link starts; changed under the `running` lock so readers see it with the token.
     run: AtomicU64,
     error: Mutex<Option<String>>,
@@ -1122,7 +1186,9 @@ impl Link {
         let cfg_path = dir.join("link.json");
         let mut cfg: LinkConfig = match std::fs::read(&cfg_path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("link.json: {e}"))?,
-            Err(_) => LinkConfig::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => LinkConfig::default(),
+            // Any other error may pass. Starting new here would forget every paired computer.
+            Err(e) => return Err(format!("link.json: {e}")),
         };
         if cfg.node_id.is_empty() {
             cfg.node_id = format!("node-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
@@ -1179,6 +1245,8 @@ impl Link {
             inbox_write: Mutex::new(()),
             receive_order: Mutex::new(()),
             cfg_path,
+            #[cfg(windows)]
+            backup_wifi: tokio::sync::watch::channel(cfg.backup_wifi.clone()).0,
             cfg: Mutex::new(cfg),
             pending: Mutex::new(None),
             peers: Mutex::new(peers),
@@ -1188,6 +1256,8 @@ impl Link {
             seq: AtomicU64::new(now_ms()),
             running: Mutex::new(None),
             radio_recovery: tokio::sync::Mutex::new(None),
+            #[cfg(windows)]
+            wifi_fallback: Arc::new(tokio::sync::Mutex::new(())),
             run: AtomicU64::new(0),
             error: Mutex::new(None),
             wake_dial: Notify::new(),
@@ -1201,6 +1271,27 @@ impl Link {
 
     pub fn enabled(&self) -> bool {
         self.0.cfg.lock().unwrap().enabled
+    }
+
+    pub(crate) fn backup_wifi(&self) -> Option<crate::wifi::BackupWifiProfile> {
+        self.0.cfg.lock().unwrap().backup_wifi.clone()
+    }
+
+    pub(crate) fn set_backup_wifi(
+        &self,
+        profile: Option<crate::wifi::BackupWifiProfile>,
+    ) -> Result<(), String> {
+        let mut cfg = self.0.cfg.lock().unwrap();
+        if cfg.backup_wifi == profile {
+            return Ok(());
+        }
+        let mut updated = cfg.clone();
+        updated.backup_wifi = profile;
+        self.save(&updated)?;
+        *cfg = updated;
+        #[cfg(windows)]
+        let _ = self.0.backup_wifi.send_replace(cfg.backup_wifi.clone());
+        Ok(())
     }
 
     /// The watchdog can still check the atomic delivery counters while a link lock is busy.
@@ -1325,6 +1416,10 @@ impl Link {
                     tokio::spawn(async move { let _ = me.accept_connection(connection, token).await; });
                 }
             });
+        }
+        #[cfg(windows)]
+        if !cfg!(test) {
+            tokio::spawn(self.clone().supervise_wifi_fallback(token.clone()));
         }
         let me = self.clone();
         tokio::spawn(async move { me.supervise(token).await });
@@ -1690,6 +1785,7 @@ impl Link {
                         name: p.name.clone(),
                         connected: s.is_some_and(|s| s.tx.is_some()),
                         supports_lan_notes: s.is_some_and(|s| s.tx.is_some() && s.supports_lan_notes),
+                        hybrid: s.is_some_and(|s| s.tx.is_some() && s.hybrid),
                         route: s.and_then(|s| s.tx.as_ref().and(s.route.clone())),
                         local_interface: s.filter(|s| s.tx.is_some()).and_then(|s| s.local_interface.clone()),
                         route_evidence: s.filter(|s| s.tx.is_some()).and_then(|s| s.route_evidence.clone()),
@@ -1840,6 +1936,7 @@ impl Link {
                         "build": crate::build_id::Build::this(),
                         "council": ai.council,
                         "read": ai.read,
+                        "mesh": crate::mesh::heartbeat(),
                         "addrs": self.local_addrs(true),
                     }),
                     &key,
@@ -2702,13 +2799,16 @@ impl Link {
         write_private(&self.0.outbox_path, &serde_json::to_vec(&q).map_err(|e| e.to_string())?)
     }
 
+    /// The sender keeps the packet and sends it again; the person is told what stopped it.
+    fn not_filed(&self, what: &str, error: &str) {
+        crate::saved::problem(&self.0.inbox_path, &format!("A message from a linked computer could not be {what} here: {error}. It will be sent again."));
+    }
+
     fn append_inbox(&self, packet: &PeerPacket) -> Result<(), String> {
         let _writing = self.0.inbox_write.lock().unwrap();
-        let mut line = serde_json::to_vec(packet).map_err(|e| e.to_string())?;
-        line.push(b'\n');
+        let line = serde_json::to_vec(packet).map_err(|e| e.to_string())?;
         let mut options = std::fs::OpenOptions::new();
-        // Use ordinary read/write access rather than append-only access: Windows denies
-        // `set_len` on an append-only handle when repairing an interrupted final record.
+        // Read and write, as `append_line_to` needs.
         options.create(true).read(true).write(true);
         #[cfg(unix)]
         {
@@ -2716,10 +2816,7 @@ impl Link {
             options.mode(0o600);
         }
         let mut f = open_with_retry(&options, &self.0.inbox_path)?;
-        repair_partial_line(&mut f)?;
-        f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-        f.write_all(&line).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())
+        crate::saved::append_line_to(&mut f, &line).map_err(|e| e.to_string())
     }
 
     // ---- internals ----------------------------------------------------------------------------
@@ -2765,8 +2862,7 @@ impl Link {
         loop {
             tokio::select! {
                 _ = token.cancelled() => return,
-                accepted = listener.accept() => {
-                    let Ok((stream, from)) = accepted else { continue };
+                (stream, from) = crate::listening::next_connection(&listener) => {
                     let me = self.clone();
                     let t = token.clone();
                     tokio::spawn(async move {
@@ -2836,10 +2932,13 @@ impl Link {
                 self.learn_addrs(&peer, h, from, false);
                 let (me, _) = self.me();
                 let mine = random_hex(16);
-                let reply = self.hello(&me, &key, &their_nonce, &mine)?;
+                let (answer, layer) = h.get("hybrid").filter(|_| self.hybrid_on()).and_then(|offer| hybrid::accept(Some(offer), &hybrid::Context {
+                    pair: &key, dialler: &peer.node_id, acceptor: &me, nonces: [&nonce, &their_nonce],
+                })).unzip();
+                let reply = self.hello(&me, &key, &their_nonce, &mine, answer)?;
                 let line = seal(&me, &key, &reply)?;
                 w.write_all(format!("{line}\n").as_bytes()).await.map_err(|e| e.to_string())?;
-                self.session(peer, key, r, w, route, evidence, None, token, None).await;
+                self.session(peer, (key, layer), r, w, route, evidence, None, token, None).await;
                 Ok(())
             }
             _ => Err("unexpected first frame".into()),
@@ -2965,14 +3064,16 @@ impl Link {
         Ok(Peer { key: hex(&link_key(&shared, &my_id, &their_id)), node_id: their_id, name: clean_name(&name), addrs: vec![] })
     }
 
-    fn hello(&self, me: &str, key: &[u8], challenge: &str, nonce: &str) -> Result<PeerPacket, String> {
+    fn hello(&self, me: &str, key: &[u8], challenge: &str, nonce: &str, hybrid: Option<Value>) -> Result<PeerPacket, String> {
         let (_, name) = self.me();
+        let mut hello = json!({ "challenge": challenge, "nonce": nonce, "name": name, "addrs": self.local_addrs(true) });
+        if let Some(hybrid) = hybrid { hello["hybrid"] = hybrid; }
         PeerPacket::signed(
             me,
             now_ms(),
             PacketKind::Heartbeat,
             self.0.seq.fetch_add(1, Ordering::SeqCst),
-            json!({ "hello": { "challenge": challenge, "nonce": nonce, "name": name, "addrs": self.local_addrs(true) } }),
+            json!({ "hello": hello }),
             key,
         )
     }
@@ -2992,7 +3093,7 @@ impl Link {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).filter_map(|s| {
                 bluetooth_address(s).map(|address| format!("rfcomm://{address}"))
-                    .or_else(|| s.parse::<SocketAddr>().ok().filter(&ok).map(|address| address.to_string()))
+                    .or_else(|| s.parse::<SocketAddr>().ok().filter(ok).map(|address| address.to_string()))
             }).take(8).collect())
             .unwrap_or_default();
         // Scope IDs belong to the announcing host. Use only the scope observed on
@@ -3037,6 +3138,8 @@ impl Link {
         let mut backoff: HashMap<String, (Duration, u64)> = HashMap::new();
         let mut pending_dials: HashMap<String, oneshot::Receiver<()>> = HashMap::new();
         let mut next_radio_recovery = Instant::now();
+        #[cfg(windows)]
+        let mut next_wired_failback = Instant::now();
         let mut route_offsets = HashMap::new();
         let mut discovered = Vec::new();
         let mut discovery_generation = 0_u64;
@@ -3063,6 +3166,13 @@ impl Link {
                 let recovering = self.clone();
                 let recovery_token = token.clone();
                 tokio::spawn(async move { recovering.recover_radios(recovery_token).await });
+            }
+            #[cfg(windows)]
+            if !cfg!(test) && !peers.is_empty() && Instant::now() >= next_wired_failback {
+                next_wired_failback = Instant::now() + RADIO_RECOVERY_COOLDOWN;
+                let link = self.clone();
+                let running = token.clone();
+                tokio::spawn(async move { link.try_wired_failback(running).await });
             }
             pending_dials.retain(|_, dial| {
                 matches!(dial.try_recv(), Err(oneshot::error::TryRecvError::Empty))
@@ -3190,6 +3300,68 @@ impl Link {
         }
     }
 
+    #[cfg(windows)]
+    async fn supervise_wifi_fallback(self, token: CancellationToken) {
+        let mut profiles = self.0.backup_wifi.subscribe();
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut wired = WiredLoss::default();
+        let mut next_attempt = Instant::now();
+        let mut worker = None::<(CancellationToken, tokio::task::JoinHandle<Result<bool, String>>)>;
+        loop {
+            let selected = profiles.borrow().clone();
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return,
+                changed = profiles.changed() => {
+                    if changed.is_err() { return; }
+                    if let Some((attempt, _)) = &worker { attempt.cancel(); }
+                    wired = WiredLoss::default();
+                    next_attempt = Instant::now();
+                    continue;
+                }
+                _ = interval.tick(), if selected.is_some() => {}
+            }
+            let Some(profile) = selected else { continue; };
+            let carrier = tokio::task::spawn_blocking(crate::wifi::wired_connected).await.ok().flatten();
+            // Cancellation may have arrived during the native read.
+            if token.is_cancelled() { return; }
+            if profiles.has_changed().unwrap_or(true) { continue; }
+            let now = Instant::now();
+            let sustained = wired.observe(carrier, now);
+            if carrier == Some(true) {
+                next_attempt = now;
+            }
+            if let Some((attempt, handle)) = &worker {
+                if !sustained { attempt.cancel(); }
+                if !handle.is_finished() { continue; }
+            }
+            if let Some((attempt, handle)) = worker.take() {
+                if !attempt.is_cancelled() {
+                    match handle.await {
+                        Ok(Ok(true)) => self.0.wake_dial.notify_one(),
+                        Ok(Ok(false)) => {}
+                        Ok(Err(error)) => eprintln!("peer link Wi-Fi fallback: {error}"),
+                        Err(error) => eprintln!("peer link Wi-Fi fallback worker: {error}"),
+                    }
+                }
+            }
+            if !sustained || now < next_attempt { continue; }
+            let Ok(guard) = Arc::clone(&self.0.wifi_fallback).try_lock_owned() else { continue; };
+            next_attempt = now + RADIO_RECOVERY_COOLDOWN;
+            let attempt = token.child_token();
+            let cancel = attempt.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                if cancel.is_cancelled() || crate::wifi::wired_connected() != Some(false) {
+                    return Ok(false);
+                }
+                crate::wifi::join_backup_wifi(&profile, &cancel)
+            });
+            worker = Some((attempt, handle));
+        }
+    }
+
     async fn recover_radios(&self, authorized: CancellationToken) {
         let Ok(mut last_attempt) = self.0.radio_recovery.try_lock() else { return; };
         if authorized.is_cancelled() || !self.enabled() || !self.has_peers() {
@@ -3204,7 +3376,15 @@ impl Link {
         let attempt = authorized.child_token();
         let _cancel_on_exit = attempt.clone().drop_guard();
         let wifi_token = attempt.clone();
-        let wifi = tokio::task::spawn_blocking(move || crate::wifi::recover_radio_power(wifi_token));
+        let ethernet_token = attempt.clone();
+        // A selected backup profile has its own wired-loss trigger and interface.
+        let fallback_selected = cfg!(windows) && self.backup_wifi().is_some();
+        let wifi = tokio::task::spawn_blocking(move || {
+            if fallback_selected { Ok(false) } else { crate::wifi::recover_radio_power(wifi_token) }
+        });
+        let ethernet = tokio::task::spawn_blocking(move || {
+            crate::wifi::recover_ethernet_power(ethernet_token)
+        });
         let bluetooth = async {
             if crate::bluetooth::is_enabled() {
                 crate::bluetooth::recover_radio_power(attempt.clone()).await
@@ -3212,16 +3392,22 @@ impl Link {
                 Ok(false)
             }
         };
-        let (wifi, bluetooth) = tokio::join!(wifi, bluetooth);
+        let (wifi, ethernet, bluetooth) = tokio::join!(wifi, ethernet, bluetooth);
         *last_attempt = Some(Instant::now());
         if authorized.is_cancelled() {
             return;
         }
         let wifi = wifi.unwrap_or_else(|error| Err(format!("Automatic Wi-Fi recovery worker failed: {error}")));
-        for error in [wifi.as_ref().err(), bluetooth.as_ref().err()].into_iter().flatten() {
-            eprintln!("peer link radio recovery: {error}");
+        let ethernet = ethernet.unwrap_or_else(|error| {
+            Err(format!("Automatic Ethernet recovery worker failed: {error}"))
+        });
+        for error in [wifi.as_ref().err(), ethernet.as_ref().err(), bluetooth.as_ref().err()]
+            .into_iter()
+            .flatten()
+        {
+            eprintln!("peer link interface recovery: {error}");
         }
-        if wifi.unwrap_or(false) || bluetooth.unwrap_or(false) {
+        if wifi.unwrap_or(false) || ethernet.unwrap_or(false) || bluetooth.unwrap_or(false) {
             // Radio state alone is not success. Wake the ordinary route dialler;
             // only its authenticated handshake is allowed to publish connected.
             self.0.wake_dial.notify_waiters();
@@ -3254,9 +3440,10 @@ impl Link {
                 reply = self.authenticate_route(&peer, &key, &mut r, &mut w) => reply,
             };
             match reply {
-                Ok(reply) => {
+                Ok((reply, layer)) => {
                     self.learn_addrs(&peer, &reply, route.parse().ok(), true);
-                    self.session(peer, key, r, w, route, evidence, Some(rtt), token, pending).await;
+                    let admission = pending.map(|(generation, _pending)| SessionAdmission::Reconnect { generation, _pending });
+                    self.session(peer, (key, layer), r, w, route, evidence, Some(rtt), token, admission).await;
                     return Ok(());
                 }
                 Err(error) => {
@@ -3321,14 +3508,15 @@ impl Link {
         key: &[u8],
         r: &mut BufReader<LinkReadHalf>,
         w: &mut LinkWriteHalf,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, Option<hybrid::Layer>), String> {
         let (me, _) = self.me();
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let Wire::Challenge { nonce } = read_wire(r).await? else {
                 return Err("expected challenge".to_string());
             };
             let mine = random_hex(16);
-            let hello = self.hello(&me, key, &nonce, &mine)?;
+            let offer = self.hybrid_on().then(hybrid::Offer::new).transpose()?;
+            let hello = self.hello(&me, key, &nonce, &mine, offer.as_ref().map(hybrid::Offer::field))?;
             w.write_all(format!("{}\n", seal(&me, key, &hello)?).as_bytes()).await.map_err(|e| e.to_string())?;
             let Wire::Sealed { from, n, c } = read_wire(r).await? else {
                 return Err("expected hello".to_string());
@@ -3342,7 +3530,14 @@ impl Link {
             if h.get("challenge").and_then(Value::as_str) != Some(mine.as_str()) {
                 return Err("stale hello".to_string());
             }
-            Ok(h)
+            // An older version, or one where it is switched off, answers without the field.
+            let layer = match (offer, h.get("hybrid")) {
+                (Some(offer), Some(answer)) => Some(offer.finish(answer, &hybrid::Context {
+                    pair: key, dialler: &me, acceptor: &peer.node_id, nonces: [&nonce, &mine],
+                })?),
+                _ => None,
+            };
+            Ok((h, layer))
         })
         .await
         .map_err(|_| "handshake timed out".to_string())?
@@ -3352,15 +3547,17 @@ impl Link {
     async fn session(
         &self,
         peer: Peer,
-        key: Vec<u8>,
+        keys: impl Into<hybrid::SessionKeys>,
         mut r: BufReader<LinkReadHalf>,
         mut w: LinkWriteHalf,
         route: String,
         evidence: RouteEvidence,
         rtt_ms: Option<u64>,
         token: CancellationToken,
-        pending: Option<(u64, oneshot::Sender<()>)>,
+        admission: Option<SessionAdmission>,
     ) {
+        let hybrid::SessionKeys { pair: key, layer } = keys.into();
+        let (mut wrap, mut unwrap) = layer.map(|layer| (layer.send, layer.receive)).unzip();
         let (me, _) = self.me();
         let local_addr = evidence.local_addr();
         let local_interface = evidence.local_interface();
@@ -3378,9 +3575,7 @@ impl Link {
             if token.is_cancelled() || !cfg.peers.iter().any(|p| p.node_id == peer.node_id && p.key == peer.key) {
                 return;
             }
-            if pending.as_ref().is_some_and(|(expected, _)| {
-                states.get(&peer.node_id).is_none_or(|s| s.tx.is_some() || s.generation != *expected)
-            }) {
+            if admission.as_ref().is_some_and(|admission| !admission.allows(states.get(&peer.node_id))) {
                 return;
             }
             let s = states.entry(peer.node_id.clone()).or_default();
@@ -3404,6 +3599,7 @@ impl Link {
             s.packets_in = 0;
             s.supports_lan_notes = false;
             s.supports_voice_frames = false;
+            s.hybrid = wrap.is_some();
             s.cleanup_clock = None;
             s.work_activities.clear();
             s.work_reported = None; s.busy_report = None;
@@ -3417,7 +3613,7 @@ impl Link {
             s.in_flight.clear();
             s.window_moved_ms = now_ms();
             s.fill_window(&me, &key, &tx);
-            drop(pending);
+            drop(admission);
             s.generation
         };
         let current = |link: &Link| {
@@ -3430,6 +3626,7 @@ impl Link {
                 let frame = if let Some(progress) = &reader_progress {
                     read_native_wire(&mut r, progress).await
                 } else { read_wire(&mut r).await };
+                let frame = match &mut unwrap { Some(half) => frame.and_then(|frame| half.unwrap(frame)), None => frame };
                 let stop = frame.is_err();
                 if in_tx.send(frame).await.is_err() || stop {
                     return;
@@ -3447,6 +3644,8 @@ impl Link {
                     line = rx.recv() => line,
                 };
                 let Some(line) = line else { break };
+                // Wrapped as it is written, because the frames of the layer are numbered.
+                let Ok(line) = (match &mut wrap { Some(half) => half.wrap(&line), None => Ok(line) }) else { break };
                 if !write_session_frame(&mut w, line, &token, SESSION_WRITE_IDLE).await {
                     break;
                 }
@@ -3506,6 +3705,7 @@ impl Link {
                             "lan_notes": true,
                             "voice_frames": true,
                             "conversation_cleanup_v1": true,
+                            "mesh": crate::mesh::heartbeat(),
                             "council": ai.council,
                             "read": ai.read,
                             "addrs": self.local_addrs(false),
@@ -3562,6 +3762,7 @@ impl Link {
                         s.cleanup_clock = (packet.payload.get("conversation_cleanup_v1").and_then(Value::as_bool) == Some(true))
                             .then_some(CleanupClock { peer_sent: packet.timestamp_ms, here_received: observed_ms });
                         s.record_ai_report(&packet.payload);
+                        crate::mesh::heard(from, packet.payload.get("mesh"));
                     }
                     if packet.payload.get("addrs").is_some() {
                         if let Some(peer) = self.peer(from).filter(|p| peer_key(p).is_ok_and(|k| k == key)) {
@@ -3613,23 +3814,24 @@ impl Link {
                 let deliver = match self.0.ledger.begin(&packet) {
                     Ok(ReplayDisposition::Duplicate) => false,
                     Ok(_) => true,
-                    Err(_) => return,
+                    Err(error) => return self.not_filed("noted", &error),
                 };
                 // Stored durably before the ack; on failure the sender keeps it queued and retries.
                 // A crash between storing and committing stores it again, which `inbox` dedupes.
                 if deliver {
-                    if self.append_inbox(&packet).is_err() {
-                        return;
+                    if let Err(error) = self.append_inbox(&packet) {
+                        return self.not_filed("stored", &error);
                     }
                     match self.0.ledger.commit(&packet) {
                         // Two active routes can both reserve the same packet before either commits.
                         // The first successful commit owns the notification.
                         Ok(true) => { receive_pause(&*self.0 as *const _ as usize, &packet); self.dispatch(packet.clone()) }
                         Ok(false) => {}
-                        Err(_) => return,
+                        Err(error) => return self.not_filed("noted", &error),
                     }
                 }
                 drop(ordered);
+                crate::saved::settled(&self.0.inbox_path);
                 let ack = PeerPacket::signed(me, now_ms(), PacketKind::Acknowledgement, self.0.seq.fetch_add(1, Ordering::SeqCst), json!({ "ack": packet.id }), key);
                 if let Ok(line) = ack.and_then(|p| seal(me, key, &p)) {
                     let _ = tx.send(line);
@@ -4101,6 +4303,9 @@ async fn discover_lan(port: u16) -> Result<Vec<String>, String> {
     let own: std::collections::HashSet<_> = interfaces.iter().map(|interface| interface.ip()).collect();
     let mut candidates = Vec::new();
     for interface in interfaces {
+        if !direct_lan_interface(&interface) {
+            continue;
+        }
         let if_addrs::IfAddr::V4(address) = interface.addr else { continue };
         if !(address.ip.is_private() || address.ip.is_link_local()) {
             continue;
@@ -4275,7 +4480,11 @@ fn sample_local_ip_addrs(port: u16, ipv6_enabled: bool) -> Vec<String> {
 fn enumerate_local_ip_addrs(port: u16, ipv6_enabled: bool) -> Vec<String> {
     let mut ipv4 = Vec::new();
     let mut ipv6 = Vec::new();
-    for interface in if_addrs::get_if_addrs().unwrap_or_default().into_iter().filter(|i| !i.is_loopback()) {
+    for interface in if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|interface| !interface.is_loopback() && mesh_route_interface(interface))
+    {
         if let Some((is_ipv6, endpoint)) = local_ip_endpoint(interface.ip(), interface.index, port) {
             if !is_ipv6 {
                 ipv4.push(endpoint);
@@ -4287,7 +4496,7 @@ fn enumerate_local_ip_addrs(port: u16, ipv6_enabled: bool) -> Vec<String> {
     bounded_ip_endpoints(ipv4, ipv6, 8)
 }
 
-fn computer_name() -> String {
+pub(crate) fn computer_name() -> String {
     std::env::var("COMPUTERNAME")
         .ok()
         .or_else(|| {
@@ -4367,48 +4576,6 @@ fn open_with_retry(options: &std::fs::OpenOptions, path: &Path) -> Result<std::f
     Err(err)
 }
 
-/// A power loss can leave the final JSONL record partially written. Remove only that incomplete
-/// tail before appending the sender's retry; complete earlier records remain untouched.
-fn repair_partial_line(file: &mut std::fs::File) -> Result<(), String> {
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    if len == 0 {
-        return Ok(());
-    }
-    file.seek(SeekFrom::End(-1)).map_err(|e| e.to_string())?;
-    let mut last = [0u8; 1];
-    file.read_exact(&mut last).map_err(|e| e.to_string())?;
-    if last[0] == b'\n' {
-        return Ok(());
-    }
-
-    let mut end = len;
-    let mut chunk = [0u8; 8192];
-    while end > 0 {
-        let start = end.saturating_sub(chunk.len() as u64);
-        let size = (end - start) as usize;
-        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
-        file.read_exact(&mut chunk[..size]).map_err(|e| e.to_string())?;
-        if let Some(index) = chunk[..size].iter().rposition(|&byte| byte == b'\n') {
-            let target = start + index as u64 + 1;
-            let _ = file.seek(SeekFrom::Start(target));
-            if file.set_len(target).is_err() {
-                // If the OS refuses set_len on this handle, close the partial line with \n
-                // so the corrupt fragment does not bleed into the next valid JSON line.
-                let _ = file.seek(SeekFrom::End(0));
-                let _ = file.write_all(b"\n");
-            }
-            return Ok(());
-        }
-        end = start;
-    }
-    let _ = file.seek(SeekFrom::Start(0));
-    if file.set_len(0).is_err() {
-        let _ = file.seek(SeekFrom::End(0));
-        let _ = file.write_all(b"\n");
-    }
-    Ok(())
-}
-
 /// Private LAN (10/8, 172.16/12, 192.168/16), direct-link, Tailscale/CGNAT (100.64/10),
 /// IPv6 unique-local, or loopback. Public, multicast and unspecified addresses are refused.
 fn route_ip_allowed(ip: std::net::IpAddr) -> bool {
@@ -4421,6 +4588,51 @@ fn route_ip_allowed(ip: std::net::IpAddr) -> bool {
         }
         std::net::IpAddr::V6(v6) => v6.is_loopback() || ipv6_link_local(v6) || (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
+}
+
+/// A VPN exit adapter can use an RFC1918 address too, so address ranges alone cannot tell a
+/// directly reachable mesh route from the Proton tunnel. Keep Tailscale and other intentional
+/// private meshes available, while refusing adapters which explicitly identify themselves as
+/// Proton/PVPN. Unnamed tunnels are filtered from LAN discovery below, not from authenticated
+/// route advertising, because an utun/tun address may itself be the person's chosen mesh.
+fn mesh_route_interface(interface: &if_addrs::Interface) -> bool {
+    mesh_route_interface_identity(&interface.name, interface.ip())
+}
+
+fn mesh_route_interface_identity(name: &str, ip: IpAddr) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name.contains("proton") || name.contains("pvpn") {
+        return false;
+    }
+    // Do not infer an exit VPN from 10/8 or another private range: a physical home/office LAN or
+    // an explicit WireGuard mesh may legitimately use it. This CGNAT check documents and tests
+    // the Tailscale case without making it the only tunnel allowed here.
+    name.contains("tailscale") || is_cgnat(ip) || route_ip_allowed(ip)
+}
+
+/// mDNS and subnet scanning belong only on directly attached LAN interfaces. Tailscale remains a
+/// valid advertised/dialled route, but multicast discovery through a point-to-point tunnel is not
+/// local-LAN discovery and can be intercepted or suppressed by an exit VPN.
+fn direct_lan_interface(interface: &if_addrs::Interface) -> bool {
+    mesh_route_interface(interface)
+        && !interface.is_p2p
+        && direct_lan_interface_identity(&interface.name, interface.ip())
+}
+
+fn direct_lan_interface_identity(name: &str, ip: IpAddr) -> bool {
+    let name = name.to_ascii_lowercase();
+    mesh_route_interface_identity(&name, ip)
+        && !name.contains("tailscale")
+        && !["utun", "tun", "tap", "wg"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+fn is_cgnat(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(ip) if {
+        let octets = ip.octets();
+        octets[0] == 100 && octets[1] & 0xc0 == 64
+    })
 }
 
 fn ipv6_link_local(ip: Ipv6Addr) -> bool {
@@ -4439,6 +4651,10 @@ mod signal_status_tests;
 #[cfg(test)]
 #[path = "link_bluetooth_pairing_tests.rs"]
 mod bluetooth_pairing_tests;
+
+#[cfg(test)]
+#[path = "link_mesh_tests.rs"]
+mod mesh_tests;
 
 #[cfg(test)]
 #[path = "link_ai_probe_tests.rs"]
@@ -4523,12 +4739,28 @@ mod tests {
             let (pending, _done) = oneshot::channel();
             tokio::time::timeout(Duration::from_secs(2), host.session(
                 peer.clone(), peer_key(&peer).unwrap(), BufReader::new(read), write, evidence.remote_endpoint(),
-                evidence, None, CancellationToken::new(), Some((1, pending)),
+                evidence, None, CancellationToken::new(), Some(SessionAdmission::Reconnect { generation: 1, _pending: pending }),
             )).await.unwrap();
             assert_eq!(host.session_generation(&peer.node_id), (!removed).then_some(2));
             assert_eq!(live.is_cancelled(), removed);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wired_failback_accepts_the_checked_generation_after_wifi_closes() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut state = PeerState { generation: 1, tx: Some(tx), ..PeerState::default() };
+        let admission = SessionAdmission::WiredFailback { generation: 1 };
+        assert!(admission.allows(Some(&state)));
+        state.tx = None;
+        assert!(admission.allows(Some(&state)));
+        state.generation += 1;
+        assert!(!admission.allows(Some(&state)));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        state.tx = Some(tx);
+        assert!(!admission.allows(Some(&state)));
+        assert!(!admission.allows(None));
     }
 
     #[test]
@@ -4559,6 +4791,47 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn wifi_fallback_requires_sustained_loss_of_a_previously_active_wired_link() {
+        let mut wired = WiredLoss::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!(!wired.observe(Some(false), at(0)));
+        assert!(!wired.observe(Some(false), at(6)));
+        assert!(!wired.observe(Some(true), at(7)));
+        assert!(!wired.observe(Some(false), at(8)));
+        assert!(!wired.observe(Some(true), at(12)));
+        assert!(!wired.observe(Some(false), at(13)));
+        assert!(!wired.observe(None, at(17)));
+        assert!(!wired.observe(Some(false), at(18)));
+        assert!(!wired.observe(Some(false), at(22)));
+        assert!(wired.observe(Some(false), at(23)));
+        assert!(!wired.observe(Some(true), at(24)));
+        assert!(!wired.observe(Some(false), at(25)));
+    }
+
+    #[test]
+    fn backup_wifi_can_be_cleared_and_reloaded_without_changing_legacy_config() {
+        let dir = std::env::temp_dir().join(format!("link-backup-wifi-{}", uuid::Uuid::new_v4()));
+        let (link, _) = node(&dir, "host");
+        let legacy = link.0.cfg.lock().unwrap().clone();
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("backup_wifi"));
+        assert!(link.backup_wifi().is_none());
+        let profile = crate::wifi::BackupWifiProfile {
+            interface_id: "00000000000000000000000000000001".to_owned(),
+            name: "Fixture wireless profile".to_owned(),
+        };
+        link.set_backup_wifi(Some(profile.clone())).unwrap();
+        let saved: LinkConfig = serde_json::from_slice(&std::fs::read(&link.0.cfg_path).unwrap()).unwrap();
+        assert_eq!(saved.backup_wifi, Some(profile));
+        assert_eq!(saved.node_id, legacy.node_id);
+        assert_eq!(saved.peers, legacy.peers);
+        link.set_backup_wifi(None).unwrap();
+        let saved: LinkConfig = serde_json::from_slice(&std::fs::read(&link.0.cfg_path).unwrap()).unwrap();
+        assert!(saved.backup_wifi.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn radio_recovery_requires_a_saved_peer_without_an_authenticated_session() {
@@ -5100,7 +5373,7 @@ mod tests {
         assert_eq!(winners, vec!["b"]);
     }
 
-    fn free_port() -> u16 {
+    pub(super) fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
@@ -5466,7 +5739,7 @@ mod tests {
         (Link::open(&dir.join(name), free_port(), handler).unwrap(), got)
     }
 
-    async fn wait_for(mut f: impl FnMut() -> bool) -> bool {
+    pub(super) async fn wait_for(mut f: impl FnMut() -> bool) -> bool {
         for _ in 0..200 {
             if f() {
                 return true;
@@ -5939,6 +6212,10 @@ mod tests {
     #[tokio::test]
     async fn a_blocked_outgoing_write_does_not_block_incoming_messages() {
         use tokio::io::AsyncReadExt;
+        // Every byte crosses a one-byte pipe, so on a busy machine each step can take seconds.
+        // The limits only stop a hang: what the test checks is the order things happen in. Two
+        // seconds was too little for a loaded macOS runner and failed a release run.
+        const PATIENCE: Duration = Duration::from_secs(30);
 
         let dir = std::env::temp_dir().join(format!("link-duplex-{}", uuid::Uuid::new_v4()));
         let (local, received) = node(&dir, "local");
@@ -5969,17 +6246,16 @@ mod tests {
         });
         // Prove that a write has started, then leave that direction blocked.
         let mut first_byte = [0];
-        tokio::time::timeout(Duration::from_secs(2), remote_stream.read_exact(&mut first_byte))
+        tokio::time::timeout(PATIENCE, remote_stream.read_exact(&mut first_byte))
             .await.unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(2), remote_stream.write_all(line.as_bytes()))
+        tokio::time::timeout(PATIENCE, remote_stream.write_all(line.as_bytes()))
             .await.unwrap().unwrap();
-        let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+        let delivered = tokio::time::timeout(PATIENCE, async {
             while received.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.is_ok();
-        // The pipe carries one byte at a time, so a busy computer needs far longer than an idle one.
-        let resumed = delivered && tokio::time::timeout(Duration::from_secs(30), async {
+        let resumed = delivered && tokio::time::timeout(PATIENCE, async {
             let stream = AsyncReadExt::chain(std::io::Cursor::new(first_byte), remote_stream);
             let mut reader = BufReader::new(stream);
             let mut got_outbound = false;
@@ -6131,6 +6407,34 @@ mod tests {
         }
         assert!(route_socket_allowed("[fe80::1%7]:8470".parse().unwrap()));
         assert!(!route_socket_allowed("[fe80::1]:8470".parse().unwrap()));
+    }
+
+    #[test]
+    fn vpn_exit_interfaces_are_not_mesh_routes_or_local_discovery() {
+        let lan: IpAddr = "10.20.30.4".parse().unwrap();
+        let tailscale: IpAddr = "100.87.1.4".parse().unwrap();
+        assert!(mesh_route_interface_identity("Ethernet", lan));
+        assert!(direct_lan_interface_identity("Ethernet", lan));
+        assert!(mesh_route_interface_identity("tailscale0", tailscale));
+        assert!(!direct_lan_interface_identity("tailscale0", tailscale));
+
+        for name in ["ProtonVPN", "pvpn-killswitch"] {
+            assert!(!mesh_route_interface_identity(name, lan), "{name}");
+            assert!(!direct_lan_interface_identity(name, lan), "{name}");
+        }
+        assert!(!mesh_route_interface_identity("ProtonVPN", tailscale));
+        for name in ["utun4", "tun0", "tap12"] {
+            assert!(mesh_route_interface_identity(name, lan), "{name}");
+            assert!(!direct_lan_interface_identity(name, lan), "{name}");
+        }
+        // A macOS Tailscale Network Extension may also be surfaced as utunN. Its CGNAT address
+        // remains a usable authenticated route, but is never used for multicast discovery.
+        assert!(mesh_route_interface_identity("utun7", tailscale));
+        assert!(!direct_lan_interface_identity("utun7", tailscale));
+        // Generic WireGuard can be an intentional mesh route even when it uses 10/8. Only its
+        // mDNS/subnet scan is suppressed; RFC1918 by itself is never treated as Proton VPN.
+        assert!(mesh_route_interface_identity("wg0", lan));
+        assert!(!direct_lan_interface_identity("wg0", lan));
     }
 
     #[test]

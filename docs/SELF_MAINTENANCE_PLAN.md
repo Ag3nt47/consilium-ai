@@ -1,8 +1,19 @@
 # Deferred self-maintenance and local continuation
 
-Status: deferred to a later app update at the user's request. This document is the implementation plan for that future release.
+Status: the first part is built, as the [night shift](NIGHT_SHIFT.md) in 0.5.0. It works through a project's own list, does each job apart, checks and reviews it, learns from failures and goes on after a restart. The owner sets it up for a clone of Consilium like for any other project.
 
-The shared task-board audit is a separate, bounded maintenance feature. It checks for duplicate records periodically, keeps the evidence for compatible explicit merges, and gives the Council existing task numbers to review. The autonomous idle self-maintenance cycle described below remains deferred.
+Built since then ([self-maintenance](SELF_MAINTENANCE.md)). It first ships in 0.6.0. The features have switches that are off at first; the checkpoint belongs to every night-shift job.
+
+- A shift begins by itself when the council is idle. When the person writes, or an update is ready, it finishes its job and begins no other. The shifts of one day share the tokens of one night.
+- A durable checkpoint, read from Git and from the commands that ran, carries a job to a local AI when the cloud allowance is empty, and back. Tested with made-up AIs through an empty allowance, a restart and the way back.
+- When two linked computers take the same entry, the one that began later leaves it.
+- A file belongs to the first copy that changed it, faults go back to the AI that made them, and finished copies and branches can be cleared up after a yes.
+- A [proposed update](UPDATE_PROPOSALS.md) is one small change with its evidence, reviewed by a second AI and followed from the merge to the running build.
+- [Deployment gates](DEPLOYMENT_GATES.md) and [release times](RELEASE_TIMING.md) are read from tests and measurements.
+
+Not built, or not shown to work yet: merging to the shared main branch and releasing by itself (the owner keeps that), and the acceptance checks at the end of this document. None of the four has been carried out: they need a whole night with real AIs, a real used-up plan, two linked computers and an installed app.
+
+The shared task-board audit is a separate, bounded maintenance feature. It checks for duplicate records periodically, keeps the evidence for compatible explicit merges, and gives the Council existing task numbers to review. The rest of this document is the original plan.
 
 ## Idle self-maintenance
 

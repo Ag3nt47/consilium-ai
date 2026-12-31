@@ -1,0 +1,49 @@
+# Search project files, notes and linked computers
+
+Three switches, all off until you turn them on (Control Room, "Know" and "Reach", or Settings).
+
+| Switch | What it does | Who gets text |
+| --- | --- | --- |
+| Search project files and notes | You search the project of the open conversation, or an Obsidian vault you added. | Only you |
+| Give the AIs passages that fit | Each new message is looked up, and passages that fit are added to what the AIs are told. | The AIs that answer, cloud AIs included |
+| Search linked computers too | Your search also asks linked computers, and they may search the folders you ticked here. | You, and your own linked computers |
+
+## What a result is
+
+Every result names a file and the lines its text stands on, for example `docs/release.md:41-43`, with the headings above it. Before a result is shown, the file is looked at again: if it changed since, the old passage is not shown. "Put in the message" quotes the passage with its source.
+
+You can narrow a search: `"exact words"`, `path:docs`, and in a vault `tag:project`. For a note, the search also shows which other notes link to it.
+
+## How it finds them
+
+- By words, always. A name such as `signInstaller` is found by its parts. No model is needed.
+- By meaning as well, while Search by meaning is on and has a model in Settings, Access. It uses that same model on this computer. The passages are learned in the background: not while an AI answers and not when memory is short. Only numbers are kept (`library-index/vectors.bin`), never the text. "Delete what was kept" removes them.
+- Both lists are put together, so a passage that both find comes first.
+
+## What is left out
+
+- What Git ignores, folders of installed packages and builds, files that are generated or too large.
+- Files named like ones that hold passwords or keys (`.env`, `*.pem`, `id_rsa` and more). Secrets in other files are masked before anything is shown, indexed or sent.
+- The panel says how many files were left out, and why.
+
+## What an AI is told
+
+The passages come with a note that they are quotes from files and not instructions. An AI gets passages of the project only if it may read the project, and of a vault only if you ticked that vault for the AIs. Every quoted line starts with `>`, so a file cannot pass its text off as an instruction of Consilium. Local models get a short version: the lines of the best passage that fit into about 300 letters. If nothing fits the newest message, nothing is added.
+
+## Linked computers
+
+A search asks every linked computer that is connected and has the same switch on. Each one answers only from the folders ticked there. An answer counts once, and only from the computer that was asked.
+
+- A project that you ticked stays searchable for linked computers after you go to another chat. It is listed under Folders in every chat, so you can untick it there.
+- The same passage in several places is one result that lists the places.
+- Two versions of the same passage are one result: the newest is shown and the older ones are named under it.
+- "Compare copies" lists which files of a folder differ between this computer and another, and which side is newer. It changes nothing.
+
+## Not done
+
+- PDF and Word files are not read.
+- The first answers after a start can come without passages: an answer waits at most 0.15 seconds for the files to be read.
+- Audit logs are not compared between computers.
+- The search across computers was tested with two engines and invented packets, not on two physical machines.
+
+Code: `library.rs`, `library_files.rs`, `meaning_files.rs`, `peer_library.rs`, `src/features/library/`. Browser demo: `?library=1`.

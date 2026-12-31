@@ -40,7 +40,7 @@ jobs:
       id: ${{ steps.v.outputs.id }}
       preview: ${{ steps.v.outputs.preview }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - name: Verify cross-OS feature parity
@@ -108,28 +108,30 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-15-intel
+          - platform: macos-26-intel
             args: --target universal-apple-darwin
           - platform: windows-latest
             args: ""
           - platform: ubuntu-22.04
             args: ""
-    runs-on: ${{ matrix.platform }}
+    # If GitHub cannot allocate Intel hardware, a rerun uses the Apple Silicon pool.
+    runs-on: ${{ matrix.platform == 'macos-26-intel' && github.run_attempt > 1 && 'macos-26' || matrix.platform }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           # Full history: build.rs stamps the build number from `git rev-list --count HEAD`, and a
           # shallow clone made every release "#1", so linked computers could never match it.
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           key: ${{ hashFiles('.cargo/config.toml') }}
@@ -148,7 +150,7 @@ jobs:
         run: |
           read -r -a build_args <<< "$TAURI_ARGS"
           npm run app:build -- "${build_args[@]}"
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         if: needs.prepare.outputs.id != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -170,17 +172,20 @@ jobs:
           set -euo pipefail
           mkdir -p oneclick
           B=src-tauri/target
-          copy() { # copy <find pattern> <new name>
-            f="$(find "$B" -path "*/bundle/*" -name "$1" -type f | head -1)"
-            if [ -z "$f" ]; then echo "::error::no bundle matching $1"; exit 1; fi
+          V="$(node -p 'require("./package.json").version')"
+          # The bundle folders also hold the packaging tools (0.4.0 published linuxdeploy's AppImage
+          # as Consilium's), so each file is named in full and must be the only one of that name.
+          copy() { # copy <exact file name> <new name>
+            f="$(find "$B" -path "*/bundle/*" -name "$1" -type f)"
+            if [ ! -f "$f" ]; then echo "::error::expected exactly one bundle named $1, found: ${f:-none}"; exit 1; fi
             cp "$f" "oneclick/$2"
           }
           case "$RUNNER_OS" in
-            macOS)   copy '*.dmg' Consilium-macOS.dmg ;;
-            Windows) copy '*-setup.exe' Consilium-Windows-Setup.exe ;;
-            Linux)   copy '*.AppImage' Consilium-Linux-x86_64.AppImage
-                     copy '*.deb' Consilium-Linux-amd64.deb
-                     copy '*.rpm' Consilium-Linux-x86_64.rpm ;;
+            macOS)   copy "Consilium_${V}_universal.dmg" Consilium-macOS.dmg ;;
+            Windows) copy "Consilium_${V}_x64-setup.exe" Consilium-Windows-Setup.exe ;;
+            Linux)   copy "Consilium_${V}_amd64.AppImage" Consilium-Linux-x86_64.AppImage
+                     copy "Consilium_${V}_amd64.deb" Consilium-Linux-amd64.deb
+                     copy "Consilium-${V}-1.x86_64.rpm" Consilium-Linux-x86_64.rpm ;;
           esac
           if [ "$PREVIEW" != "true" ]; then
             gh release upload "$TAG" oneclick/* --clobber --repo "$GITHUB_REPOSITORY"
@@ -411,7 +416,7 @@ jobs:
           DESKTOP
           FEDORA
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.prepare.outputs.preview == 'true'
         with:
           name: Consilium-preview-${{ matrix.platform }}-${{ github.run_attempt }}
@@ -428,6 +433,7 @@ jobs:
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           set -euo pipefail
           assets="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets)"
@@ -454,4 +460,7 @@ jobs:
                   echo "::warning::Could not remove the extra Mac file $name from the release." ;;
             esac
           done
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          # A draft left by an earlier run still names that run's commit. Publishing makes the tag
+          # from it, so name the commit these installers were built from. GitHub leaves a tag that
+          # already exists where it is.
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --draft=false --latest

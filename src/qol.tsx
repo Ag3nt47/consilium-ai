@@ -3,6 +3,7 @@
 import { clock, dateAndTime } from "./fmt";
 import { useMemo, useState } from "react";
 import type { ChatEvent } from "./api";
+import { FEATURES } from "./features/all";
 
 export interface Persona {
   id: string;
@@ -47,13 +48,15 @@ export const PERSONAS: Persona[] = [
     brief: "Answer as a hands-on command-line helper: give the exact commands to run, in order, and say what each one does.",
   },
 ];
+/** These, and the ones features bring. */
+const personas = () => [...PERSONAS, ...FEATURES.flatMap((feature) => feature.personas ?? [])];
 
 const PERSONA_KEY = "consilium.persona";
 
 export function loadPersona(): string {
   try {
     const id = localStorage.getItem(PERSONA_KEY) || "";
-    return PERSONAS.some((p) => p.id === id) ? id : "";
+    return personas().some((p) => p.id === id) ? id : "";
   } catch {
     return "";
   }
@@ -70,7 +73,7 @@ export function savePersona(id: string) {
 
 /** The message as sent: the persona's brief first, then what the human typed. */
 export function withPersona(text: string, personaId: string): string {
-  const p = PERSONAS.find((x) => x.id === personaId);
+  const p = personas().find((x) => x.id === personaId);
   if (!p || !text.trim()) return text;
   return `(Persona: ${p.label}. ${p.brief})\n\n${text}`;
 }
@@ -79,7 +82,7 @@ export function PersonaChips({ value, onChange }: { value: string; onChange: (id
   return (
     <div className="persona-chips" role="radiogroup" aria-label="Persona">
       <span className="section-label">Persona</span>
-      {PERSONAS.map((p) => (
+      {personas().map((p) => (
         <button
           key={p.id}
           type="button"

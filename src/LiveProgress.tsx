@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { followCommandProgress, pollCommandKeys } from "./command-runs.mjs";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api, IN_APP, type ChatEvent } from "./api";
 import { commandRevealReceipt } from "./CardReveal";
 import { fencedBlocks } from "./commands";
-import { demoProgress } from "./demo";
+import { demoData } from "./demo-data";
 import { followMessages } from "./progress-lines.mjs";
 import { describeCommand, estimate, isVisible, liveProgress, statusText } from "./live-progress.mjs";
 import "./live-progress.css";
 
-if (!IN_APP && demoProgress) {
+if (!IN_APP && demoData()?.demoProgress) {
   localStorage.setItem("consilium.live-progress.collapsed", new URLSearchParams(location.search).get("open") === "1" ? "0" : "1");
   const now = Date.now();
   liveProgress.post({ id: "demo:build", title: "npm run app:build", percent: 72, startedAt: now - 1_542_857 });
@@ -37,62 +38,46 @@ function savedCollapsed() {
 }
 
 /**
- * Posts every command box running on this computer. The engine reports only the running keys, so a
+ * Posts command boxes running in the open conversation. The engine reports only the keys, so a
  * command already running at the first poll has an unknown start and shows no time.
  */
-export function useCommandProgress(events: readonly ChatEvent[]) {
+export function useCommandProgress(conversation: string | null, events: readonly ChatEvent[]) {
   const latest = useRef(events);
-  useEffect(() => { latest.current = events; }, [events]);
-  useEffect(() => {
-    if (!IN_APP || !LIVE_PROGRESS_FEEDS) return;
-    let live = true;
-    let first = true;
-    const running = new Set<string>();
-    const ending = new Map<string, number>();
-    const poll = async () => {
-      let keys: string[];
-      try { keys = await api.runningCommands(); } catch { return; }
-      if (!live) return;
-      const now = new Set(keys);
-      for (const key of now) {
-        ending.delete(key);
-        if (running.has(key)) continue;
-        running.add(key);
+  useLayoutEffect(() => {
+    latest.current = events.filter((event) => event.conversation === conversation);
+  }, [conversation, events]);
+  useLayoutEffect(() => {
+    if (!IN_APP || !LIVE_PROGRESS_FEEDS || !conversation) return;
+    return followCommandProgress(conversation, {
+      subscribe: (receive) => pollCommandKeys(conversation, api.runningCommands, receive, POLL_MS),
+      post(id, key, first) {
         const split = key.lastIndexOf("#");
         const event = latest.current.find((candidate) => candidate.id === key.slice(0, split));
         const fence = event && fencedBlocks(event.text)[Number(key.slice(split + 1))];
         const command = fence ? describeCommand(fence.code) : null;
         liveProgress.post({
-          id: `command:${key}`,
-          title: command?.title ?? "Command in another chat",
-          historyKey: command?.repeats ? `command:${command.line}` : undefined,
+          id,
+          title: command?.title ?? "Running command",
+          historyKey: command?.repeats ? `command:${conversation}:${command.line}` : undefined,
           startedAt: first ? null : undefined,
           showAfterMs: 4_000,
         });
-      }
-      first = false;
-      for (const key of running) {
-        if (now.has(key)) continue;
-        running.delete(key);
-        ending.set(key, Date.now());
-      }
-      for (const [key, since] of ending) {
+      },
+      tryFinish(id, key, waitedMs) {
         let receipt: ReturnType<typeof commandRevealReceipt> = null;
         for (let index = latest.current.length - 1; index >= 0 && !receipt; index--) {
           const found = commandRevealReceipt(latest.current[index]);
           if (found?.key === key) receipt = found;
         }
-        if (!receipt && Date.now() - since < RECEIPT_WAIT_MS) continue;
-        ending.delete(key);
+        if (!receipt && waitedMs < RECEIPT_WAIT_MS) return false;
         const outcome = receipt && receipt.outcome !== "unknown" ? receipt.outcome : "ended";
         const seconds = Number(receipt?.elapsedSeconds);
-        liveProgress.finish(`command:${key}`, outcome, seconds > 0 ? { elapsedMs: seconds * 1000 } : undefined);
-      }
-    };
-    void poll();
-    const timer = window.setInterval(() => void poll(), POLL_MS);
-    return () => { live = false; window.clearInterval(timer); };
-  }, []);
+        liveProgress.finish(id, outcome, seconds > 0 ? { elapsedMs: seconds * 1000 } : undefined);
+        return true;
+      },
+      remove: (id) => liveProgress.remove(id),
+    });
+  }, [conversation]);
 }
 
 /** Posts what `PROGRESS:` lines in the open chat report. */

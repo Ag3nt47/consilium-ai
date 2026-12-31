@@ -1,0 +1,31 @@
+/* A change, its outcome, and every file that came out different. */
+.rehearsal-field { display: flex; align-items: center; gap: var(--k-3); color: var(--k-dim); font-size: var(--k-type-2); }
+.rehearsal-field > span:not(.visually-hidden) { flex: none; }
+.rehearsal-field :is(select, input) { flex: 1; min-width: 0; height: 34px; box-sizing: border-box; padding: 0 var(--k-2); color: var(--text); background: var(--k-well); border: 1px solid var(--k-edge); border-radius: var(--k-corner-small); font: var(--k-type-3) var(--font); }
+.rehearsal-field input { font-family: var(--mono); }
+.rehearsal-field input::placeholder { color: var(--k-dim); opacity: 1; }
+.rehearsal-code { width: 100%; box-sizing: border-box; padding: var(--k-3); resize: vertical; font: var(--k-type-3)/1.6 var(--mono); color: var(--text); background: var(--k-well); border: 1px solid var(--k-edge); border-radius: var(--k-corner-small); }
+.rehearsal-ready { display: flex; flex-direction: column; gap: var(--k-2); padding-left: var(--k-3); border-left: 2px solid var(--accent); }
+.rehearsal-outcome { display: flex; flex-wrap: wrap; align-items: center; gap: var(--k-2) var(--k-3); }
+.rehearsal-runs { display: grid; gap: var(--k-2); margin: 0; }
+.rehearsal-runs > div { display: grid; grid-template-columns: 110px 1fr; gap: var(--k-3); }
+.rehearsal-runs dt { color: var(--k-dim); }
+.rehearsal-runs dd { margin: 0; min-width: 0; }
+.rehearsal-runs summary { cursor: pointer; color: var(--k-dim); font-size: var(--k-type-2); }
+.rehearsal-runs pre, .rehearsal-file pre { margin: var(--k-2) 0 0; max-height: 320px; overflow: auto; font: var(--k-type-2)/1.6 var(--mono); background: var(--k-well); border: 1px solid var(--k-line); }
+.rehearsal-runs pre { padding: var(--k-2) var(--k-3); white-space: pre-wrap; overflow-wrap: anywhere; }
+.rehearsal-files { border-top: 1px solid var(--k-line); }
+.rehearsal-file { padding: var(--k-2) 0; border-bottom: 1px solid var(--k-line); }
+.rehearsal-file summary { cursor: pointer; }
+.rehearsal-plain { display: flex; flex-wrap: wrap; align-items: center; }
+.rehearsal-file code { margin-right: var(--k-3); font: 600 var(--k-type-2) var(--mono); overflow-wrap: anywhere; background: none; padding: 0; }
+.rehearsal-count { margin: 0 var(--k-3); font: var(--k-type-2) var(--mono); }
+.rehearsal-count :is(ins, del) { text-decoration: none; }
+.rehearsal-count ins { color: var(--k-good); }
+.rehearsal-count del { color: var(--k-bad); }
+.rehearsal-file pre span { display: block; min-width: max-content; padding: 0 var(--k-3); border-left: 3px solid transparent; }
+.rehearsal-file pre [data-kind="more"] { border-left-color: var(--k-good); background: color-mix(in srgb, var(--k-good) 12%, transparent); }
+.rehearsal-file pre [data-kind="less"] { border-left-color: var(--k-bad); background: color-mix(in srgb, var(--k-bad) 12%, transparent); }
+.rehearsal-file pre [data-kind="place"] { color: var(--k-dim); }
+/* A command is read letter by letter, so no two of them may be drawn as one. */
+.rehearsal-code, .rehearsal-field input, .rehearsal-file pre, .rehearsal-runs pre { font-variant-ligatures: none; }

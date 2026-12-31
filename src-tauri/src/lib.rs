@@ -3,15 +3,23 @@
 //! `engine`, on one shared data folder.
 
 mod agents;
+mod app_harness;
+mod approvals;
 mod agent_roster;
 mod agent_updates;
+mod github_updates;
+mod chat_workspace;
+mod cleanup_report;
 mod cli_updates;
+mod api_stream;
 mod apiagent;
 mod attach;
+mod aurelia_scene;
 mod autocontinue;
 mod completion_audit;
 mod computer_control;
 mod azure_speech;
+mod catch_up;
 mod bench;
 mod bluetooth;
 mod build_id;
@@ -20,7 +28,7 @@ pub mod auto_run;
 mod cloud_review;
 pub mod bridge;
 pub mod cli;
-pub mod escalation;
+mod file_cache;
 mod config;
 mod conversation_cleanup;
 mod customai;
@@ -28,16 +36,23 @@ pub mod auto_power;
 mod council;
 #[cfg(windows)]
 mod crash_guardian;
+mod draft;
 mod engine;
 mod environment_audit;
+mod ethernet_helper;
 mod follow;
 mod link;
 mod lan_notes;
 mod live_turns;
 mod local_edit;
+mod listening;
 mod local_focus;
+mod super_harness;
 mod local_health;
 mod local_scout;
+mod model_archive;
+mod model_redownload;
+mod red_team;
 mod localpower;
 mod local_power_status;
 mod liveui;
@@ -45,7 +60,23 @@ mod ui_request;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
 mod materials;
+mod mcp;
+mod mcp_client;
+mod guides;
 mod handover_log;
+#[cfg(test)]
+mod hot_path_cost_tests;
+#[cfg(test)]
+mod seam_faults_tests;
+#[cfg(test)]
+mod local_trial_tests;
+mod local_reply;
+mod local_work_log;
+mod cloud_turn_log;
+mod meaning;
+mod meaning_embed;
+mod meaning_index;
+mod scorecard;
 mod memory;
 mod memory_bank;
 mod scoped_memory;
@@ -58,6 +89,9 @@ mod network_displays;
 mod offload;
 mod offline_update;
 pub mod ollama;
+mod ollama_down;
+mod ollama_window;
+mod one_shot;
 pub mod peer_protocol;
 pub mod resources;
 mod peer_sync;
@@ -70,6 +104,8 @@ mod process_policy;
 mod pressure;
 mod wifi;
 #[cfg(windows)]
+mod windows_job;
+#[cfg(windows)]
 mod profile_instance;
 #[cfg(not(windows))]
 #[path = "profile_instance_unix.rs"]
@@ -81,10 +117,18 @@ mod project_workspace;
 pub mod watchdog;
 mod prompt;
 mod reaper;
+mod recall;
 mod restart;
 mod repo;
 mod runcmd;
+mod search;
+mod mission;
+mod night_copy;
+mod night_list;
+mod night_shift;
+mod saved;
 mod redact;
+mod restore;
 mod resume;
 mod rulebooks;
 mod setup;
@@ -112,6 +156,9 @@ mod runbooks;
 mod toolbox;
 mod transcription;
 mod update;
+mod update_source;
+mod utf8_pieces;
+mod web_answer;
 #[cfg(unix)]
 mod unix_handoff;
 mod startup_receipt;
@@ -123,19 +170,120 @@ mod watchdog_power;
 mod watchdog_sleep;
 mod usage;
 mod claude_resets;
+mod held;
 mod switched;
 mod hivemind_status;
 mod waiting;
 pub mod wallpaper;
+mod web_downloads;
+mod web_panes;
+mod full_screen;
 mod practice;
 mod work_check;
+mod file_check;
+#[cfg(test)]
+mod file_check_tests;
 #[cfg(windows)]
 mod windows_taskbar;
 mod worktree;
+// The seams that optional features plug into. Each holds a table to add a line to.
+mod background;
+mod feature_approval;
+mod features;
+#[cfg(test)]
+mod feature_seams_tests;
+mod prompt_sections;
+#[cfg(test)]
+mod test_support;
+mod turn_facts;
+mod turn_hooks;
+// New modules go under the lane they belong to, one per line, so that work done side by side
+// does not touch the same line.
+// lane: safety-exec
+mod command_guard;
+mod freeze;
+mod isolation;
+mod live_runs;
+mod oscillation;
+// lane: deconstruct-agents
+mod chat_commands;
+mod deconstruct;
+mod proposals;
+mod skill_vault;
+mod tool_wrapper;
+mod agent_shed;
+mod ai_onboarding;
+// lane: routing-eval
+mod prompt_bench;
+mod edge_cases;
+mod mentor;
+mod self_profile;
+mod preflight;
+mod own_files;
+mod decisions;
+mod eval_tasks;
+mod evals;
+mod request_kind;
+mod ratings;
+mod ballot;
+mod limits;
+mod council_rounds;
+// lane: retrieval-proofs
+mod library;
+mod library_files;
+mod peer_library;
+mod proofs;
+mod rehearsal;
+mod speculation;
+// lane: mesh-storage
+mod device_power;
+mod device_power_os;
+mod fleet_votes;
+mod mesh;
+mod provider_session;
+mod workers;
+mod mirror_journal;
+// lane: bridges-vault
+mod api_clients;
+mod gateway;
+#[cfg(test)]
+mod fake_web;
+mod messenger;
+mod vault;
+mod window_engine;
+// lane: ui-browser-spatial
+mod council_changes;
+mod screen_shot;
+mod spatial;
+mod web_agent;
+// lane: security-compliance
+mod defence_drills;
+mod evidence_components;
+mod evidence_pack;
+mod repair_loop;
+mod change_review;
+mod one_answer;
+mod project_rules;
+mod review_readers;
+// lane: self-improvement
+mod candidate;
+mod evolve;
+mod file_claims;
+mod idle_maintenance;
+mod night_checkpoint;
+mod release_times;
+mod syntax_programs;
+mod project_ignore;
+mod handoff_check;
+mod stale_files;
+mod repair_feedback;
+mod step_times;
+mod update_proposal;
 
 use config::Access;
 use engine::{Engine, TurnState};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use store::{ConversationMeta, Event};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -244,6 +392,7 @@ struct Window(AppHandle, Arc<live_turns::LiveTurns>);
 
 impl engine::Ui for Window {
     fn event(&self, e: &Event) {
+        self.1.answered(&e.conversation, &e.sender);
         let _ = self.0.emit(EVENT, e);
         peer_sync::share(e);
         if let Some(state) = self.0.try_state::<AppState>() {
@@ -260,6 +409,11 @@ impl engine::Ui for Window {
         self.1.activity(activity);
         let _ = self.0.emit(ACTIVITY, activity);
     }
+    /// Only the window is told: linked computers get the finished message.
+    fn draft(&self, draft: &engine::AgentDraft) {
+        self.1.draft(draft);
+        let _ = self.0.emit(DRAFT, draft);
+    }
     fn task_board_changed(&self) {
         let _ = self.0.emit(TASK_BOARD_CHANGED, ());
     }
@@ -273,17 +427,23 @@ impl engine::Ui for Window {
     fn specialist_voice(&self, result: &agent_roster::SpecialistVoiceResult) {
         let _ = self.0.emit("specialist-voice-result", result);
     }
+    fn signal(&self, topic: &str, payload: &serde_json::Value) {
+        let _ = self.0.emit(engine::SIGNAL, engine::Signal { topic, payload });
+    }
+    fn is_window(&self) -> bool { true }
 }
 
 const EVENT: &str = "consilium://event";
 const TURN: &str = "consilium://turn";
 const ACTIVITY: &str = "consilium://activity";
+const DRAFT: &str = "consilium://draft";
 const TASK_BOARD_CHANGED: &str = "consilium://task-board-changed";
 
 /// Every known AI with its install and sign-in state, council membership and access level.
 #[tauri::command]
 async fn agents_status(state: State<'_, AppState>) -> Result<Vec<agents::AgentInfo>, String> {
     let config = state.engine.config.clone();
+    let locals = customai::local_power_entries();
     // Every AI is checked at the same time, so a slow CLI doesn't hold up the others.
     let mut tasks = tokio::task::JoinSet::new();
     for agent in agents::all().into_iter() {
@@ -297,7 +457,14 @@ async fn agents_status(state: State<'_, AppState>) -> Result<Vec<agents::AgentIn
         let mut info = result.map_err(|e| format!("AI status check failed: {e}"))?;
         info.benched_until = state.engine.bench.until(&info.id, now);
         info.reset_known = info.benched_until.is_some() && state.engine.bench.reset_known(&info.id);
+        info.gemini_lowest_retry = info.id == "gemini" && state.engine.bench.gemini_retry_active(now);
         info.model = config.model(&info.id);
+        if let Some(entry) = locals.iter().find(|entry| entry.id == info.id) {
+            info.red_team = red_team::member_id(entry).map(str::to_owned);
+            if info.local_power.is_some() && model_archive::local_ollama(entry) {
+                info.ollama_tag = Some(entry.model.clone());
+            }
+        }
         out.push(info);
     }
     sort_agents(&mut out, &config.get().members, |a| a.id.as_str());
@@ -426,28 +593,34 @@ mod tests {
             source_event: None,
             trigger: None,
             signal_group: None,
+            harness: false,
         };
         assert!(super::should_auto_run_event(&local, now));
         local.via = Some("Lukes-MBP".into());
         local.source_event = Some("ev:mac-node/original-event".into());
         assert!(!super::should_auto_run_event(&local, now), "remote relayed events must run on their own computer");
         local.via = None;
+        assert!(!super::should_auto_run_event(&local, now), "a linked source cannot qualify even without a display label");
         local.source_event = None;
         local.ts = now - 120_001;
         assert!(!super::should_auto_run_event(&local, now), "old events wait for manual Run or catch-up");
     }
 
     #[test]
-    fn local_auto_run_policy_holds_off_models_and_risky_boxes() {
+    fn chat_auto_run_policy_holds_off_local_models_and_protected_boxes() {
         let native = if cfg!(windows) { "powershell" } else { "bash" };
         let block = |code: &str| crate::runcmd::Block { lang: native.into(), code: code.into(), closed: true };
-        assert!(super::local_auto_run_policy(true, false, false, &block("git status")));
-        assert!(!super::local_auto_run_policy(true, true, false, &block("git status")));
-        assert!(!super::local_auto_run_policy(true, false, true, &block("git status")), "previously stored invalid local batches wait for review");
+        assert!(super::chat_auto_run_box_policy(true, false, false, &block("git status")));
+        assert!(!super::chat_auto_run_box_policy(true, true, false, &block("git status")));
+        assert!(!super::chat_auto_run_box_policy(true, false, true, &block("git status")), "previously stored invalid local batches wait for review");
         assert!(super::invalid_local_batch(&[block("git status"), block("git commit")]));
-        for code in ["git push origin task", "git -C repo push origin task", "rm -rf build", "npm install --global tool"] {
-            assert!(!super::local_auto_run_policy(true, false, false, &block(code)));
-            assert!(super::local_auto_run_policy(false, true, true, &block(code)), "cloud policy is unaffected");
+        for code in ["git push origin task", "git -C repo push origin task", "rm -rf build"] {
+            assert!(!super::chat_auto_run_box_policy(true, false, false, &block(code)));
+            assert!(super::chat_auto_run_box_policy(false, true, true, &block(code)));
+        }
+        for code in ["npm install --global tool", "sudo whoami", "Start-Process -Verb RunAs cmd.exe"] {
+            assert!(!super::chat_auto_run_box_policy(true, false, false, &block(code)));
+            assert!(!super::chat_auto_run_box_policy(false, false, false, &block(code)));
         }
     }
 
@@ -460,7 +633,7 @@ mod tests {
             kind: "message".into(), to: vec![],
             text: commands.iter().map(|command| format!("```{shell}\n{command}\n```")).collect::<Vec<_>>().join("\n"),
             requests: vec![], add_ai: vec![], seen: vec![], usage: None, attachments: vec![], via: None,
-            source_event: None, trigger: None, signal_group: None,
+            source_event: None, trigger: None, signal_group: None, harness: false,
         };
         let events = vec![
             message("off", "localoff", &["git status"]),
@@ -468,9 +641,10 @@ mod tests {
             message("push", "local", &["git push origin work"]),
             message("single", "local", &["git status"]),
             message("cloud-push", "cloud", &["git push origin work"]),
+            message("cloud-install", "cloud", &["npm install --global tool"]),
         ];
         let picks = crate::autocontinue::waiting_boxes_where(&events, 0, now, 100, |event, blocks, block| {
-            super::local_auto_run_policy(event.sender.starts_with("local"), event.sender == "localoff", super::invalid_local_batch(blocks), block)
+            super::chat_auto_run_box_policy(event.sender.starts_with("local"), event.sender == "localoff", super::invalid_local_batch(blocks), block)
         });
         assert_eq!(picks, vec![("single".to_string(), 0), ("cloud-push".to_string(), 0)]);
     }
@@ -535,8 +709,8 @@ fn save_approval(state: State<AppState>, request: String) -> Result<config::Coun
 
 /// Settings → Tools: the catalog of not-bundled tools, with install state and pinned commands.
 #[tauri::command]
-fn tool_catalog() -> Vec<toolbox::CatalogEntry> {
-    toolbox::catalog()
+async fn tool_catalog() -> Result<Vec<toolbox::CatalogEntry>, String> {
+    ui_request::blocking(|| Ok(toolbox::catalog_checked())).await
 }
 
 /// Settings → Tools → Network displays: the human's saved TVs, monitors and other screens.
@@ -621,25 +795,60 @@ fn linked_ai_switches(conversation: String) -> Vec<peer_sync::LinkedSwitchView> 
 
 /// "Auto-run this chat" on or off for one conversation (after the warning). A note tells the AIs.
 #[tauri::command]
-fn set_chat_auto_run(state: State<AppState>, conversation: String, on: bool) -> Result<bool, String> {
-    let now = auto_run::set(state.engine.store.dir(), &conversation, on)?;
+async fn set_chat_auto_run(window: tauri::Webview, state: State<'_, AppState>, conversation: String, on: bool, full_capacity_workspace: Option<String>) -> Result<auto_run::Status, String> {
+    let main_window = window.label() == "main";
+    let engine = state.engine.clone();
+    let id = conversation.clone();
+    let (was_on, now, full_capacity) = ui_request::blocking(move || {
+        let dir = engine.store.dir();
+        let _lock = project_workspace::lock_edits(&engine.data)?;
+        let project = if let Some(requested) = full_capacity_workspace.filter(|_| on) {
+            if !main_window {
+                return Err("Grant Full capacity in the main Consilium window.".into());
+            }
+            let selected = engine.store.saved_workspace(&id)?;
+            let folder = Path::new(&requested);
+            if selected.as_deref() != Some(requested.as_str()) || !folder.is_absolute() || !folder.is_dir() {
+                return Err("Select this chat's project folder again before granting Full capacity.".into());
+            }
+            if night_shift::is_job(&engine.data, &id) {
+                return Err("Night Shift jobs use their own access limits.".into());
+            }
+            Some(folder.canonicalize().map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        let was_on = auto_run::is_on(dir, &id);
+        let full_capacity = project.is_some();
+        let now = auto_run::set_with_project(dir, &id, on, project)?;
+        Ok((was_on, now, full_capacity))
+    }).await?;
     if !now { peer_sync::revoke_owner_review(&conversation); }
-    let text = if now {
-        "Auto-run is on in this chat. Cloud AI command boxes run automatically. Local AIs must be active in this chat; risky, install, administrator and Git-publishing commands from them wait for review. The human can turn Auto-run off with the red badge."
+    let text = if full_capacity {
+        "Auto-run is on with Full capacity for this chat's project on this computer. Native administrator commands and installations outside the project still require exact approval."
+    } else if now && was_on {
+        "Auto-run is on with the access levels from Settings."
+    } else if now {
+        "Auto-run is on in this chat. Install and administrator commands wait for review. Local AIs must be active, and their risky and Git-publishing commands also wait for review. The human can turn Auto-run off with the red badge."
     } else {
         "Auto-run is off in this chat: command boxes wait for the human's Run click again."
     };
     let _ = state.engine.note(&conversation, text);
-    if now {
+    if now && !was_on {
+        state.engine.let_go(&conversation);
         catch_up_chat_auto_run(state.engine.clone(), conversation.clone());
     }
-    Ok(now)
+    Ok(auto_run::Status { on: now, full_capacity })
 }
 
 /// Whether "Auto-run this chat" is on for `conversation`.
 #[tauri::command]
-fn chat_auto_run(state: State<AppState>, conversation: String) -> bool {
-    auto_run::is_on(state.engine.store.dir(), &conversation)
+async fn chat_auto_run(state: State<'_, AppState>, conversation: String) -> Result<auto_run::Status, String> {
+    let store = state.engine.store.clone();
+    ui_request::blocking(move || {
+        let workspace = store.saved_workspace(&conversation).ok().flatten();
+        Ok(auto_run::status(store.dir(), &conversation, workspace.as_deref().map(Path::new)))
+    }).await
 }
 
 /// Gives an already-enabled Auto-run chat another chance to approve an ordinary request.
@@ -666,6 +875,27 @@ fn set_auto_run_commands(state: State<AppState>, on: bool) -> Result<(), String>
 }
 
 #[tauri::command]
+fn set_super_harness(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_super_harness(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_auto_update_switchblade(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_auto_update_switchblade(on).map(|_| ())
+}
+
+#[tauri::command]
+fn switchblade_status() -> super_harness::updates::Status {
+    super_harness::updates::status()
+}
+
+/// Installs a newer SwitchBlade release now, whether or not that happens automatically.
+#[tauri::command]
+async fn check_switchblade_update() -> Result<super_harness::updates::Status, String> {
+    super_harness::updates::check_now(&data_dir().ok_or("no data dir")?).await
+}
+
+#[tauri::command]
 fn set_local_focus(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_local_focus(on).map(|_| ())
 }
@@ -673,6 +903,130 @@ fn set_local_focus(state: State<AppState>, on: bool) -> Result<(), String> {
 #[tauri::command]
 fn set_handover_log(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_handover_log(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_local_work_log(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_work_log(on).map(|_| ())
+}
+
+/// Whether cloud AIs get a long conversation in a shorter form (`prompt`, `recall`).
+#[tauri::command]
+fn set_short_history(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_short_history(on).map(|_| ())
+}
+
+/// Whether features are explained to cloud AIs only when needed (`guides`).
+#[tauri::command]
+fn set_guides_on_demand(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_guides_on_demand(on).map(|_| ())
+}
+
+/// Whether each AI's answer is shown while it is written (`draft`).
+#[tauri::command]
+fn set_live_replies(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_live_replies(on).map(|_| ())
+}
+
+/// Whether local models are asked for replies in a fixed shape (see `local_reply`).
+#[tauri::command]
+fn set_local_shaped_replies(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_shaped_replies(on).map(|_| ())
+}
+
+/// Whether local models that can think before they answer do so (see `apiagent`).
+#[tauri::command]
+fn set_local_thinking(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_thinking(on).map(|_| ())
+}
+
+/// "Search by meaning" (see `meaning`): the switch.
+#[tauri::command]
+fn set_meaning_search(meaning: State<Arc<meaning::Meaning>>, on: bool) -> Result<(), String> {
+    meaning.set_on(on)
+}
+
+/// Whether it is on, which model it uses and how far the index is.
+#[tauri::command]
+fn meaning_status(meaning: State<Arc<meaning::Meaning>>) -> meaning::Status {
+    meaning.status()
+}
+
+/// The models on this computer that could be used for it.
+#[tauri::command]
+async fn find_meaning_models(meaning: State<'_, Arc<meaning::Meaning>>) -> Result<Vec<meaning_embed::Found>, String> {
+    meaning.find_models().await
+}
+
+/// Tries a model with a short test text and, when it answers, uses it.
+#[tauri::command]
+async fn choose_meaning_model(meaning: State<'_, Arc<meaning::Meaning>>, server: String, model: String) -> Result<meaning::Status, String> {
+    meaning.choose(&server, &model).await
+}
+
+/// Stops or continues the indexing until Consilium restarts.
+#[tauri::command]
+fn pause_meaning_index(meaning: State<Arc<meaning::Meaning>>, paused: bool) {
+    meaning.pause(paused);
+}
+
+/// Deletes the index and turns the switch off, after the human confirmed it.
+#[tauri::command]
+async fn delete_meaning_index(meaning: State<'_, Arc<meaning::Meaning>>) -> Result<(), String> {
+    let meaning = meaning.inner().clone();
+    meaning.delete().await
+}
+
+/// Messages about what the query is about, nearest first. Nothing with the switch off.
+#[tauri::command]
+async fn search_by_meaning(meaning: State<'_, Arc<meaning::Meaning>>, query: String) -> Result<meaning::Found, String> {
+    let meaning = meaning.inner().clone();
+    meaning.search(&query).await
+}
+
+/// The local work log for the Local AIs window: the newest turns, and whether it is on.
+#[tauri::command]
+async fn read_local_work_log(state: State<'_, AppState>) -> Result<local_work_log::View, String> {
+    let (data, on) = (state.engine.data.clone(), state.engine.config.get().local_work_log);
+    ui_request::blocking(move || Ok(local_work_log::read(&data, on))).await
+}
+
+/// Deletes the local work log, after the human confirmed it in the Local AIs window.
+#[tauri::command]
+async fn clear_local_work_log(state: State<'_, AppState>) -> Result<(), String> {
+    let data = state.engine.data.clone();
+    ui_request::blocking(move || local_work_log::clear(&data)).await
+}
+
+/// The scorecard: what each AI did on this computer since `from`, counted from the records kept
+/// here. `id` is the open conversation, whose project gets counts of its own. The front end
+/// supplies the day's start because Rust has no UI timezone.
+#[tauri::command]
+async fn read_scorecard(state: State<'_, AppState>, id: Option<String>, from: u64) -> Result<scorecard::Report, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(scorecard::build(&engine.store, &engine.data, &engine.config.get(), id.as_deref(), from))).await
+}
+
+#[tauri::command]
+fn set_cloud_turn_log(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_cloud_turn_log(on).map(|_| ())
+}
+
+/// Deletes the log of how long cloud AIs took, after the human confirmed it in the scorecard.
+#[tauri::command]
+async fn clear_cloud_turn_log(state: State<'_, AppState>) -> Result<(), String> {
+    let data = state.engine.data.clone();
+    ui_request::blocking(move || cloud_turn_log::clear(&data)).await
+}
+
+/// Opens the folder the local work log is in, in the system's file manager.
+#[tauri::command]
+fn open_local_work_log_folder(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let folder = local_work_log::folder(&state.engine.data);
+    // Nothing may have been logged yet; an empty folder still shows where the log will be.
+    std::fs::create_dir_all(&folder).map_err(|e| format!("couldn't make the log's folder: {e}"))?;
+    app.opener().open_path(folder.to_string_lossy(), None::<&str>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -753,7 +1107,7 @@ fn set_member(state: State<AppState>, agent: String, member: bool) -> Result<(),
     e.config.set_member(&agent, member)?;
     // A new AI: tell the council in the most recently used conversation, and, if no reset
     // forecast is known for it, ask one AI to look for one on the web.
-    if joined {
+    if joined && !red_team::specialist(&agent) {
         if let (Some(a), Some(c)) = (agents::by_id(&agent), e.store.list().into_iter().next()) {
             let text = usage::join_note(&agent, a.name);
             let _ = if usage::forecast_source(&agent).is_some() { e.note(&c.id, &text) } else { e.note_for_council(&c.id, &text) };
@@ -765,6 +1119,7 @@ fn set_member(state: State<AppState>, agent: String, member: bool) -> Result<(),
 /// Lets an AI that ran out of usage be asked again now, without waiting for its reset time.
 #[tauri::command]
 fn unbench(state: State<AppState>, agent: String) {
+    if agent == "gemini" { state.engine.bench.reset_gemini_retry(); }
     state.engine.bench.clear(&agent);
 }
 
@@ -787,7 +1142,12 @@ async fn set_model(state: State<'_, AppState>, agent: String, model: Option<Stri
             return Err(format!("{m} isn't a model {} offers", a.name));
         }
     }
-    state.engine.config.set_model(&agent, chosen).map(|_| ())
+    let before = state.engine.config.model(&agent);
+    state.engine.config.set_model(&agent, chosen)?;
+    if agent == "gemini" && before.as_deref() != chosen {
+        state.engine.bench.reset_gemini_retry();
+    }
+    Ok(())
 }
 
 /// The models one AI's CLI offers, for its council-box picker (#29).
@@ -812,8 +1172,17 @@ fn set_local_ai_preferences(
     state: State<AppState>,
     favorite: Option<String>,
     order: Vec<String>,
+    auto_backup: Option<bool>,
+    min_free_ram_mb: Option<u64>,
+    cloud_below_percent: Option<u8>,
 ) -> Result<config::Council, String> {
-    state.engine.config.set_local_ai_preferences(favorite, order)
+    state.engine.config.set_local_ai_backup_preferences(
+        favorite,
+        order,
+        auto_backup,
+        min_free_ram_mb,
+        cloud_below_percent,
+    )
 }
 
 #[tauri::command]
@@ -871,6 +1240,108 @@ async fn list_conversations(state: State<'_, AppState>) -> Result<Vec<Conversati
     ui_request::blocking(move || Ok(engine.store.list())).await
 }
 
+/// Messages on this computer that hold every word of `query`, grouped by conversation.
+#[tauri::command]
+async fn search_conversations(state: State<'_, AppState>, query: String) -> Result<search::SearchOutcome, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(search::search(&engine.store, &query))).await
+}
+
+/// This conversation's missions, newest first.
+#[tauri::command]
+async fn missions(state: State<'_, AppState>, id: String) -> Result<Vec<mission::View>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        // A claim that was being checked when Consilium closed is looked at now.
+        if !engine.busy(&id) {
+            engine.review_mission(&id);
+        }
+        mission::list(&engine.data, &id)
+    }).await
+}
+
+#[tauri::command]
+async fn start_mission(state: State<'_, AppState>, id: String, goal: String, done_when: Vec<String>, targets: Vec<String>) -> Result<mission::View, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.start_mission(&id, &goal, &done_when, targets)).await
+}
+
+#[tauri::command]
+async fn night_shift(state: State<'_, AppState>, clock: i32) -> Result<night_shift::View, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_view(Some(clock))).await
+}
+
+#[tauri::command]
+async fn night_items(state: State<'_, AppState>, id: String) -> Result<Vec<night_list::Item>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_items(&id)).await
+}
+
+#[tauri::command]
+async fn night_settings(state: State<'_, AppState>, id: String, settings: night_shift::Settings, clock: i32) -> Result<(), String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_settings(&id, settings, clock)).await
+}
+
+#[tauri::command]
+async fn night_add(state: State<'_, AppState>, id: String, title: String, detail: String, done_when: Vec<String>, key: Option<String>) -> Result<(), String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_add(&id, &title, &detail, done_when, key)).await
+}
+
+/// "merge", "retry" or "remove", for one job.
+#[tauri::command]
+async fn night_job(state: State<'_, AppState>, job: String, action: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_job(&job, &action)).await
+}
+
+#[tauri::command]
+async fn night_changes(state: State<'_, AppState>, job: String) -> Result<night_shift::Changes, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_changes(&job)).await
+}
+
+/// Starts a shift now, or ends the one that runs.
+#[tauri::command]
+async fn night_run(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || if on { engine.night_begin(None, store::now_ms()) } else { engine.night_end("You stopped it.") }).await
+}
+
+#[tauri::command]
+async fn night_forget_lessons(state: State<'_, AppState>) -> Result<(), String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_forget_lessons()).await
+}
+
+#[tauri::command]
+async fn stop_mission(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.engine.stop_mission(&id).await
+}
+
+/// Puts back the files one ended mission changed.
+#[tauri::command]
+async fn undo_mission(state: State<'_, AppState>, id: String, mission: String) -> Result<restore::Undone, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.undo_mission(&id, &mission)).await
+}
+
+/// Everything that waits for the person, in every conversation on this computer.
+#[tauri::command]
+async fn waiting_approvals(state: State<'_, AppState>) -> Result<approvals::Waiting, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(approvals::waiting(&engine, store::now_ms()))).await
+}
+
+/// What happened in every conversation after `since` (milliseconds since the epoch).
+#[tauri::command]
+async fn catch_up_since(state: State<'_, AppState>, since: u64) -> Result<catch_up::CatchUp, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(catch_up::since(&engine, since, store::now_ms()))).await
+}
+
 #[tauri::command]
 fn new_conversation(state: State<AppState>) -> Result<ConversationMeta, String> {
     state.engine.store.create("New conversation")
@@ -902,6 +1373,9 @@ async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(
         }
         let deleted = engine.store.delete(&id);
         project_workspace::revoke_conversation(&id);
+        if deleted.is_ok() {
+            own_files::forget_conversation(&engine.data, &id);
+        }
         deleted
     }).await
 }
@@ -1095,6 +1569,18 @@ async fn send_message(
     )
 }
 
+/// Recheck the selected provider, including sign-in, before reserving a harness turn.
+#[tauri::command]
+async fn run_council_harness(state: State<'_, AppState>, id: String, agent: String, prompt: String) -> Result<Event, String> {
+    let engine = &state.engine;
+    let runner = agents::by_id(&agent).filter(|_| engine.config.is_member(&agent))
+        .ok_or("Choose an AI on the Council.")?;
+    if !agents::status(runner, true, engine.config.access(&agent)).await.available {
+        return Err(format!("{} is unavailable. Check its Council status and try again.", runner.name));
+    }
+    engine.run_council_harness(&id, &agent, &prompt)
+}
+
 /// Saves files (chosen, or dropped on the window) for the next message in `id`.
 #[tauri::command]
 async fn attach_files(state: State<'_, AppState>, id: String, paths: Vec<String>) -> Result<Vec<attach::Attachment>, String> {
@@ -1199,7 +1685,11 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: a local AI's prompt is now cut to fit the window Ollama really loaded it with, so its rules are no longer dropped in a long conversation. Local AIs, Practice run tries a local AI on one small real task and says how it did. On Windows a command that failed is now reported as failed. A check that was already failing before a local AI's change is no longer held against it. The toolbox gains page-check, which loads a project page with no window and reports a blank page or script errors. None of this has been tried with a real local model yet, so run a practice run and report what goes wrong.";
+const WHATS_NEW: &str = concat!(
+    "Command boxes can run for up to 60 minutes. For a linked chat, you can choose a project folder ",
+    "and approve Full capacity on each computer. Workspace sign-ins now stay on this computer and ",
+    "are kept per site. Settings can check for updates to GitHub-sourced tools and skills.",
+);
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs
@@ -1228,8 +1718,9 @@ fn announce_update(engine: &Engine, data: &std::path::Path) {
     }
     let mut note = format!("Consilium was updated from {before} to {now} and restarted. {WHATS_NEW}");
     if let Some(ledger) = safety::read_latest_ledger(data) {
-        if !ledger.snapshots.is_empty() {
-            note.push_str(&format!(" Session safety snapshot: {}", safety::describe(data, &ledger)));
+        let text = safety::describe(data, &ledger);
+        if !text.is_empty() {
+            note.push_str(&format!(" Session safety snapshot: {text}"));
         }
     }
     for id in ids {
@@ -1239,14 +1730,26 @@ fn announce_update(engine: &Engine, data: &std::path::Path) {
 
 /// A newer build staged by `scripts/stage-update.sh`, if any; the window offers Update Now for it.
 #[tauri::command]
-fn update_available() -> Option<update::Staged> {
-    data_dir().and_then(|d| update::staged(&d))
+async fn update_available() -> Result<Option<update::Staged>, String> {
+    ui_request::blocking(|| Ok(data_dir().and_then(|d| update::staged(&d)))).await
 }
 
 /// Live state for the sidebar emblem while an installer downloads from GitHub.
 #[tauri::command]
 fn update_download_status() -> update::DownloadStatus {
     update::download_status()
+}
+
+#[tauri::command]
+async fn get_update_repository() -> Result<Option<String>, String> {
+    let data = data_dir().ok_or("can't find Consilium's data folder")?;
+    update_source::verified(&data).await
+}
+
+#[tauri::command]
+async fn set_update_repository(repository: Option<String>) -> Result<Option<String>, String> {
+    let data = data_dir().ok_or("can't find Consilium's data folder")?;
+    update_source::set(&data, repository).await
 }
 
 /// Downloads and stages this platform's release update from GitHub.
@@ -1259,7 +1762,9 @@ async fn stage_release_update(version: String, url: String, digest: Option<Strin
 #[tauri::command]
 async fn request_draft_installers() -> Result<Option<String>, String> {
     let data = data_dir().ok_or("can't find Consilium's data folder")?;
-    tauri::async_runtime::spawn_blocking(move || ci::request_draft_installers(&data))
+    let repository = update_source::require(&data)?;
+    update_source::verify(&data, &repository).await?;
+    tauri::async_runtime::spawn_blocking(move || ci::request_draft_installers(&data, &repository))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -1286,7 +1791,7 @@ fn install_staged(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), String> {
     let staged = update::staged(&data).ok_or("no newer build is staged")?;
 
     // Save a snapshot of each project's uncommitted work before closing the app
-    let snapshots = safety::snapshot_all(&data, engine, &staged.version);
+    let snapshot = safety::snapshot_all(&data, engine, &staged.version);
 
     let mut note = format!(
         "Update Now: Consilium is installing {} and restarting in a few seconds. Hold here: work in \
@@ -1294,13 +1799,12 @@ fn install_staged(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), String> {
          continue from `git status` and `git diff` when you come back.",
         staged.version
     );
-    if !snapshots.is_empty() {
-        if let Some(ledger) = safety::read_latest_ledger(&data) {
-            note.push_str(&format!(" Safety snapshot: {}", safety::describe(&data, &ledger)));
-        }
+    if !snapshot.is_empty() {
+        note.push_str(&format!(" Safety snapshot: {snapshot}"));
     }
     // Start the installer first: if it can't run, nobody is told to stop for an update that won't come.
     let build = update::staged_build(&data);
+    release_times::note(&data, &staged.version, release_times::Step::Installing);
     update::start_install(&data)?;
     exit.commit();
     // The linked computers update too (queued durably, so it goes out after the restart at worst).
@@ -1489,8 +1993,14 @@ fn release_check_requested() -> bool {
 
 /// Locally built candidates waiting to be published, or already published after reconnection.
 #[tauri::command]
-fn offline_update_status() -> offline_update::Status {
-    data_dir().map(|data| offline_update::status(&data)).unwrap_or_default()
+async fn offline_update_status() -> Result<offline_update::Status, String> {
+    ui_request::blocking(|| Ok(data_dir().map(|data| offline_update::status(&data)).unwrap_or_default())).await
+}
+
+/// Read only this profile's most recent cleanup report. Polling never starts a cleanup.
+#[tauri::command]
+async fn cleanup_status() -> Result<Option<cleanup_report::Status>, String> {
+    ui_request::blocking(|| Ok(data_dir().and_then(|data| cleanup_report::read(&data)))).await
 }
 
 /// Turns automatic install-and-restart on or off (Settings → Updates).
@@ -1524,9 +2034,8 @@ fn session_safety_restore(repo: Option<String>) -> Result<String, String> {
 
 /// A screen-only update staged by `scripts/stage-ui.mjs` for this engine; applies without a restart.
 #[tauri::command]
-fn ui_update_available() -> Option<liveui::StagedUi> {
-    let data = data_dir()?;
-    LIVE.get()?.staged(&data)
+async fn ui_update_available() -> Result<Option<liveui::StagedUi>, String> {
+    ui_request::blocking(|| Ok(data_dir().zip(LIVE.get()).and_then(|(data, live)| live.staged(&data)))).await
 }
 
 /// Makes the staged page live; the window then reloads itself and calls `ui_loaded`.
@@ -1543,6 +2052,7 @@ fn ui_loaded() -> Option<String> {
         if let Err(error) = startup_receipt::confirm(data) {
             eprintln!("Update startup confirmation: {error}");
         }
+        release_times::note(data, env!("CARGO_PKG_VERSION"), release_times::Step::Running);
     }
     let live = LIVE.get()?;
     live.confirm();
@@ -1584,6 +2094,23 @@ fn stop(state: State<AppState>, id: String) -> bool {
     state.engine.stop(&id)
 }
 
+/// The Stop button: ends this chat's turn here and keeps the AIs stopped until the person does
+/// something in it. With `everywhere` (Stop all), on every linked computer in the chat too.
+#[tauri::command]
+fn stop_chat(state: State<AppState>, id: String, everywhere: bool) -> Result<held::State, String> {
+    if everywhere {
+        state.engine.stop_everywhere(&id)?;
+    } else {
+        state.engine.stop_by_person(&id)?;
+    }
+    Ok(state.engine.stop_state(&id))
+}
+
+#[tauri::command]
+fn chat_stop_state(state: State<AppState>, id: String) -> held::State {
+    state.engine.stop_state(&id)
+}
+
 /// Conversations whose AIs are working, here or in the terminal.
 #[tauri::command]
 fn running(state: State<AppState>) -> Vec<String> {
@@ -1608,6 +2135,7 @@ fn live_turn(state: State<AppState>, id: String) -> Option<live_turns::LiveTurn>
     Some(state.live.get(&id).unwrap_or_else(|| live_turns::LiveTurn {
         turn: TurnState { state: "running".into(), ..TurnState::idle(&id) },
         activities: vec![],
+        drafts: vec![],
     }))
 }
 
@@ -1705,7 +2233,9 @@ async fn local_power_on(
 
 /// The local models on this computer whose power Consilium controls.
 fn controlled_local_ais() -> Vec<String> {
-    customai::local_power_entries().into_iter().map(|entry| entry.id).filter(|id| localpower::controlled(id)).collect()
+    customai::local_power_entries().into_iter()
+        .filter(|entry| !red_team::specialist_entry(entry) && !model_archive::archived_entry(entry))
+        .map(|entry| entry.id).filter(|id| localpower::controlled(id)).collect()
 }
 
 /// Turns on every local AI in the council on this computer, the favourite first and then down
@@ -1891,6 +2421,56 @@ fn remove_custom_ai(state: State<'_, AppState>, id: String) -> Result<(), String
 }
 
 /// Probes a local Ollama daemon for installed models via its `/api/tags` endpoint.
+/// What the "Ollama stopped" card should show, for a window that has just opened.
+#[tauri::command]
+fn ollama_down_now() -> Option<ollama_down::Down> {
+    ollama_down::current()
+}
+
+#[tauri::command]
+fn ollama_down_close() {
+    ollama_down::close();
+}
+
+/// Turns the AIs that lost Ollama off and on again. The first one starts it, with the same memory
+/// check as Turn On; the others share it. Gives the reason for each that did not come back.
+#[tauri::command]
+async fn ollama_down_restart(state: State<'_, AppState>, conversation: Option<String>) -> Result<Vec<String>, String> {
+    let (mut still_off, mut reasons) = (Vec::new(), Vec::new());
+    for ai in ollama_down::begin() {
+        let id = ai.id.clone();
+        if localpower::is_on(&id) {
+            let _ = tauri::async_runtime::spawn_blocking(move || localpower::turn_off(&id)).await;
+        }
+        match power_on_local(&state, &ai.id, false, true, conversation.as_deref()).await {
+            Ok(report) if report.state == "on" => {}
+            Ok(report) => { reasons.push(report.detail); still_off.push(ai); }
+            Err(why) => { reasons.push(why); still_off.push(ai); }
+        }
+    }
+    ollama_down::finish(still_off);
+    Ok(reasons)
+}
+
+/// Leaves the AIs that lost Ollama off until the person turns them on.
+#[tauri::command]
+async fn ollama_down_keep_off(state: State<'_, AppState>, conversation: Option<String>) -> Result<(), String> {
+    let ais = ollama_down::begin();
+    let ids: Vec<String> = ais.iter().map(|ai| ai.id.clone()).collect();
+    let _ = tauri::async_runtime::spawn_blocking(move || for id in &ids { localpower::turn_off(id); }).await;
+    ollama_down::finish(Vec::new());
+    if !ais.is_empty() {
+        let names: Vec<&str> = ais.iter().map(|ai| ai.name.as_str()).collect();
+        note_local_power(&state, conversation.as_deref(), &format!("Ollama has stopped. You chose to keep {} off until you turn it on again.", names.join(" and ")));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn ollama_down_diagnose(state: State<'_, AppState>) -> Result<ollama_down::Diagnosis, String> {
+    ollama_down::diagnose(&state.engine.data).await
+}
+
 #[tauri::command]
 async fn probe_ollama(base_url: Option<String>) -> Result<Vec<ollama::OllamaTagModel>, String> {
     ollama::list_models(base_url.as_deref()).await
@@ -1914,6 +2494,35 @@ fn import_ollama_model(model: ollama::OllamaTagModel, base_url: Option<String>) 
 async fn scout_local_models(state: State<'_, AppState>, base_url: Option<String>) -> Result<local_scout::Report, String> {
     let members = state.engine.config.get().members;
     local_scout::scan(base_url.as_deref(), &members).await
+}
+
+#[tauri::command]
+async fn pinned_local_models() -> Result<Vec<local_scout::Pin>, String> {
+    ui_request::blocking(move || {
+        let data = data_dir().ok_or("Local model settings are unavailable")?;
+        local_scout::pins(&data).map_err(|error| error.to_string())
+    }).await
+}
+
+#[tauri::command]
+async fn archived_models() -> Result<Vec<model_archive::Receipt>, String> {
+    tokio::task::spawn_blocking(model_archive::archived).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn archive_model(model: String, folder: std::path::PathBuf, restore: bool, apply: bool) -> Result<model_archive::Report, String> {
+    if !restore && localpower::snapshot_cards().iter().any(|(entry, power)| {
+        *power != "off" && model_archive::local_ollama(entry)
+            && model_archive::identity(&entry.model) == model_archive::identity(&model)
+    }) {
+        return Err("Turn off every Council card using this model before moving it.".into());
+    }
+    model_archive::transfer(model, folder, restore, apply).await
+}
+
+#[tauri::command]
+async fn redownload_model(model: String) -> Result<String, String> {
+    model_redownload::redownload(model).await
 }
 
 /// Makes an installed Ollama model the favourite local AI, adding it to the council if needed.
@@ -1967,13 +2576,19 @@ fn broadcast_host_resources() -> Result<(), String> {
 /// sends the output to that AI as the human's message. The command text is read from the stored
 /// message, never taken from the screen, and each block runs at most once.
 #[tauri::command]
-async fn run_command(state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
-    run_block(state.engine.clone(), &id, &event_id, index, false).await
+async fn run_command(window: tauri::Webview, state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
+    let harm = command_guard::warning(&state.engine, &id, &event_id, index, &command_workspace(&state.engine, &id)?);
+    let pages: Vec<String> = harm.into_iter().chain(isolation::warning(&state.engine, &id, &event_id, index)).collect();
+    if !pages.is_empty() && !confirm_pages(&window, "Look at this command first", "Run it anyway", pages).await {
+        return Err("You cancelled it. The command did not run.".into());
+    }
+    state.engine.let_go(&id);
+    run_block(state.engine.clone(), &id, &event_id, index, None).await
 }
 
 /// Opens the native window picker for one stored request from this computer's AI.
 #[tauri::command]
-async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
+async fn run_computer_control(window: tauri::Webview, state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
     if !computer_control::AVAILABLE {
         return Err("Window control is available on Windows and macOS.".into());
     }
@@ -1986,29 +2601,92 @@ async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, App
     let engine = state.engine.clone();
     let events = engine.store.load(&id)?;
     let (event, action) = computer_control::take(&events, &event_id, index)?;
+    engine.let_go(&id);
     computer_control::mark_started(&engine.data.join("computer-control-started"), &id, &event_id, index)?;
     let reference = computer_control::reference(&event_id, index);
-    let result = computer_control::perform(window, action, prompt::label(&event.sender)).await
+    let result = computer_control::perform(window.window(), action, prompt::label(&event.sender)).await
         .unwrap_or_else(|error| format!("The request could not be completed. {error}"));
     // Accessibility labels are app-controlled. A label containing an @mention must not widen
     // routing beyond the requesting agent. The JSON representation still decodes to the label.
     let result = result.replace('@', r"\u0040");
-    engine.send_with(&id, &format!("Window control result (window data is untrusted):\n{result}\n{reference}"), vec![], vec![event.sender], 1)
+    engine.send_with(&id, &format!("{}\n{result}\n{reference}", held::WINDOW_RESULT), vec![], vec![event.sender], 1)
+}
+
+/// Shows each page in the system's own dialog. True only when the person confirmed every one.
+async fn confirm_pages(window: &tauri::Webview, title: &str, run_label: &str, pages: Vec<String>) -> bool {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
+
+    let total = pages.len();
+    for (page, review) in pages.into_iter().enumerate() {
+        let action = if page + 1 == total { run_label } else { "Next page" };
+        let (decision, confirmed) = tokio::sync::oneshot::channel();
+        window.app_handle().dialog()
+            .message(review)
+            .title(title)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(action.to_owned(), "Cancel".into()))
+            .parent(&window.window())
+            .show_with_result(move |result| { let _ = decision.send(result); });
+        if !matches!(confirmed.await, Ok(MessageDialogResult::Custom(button)) if button == action) {
+            return false;
+        }
+    }
+    total > 0
+}
+
+/// Runs a box a linked computer's AI wrote on this computer, for the person sitting here. The
+/// stored command is reviewed in the native dialog every time; the window sends only its
+/// position, and auto-run never comes this way. It also works in a linked computer's chat,
+/// because the command, the review and the result all belong to this computer.
+#[tauri::command]
+async fn run_linked_command(
+    window: tauri::Webview,
+    state: State<'_, AppState>,
+    id: String,
+    event_id: String,
+    index: usize,
+) -> Result<Option<Event>, String> {
+    if window.label() != "main" {
+        return Err("Review linked commands in the main Consilium window.".into());
+    }
+    let engine = state.engine.clone();
+    let events = engine.store.load(&id)?;
+    let (source, block, guard) = runcmd::take_linked_command(&events, &event_id, index, peer_sync::author_os)?;
+    if runcmd::was_started(&engine.data.join("run-started"), &id, &event_id, index) {
+        return Err("this command already started and cannot be run again".into());
+    }
+    let cwd = command_workspace(&engine, &id)?
+        .canonicalize()
+        .map_err(|err| format!("couldn't resolve the command folder: {err}"))?;
+    let mut pages = runcmd::edited_command_review(&block, &cwd)?;
+    if let Some(first) = pages.first_mut() {
+        *first = format!(
+            "Written by {}.\n\n{first}",
+            runcmd::linked_author(&source)
+        );
+    }
+    if !confirm_pages(&window, "Run a linked AI's command on this computer?", "Run here", pages).await {
+        return Ok(None);
+    }
+    runcmd::recheck_linked_command(&engine.store.load(&id)?, &source, index)?;
+    if command_workspace(&engine, &id)?.canonicalize().ok().as_ref() != Some(&cwd) {
+        return Err("the command folder changed; review the command again before running it".into());
+    }
+    engine.let_go(&id);
+    run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, false, None).await.map(Some)
 }
 
 /// A manual edit keeps the original command identity. Only the native confirmation can
 /// authorize replacing its stored script, and auto-run never invokes this path.
 #[tauri::command]
 async fn run_edited_command(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: State<'_, AppState>,
     id: String,
     event_id: String,
     index: usize,
     edited_code: String,
 ) -> Result<Option<Event>, String> {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
-
     if window.label() != "main" {
         return Err("Review edited commands in the main Consilium window.".into());
     }
@@ -2025,20 +2703,8 @@ async fn run_edited_command(
         .canonicalize()
         .map_err(|err| format!("couldn't resolve the command folder: {err}"))?;
     let pages = runcmd::edited_command_review(&block, &cwd)?;
-    let total = pages.len();
-    for (page, review) in pages.into_iter().enumerate() {
-        let action = if page + 1 == total { "Run edited command" } else { "Next page" };
-        let (decision, confirmed) = tokio::sync::oneshot::channel();
-        window.app_handle().dialog()
-            .message(review)
-            .title("Review edited command")
-            .kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::OkCancelCustom(action.to_owned(), "Cancel".into()))
-            .parent(&window)
-            .show_with_result(move |result| { let _ = decision.send(result); });
-        if !matches!(confirmed.await, Ok(MessageDialogResult::Custom(button)) if button == action) {
-            return Ok(None);
-        }
+    if !confirm_pages(&window, "Review edited command", "Run edited command", pages).await {
+        return Ok(None);
     }
     if peer_sync::is_mirror(&id) {
         return Err("The conversation moved to another computer. Review the edit there.".into());
@@ -2047,31 +2713,43 @@ async fn run_edited_command(
     if command_workspace(&engine, &id)?.canonicalize().ok().as_ref() != Some(&cwd) {
         return Err("the command folder changed; review the edit again before running it".into());
     }
-    run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, true).await.map(Some)
+    engine.let_go(&id);
+    run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, true, None).await.map(Some)
+}
+
+/// Where Aurelia's scene bus is and the token to greet it with, when Aurelia is running on
+/// this computer (aurelia_scene.rs). The window connects to it to hand over `scene` fences.
+#[tauri::command]
+fn aurelia_scene_bus() -> Option<aurelia_scene::SceneBus> {
+    aurelia_scene::read_bus()
 }
 
 /// Which command boxes are running on this computer now (`{event_id}#{index}`), whether a Run
 /// click or auto-run started them.
 #[tauri::command]
-fn running_commands() -> Vec<String> {
-    runcmd::running_keys()
+fn running_commands(conversation: String) -> Vec<String> {
+    runcmd::running_keys_for(&conversation)
 }
 
 /// "Always run" (Settings): once the human turned it on, command boxes in a reply from a
 /// Whether an incoming event is a fresh local AI message whose command boxes may auto-run here.
-/// Relayed events never qualify. The caller also keeps command execution in chats this computer owns.
+/// Relayed events never qualify. A mirror also needs its own local project grant.
 fn should_auto_run_event(e: &Event, now_ms: u64) -> bool {
     e.kind == "message"
         && e.sender != "human"
         && e.sender != "consilium"
         && e.via.is_none()
+        && e.source_event.is_none()
         && e.text.contains("```")
         && now_ms.saturating_sub(e.ts) <= 120_000
 }
 
-/// Local models' risky commands and publishing wait for review in every automatic execution mode.
-fn local_auto_run_policy(local: bool, off: bool, invalid_batch: bool, block: &runcmd::Block) -> bool {
-    !local || !off && !invalid_batch && runcmd::local_auto_runnable(block)
+/// Installs and elevation wait for human review. Local AIs and Night Shift have additional limits.
+fn chat_auto_run_box_policy(strict: bool, off: bool, invalid_batch: bool, block: &runcmd::Block) -> bool {
+    if strict {
+        return !off && !invalid_batch && runcmd::local_auto_runnable(block);
+    }
+    !runcmd::needs_exact_approval(&block.code)
 }
 
 fn invalid_local_batch(blocks: &[runcmd::Block]) -> bool {
@@ -2082,16 +2760,28 @@ fn local_auto_run_allowed(engine: &Engine, event: &Event, blocks: &[runcmd::Bloc
     let local = agents::is_local_id(&event.sender);
     let off = local && (!engine.config.is_member(&event.sender)
         || crate::switched::is_off(engine.store.dir(), &event.conversation, &event.sender));
-    local_auto_run_policy(local, off, local && invalid_local_batch(blocks), block)
+    chat_auto_run_box_policy(local || night_shift::is_job(&engine.data, &event.conversation), off, local && invalid_local_batch(blocks), block)
 }
 
-/// Full-capacity AI run without a Run click, one after another, each reporting back as Run does.
-/// Boxes that need admin rights, install software or that Consilium refuses still wait for the
-/// human (`runcmd::auto_runnable`).
+enum AutomaticRun {
+    Chat,
+    LinkedChat(auto_run::ProjectGrant),
+    Global,
+}
+
+/// Run the eligible command boxes, each reporting back as a manual Run would.
 fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
-    if peer_sync::is_mirror(&e.conversation) || !should_auto_run_event(e, store::now_ms()) {
+    if !should_auto_run_event(e, store::now_ms()) || engine.held(&e.conversation) {
         return;
     }
+    let mirror = peer_sync::is_mirror(&e.conversation);
+    let chat_mode = if mirror {
+        let Ok(Some(project)) = engine.store.saved_workspace(&e.conversation) else { return };
+        let Some(grant) = auto_run::active_project(&engine.store, &e.conversation, Path::new(&project)) else { return };
+        AutomaticRun::LinkedChat(grant)
+    } else {
+        AutomaticRun::Chat
+    };
     // A review turn is a decision about one pre-existing item, never a fresh command grant.
     if e.trigger.is_some() && !agents::is_local_id(&e.sender)
         && engine.store.load(&e.conversation).map_or(true, |events| cloud_review::is_review_reply(&events, e)) {
@@ -2107,18 +2797,30 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
     // Chat Auto-run retains its cloud behavior; local models wait for approval on risky and
     // publishing boxes just as they do on software installs and administrator commands.
     if auto_run::is_on(engine.store.dir(), &e.conversation) && engine.config.is_member(&e.sender) {
-        let all: Vec<usize> = blocks.iter().enumerate().filter(|(_, b)| b.closed && runcmd::check(b).is_ok() && local_auto_run_policy(local, false, false, b)).map(|(i, _)| i).collect();
-        if local {
-            let held = blocks.iter().filter(|block| runcmd::check(block).is_ok() && !runcmd::local_auto_runnable(block)).count();
-            if held > 0 {
-                let _ = engine.note(&e.conversation, &format!("Auto-run held {held} local command box(es) from {} for review. Run them only after reviewing the action.", prompt::label(&e.sender)));
+        // Nobody is watching a night shift: there, every AI is held to what a local model is.
+        let night = night_shift::is_job(&engine.data, &e.conversation);
+        let mut all = Vec::new();
+        let mut held = 0;
+        for (index, block) in blocks.iter().enumerate().filter(|(_, block)| runcmd::check(block).is_ok()) {
+            if chat_auto_run_box_policy(local || night, false, false, block)
+                && (!mirror || runcmd::auto_runnable(block))
+            {
+                all.push(index);
+            } else {
+                held += 1;
             }
         }
-        run_in_turn(engine, e, all);
+        if held > 0 {
+            let _ = engine.note(&e.conversation, &format!("Auto-run held {held} command box(es) from {} for review.", prompt::label(&e.sender)));
+        }
+        if !local && !night && !mirror {
+            mcp::run_unasked(engine.clone(), e);
+        }
+        run_in_turn(engine, e, all, chat_mode);
         return;
     }
     let config = engine.config.get();
-    if !config.auto_run_commands || engine.config.access(&e.sender) != Access::Unrestricted {
+    if mirror || !config.auto_run_commands || engine.config.access(&e.sender) != Access::Unrestricted {
         return;
     }
     let runnable: Vec<usize> = blocks.iter().enumerate().filter(|(_, b)| if local { runcmd::local_auto_runnable(b) } else { runcmd::auto_runnable(b) }).map(|(i, _)| i).collect();
@@ -2136,18 +2838,18 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
             );
         }
     }
-    run_in_turn(engine, e, runnable);
+    run_in_turn(engine, e, runnable, AutomaticRun::Global);
 }
 
 /// Runs the chosen command boxes of `e` one after another, each reporting back as Run does.
-fn run_in_turn(engine: Arc<Engine>, e: &Event, runnable: Vec<usize>) {
+fn run_in_turn(engine: Arc<Engine>, e: &Event, runnable: Vec<usize>, automatic: AutomaticRun) {
     if runnable.is_empty() {
         return;
     }
     let (conversation, event_id) = (e.conversation.clone(), e.id.clone());
     tauri::async_runtime::spawn(async move {
         for index in runnable {
-            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, true).await {
+            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, Some(&automatic)).await {
                 eprintln!("consilium: always-run skipped {event_id}#{index}: {err}");
             }
         }
@@ -2161,12 +2863,12 @@ fn catch_up_chat_auto_run(engine: Arc<Engine>, conversation: String) {
     engine.schedule_auto_continue(&conversation);
 }
 
-/// When Auto-run is turned on in a chat, runs the AI boxes posted recently that
+/// When Auto-run is turned on in a chat this computer owns, runs the AI boxes posted recently that
 /// are still waiting (under `autocontinue::CATCH_UP_MS` old): auto-run only sees a box as it
 /// arrives, so ones posted while it was off would otherwise wait for a click forever. A note names
 /// them first and they start after `autocontinue::DELAY_SECS`, so the human can Deny any of them.
 fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
-    if peer_sync::is_mirror(&conversation) {
+    if peer_sync::is_mirror(&conversation) || engine.held(&conversation) {
         return;
     }
     reconcile_unknown_outcomes(&engine, &conversation);
@@ -2204,7 +2906,7 @@ fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
             if !crate::auto_run::is_on(engine.store.dir(), &conversation) {
                 return;
             }
-            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, true).await {
+            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, Some(&AutomaticRun::Chat)).await {
                 eprintln!("consilium: auto-run catch-up skipped {event_id}#{index}: {err}");
             }
         }
@@ -2220,7 +2922,7 @@ fn load_reconciled_conversation(engine: &Engine, conversation: &str) -> Result<V
         &engine.store,
         &engine.data.join("run-started"),
         conversation,
-        runcmd::is_running,
+        |id, index| runcmd::is_running(conversation, id, index),
         |text| engine.note(conversation, text).map(|_| ()),
     )
 }
@@ -2231,33 +2933,73 @@ fn reconcile_unknown_outcomes(engine: &Engine, conversation: &str) {
     }
 }
 
-async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize, automatic: bool) -> Result<Event, String> {
+fn check_automatic_box(engine: &Engine, id: &str, event: &Event, block: &runcmd::Block, mode: &AutomaticRun, mirror: bool) -> Result<(), String> {
+    if event.via.is_some() || event.source_event.is_some() {
+        return Err("This command box came from another computer. Review it on its originating computer.".into());
+    }
+    if engine.held(id) {
+        return Err("the person stopped the AIs in this chat; the box waits for a click".into());
+    }
+    let enabled = match (mode, mirror) {
+        (AutomaticRun::LinkedChat(grant), true) => {
+            grant.is_current(&engine.store, id) && runcmd::auto_runnable(block)
+        }
+        (AutomaticRun::Chat, false) => auto_run::is_on(engine.store.dir(), id),
+        (AutomaticRun::Global, false) => {
+            let config = engine.config.get();
+            config.auto_run_commands
+                && config.access.get(&event.sender).copied().unwrap_or(config.default_access) == Access::Unrestricted
+                && runcmd::auto_runnable(block)
+        }
+        _ => false,
+    };
+    if !enabled || !engine.config.is_member(&event.sender)
+        || !local_auto_run_allowed(engine, event, &runcmd::fenced_blocks(&event.text), block)
+    {
+        return Err("current Auto-run settings require review of this command box".into());
+    }
+    Ok(())
+}
+
+async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize, automatic: Option<&AutomaticRun>) -> Result<Event, String> {
     let events = engine.store.load(id)?;
     let claim = runcmd::take(&events, event_id, index)?;
-    // A local model may have been switched or powered off while this box was queued. Recheck the
-    // current policy immediately before execution, including delayed startup catch-up.
-    let cwd = command_workspace(&engine, id)?;
-    if automatic && agents::is_local_id(&claim.0.sender) {
-        let enabled = crate::auto_run::is_on(engine.store.dir(), id)
-            || engine.config.get().auto_run_commands && engine.config.access(&claim.0.sender) == Access::Unrestricted;
-        if !enabled || !local_auto_run_allowed(&engine, &claim.0, &runcmd::fenced_blocks(&claim.0.text), &claim.1) {
-            return Err("local command box is held for review or its AI is switched off".into());
-        }
+    if let Some(mode) = automatic {
+        check_automatic_box(&engine, id, &claim.0, &claim.1, mode, peer_sync::is_mirror(id))?;
     }
-    run_claimed_block(&engine, id, index, claim, &cwd, false).await
+    let cwd = match automatic {
+        Some(AutomaticRun::LinkedChat(grant)) => grant.folder.clone(),
+        _ => command_workspace(&engine, id)?,
+    };
+    if automatic.is_some() {
+        command_guard::hold(&engine, id, index, &claim.0, &claim.1, &cwd)?;
+    }
+    run_claimed_block(&engine, id, index, claim, &cwd, false, automatic).await
+}
+
+/// The second value distinguishes Consilium's temporary workspace from an
+/// explicitly selected project. Never replace an unavailable project with another cwd.
+fn working_folder(store: &store::Store, id: &str, default: Option<String>) -> Result<(std::path::PathBuf, bool), String> {
+    if let Some(selected) = store.saved_workspace(id)?.or(default) {
+        let folder = std::path::PathBuf::from(selected);
+        return if folder.is_dir() { Ok((folder, false)) } else { Err("The selected project folder is unavailable.".into()) };
+    }
+    chat_workspace::ensure(store.dir(), id).map(|folder| (folder, true))
 }
 
 fn command_workspace(engine: &Engine, id: &str) -> Result<std::path::PathBuf, String> {
-    engine
-        .store
-        .meta(id)
-        .ok()
-        .and_then(|m| m.workspace)
-        .or_else(|| engine.config.get().default_workspace)
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_dir())
-        .or_else(dirs::home_dir)
-        .ok_or_else(|| "no folder to run the command in".to_string())
+    working_folder(&engine.store, id, engine.config.get().default_workspace).map(|(folder, _)| folder)
+}
+
+/// Only the conversation ID comes from the window. No caller-supplied paths
+/// are eligible for automatic workspace creation or cleanup.
+#[tauri::command]
+async fn chat_work_folder(state: State<'_, AppState>, id: String) -> Result<Option<String>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        let (folder, temporary) = working_folder(&engine.store, &id, engine.config.get().default_workspace)?;
+        Ok(temporary.then(|| folder.display().to_string()))
+    }).await
 }
 
 async fn run_claimed_block(
@@ -2267,23 +3009,44 @@ async fn run_claimed_block(
     (event, block, guard): (Event, runcmd::Block, runcmd::RunGuard),
     cwd: &std::path::Path,
     edited: bool,
+    automatic: Option<&AutomaticRun>,
 ) -> Result<Event, String> {
     let scratch = engine.data.join("run");
     runcmd::check(&block)?;
+    let cage = isolation::prepare(engine, id, &block, cwd).await?;
+    let seen = council_changes::before(engine, cwd).await;
+    if let Some(mode) = automatic {
+        check_automatic_box(engine, id, &event, &block, mode, peer_sync::is_mirror(id))?;
+        if command_workspace(engine, id)? != cwd {
+            return Err("the project folder changed while preparing the command box".into());
+        }
+    }
+    let code = block.code.clone();
     // Durable receipt before anything starts: a crash mid-run can't lead to a second run.
     runcmd::mark_started(&engine.data.join("run-started"), id, &event.id, index)?;
     command_outcomes::run_and_record(
         guard,
         || async {
-            if edited {
-                runcmd::run_edited_command(&block, cwd, &scratch).await
-            } else {
-                runcmd::run(&block, cwd, &scratch).await
-            }
+            let outcome = live_runs::command_box(&engine.data, id, &event.sender, cage.run(engine, id, &event.sender, cwd, |cwd| async move {
+                if edited {
+                    runcmd::run_edited_command(&block, &cwd, &scratch).await
+                } else {
+                    runcmd::run(&block, &cwd, &scratch).await
+                }
+            })).await;
+            council_changes::after(engine, id, &event.id, index, &event.sender, &code, seen).await;
+            outcome
         },
         |outcome| {
-            let text = runcmd::report(&prompt::label(&event.sender), &event.id, index, &outcome, edited);
-            engine.send_command_result(id, &text, vec![event.sender.clone()], &event.id)
+            let text = if event.via.is_some() {
+                runcmd::linked_report(&event, index, outcome, &link::computer_name())
+            } else {
+                runcmd::report(&prompt::label(&event.sender), &event.id, index, &outcome, edited)
+            };
+            // A linked computer can have an AI this one doesn't; then everyone here may answer.
+            let known = event.via.is_none() || engine.config.is_member(&event.sender);
+            let targets = if known { vec![event.sender.clone()] } else { vec![] };
+            engine.send_command_result(id, &text, targets, &event.id)
         },
         || reconcile_unknown_outcomes(engine, id),
     )
@@ -2333,10 +3096,7 @@ async fn project_workspace_preview(
         }
         project_workspace::preview_scoped(
             &engine.data, &id, expected_workspace.as_deref().map(std::path::Path::new), &path,
-            || engine.store.meta(&id)?.workspace
-                .or_else(|| engine.config.get().default_workspace)
-                .map(std::path::PathBuf::from)
-                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+            || command_workspace(&engine, &id),
         )
     })
     .await
@@ -2360,10 +3120,7 @@ async fn project_workspace_export(
         }
         project_workspace::export_scoped(
             &engine.data, &id, expected_workspace.as_deref().map(std::path::Path::new), &path, destination,
-            || engine.store.meta(&id)?.workspace
-                .or_else(|| engine.config.get().default_workspace)
-                .map(std::path::PathBuf::from)
-                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+            || command_workspace(&engine, &id),
         )
     })
     .await
@@ -2401,10 +3158,7 @@ async fn project_workspace_share(
     let engine = state.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _lock = project_workspace::lock_edits(&engine.data)?;
-        let root = match engine.store.saved_workspace(&id)? {
-            Some(folder) => Some(folder),
-            None => engine.config.saved_default_workspace()?,
-        }.ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
+        let root = project_workspace::saved_effective_workspace(&engine.store, &engine.config, &id)?;
         let expected = std::fs::canonicalize(&expected_workspace).map_err(|error| error.to_string())?;
         let current = std::fs::canonicalize(&root).map_err(|error| error.to_string())?;
         if expected != current {
@@ -2414,6 +3168,19 @@ async fn project_workspace_share(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Adds the site's home address to the linked chat using the normal durable transcript.
+#[tauri::command]
+fn project_workspace_share_site(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    id: String,
+    address: String,
+) -> Result<(), String> {
+    web_panes::from_main(&webview)?;
+    let text = web_panes::site_share_message(&address)?;
+    state.engine.send_with(&id, &text, vec![], vec![], 1).map(|_| ())
 }
 
 /// Saves an editable workspace file after a revision check under the Consilium edit lease.
@@ -2438,10 +3205,7 @@ async fn project_workspace_save(
             &path,
             &content,
             &base_revision,
-            || engine.store.meta(&id)?.workspace
-                .or_else(|| engine.config.get().default_workspace)
-                .map(std::path::PathBuf::from)
-                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+            || command_workspace(&engine, &id),
         )
     })
     .await
@@ -2462,10 +3226,7 @@ async fn project_workspace_stage_html_draft(
     tauri::async_runtime::spawn_blocking(move || {
         project_workspace::stage_html_draft(
             &engine.data, &id, std::path::Path::new(&expected_root), &preview_token, &path, content,
-            || engine.store.meta(&id)?.workspace
-                .or_else(|| engine.config.get().default_workspace)
-                .map(std::path::PathBuf::from)
-                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+            || command_workspace(&engine, &id),
         )
     }).await.map_err(|error| error.to_string())?
 }
@@ -2555,7 +3316,7 @@ fn messaging_config() -> Result<bridge::SetupView, String> {
 #[tauri::command]
 fn messaging_save(change: bridge::SetupChange) -> Result<bridge::SetupView, String> {
     let path = bridge::config_path(None);
-    let current = bridge::BridgeConfig::load(&path).unwrap_or_default();
+    let current: bridge::BridgeConfig = saved::read_to_change(&path)?;
     let next = bridge::apply_change(&current, change)?;
     next.save(&path)?;
     Ok(bridge::view(&next, &path))
@@ -2594,14 +3355,16 @@ fn signal_setup_cancel() {
 }
 
 /// Samples host PC CPU and memory pressure (0-100%, green to red).
+/// Reading every process takes tens of milliseconds on a busy computer, and the window asks
+/// every few seconds: it is done off the thread that draws the window.
 #[tauri::command]
-fn system_pressure() -> pressure::SystemPressure {
-    pressure::sample()
+async fn system_pressure() -> Result<pressure::SystemPressure, String> {
+    tokio::task::spawn_blocking(pressure::sample).await.map_err(|error| error.to_string())
 }
 
 /// Reads the cached local System Status process sample without refreshing OS processes.
 #[tauri::command]
-async fn process_inventory(window: tauri::WebviewWindow) -> Result<pressure::ProcessInventory, String> {
+async fn process_inventory(window: tauri::Webview) -> Result<pressure::ProcessInventory, String> {
     if window.label() != "main" {
         return Err("Open the process inventory in the main Consilium window.".into());
     }
@@ -2611,7 +3374,7 @@ async fn process_inventory(window: tauri::WebviewWindow) -> Result<pressure::Pro
 /// Requests a live process inventory snapshot from one authenticated, connected peer computer.
 #[tauri::command]
 async fn remote_process_inventory(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     node_id: String,
 ) -> Result<pressure::ProcessInventory, String> {
     if window.label() != "main" {
@@ -2623,28 +3386,57 @@ async fn remote_process_inventory(
 /// Opens native human review for an exact local or paired-host process instance.
 #[tauri::command]
 async fn request_process_stop(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     node_id: Option<String>,
     target: process_control_native::ProcessTarget,
 ) -> Result<process_actions::ActionResult, String> {
-    process_actions::request_stop(window, node_id, target).await
+    if window.label() != "main" {
+        return Err("Review process actions in the main Consilium window.".into());
+    }
+    process_actions::request_stop(window.window(), node_id, target).await
 }
 
 /// Reviews an executable policy change on its owning computer through native human consent.
 #[tauri::command]
 async fn request_process_policy(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     node_id: Option<String>,
     action: process_policy::PolicyAction,
     subject: process_actions::PolicySubject,
 ) -> Result<process_actions::ActionResult, String> {
-    process_actions::request_policy(window, node_id, action, subject).await
+    if window.label() != "main" {
+        return Err("Review process actions in the main Consilium window.".into());
+    }
+    process_actions::request_policy(window.window(), node_id, action, subject).await
 }
 
 /// Samples Wi-Fi link quality (0-100%, red to green) for the bar under PC pressure.
 #[tauri::command]
 async fn wifi_status() -> Result<wifi::WifiStatus, String> {
     tokio::task::spawn_blocking(wifi::sample).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ethernet_recovery_status() -> Result<ethernet_helper::Status, String> {
+    tokio::task::spawn_blocking(ethernet_helper::status).await.map_err(|e| e.to_string())
+}
+
+/// Opens Windows' visible UAC prompt only after the person presses the Ethernet permission button.
+#[tauri::command]
+async fn ethernet_recovery_install(window: tauri::Webview, adapter_id: String) -> Result<ethernet_helper::Status, String> {
+    if window.label() != "main" {
+        return Err("Open Ethernet recovery permission in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(move || ethernet_helper::install(&adapter_id)).await.map_err(|e| e.to_string())?
+}
+
+/// Removes the fixed helper task and protected helper copy through the same visible UAC path.
+#[tauri::command]
+async fn ethernet_recovery_remove(window: tauri::Webview) -> Result<ethernet_helper::Status, String> {
+    if window.label() != "main" {
+        return Err("Remove Ethernet recovery permission in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(ethernet_helper::remove).await.map_err(|e| e.to_string())?
 }
 
 /// Fetches the Bing wallpaper from `index` days ago (0 or omitted = today) and caches it locally,
@@ -2701,6 +3493,44 @@ fn the_link() -> Result<&'static link::Link, String> {
 #[tauri::command]
 async fn link_status() -> Result<link::LinkStatus, String> {
     Ok(the_link()?.status())
+}
+
+#[tauri::command]
+async fn link_backup_wifi(
+    window: tauri::Webview,
+) -> Result<Option<wifi::BackupWifiProfile>, String> {
+    if window.label() != "main" {
+        return Err("Open the backup Wi-Fi settings in the main Consilium window.".into());
+    }
+    Ok(the_link()?.backup_wifi())
+}
+
+#[tauri::command]
+async fn link_backup_wifi_profiles(
+    window: tauri::Webview,
+) -> Result<Vec<wifi::BackupWifiOption>, String> {
+    if window.label() != "main" {
+        return Err("Open the backup Wi-Fi settings in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(wifi::backup_wifi_profiles).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn link_set_backup_wifi(
+    window: tauri::Webview,
+    profile: Option<wifi::BackupWifiProfile>,
+) -> Result<(), String> {
+    if window.label() != "main" || !cfg!(windows) {
+        return Err("Set the backup Wi-Fi profile in the main Consilium window on Windows.".into());
+    }
+    if let Some(candidate) = &profile {
+        let options = tokio::task::spawn_blocking(wifi::backup_wifi_profiles)
+            .await.map_err(|error| error.to_string())??;
+        if !options.into_iter().any(|option| option.profile == *candidate) {
+            return Err("This backup Wi-Fi profile is no longer saved on the selected adapter.".into());
+        }
+    }
+    the_link()?.set_backup_wifi(profile)
 }
 
 #[tauri::command]
@@ -2858,7 +3688,7 @@ fn register_quick_summon(app: &AppHandle) -> bool {
             if pressed != &shortcut || event.state() != ShortcutState::Pressed {
                 return;
             }
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
@@ -2881,7 +3711,7 @@ impl tauri::Resource for profile_instance::ProfileInstance {}
 fn activate_main_window(handle: &AppHandle) {
     let app = handle.clone();
     let _ = handle.run_on_main_thread(move || {
-        let Some(window) = app.get_webview_window("main") else { return };
+        let Some(window) = app.get_window("main") else { return };
         let _ = window.show();
         #[cfg(windows)]
         if let Ok(hwnd) = window.hwnd() {
@@ -3001,7 +3831,10 @@ pub fn run() {
     }
     let mut builder = tauri::Builder::<tauri::Wry>::default()
         .register_asynchronous_uri_scheme_protocol("consilium-workspace", |context, request, responder| {
-            let engine = context.app_handle().try_state::<AppState>().map(|state| state.engine.clone());
+            // Web pages beside the chat have web views of their own and never read project files.
+            let engine = (context.webview_label() == "main")
+                .then(|| context.app_handle().try_state::<AppState>().map(|state| state.engine.clone()))
+                .flatten();
             tauri::async_runtime::spawn_blocking(move || {
                 responder.respond(project_workspace::protocol(engine.as_deref(), request));
             });
@@ -3043,6 +3876,7 @@ pub fn run() {
         // Remembers the window's size, position, maximized and full-screen state across restarts.
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(move |app| {
+            materials::staged_export::tidy();
             #[cfg(windows)]
             {
                 let window = app.get_webview_window("main").ok_or("main profile window is missing")?;
@@ -3098,6 +3932,10 @@ pub fn run() {
                 tauri::async_runtime::spawn(task);
             });
             let engine = Arc::new(Engine::open(&data, ui, spawn)?);
+            // Which creative and game apps are installed, looked up once in the background.
+            app_harness::warm(&data);
+            // MCP servers the person switched on are started in the background.
+            mcp::warm(&data);
             if let Err(error) = process_policy::initialize(&data) {
                 eprintln!("Executable policy unavailable: {error}");
             }
@@ -3142,6 +3980,8 @@ pub fn run() {
                     }
                 });
             }
+            // Works through the person's list while they are away. Does nothing until it is set up.
+            tauri::async_runtime::spawn(engine.clone().night_shift());
             // Reads each active project's GitHub checks and posts a note when they finish.
             tauri::async_runtime::spawn(ci::watch(engine.clone()));
             // Carries the newest conversation to and from Signal once setup is verified.
@@ -3162,6 +4002,11 @@ pub fn run() {
                     }
                 });
             }
+            // Finds messages by topic with a local embedding model. Idle unless it is turned on.
+            let meaning = Arc::new(meaning::Meaning::new(&data, engine.store.clone(), engine.config.clone(), meaning::Manners::real()));
+            tauri::async_runtime::spawn(meaning.clone().run(std::time::Duration::from_secs(20)));
+            app.manage(meaning);
+            library::lend(Arc::new(meaning::files::Files::new(&engine.data, engine.config.clone(), meaning::Manners::real())));
             app.manage(AppState { engine, transcription, live });
             // Publishes this computer's busy state for heartbeats and writes hivemind-status.json
             // (see `hivemind_status`). No link means no file, which readers treat as unknown.
@@ -3230,7 +4075,11 @@ pub fn run() {
                     }
                     let _ = LINK.set(l);
                 }
-                Err(e) => eprintln!("link: {e}"),
+                Err(e) => {
+                    eprintln!("link: {e}");
+                    // Without the reason, which can quote a file that holds keys.
+                    saved::problem(&data.join("link"), "Linked computers are off: what Consilium saved about them could not be read. It was left as it is. Restart Consilium to try again.");
+                }
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
             let deleting = app.state::<AppState>().engine.clone();
@@ -3277,6 +4126,7 @@ pub fn run() {
             }));
             // Frees disk held by installed or superseded builds and interrupted downloads,
             // before any new download can start.
+            web_downloads::sweep();
             let swept = update::sweep_stale(&data);
             if !swept.is_empty() {
                 eprintln!("update: removed {} stale update file(s)", swept.len());
@@ -3288,12 +4138,22 @@ pub fn run() {
             // Installs newer builds by itself and restarts, unless turned off in Settings.
             start_auto_install(app.handle().clone(), app.state::<AppState>().engine.clone());
             cli_updates::start(app.state::<AppState>().engine.clone());
+            github_updates::start(app.state::<AppState>().engine.clone());
+            // Keeps SwitchBlade on its newest release, apart from Consilium's own updates.
+            super_harness::updates::start(app.state::<AppState>().engine.config.clone(), data.clone());
             // Restarts the app if it freezes (a lock that stays taken, a stalled runtime).
             stall::start(app.handle().clone(), app.state::<AppState>().engine.clone(), data.clone());
             // Keeps the council's local models (Ollama) loaded, so they answer without a cold start.
             ollama::keep_warm(app.state::<AppState>().engine.config.clone());
+            // Asks what to do when Ollama stops while a local AI needs it.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                ollama_down::run(move |down| { let _ = handle.emit("consilium://ollama", down); }).await;
+            });
             // Turns on the top-ranked local model when every cloud AI is out, and off again after.
             tauri::async_runtime::spawn(engine::local_fallback_loop(app.state::<AppState>().engine.clone()));
+            // What the optional features do by themselves. Each waits for its switch.
+            background::start_all(&app.state::<AppState>().engine);
             // Starts Gemini's Antigravity for the most recent chat's folder, ready for its first answer.
             {
                 let engine = app.state::<AppState>().engine.clone();
@@ -3323,7 +4183,7 @@ pub fn run() {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 let (Some(live), Some(data)) = (LIVE.get(), data_dir()) else { return };
                 if live.check(&data) {
-                    if let Some(w) = handle.get_webview_window("main") {
+                    if let Some(w) = handle.get_webview("main") {
                         let _ = w.eval("location.reload()");
                     }
                 }
@@ -3333,14 +4193,24 @@ pub fn run() {
         // On macOS, closing the window hides it and the AIs keep working; the Dock icon brings it
         // back, and Quit (Cmd+Q) quits. Elsewhere closing quits, and the turn resumes next launch.
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                web_downloads::view_closed(window.app_handle(), window.label());
+            }
+            if matches!(event, WindowEvent::Resized(_)) && window.label() == "main" {
+                full_screen::follow(window);
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if cfg!(target_os = "macos") {
+                if cfg!(target_os = "macos") && window.label() == "main" {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if window.label() == "main" {
+                    // The app quits with its last window, so a page's own windows must not outlive it.
+                    web_panes::close_popups(window.app_handle());
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
+            aurelia_scene_bus,
             inbox_replay_result,
             transcription_status,
             transcription_install_model,
@@ -3359,6 +4229,7 @@ pub fn run() {
             set_model,
             list_models,
             set_workspace,
+            chat_work_folder,
             set_default_workspace,
             get_default_workspace,
             set_default_access,
@@ -3407,6 +4278,21 @@ pub fn run() {
             voice_packs::voice_pack_decline,
             voice_packs::voice_pack_set_options,
             list_conversations,
+            search_conversations,
+            waiting_approvals,
+            catch_up_since,
+            missions,
+            start_mission,
+            night_shift,
+            night_items,
+            night_settings,
+            night_add,
+            night_job,
+            night_changes,
+            night_run,
+            night_forget_lessons,
+            stop_mission,
+            undo_mission,
             new_conversation,
             load_conversation,
             token_usage_report,
@@ -3417,9 +4303,16 @@ pub fn run() {
             delete_all_conversations,
             export_markdown,
             materials::save_material,
+            materials::staged_export::export_open,
+            materials::staged_export::export_write,
+            materials::staged_export::export_save,
+            materials::staged_export::export_discard,
             set_voice,
             send_message,
+            run_council_harness,
             stop,
+            stop_chat,
+            chat_stop_state,
             running,
             live_turn,
             setup_agent,
@@ -3430,6 +4323,10 @@ pub fn run() {
             probe_strata,
             import_ollama_model,
             scout_local_models,
+            archived_models,
+            pinned_local_models,
+            archive_model,
+            redownload_model,
             adopt_local_model,
             list_rule_books,
             read_rule_book,
@@ -3450,6 +4347,9 @@ pub fn run() {
             request_process_stop,
             request_process_policy,
             wifi_status,
+            ethernet_recovery_status,
+            ethernet_recovery_install,
+            ethernet_recovery_remove,
             messaging_status,
             signal_relay_status,
             messaging_config,
@@ -3462,8 +4362,13 @@ pub fn run() {
             project_tree,
             project_workspace_preview,
             project_workspace_export,
+            web_panes::web_pane_place,
+            web_panes::web_pane_go,
+            web_panes::web_pane_close,
+            full_screen::full_screen,
             project_workspace_save,
             project_workspace_share,
+            project_workspace_share_site,
             project_workspace_module_guard,
             project_workspace_module_source,
             project_workspace_release_module,
@@ -3478,10 +4383,13 @@ pub fn run() {
             run_command,
             run_computer_control,
             run_edited_command,
+            run_linked_command,
             update_available,
             update_download_status,
             update_now,
             stage_release_update,
+            get_update_repository,
+            set_update_repository,
             request_draft_installers,
             linux_package_kind,
             ui_update_available,
@@ -3506,15 +4414,39 @@ pub fn run() {
             set_isolate_agents,
             set_auto_run_commands,
             set_local_focus,
+            set_super_harness,
+            set_auto_update_switchblade,
+            switchblade_status,
+            check_switchblade_update,
             set_local_checks,
             set_project_memory,
             set_local_mode,
             set_handover_log,
+            set_local_work_log,
+            set_live_replies,
+            set_guides_on_demand,
+            set_short_history,
+            set_local_shaped_replies,
+            set_local_thinking,
+            set_meaning_search,
+            meaning_status,
+            find_meaning_models,
+            choose_meaning_model,
+            pause_meaning_index,
+            delete_meaning_index,
+            search_by_meaning,
+            read_local_work_log,
+            clear_local_work_log,
+            open_local_work_log_folder,
+            read_scorecard,
+            set_cloud_turn_log,
+            clear_cloud_turn_log,
             set_auto_install_updates,
             set_auto_update_agent_clis,
             stress_test_link,
             release_check_requested,
             offline_update_status,
+            cleanup_status,
             request_peer_update,
             restart_app,
             agent_branches,
@@ -3531,6 +4463,17 @@ pub fn run() {
             module_packages::install_module_package,
             module_packages::remove_module,
             local_tool_inventory,
+            app_harness::app_harness_list,
+            app_harness::app_harness_refresh,
+            app_harness::app_harness_open_folder,
+            mcp::mcp_servers,
+            mcp::mcp_server_save,
+            mcp::mcp_server_remove,
+            mcp::mcp_server_switch,
+            mcp::mcp_show_file,
+            mcp::mcp_call,
+            mcp::run_mcp_call,
+            mcp::deny_mcp_call,
             network_displays_list,
             network_display_add,
             network_display_remove,
@@ -3548,6 +4491,9 @@ pub fn run() {
             open_app,
             get_daily_wallpaper,
             link_status,
+            link_backup_wifi,
+            link_backup_wifi_profiles,
+            link_set_backup_wifi,
             get_conversation_sync_status,
             bluetooth_status,
             bluetooth_set_enabled,
@@ -3583,14 +4529,206 @@ pub fn run() {
             local_power_on,
             local_power_off,
             local_power_all_on,
-            local_power_all_off
+            local_power_all_off,
+            ollama_down_now,
+            ollama_down_close,
+            ollama_down_restart,
+            ollama_down_keep_off,
+            features::features_list,
+            features::features_set,
+            turn_facts::turn_facts_recent,
+            turn_facts::turn_facts_clear,
+            // The commands of new features go under their lane, one per line.
+            // lane: safety-exec
+            command_guard::command_guard_view,
+            command_guard::command_guard_try,
+            command_guard::command_guard_clear,
+            freeze::freeze_act,
+            freeze::freeze_still,
+            live_runs::live_runs_view,
+            oscillation::oscillation_view,
+            oscillation::oscillation_back,
+            isolation::isolation_view,
+            isolation::isolation_check,
+            isolation::isolation_save,
+            isolation::isolation_patch,
+            isolation::isolation_settle,
+            // lane: deconstruct-agents
+            deconstruct::deconstruct_list,
+            deconstruct::deconstruct_read,
+            deconstruct::deconstruct_run,
+            deconstruct::deconstruct_command,
+            deconstruct::deconstruct_plan,
+            deconstruct::deconstruct_ask_copy,
+            deconstruct::deconstruct_forget,
+            github_updates::github_updates_view,
+            github_updates::github_updates_check,
+            github_updates::github_updates_enable,
+            github_updates::github_updates_link,
+            github_updates::github_updates_decide,
+            skill_vault::skill_vault_view,
+            skill_vault::skill_vault_read,
+            skill_vault::skill_vault_save,
+            skill_vault::skill_vault_change,
+            skill_vault::skill_vault_index,
+            skill_vault::skill_vault_handoff,
+            skill_vault::skill_vault_ask_handoff,
+            tool_wrapper::tool_wrapper_view,
+            tool_wrapper::tool_wrapper_ask,
+            tool_wrapper::tool_wrapper_read_project,
+            tool_wrapper::tool_wrapper_files,
+            tool_wrapper::tool_wrapper_save,
+            tool_wrapper::tool_wrapper_forget,
+            agent_shed::agent_shed_view,
+            agent_shed::agent_shed_ask,
+            ai_onboarding::ai_onboarding_view,
+            ai_onboarding::ai_onboarding_start,
+            ai_onboarding::ai_onboarding_change,
+            // lane: routing-eval
+            prompt_bench::prompt_bench_view,
+            prompt_bench::prompt_bench_run,
+            edge_cases::edge_cases_make,
+            mentor::mentor_view,
+            mentor::mentor_rules,
+            mentor::mentor_settle,
+            mentor::mentor_forget,
+            self_profile::self_profile_view,
+            preflight::preflight_view,
+            preflight::preflight_rules,
+            preflight::preflight_run,
+            evals::evals_view,
+            evals::evals_plan,
+            evals::evals_start,
+            evals::evals_stop,
+            evals::evals_clear,
+            evals::evals_pair,
+            ratings::ratings_view,
+            ratings::ratings_rate,
+            ratings::ratings_judge,
+            ratings::ratings_clear,
+            ballot::ballot_view,
+            ballot::ballot_preview,
+            limits::limits_view,
+            limits::limits_save,
+            decisions::decisions_view,
+            decisions::decisions_clear,
+            council_rounds::council_rounds_view,
+            council_rounds::council_rounds_ideas,
+            council_rounds::council_rounds_preset,
+            council_rounds::council_rounds_stop,
+            // lane: retrieval-proofs
+            library::library_sources,
+            library::library_search,
+            library::library_read,
+            library::library_show,
+            library::library_vault_add,
+            library::library_vault_remove,
+            library::library_tick,
+            library::library_forget,
+            speculation::speculation_view,
+            speculation::speculation_choose,
+            speculation::speculation_measure,
+            rehearsal::rehearsal_view,
+            rehearsal::rehearsal_prepare,
+            rehearsal::rehearsal_run,
+            rehearsal::rehearsal_stop,
+            rehearsal::rehearsal_take_over,
+            rehearsal::rehearsal_forget,
+            proofs::proofs_view,
+            proofs::proofs_prepare,
+            proofs::proofs_run,
+            proofs::proofs_stop,
+            peer_library::peer_library_computers,
+            peer_library::peer_library_search,
+            peer_library::peer_library_folders,
+            peer_library::peer_library_compare,
+            // lane: mesh-storage
+            store::log_pages::chat_pages_read,
+            fleet_votes::fleet_votes_start,
+            fleet_votes::fleet_votes_view,
+            mesh::mesh_settings,
+            mesh::mesh_view,
+            workers::workers_act,
+            workers::workers_start,
+            workers::workers_view,
+            // lane: bridges-vault
+            api_clients::api_clients_view,
+            api_clients::api_clients_step,
+            gateway::gateway_view,
+            gateway::gateway_step,
+            messenger::messenger_view,
+            messenger::messenger_step,
+            vault::vault_view,
+            vault::vault_step,
+            // lane: ui-browser-spatial
+            screen_shot::screen_shot_take,
+            spatial::spatial_code,
+            spatial::spatial_history,
+            web_agent::web_agent_view,
+            web_agent::web_agent_check,
+            web_agent::web_agent_save,
+            web_agent::web_agent_delete,
+            web_agent::web_agent_run,
+            web_agent::web_agent_accept,
+            web_agent::web_agent_stop,
+            web_agent::web_agent_show,
+            council_changes::council_changes_list,
+            council_changes::council_changes_patch,
+            // lane: security-compliance
+            defence_drills::defence_drills_view,
+            defence_drills::defence_drills_play,
+            evidence_pack::evidence_pack_view,
+            evidence_pack::evidence_pack_make,
+            evidence_pack::evidence_pack_check,
+            evidence_pack::evidence_pack_copy,
+            evidence_pack::evidence_pack_remove,
+            link::hybrid::link_hybrid_view,
+            repair_loop::repair_loop_view,
+            repair_loop::repair_loop_ask,
+            repair_loop::repair_loop_stop,
+            repair_loop::repair_loop_patch,
+            repair_loop::repair_loop_merge,
+            repair_loop::repair_loop_forget,
+            change_review::change_review_view,
+            change_review::change_review_now,
+            change_review::change_review_rule,
+            change_review::change_review_own_rules,
+            change_review::change_review_clear,
+            review_readers::review_readers_begin,
+            review_readers::review_readers_stop,
+            // lane: self-improvement
+            file_claims::file_claims_view,
+            idle_maintenance::idle_maintenance_view,
+            step_times::step_times_view,
+            step_times::step_times_clear,
+            release_times::release_times_view,
+            release_times::release_times_github,
+            handoff_check::handoff_check_view,
+            handoff_check::handoff_check_ask,
+            handoff_check::handoff_check_stop,
+            stale_files::stale_files_look,
+            stale_files::stale_files_ask,
+            evolve::evolve_view,
+            evolve::evolve_files,
+            evolve::evolve_ask,
+            evolve::evolve_stop,
+            evolve::evolve_patch,
+            evolve::evolve_merge,
+            evolve::evolve_remove,
+            update_proposal::update_proposal_view,
+            update_proposal::update_proposal_ask,
+            update_proposal::update_proposal_stop,
+            update_proposal::update_proposal_patch,
+            update_proposal::update_proposal_merge,
+            update_proposal::update_proposal_remove,
+            ollama_down_diagnose
         ])
         .build(context)
         .expect("error while starting Consilium")
         .run(|app, event| {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event {
-                if let Some(w) = app.get_webview_window("main") {
+                if let Some(w) = app.get_window("main") {
                     let _ = w.show();
                     let _ = w.set_focus();
                 }
@@ -3598,6 +4736,10 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 // Local model servers Consilium started end with it, so they hold no memory.
                 localpower::stop_all();
+                // So does what optional features started.
+                background::stop_all();
+                // So do the MCP servers it started.
+                mcp::stop_all();
             }
             let _ = (app, event);
         });

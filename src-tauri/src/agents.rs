@@ -13,7 +13,7 @@
 //! conversation has no project folder, it runs in a fresh empty temporary folder with tools off.
 //! Higher levels run it in the project folder with the matching permissions.
 
-use crate::{config::Access, store::TokenUsage};
+use crate::{config::Access, one_shot, store::TokenUsage, utf8_pieces};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "run_deadline.rs"]
 mod run_deadline;
+#[path = "cli_draft.rs"]
+mod cli_draft;
 use run_deadline::RunDeadline;
 
 #[cfg(test)]
@@ -115,8 +117,16 @@ pub struct AgentInfo {
     /// Whether `benched_until` came from the AI itself (not Consilium's retry guess).
     #[serde(default)]
     pub reset_known: bool,
+    /// The reported shared quota remains unchanged while the lowest Gemini model gets a trial.
+    #[serde(default)]
+    pub gemini_lowest_retry: bool,
     /// The model chosen in its council box (#29), or None for the CLI's own default.
     pub model: Option<String>,
+    /// Stable local identity, even when no chat-specific model override was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollama_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_team: Option<String>,
     /// For a local model on this computer: "on", "off" or "starting" (see `localpower`).
     /// None for every other AI.
     #[serde(default)]
@@ -321,7 +331,7 @@ pub fn effective_kind(agent: &Agent) -> Kind {
     }
 }
 
-fn is_executable(p: &Path) -> bool {
+pub(crate) fn is_executable(p: &Path) -> bool {
     match std::fs::metadata(p) {
         Ok(m) if m.is_file() => {
             #[cfg(unix)]
@@ -381,31 +391,25 @@ pub(crate) fn command(path: &Path) -> Command {
 
 /// Runs a short status command and returns its combined output, or None.
 async fn probe(path: &Path, args: &[&str]) -> Option<String> {
-    let _lease = crate::cli_updates::try_shared().ok()?;
-    let mut cmd = command(path);
-    cmd.args(args);
-    let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await.ok()?.ok()?;
-    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
-    s.push_str(&String::from_utf8_lossy(&out.stderr));
-    Some(s.trim().to_string())
+    probe_with(path, args, None).await
 }
 
 /// Runs a short machine-readable command whose request is supplied on stdin.
 async fn probe_input(path: &Path, args: &[&str], input: &str) -> Option<String> {
+    probe_with(path, args, Some(input.as_bytes().to_vec())).await
+}
+
+async fn probe_with(path: &Path, args: &[&str], input: Option<Vec<u8>>) -> Option<String> {
     let _lease = crate::cli_updates::try_shared().ok()?;
     let mut cmd = command(path);
-    cmd.args(args).stdin(Stdio::piped());
-    let mut child = cmd.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    stdin.write_all(input.as_bytes()).await.ok()?;
-    stdin.shutdown().await.ok()?;
-    drop(stdin);
-    let out = tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
-    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
-    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    cmd.args(args);
+    let limits = one_shot::Limits { time: PROBE_TIMEOUT, keep: one_shot::ANSWER, stop: None };
+    let out = one_shot::run(cmd, input, limits).await.ok()?;
+    if !matches!(out.end, one_shot::End::Exited(_)) {
+        return None;
+    }
+    let mut s = out.stdout.text();
+    s.push_str(&out.stderr.text());
     Some(s.trim().to_string())
 }
 
@@ -568,7 +572,7 @@ fn codex_configured_model() -> Option<String> {
 }
 
 /// Codex exposes plan limits through its documented newline-delimited app-server protocol.
-async fn codex_usage(path: &Path) -> Option<UsageStatus> {
+async fn codex_usage(path: &Path, selected_model: Option<&str>) -> Option<UsageStatus> {
     let _lease = crate::cli_updates::try_shared().ok()?;
     let mut cmd = command(path);
     cmd.args(["app-server"]).stdin(Stdio::piped()).stderr(Stdio::null());
@@ -603,7 +607,8 @@ async fn codex_usage(path: &Path) -> Option<UsageStatus> {
             }
         }
         let limits = limits?;
-        codex_usage_from(&limits, &models.unwrap_or_default(), codex_configured_model().as_deref())
+        let configured = selected_model.map(str::to_string).or_else(codex_configured_model);
+        codex_usage_from(&limits, &models.unwrap_or_default(), configured.as_deref())
     };
     let result = tokio::time::timeout(PROBE_TIMEOUT, exchange).await.ok().flatten();
     // `kill` also waits for the process to exit, so repeated refreshes cannot leave app-server
@@ -639,7 +644,11 @@ fn claude_usage_from_output(output: &str, model: Option<String>) -> Option<Usage
                         other => other.replace('_', " "),
                     };
                     overall.extend(window_from_used(label, used, resets));
-                } else if row["is_active"].as_bool() == Some(true) {
+                } else if model.as_deref().map_or_else(
+                    || row["is_active"].as_bool() == Some(true),
+                    |selected| row["scope"]["model"]["display_name"].as_str()
+                        .is_some_and(|name| claude_family(name) == claude_family(selected)),
+                ) {
                     // A model's own limit counts only for the model currently selected.
                     active = row["scope"]["model"]["display_name"].as_str().map(str::to_string);
                     let label = if kind.starts_with("weekly") { "Weekly limit".to_string() } else { kind.replace('_', " ") };
@@ -662,6 +671,12 @@ fn claude_usage_from_output(output: &str, model: Option<String>) -> Option<Usage
         }
     }
     None
+}
+
+/// Match Claude's aliases and versioned display names to the same usage family.
+fn claude_family(model: &str) -> String {
+    model.trim().to_ascii_lowercase().trim_start_matches("claude-").trim_start_matches("claude ")
+        .split([' ', '-', '[']).next().unwrap_or_default().to_string()
 }
 
 /// The model chosen in Claude Code's settings, if any.
@@ -690,7 +705,7 @@ async fn claude_usage(path: &Path, last_model: Option<&str>) -> Option<UsageStat
         request,
     )
     .await?;
-    let model = claude_configured_model().or_else(|| last_model.map(model_name));
+    let model = last_model.map(model_name).or_else(claude_configured_model);
     claude_usage_from_output(&output, model)
 }
 
@@ -724,7 +739,7 @@ fn antigravity_usage_from_output(output: &str) -> Option<UsageStatus> {
 
 async fn usage(path: &Path, kind: Kind, last_model: Option<&str>) -> Option<UsageStatus> {
     match kind {
-        Kind::Codex => codex_usage(path).await,
+        Kind::Codex => codex_usage(path, last_model).await,
         Kind::ClaudeCode => claude_usage(path, last_model).await,
         Kind::Antigravity => {
             let output = probe(path, &["-p", "/usage", "--output-format", "json"]).await?;
@@ -853,7 +868,10 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         hint: install_hint.into(),
         benched_until: None,
         reset_known: false,
+        gemini_lowest_retry: false,
         model: None,
+        ollama_tag: None,
+        red_team: None,
         local_power: None,
     };
     let Ok(_maintenance_lease) = crate::cli_updates::try_shared() else {
@@ -939,7 +957,10 @@ async fn api_status(
         },
         benched_until: None,
         reset_known: false,
+        gemini_lowest_retry: false,
         model: None,
+        ollama_tag: None,
+        red_team: None,
         local_power: power.map(str::to_string),
     };
     if info.local_power.as_deref().is_some_and(|p| p != "on") {
@@ -1023,6 +1044,11 @@ pub fn plan(kind: Kind, access: Access, workdir: &Path, reply_file: &Path, syste
     plan_with_files(kind, access, workdir, reply_file, system, prompt, &crate::attach::Files::default())
 }
 
+/// These providers have native file tools but no shell grant in Edit mode.
+pub(crate) fn file_only_edit(kind: Kind, access: Access) -> bool {
+    access == Access::Edit && matches!(kind, Kind::ClaudeCode | Kind::Antigravity)
+}
+
 /// `plan`, letting the AI open the conversation's attached files and any non-Chat supplemental
 /// read folders: Codex gets the pictures on its command line; Claude Code, Antigravity and the
 /// Gemini CLI may read the folders. (Claude Code, otherwise without tools in "chat", gets its
@@ -1038,6 +1064,15 @@ pub fn plan_with_files(
 ) -> Plan {
     let mut args: Vec<OsString> = Vec::new();
     let dir = files.dir.as_ref();
+    // Use the final access and folder, including a downgrade from Own or Full capacity.
+    // Keep this out of the CLI arguments and leave an empty input empty.
+    let scope = if files.automatic_workspace && file_only_edit(kind, access) && !prompt.is_empty() {
+        "[Consilium] This turn has Edit access in a temporary folder. Use relative paths inside it \
+and read attachments only at their listed paths. Keep Glob and other searches inside this folder. \
+Do not run shell commands. If you need an existing project, ask the human to choose + Add project folder on the computer running this AI.\n\n"
+    } else {
+        ""
+    };
     // Chat access may read explicit attachments, but must not gain supplemental file access.
     let extra_dirs = if access == Access::Chat { &[][..] } else { files.extra_dirs.as_slice() };
     let mut push = |a: &str| args.push(a.into());
@@ -1110,7 +1145,7 @@ pub fn plan_with_files(
             // command-line limit. Keep their system role, but pass only a per-run file path.
             args.push("--append-system-prompt-file".into());
             args.push(reply_file.with_file_name("system-prompt.txt").into_os_string());
-            prompt.to_string()
+            format!("{scope}{prompt}")
         }
         Kind::GeminiCli => {
             push("-p");
@@ -1160,10 +1195,10 @@ pub fn plan_with_files(
                 // Windows and macOS. Explicit allow rules (below) run them, so the flag isn't used.
                 Access::Unrestricted => {}
             }
-            // Print mode can't ask, so Antigravity denies any file outside the workspace that
-            // needs a permission ("denied_actions: ReadFile"). Grant reading (and, at Unrestricted,
-            // writing) for this run only; `--settings` is never saved to the user's settings.json.
-            if let Some(rules) = antigravity_allow_rules(access) {
+            // The allow rules also apply outside the working directory. Only an explicitly
+            // configured project gets them. An automatic folder uses plan/accept-edits with
+            // Antigravity's normal workspace boundary and the conversation's attachment dirs.
+            if let Some(rules) = antigravity_allow_rules(access).filter(|_| !files.automatic_workspace) {
                 push("--settings");
                 push(&serde_json::json!({ "permissions": { "allow": rules } }).to_string());
             }
@@ -1176,7 +1211,7 @@ pub fn plan_with_files(
             push("");
             let message = serde_json::json!({
                 "event": "user",
-                "message": { "content": format!("{system}\n\n{prompt}") }
+                "message": { "content": format!("{system}\n\n{scope}{prompt}") }
             });
             format!("{message}\n")
         }
@@ -1192,22 +1227,99 @@ pub struct ModelChoice {
     pub name: String,
 }
 
-/// The models an AI's CLI offers, for the picker. Empty means only the CLI's default is known
-/// (API agents, the Gemini CLI, and Codex until its `model/list` is wired in).
+/// The models an AI's CLI offers, for the picker. Empty means only the CLI's default is known.
 pub async fn list_models(agent: &Agent) -> Vec<ModelChoice> {
     if provider_of(agent).is_some() {
         return Vec::new();
     }
     match effective_kind(agent) {
-        Kind::ClaudeCode => [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
-            .map(|(id, name)| ModelChoice { id: id.into(), name: name.into() })
-            .to_vec(),
+        Kind::Codex => {
+            let offered = match find(Kind::Codex) {
+                Some(path) => codex_model_choices(&path).await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            codex_picker_choices(offered)
+        }
+        Kind::ClaudeCode => claude_model_choices(),
         Kind::Antigravity => match find(Kind::Antigravity) {
             Some(path) => parse_agy_models(&probe(&path, &["models"]).await.unwrap_or_default()),
             None => Vec::new(),
         },
         _ => Vec::new(),
     }
+}
+
+fn claude_model_choices() -> Vec<ModelChoice> {
+    [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+        .map(|(id, name)| ModelChoice { id: id.into(), name: name.into() })
+        .to_vec()
+}
+
+fn codex_picker_choices(mut choices: Vec<ModelChoice>) -> Vec<ModelChoice> {
+    // Older or unavailable catalogs must not make an explicit model override impossible.
+    // This is not an entitlement claim; the installed CLI and signed-in account decide access.
+    if !choices.iter().any(|m| m.id == "gpt-6.3-astra") {
+        choices.insert(0, ModelChoice {
+            id: "gpt-6.3-astra".into(),
+            name: "GPT-6.3 Astra (requires access)".into(),
+        });
+    }
+    choices
+}
+
+fn append_codex_models(reply: &serde_json::Value, choices: &mut Vec<ModelChoice>) -> Option<()> {
+    for row in reply["result"]["data"].as_array()? {
+        if row["hidden"].as_bool() == Some(true) { continue; }
+        let Some(id) = row["model"].as_str().or_else(|| row["id"].as_str()) else { continue };
+        if id.is_empty() || id.starts_with('-') || id.chars().any(char::is_whitespace)
+            || choices.iter().any(|m| m.id == id) { continue; }
+        let name = row["displayName"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(id);
+        choices.push(ModelChoice { id: id.into(), name: name.into() });
+    }
+    Some(())
+}
+
+/// Read the installed Codex CLI's model catalog without prompting a model or spending usage.
+async fn codex_model_choices(path: &Path) -> Option<Vec<ModelChoice>> {
+    let _lease = crate::cli_updates::try_shared().ok()?;
+    let mut cmd = command(path);
+    cmd.args(["app-server"]).stdin(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut lines = BufReader::new(child.stdout.take()?).lines();
+    let exchange = async {
+        stdin.write_all(b"{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"consilium\",\"version\":\"0.1.0\"}}}\n").await.ok()?;
+        loop {
+            let line = lines.next_line().await.ok()??;
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            if v["id"].as_i64() == Some(1) {
+                v.get("result")?;
+                break;
+            }
+        }
+        stdin.write_all(b"{\"method\":\"initialized\"}\n").await.ok()?;
+        let mut choices = Vec::new();
+        let mut cursor: Option<String> = None;
+        for id in 2..=21 {
+            let mut params = serde_json::json!({ "includeHidden": false });
+            if let Some(cursor) = &cursor { params["cursor"] = serde_json::json!(cursor); }
+            let request = serde_json::json!({ "id": id, "method": "model/list", "params": params });
+            stdin.write_all(format!("{request}\n").as_bytes()).await.ok()?;
+            let reply = loop {
+                let line = lines.next_line().await.ok()??;
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                if v["id"].as_i64() == Some(id) { break v; }
+            };
+            append_codex_models(&reply, &mut choices)?;
+            let next = reply["result"]["nextCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+            if next.is_none() || next == cursor { break; }
+            cursor = next;
+        }
+        Some(choices)
+    };
+    let result = tokio::time::timeout(PROBE_TIMEOUT, exchange).await.ok().flatten();
+    let _ = child.kill().await;
+    result
 }
 
 /// `agy models` prints a status line, then `id<TAB>name` for every model it serves, including
@@ -1328,6 +1440,15 @@ pub async fn run_with_files_observed(
     .await
 }
 
+/// Set when the installed Claude Code turned out not to know `cli_draft::PARTIAL`; it is asked
+/// again after Consilium restarts, as it may have been updated.
+static CLAUDE_KNOWS_NO_PIECES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this run asks Claude Code to send its answer in pieces, for a live draft.
+fn asks_for_pieces(kind: Kind) -> bool {
+    kind == Kind::ClaudeCode && crate::draft::wanted() && !CLAUDE_KNOWS_NO_PIECES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_observed_at(
     path: &Path,
@@ -1348,12 +1469,23 @@ async fn run_observed_at(
     // so one retry after a short pause is side-effect free. Turns carrying elevation grants are
     // never retried, so a grant can't be presented twice.
     let retry_allowed = kind == Kind::Codex && elevated_commands.is_empty();
+    let in_pieces = asks_for_pieces(kind);
     let first = run_at_with_usage(
         path, kind, access, workspace, system, prompt, files, cancel, RUN_TIMEOUT,
-        activity.clone(), elevated_commands, model,
+        activity.clone(), elevated_commands.clone(), model,
     )
     .await;
     match first {
+        // The other exception: a Claude Code too old to know the option that asks for pieces
+        // stops while reading its options, before it has been given anything to do.
+        Err(error) if in_pieces && cli_draft::does_not_know_partial(&error) && !cancel.is_cancelled() => {
+            CLAUDE_KNOWS_NO_PIECES.store(true, std::sync::atomic::Ordering::Relaxed);
+            run_at_with_usage(
+                path, kind, access, workspace, system, prompt, files, cancel, RUN_TIMEOUT,
+                activity, elevated_commands, model,
+            )
+            .await
+        }
         Err(error) if retry_allowed && is_codex_pre_turn_connect_error(&error) && !cancel.is_cancelled() => {
             tokio::select! {
                 _ = cancel.cancelled() => return Err("stopped".to_string()),
@@ -1384,7 +1516,7 @@ pub async fn prewarm_antigravity(agent: &Agent, access: Access, workspace: &Path
         return;
     }
     let Some(path) = find(Kind::Antigravity) else { return };
-    let files = crate::attach::Files { dir: None, extra_dirs: Vec::new(), images: Vec::new() };
+    let files = crate::attach::Files::default();
     let plan = with_model(plan_with_files(Kind::Antigravity, access, workspace, &workspace.join("reply.txt"), "", "", &files), Kind::Antigravity, model);
     prepare_spare(&path, workspace, &plan.args);
 }
@@ -1444,10 +1576,16 @@ async fn run_at_with_usage(
         _ => (empty.clone(), Access::Chat),
     };
     let reply_file = work.join("reply.txt");
-    let plan = with_model(plan_with_files(kind, access, &dir, &reply_file, system, prompt, files), kind, model);
+    let mut plan = with_model(plan_with_files(kind, access, &dir, &reply_file, system, prompt, files), kind, model);
+    if asks_for_pieces(kind) {
+        let after = plan.args.iter().position(|arg| arg == "--verbose").map_or(0, |at| at + 1);
+        plan.args.insert(after, cli_draft::PARTIAL.into());
+    }
+    crate::provider_session::apply(kind, &mut plan);
     // Antigravity in a real project folder: the next process starts as soon as this one is done
-    // (see `take_spare`). Not for Chat, whose folder is this run's own temporary one.
-    let warm_args = (kind == Kind::Antigravity && access != Access::Chat).then(|| plan.args.clone());
+    // (see `take_spare`). A per-chat grant applies only to an admitted turn.
+    let warm_args = (kind == Kind::Antigravity && access != Access::Chat
+        && !crate::isolation::turns_on() && !crate::auto_run::uses_turn_grant(access)).then(|| plan.args.clone());
     let result = async {
         if kind == Kind::ClaudeCode {
             let mut options = std::fs::OpenOptions::new();
@@ -1561,17 +1699,25 @@ async fn execute(
     if kind == Kind::ClaudeCode && plan.input.is_empty() {
         return Err(format!("{} received an empty prompt", tool_name(kind)));
     }
-    let spare = if kind == Kind::Antigravity { take_spare(path, dir, &plan.args) } else { None };
+    let spare = if kind == Kind::Antigravity && !crate::isolation::turns_on() && !crate::auto_run::uses_turn_grant(access) {
+        take_spare(path, dir, &plan.args)
+    } else { None };
+    let mut guard = crate::command_guard::Armed::new(kind, access, path, dir, reply_file);
     let mut child = match spare {
         Some(c) => c,
         None => {
             let mut cmd = command(path);
             cmd.current_dir(dir).stdin(Stdio::piped()).args(&plan.args);
+            if let Some(guard) = &guard { guard.arm(&mut cmd); }
+            let mut cmd = crate::isolation::around_turn(cmd, access, dir).await?;
+            crate::auto_run::check_cli_launch(access)?;
             cmd.spawn().map_err(|e| format!("couldn't start {}: {e}", path.display()))?
         }
     };
     let pid = child.id();
     let _registered = crate::reaper::Registered::new(pid);
+    let live = crate::live_runs::current();
+    if let Some(live) = &live { live.started(pid); }
     let mut watchdog = RunDeadline::new(std::time::Instant::now(), timeout);
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
@@ -1615,19 +1761,39 @@ async fn execute(
     // output remains on ordinary pipes (a PTY would corrupt JSON framing), while a surprise
     // interactive prompt is caught before it can leave a turn apparently frozen for 15 minutes.
     let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel();
-    let (out_buf, out_task) = drain(stdout, chunk_tx.clone(), OutputPipe::Stdout);
-    let (err_buf, err_task) = drain(stderr, chunk_tx.clone(), OutputPipe::Stderr);
+    let (out_kept, out_task) = drain(stdout, chunk_tx.clone(), OutputPipe::Stdout);
+    let (err_kept, err_task) = drain(stderr, chunk_tx.clone(), OutputPipe::Stderr);
     drop(chunk_tx);
     let mut recent_output = String::new();
     let mut activity_output = String::new();
+    // One for each pipe: a read can end inside a letter, and the next one brings the rest of it.
+    let (mut stdout_letters, mut stderr_letters) = (utf8_pieces::Decoder::default(), utf8_pieces::Decoder::default());
     let mut watch_output = true;
     let mut activity_tracker = ActivityTracker::default();
+    let mut draft_reader = cli_draft::Reader::default();
+    let mut last_codex_message = None;
 
-    let mut check_stream = |line: &str, watchdog: &mut RunDeadline| -> Result<bool, String> {
+    let mut check_stream = |line: &str,
+                            watchdog: &mut RunDeadline,
+                            last_codex_message: &mut Option<String>|
+     -> Result<bool, String> {
+        if kind == Kind::Codex {
+            if let Some(message) = completed_codex_message(line) {
+                *last_codex_message = Some(message);
+            }
+        }
+        crate::provider_session::heard(kind, line);
+        if draft_reader.line(kind, line) {
+            // A piece of a message. The finished message follows, and is what the checks below
+            // read; until then, writing it is progress.
+            watchdog.progress(std::time::Instant::now(), "Writing");
+            return Ok(false);
+        }
         // Read access only reads files; plan mode isn't documented to block shell tools, so stop here.
         if access == Access::Read && kind == Kind::Antigravity && streamed_command(kind, line).is_some() {
             return Err("Consilium stopped a command because Antigravity has read-only access.".into());
         }
+        if let Some(live) = &live { live.provider_line(kind, line, streamed_command(kind, line).as_deref()); }
         if matches!(access, Access::Own | Access::Unrestricted) {
             if let Some(raw_command) = streamed_command(kind, line) {
                 let normalized = normalize_codex_command(kind, &raw_command);
@@ -1658,7 +1824,7 @@ async fn execute(
                         ));
                     }
                 }
-                if !elevated_command(command) && crate::toolbox::install_command(command) {
+                if !elevated_command(command) && crate::toolbox::install_command_in(command, dir) {
                     if let Some(index) = elevated_commands
                         .iter()
                         .position(|grant| install_grant_matches(&normalized, grant))
@@ -1683,7 +1849,8 @@ async fn execute(
                         ));
                     }
                 }
-                if let Some(part) = destructive_part(command) {
+                let part = match guard.as_mut() { Some(guard) => guard.watch(command), None => destructive_part(command) };
+                if let Some(part) = part {
                     return Err(format!(
                         "safety stop: blocked a high-risk command from {}: {}\nTriggered by: {}\nREQUEST: Review the command and run it yourself only if its destructive effect is intended.",
                         tool_name(kind),
@@ -1704,20 +1871,32 @@ async fn execute(
                 .is_ok_and(|event| event["type"] == "result"))
     };
 
-    let mut process_chunk = |pipe: OutputPipe, chunk: &[u8], watchdog: &mut RunDeadline| -> Result<bool, String> {
+    let mut process_chunk = |pipe: OutputPipe,
+                             chunk: &[u8],
+                             watchdog: &mut RunDeadline,
+                             last_codex_message: &mut Option<String>|
+     -> Result<bool, String> {
         let mut completed = false;
-        recent_output.push_str(&String::from_utf8_lossy(chunk));
+        let text = match pipe {
+            OutputPipe::Stdout => stdout_letters.decode(chunk),
+            OutputPipe::Stderr => stderr_letters.decode(chunk),
+        };
+        recent_output.push_str(&text);
         keep_tail(&mut recent_output, 8_192);
         // Parse progress even without a UI sink (terminal turns and tests). Arbitrary stderr,
         // keepalives and provider retry notices must not extend the inactivity deadline.
         if pipe == OutputPipe::Stdout {
             // Keep complete stdout records: a single tool result can exceed 32 KiB. Stderr
             // diagnostics must not split JSON records or supply apparent provider progress.
-            activity_output.push_str(&String::from_utf8_lossy(chunk));
-            while let Some(end) = activity_output.find('\n') {
+            // What waits here holds no line end, so only what is new is searched.
+            let mut from = activity_output.len();
+            activity_output.push_str(&text);
+            while let Some(at) = activity_output[from..].find('\n') {
+                let end = from + at;
                 let line = activity_output[..end].trim_end_matches('\r').to_string();
                 activity_output.drain(..=end);
-                completed |= check_stream(&line, watchdog)?;
+                from = 0;
+                completed |= check_stream(&line, watchdog, last_codex_message)?;
             }
         }
         if let Some(line) = interactive_prompt(&recent_output) {
@@ -1733,23 +1912,28 @@ async fn execute(
     let outcome = 'watch: loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => break Err("stopped".to_string()),
-            _ = &mut deadline => break Err(watchdog.message(std::time::Instant::now())),
+            _ = cancel.cancelled() => break Err(("stopped".to_string(), false)),
+            _ = &mut deadline => break Err((watchdog.message(std::time::Instant::now()), true)),
             chunk = chunk_rx.recv(), if watch_output => {
                 let Some((pipe, chunk)) = chunk else {
                     watch_output = false;
                     continue;
                 };
-                let completed = match process_chunk(pipe, &chunk, &mut watchdog) {
+                let completed = match process_chunk(
+                    pipe,
+                    &chunk,
+                    &mut watchdog,
+                    &mut last_codex_message,
+                ) {
                     Ok(completed) => completed,
-                    Err(why) => break 'watch Err(why),
+                    Err(why) => break 'watch Err((why, false)),
                 };
                 if completed {
                     // Claude's result record is terminal and contains the complete reply and usage.
                     // Give the CLI a moment for ordinary shutdown, then preserve that completed
                     // result even if the provider process hangs while exiting.
                     let status = tokio::select! {
-                        _ = cancel.cancelled() => break 'watch Err("stopped".to_string()),
+                        _ = cancel.cancelled() => break 'watch Err(("stopped".to_string(), false)),
                         status = child.wait() => Some(status),
                         _ = tokio::time::sleep(CLAUDE_RESULT_EXIT_GRACE) => None,
                     };
@@ -1762,7 +1946,7 @@ async fn execute(
                 let remaining = watchdog.remaining(now);
                 // A busy pipe must not keep resetting an expired timer ahead of its next tick.
                 if remaining.is_zero() {
-                    break 'watch Err(watchdog.message(now));
+                    break 'watch Err((watchdog.message(now), true));
                 }
                 deadline.as_mut().reset(tokio::time::Instant::now() + remaining);
             }
@@ -1772,11 +1956,20 @@ async fn execute(
     let status = match outcome {
         Ok(Some(status)) => Some(status.map_err(|e| e.to_string())?),
         Ok(None) => None,
-        Err(why) => {
+        Err((why, timed_out)) => {
             kill_tree(pid, &mut child).await;
             writer.abort();
             out_task.abort();
             err_task.abort();
+            if timed_out {
+                if let Some(message) = last_codex_message.as_deref() {
+                    return Ok(AgentReply {
+                        text: unfinished_codex_reply(message, &why),
+                        usage: None,
+                        model: None,
+                    });
+                }
+            }
             return Err(why);
         }
     };
@@ -1794,7 +1987,12 @@ async fn execute(
         _ = cancel.cancelled() => return Err("stopped".to_string()),
     }
     while let Ok((pipe, chunk)) = chunk_rx.try_recv() {
-        if let Err(why) = process_chunk(pipe, &chunk, &mut watchdog) {
+        if let Err(why) = process_chunk(
+            pipe,
+            &chunk,
+            &mut watchdog,
+            &mut last_codex_message,
+        ) {
             kill_tree(pid, &mut child).await;
             return Err(why);
         }
@@ -1802,20 +2000,23 @@ async fn execute(
     if !activity_output.trim().is_empty() {
         let line = activity_output.trim().to_string();
         activity_output.clear();
-        if let Err(why) = check_stream(&line, &mut watchdog) {
+        if let Err(why) = check_stream(&line, &mut watchdog, &mut last_codex_message) {
             kill_tree(pid, &mut child).await;
             return Err(why);
         }
     }
-    let stdout = String::from_utf8_lossy(&out_buf.lock().unwrap()).to_string();
-    let stderr = String::from_utf8_lossy(&err_buf.lock().unwrap()).to_string();
+    drop(chunk_rx);
+    let stdout = String::from_utf8_lossy(&out_kept.take()).to_string();
+    // A command Consilium itself refused before it ran is no reason to throw the answer away.
+    let stdout = guard.as_ref().map_or_else(|| stdout.clone(), |guard| guard.without_own_refusals(&stdout));
+    let stderr = String::from_utf8_lossy(&err_kept.take()).to_string();
 
     let succeeded = status.as_ref().is_some_and(std::process::ExitStatus::success);
     let usage = token_usage_from_output(kind, &stdout);
     let model = reply_model(kind, &stdout);
     let reply = match kind {
         Kind::Codex => std::fs::read_to_string(reply_file).unwrap_or_default(),
-        Kind::ClaudeCode => claude_reply(&stdout, &stderr, succeeded, access)?,
+        Kind::ClaudeCode => claude_reply_with_guard(&stdout, &stderr, succeeded, access, guard.as_ref())?,
         Kind::GeminiCli => match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
             Ok(v) => {
                 if let Some(msg) = v["error"]["message"].as_str() {
@@ -1837,7 +2038,7 @@ async fn execute(
         // word for word, so a usage limit is still recognised; otherwise say so in a line, never
         // the raw stream (its first line alone lists every tool and runs to kilobytes).
         if let Some(e) = claude_stream_error(&stdout) {
-            return Err(e);
+            return Err(claude_failure(e));
         }
         let code = status
             .as_ref()
@@ -1938,6 +2139,57 @@ const CODEX_POLICY_BLOCK: &str = "Codex policy block: ";
 
 pub(crate) fn is_codex_policy_block(error: &str) -> bool {
     error.starts_with(CODEX_POLICY_BLOCK)
+}
+
+const CLAUDE_POLICY_BLOCK: &str = "Claude declined this request under its cyber safety policy.";
+
+pub(crate) fn is_provider_policy_block(agent: &str, error: &str) -> bool {
+    is_codex_policy_block(error) || (agent == "claude" && error.starts_with(CLAUDE_POLICY_BLOCK))
+}
+
+/// Classify only a provider error with the complete diagnostic shape. A quoted
+/// category in a successful reply or in a tool failure is not a policy decision.
+fn claude_failure(error: String) -> String {
+    let mut lines = error.lines().map(str::trim).filter(|line| !line.is_empty());
+    let valid = |line: Option<&str>, prefix: &str| {
+        line.and_then(|s| s.strip_prefix(prefix)).is_some_and(|id| {
+            (8..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    };
+    if matches!(lines.next(), Some("Details: `[cyber]`" | "Details: [cyber]"))
+        && valid(lines.next(), "Request ID: req_")
+        && valid(lines.next(), "Message ID: msg_")
+        && lines.next().is_none()
+    {
+        return format!("{CLAUDE_POLICY_BLOCK} Consilium will not retry it or assign a replacement.\n{}", error.trim());
+    }
+    error
+}
+
+/// A message is safe to preserve from a timed-out Codex turn only after Codex marks the whole
+/// item complete. Token deltas and started/updated items may end midway through a sentence or a
+/// command and are deliberately ignored.
+fn completed_codex_message(line: &str) -> Option<String> {
+    let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    if event["type"] != "item.completed" || event["item"]["type"] != "agent_message" {
+        return None;
+    }
+    let text = event["item"]["text"].as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Show the last completed commentary when Codex reaches its runtime deadline without treating
+/// the interrupted turn as a finished answer. Quoting every line makes fences and council
+/// directives inert: this text is evidence for the person, not executable model output.
+fn unfinished_codex_reply(message: &str, reason: &str) -> String {
+    let quoted = message
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "[Unfinished Codex message preserved after the turn timed out: {reason}. Its quoted commands and directives were not run.]\n\n{quoted}"
+    )
 }
 
 fn codex_empty_reply(stdout: &str) -> String {
@@ -2228,31 +2480,46 @@ enum OutputPipe {
     Stderr,
 }
 
-/// Reads a pipe into a shared buffer in the background, so what has arrived can be used even if
-/// the pipe never closes.
+/// What a pipe has brought so far. Nothing more is kept once it is taken, or dropped with the turn.
+struct PipeKept(Arc<std::sync::Mutex<Option<Vec<u8>>>>);
+
+impl PipeKept {
+    fn take(&self) -> Vec<u8> {
+        self.0.lock().unwrap().take().unwrap_or_default()
+    }
+}
+
+impl Drop for PipeKept {
+    fn drop(&mut self) {
+        self.take();
+    }
+}
+
+/// Reads a pipe in the background, so what has arrived can be used even if the pipe never closes.
+/// A program the AI left running can hold it open for days: it is read on, because a full or
+/// closed pipe would end that program, but after the turn what it prints is dropped.
 fn drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     mut r: R,
     chunks: mpsc::UnboundedSender<(OutputPipe, Vec<u8>)>,
     pipe: OutputPipe,
-) -> (
-    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    tokio::task::JoinHandle<()>,
-) {
-    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let b = buf.clone();
+) -> (PipeKept, tokio::task::JoinHandle<()>) {
+    let kept = Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+    let shared = kept.clone();
     let task = tokio::spawn(async move {
         let mut chunk = [0u8; 8192];
         loop {
             match r.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    b.lock().unwrap().extend_from_slice(&chunk[..n]);
-                    let _ = chunks.send((pipe, chunk[..n].to_vec()));
+                    if let Some(kept) = shared.lock().unwrap().as_mut() {
+                        kept.extend_from_slice(&chunk[..n]);
+                        let _ = chunks.send((pipe, chunk[..n].to_vec()));
+                    }
                 }
             }
         }
     });
-    (buf, task)
+    (PipeKept(kept), task)
 }
 
 fn tool_name(kind: Kind) -> &'static str {
@@ -2332,17 +2599,31 @@ fn streamed_command(kind: Kind, line: &str) -> Option<String> {
             .map(str::to_string),
         Kind::Antigravity if v["event"] == "step_update" => {
             let step = &v["step_update"];
+            // Antigravity 1.6.4 repeats the complete command in its DONE update. Only ACTIVE is
+            // pre-execution; checking DONE would consume a one-use grant twice after the command
+            // already ran. Older stream events had no state and remain supported below.
+            if step["state"].as_str().is_some_and(|state| state != "ACTIVE") {
+                return None;
+            }
             let tool = step["tool_name"]
                 .as_str()
                 .or_else(|| step["display_name"].as_str())
                 .or_else(|| step["tool"]["name"].as_str())?
                 .to_ascii_lowercase();
             (tool.contains("command") || tool.contains("terminal"))
-                .then(|| step["command"].as_str().map(str::to_string))
+                .then(|| antigravity_command(step).map(str::to_string))
                 .flatten()
         }
         _ => None,
     }
+}
+
+/// Antigravity 1.6.4 puts the command in `tool_info.parameters.CommandLine`, while older
+/// stream fixtures used a top-level `command` field on the step. Both are pre-execution events.
+fn antigravity_command(step: &serde_json::Value) -> Option<&str> {
+    step["tool_info"]["parameters"]["CommandLine"]
+        .as_str()
+        .or_else(|| step["command"].as_str())
 }
 
 /// Whether a command crosses the OS administrator/root boundary. Full capacity deliberately does
@@ -2862,7 +3143,7 @@ fn destructive_command(command: &str) -> bool {
 
 /// The first shell segment that trips the brake, so the stop message can name it even when the
 /// full command is longer than the activity-detail limit.
-fn destructive_part(command: &str) -> Option<String> {
+pub(crate) fn destructive_part(command: &str) -> Option<String> {
     shell_segments(&without_inert_heredocs(command))
         .into_iter()
         .find(|segment| destructive_segment(segment.clone()))
@@ -3402,7 +3683,7 @@ fn antigravity_activity(v: &serde_json::Value) -> Option<ActivitySignal> {
             if let Some(tool) = tool {
                 let detail = step["description"]
                     .as_str()
-                    .or_else(|| step["command"].as_str())
+                    .or_else(|| antigravity_command(step))
                     .or_else(|| step["query"].as_str())
                     .unwrap_or_default();
                 let lower = tool.to_ascii_lowercase();
@@ -3483,7 +3764,16 @@ fn antigravity_allow_rules(access: Access) -> Option<Vec<&'static str>> {
         Access::Chat | Access::Own => None,
         Access::Read => Some(vec!["read_file(*)"]),
         Access::Edit => Some(vec!["read_file(*)", "edit_file(*)", "write_file(*)"]),
-        Access::Unrestricted => Some(vec!["read_file(*)", "write_file(*)", "edit_file(*)", "run_command(*)"]),
+        // Antigravity 1.6.4 authorizes its shell tool as `command`, although its stream still
+        // names that tool `run_command`. Retain the legacy permission spelling too; 1.6.4 was
+        // live-probed with this exact pair.
+        Access::Unrestricted => Some(vec![
+            "read_file(*)",
+            "write_file(*)",
+            "edit_file(*)",
+            "run_command(*)",
+            "command(*)",
+        ]),
     }
 }
 
@@ -3494,6 +3784,11 @@ fn antigravity_denial_message(denials: &[serde_json::Value]) -> String {
         .filter(|name| matches!(*name, "command" | "run_command" | "run_terminal_command"
             | "read_file" | "write_file" | "edit_file" | "list_directory" | "search_files"))
         .collect();
+    // A mixed denial must not look like one recoverable command or read denial.
+    // Keep unrecognised provider labels and arguments out of the conversation.
+    if !names.is_empty() && names.len() != denials.len() {
+        names.push("unknown action");
+    }
     names.sort_unstable();
     names.dedup();
     if names.is_empty() {
@@ -3597,13 +3892,126 @@ fn claude_denial_message(access: Access, denials: &[serde_json::Value]) -> Strin
     format!("{CLAUDE_TOOL_DENIED} Access mode is {mode}. Denied tools include {tools}.")
 }
 
+/// Why Claude Code denied the calls listed in its result, from the `permission_denied` events in the
+/// same stream. Those events quote the command, so they only choose between fixed sentences.
+fn claude_denial_reason(stdout: &str, denials: &[serde_json::Value]) -> Option<String> {
+    let reasons: std::collections::HashMap<String, &'static str> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["type"] == "system" && event["subtype"] == "permission_denied")
+        .filter_map(|event| {
+            let detail = event["decision_reason"].as_str().unwrap_or_default();
+            let reason = match event["decision_reason_type"].as_str()? {
+                "safetyCheck" if detail.starts_with("Dangerous rm") => {
+                    "Claude Code's own safety check stopped a delete command (rm or rmdir). It applies in every access mode."
+                }
+                "safetyCheck" => "Claude Code's own safety check stopped it. It applies in every access mode.",
+                "hook" => "A Claude Code hook on this computer stopped it.",
+                "rule" => "A permission rule in Claude Code's settings stopped it.",
+                _ => return None,
+            };
+            Some((event["tool_use_id"].as_str()?.to_string(), reason))
+        })
+        .collect();
+    let known: Vec<&'static str> = denials
+        .iter()
+        .filter_map(|denial| reasons.get(denial["tool_use_id"].as_str()?).copied())
+        .collect();
+    let first = *known.first()?;
+    // Several different reasons would need a sentence each to stay accurate, so none is given.
+    if known.iter().any(|reason| *reason != first) {
+        return None;
+    }
+    // Don't let the reason for one call stand for another that came without one.
+    Some(if known.len() == denials.len() {
+        first.to_string()
+    } else {
+        format!("For {} of the {} denied calls: {first}", known.len(), denials.len())
+    })
+}
+
+#[derive(Default)]
+struct HookState {
+    linked_error: bool,
+    unlinked_error: bool,
+    armed_without_judgements: bool,
+}
+
+#[cfg(test)]
 fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> Result<String, String> {
+    claude_reply_with_hook_state(stdout, stderr, succeeded, access, HookState::default())
+}
+
+fn claude_reply_with_guard(
+    stdout: &str,
+    stderr: &str,
+    succeeded: bool,
+    access: Access,
+    guard: Option<&crate::command_guard::Armed>,
+) -> Result<String, String> {
+    let (linked_error, unlinked_error) = guard.map_or((false, false), |g| {
+        let denial_ids: Vec<String> = claude_result(stdout)
+            .and_then(|r| r["permission_denials"].as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|d| d["tool_use_id"].as_str().filter(|id| !id.is_empty()).map(str::to_string))
+            .collect();
+        let refs: Vec<&str> = denial_ids.iter().map(String::as_str).collect();
+        g.hook_error_states(&refs)
+    });
+    let armed_without_judgements = guard.is_some_and(|g| g.armed() && !g.has_judgements());
+    claude_reply_with_hook_state(
+        stdout,
+        stderr,
+        succeeded,
+        access,
+        HookState { linked_error, unlinked_error, armed_without_judgements },
+    )
+}
+
+fn claude_reply_with_hook_state(
+    stdout: &str,
+    stderr: &str,
+    succeeded: bool,
+    access: Access,
+    hook_state: HookState,
+) -> Result<String, String> {
     let Some(result) = claude_result(stdout) else {
         return Ok(String::new());
     };
     let text = result["result"].as_str().unwrap_or_default().to_string();
     if let Some(denials) = result["permission_denials"].as_array().filter(|actions| !actions.is_empty()) {
-        let note = claude_denial_message(access, denials);
+        let mut note = claude_denial_message(access, denials);
+        let shell_denied = denials
+            .iter()
+            .any(|denial| matches!(denial["tool_name"].as_str(), Some("Bash" | "PowerShell")));
+        let reason = claude_denial_reason(stdout, denials);
+        if let Some(reason) = &reason {
+            note = format!("{note} {reason}");
+        }
+        if shell_denied {
+            if hook_state.linked_error {
+                let linked_note = if reason.is_some() {
+                    "Consilium's command-judge hook could not judge it."
+                } else {
+                    "Consilium's command-judge hook could not judge it, so it stopped it."
+                };
+                note = format!("{note} {linked_note}");
+            } else if hook_state.armed_without_judgements
+                && !hook_state.unlinked_error
+                && reason.as_deref().is_some_and(|r| r.contains("Claude Code hook"))
+            {
+                note = format!("{note} Consilium's command-judge hook recorded no decision for it.");
+            }
+            if hook_state.unlinked_error {
+                let unlinked_note = if reason.is_some() || hook_state.linked_error {
+                    "Consilium's command-judge hook also recorded an unlinked error in this turn."
+                } else {
+                    "Consilium's command-judge hook could not judge a command, so it stopped it."
+                };
+                note = format!("{note} {unlinked_note}");
+            }
+        }
         // A blocked file read doesn't make the rest of the answer unsafe, so keep that answer
         // with a note. Any other denied tool, an error, or a reply with command boxes (which could
         // retry the denied action through the human's terminal) still discards the reply.
@@ -3626,7 +4034,7 @@ fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> 
         return Err(note);
     }
     if result["is_error"].as_bool() == Some(true) {
-        return Err(tail(if text.is_empty() { stderr } else { &text }));
+        return Err(claude_failure(tail(if text.is_empty() { stderr } else { &text })));
     }
     if text.trim().is_empty() && succeeded {
         return Err(CLAUDE_EMPTY_REPLY_ERROR.to_string());
@@ -3679,6 +4087,30 @@ pub(crate) async fn kill_tree(pid: Option<u32>, child: &mut tokio::process::Chil
 }
 
 #[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    /// A program the AI left running prints on after the turn.
+    #[tokio::test]
+    async fn after_the_turn_a_pipe_is_read_on_and_nothing_more_is_kept() {
+        let (mut program, pipe) = tokio::io::duplex(1024);
+        let (chunks, mut seen) = mpsc::unbounded_channel();
+        let (kept, reader) = drain(pipe, chunks, OutputPipe::Stdout);
+        program.write_all(b"the reply").await.unwrap();
+        assert_eq!(seen.recv().await.unwrap().1, b"the reply");
+        assert_eq!(kept.take(), b"the reply");
+        let held = kept.0.clone();
+        drop(kept);
+        // Far more than the pipe holds: it is still being read, or this would wait for ever.
+        tokio::time::timeout(Duration::from_secs(60), program.write_all(&vec![b'x'; 1024 * 1024])).await.unwrap().unwrap();
+        drop(program);
+        reader.await.unwrap();
+        assert!(held.lock().unwrap().is_none(), "nothing was kept after the turn");
+        assert!(seen.recv().await.is_none(), "nor passed on");
+    }
+}
+
+#[cfg(test)]
 mod plan_tests {
     use super::*;
 
@@ -3697,6 +4129,24 @@ mod plan_tests {
     fn pct(m: &Option<UsageMeter>) -> (String, u8, bool) {
         let m = m.as_ref().expect("a meter");
         (m.label.clone(), m.remaining_percent, m.shared)
+    }
+
+    #[test]
+    fn council_model_choices_include_fable_and_codex_catalog() {
+        assert_eq!(claude_model_choices().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["fable", "opus", "sonnet", "haiku"]);
+        let reply = serde_json::json!({"result":{"data":[
+            {"id":"internal", "model":"gpt-6.3-astra", "displayName":"GPT-6.3 Astra"},
+            {"id":"gpt-6.2-sol", "displayName":"GPT-6.2 Sol"},
+            {"model":"gpt-6.3-astra"},
+            {"model":"hidden-model", "hidden":true},
+            {"model":"--bad"}
+        ]}});
+        let mut choices = Vec::new();
+        append_codex_models(&reply, &mut choices).unwrap();
+        assert_eq!(codex_picker_choices(choices).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["gpt-6.3-astra", "gpt-6.2-sol"]);
+        assert_eq!(codex_picker_choices(vec![])[0].id, "gpt-6.3-astra");
     }
 
     #[test]
@@ -3738,6 +4188,20 @@ mod plan_tests {
     }
 
     const CLAUDE: &str = r#"{"type":"control_response","response":{"response":{"rate_limits_available":true,"rate_limits":{"limits":[{"kind":"session","percent":22,"scope":null},{"kind":"weekly_all","percent":59,"scope":null},{"kind":"weekly_scoped","percent":100,"is_active":ACTIVE_FABLE,"scope":{"model":{"display_name":"Fable"}}},{"kind":"weekly_scoped","percent":90,"is_active":false,"scope":{"model":{"display_name":"Sonnet"}}}]}}}}"#;
+
+    #[test]
+    fn claude_policy_requires_an_error_and_both_provider_ids() {
+        let detail = "Details: `[cyber]`\n\nRequest ID: req_example01\n\nMessage ID: msg_example02";
+        let result = |failed| serde_json::json!({"type":"result","is_error":failed,"result":detail}).to_string();
+        let blocked = claude_reply(&result(true), "", false, Access::Chat).unwrap_err();
+        assert!(is_provider_policy_block("claude", &blocked));
+        assert!(!is_provider_policy_block("gemini", &blocked));
+        assert!(blocked.ends_with(detail));
+        assert_eq!(claude_reply(&result(false), "", true, Access::Chat).unwrap(), detail);
+        for other in ["Details: [cyber]", "tool error [cyber]", "rate limit", "Claude Code denied a tool call."] {
+            assert_eq!(claude_failure(other.to_string()), other);
+        }
+    }
 
     #[test]
     fn claude_usage_follows_the_model_in_use() {
@@ -3994,6 +4458,23 @@ mod plan_tests {
             .as_deref(),
             Some("shutdown -h now")
         );
+        assert_eq!(
+            streamed_command(
+                Kind::Antigravity,
+                r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}"#,
+            )
+            .as_deref(),
+            Some("git reset --hard"),
+            "Antigravity 1.6.4 nests the command under tool_info.parameters.CommandLine"
+        );
+        assert_eq!(
+            streamed_command(
+                Kind::Antigravity,
+                r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}"#,
+            ),
+            None,
+            "the repeated DONE event is after execution and must not re-enter the guard"
+        );
     }
 
     #[test]
@@ -4207,7 +4688,20 @@ mod plan_tests {
         // allow rules run them instead, on every system.
         let agy = args(Kind::Antigravity, Access::Unrestricted);
         assert!(!agy.contains(&"--dangerously-skip-permissions".to_string()));
-        assert!(agy.iter().any(|a| a.contains("run_command(*)") && a.contains("read_file(*)")));
+        let settings = agy.windows(2)
+            .find_map(|pair| (pair[0] == "--settings").then_some(&pair[1]))
+            .expect("Antigravity settings");
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        assert_eq!(
+            settings["permissions"]["allow"],
+            serde_json::json!([
+                "read_file(*)",
+                "write_file(*)",
+                "edit_file(*)",
+                "run_command(*)",
+                "command(*)"
+            ])
+        );
         assert!(has(&args(Kind::GeminiCli, Access::Unrestricted), &["--approval-mode", "yolo"]));
         for k in [Kind::Codex, Kind::ClaudeCode, Kind::Antigravity, Kind::GeminiCli] {
             assert!(!args(k, Access::Edit).iter().any(|a| a.contains("dangerously") || a == "yolo"));
@@ -4282,7 +4776,7 @@ mod plan_tests {
             let files = crate::attach::Files {
                 dir,
                 extra_dirs: vec![PathBuf::from("recoverable")],
-                images: Vec::new(),
+                ..Default::default()
             };
             let plan = plan_with_files(
                 Kind::ClaudeCode,
@@ -4311,7 +4805,7 @@ mod plan_tests {
         let files = crate::attach::Files {
             dir: Some(PathBuf::from("attachments")),
             extra_dirs: vec![PathBuf::from("recoverable")],
-            images: Vec::new(),
+            ..Default::default()
         };
         let planned = |kind, access| {
             plan_with_files(kind, access, Path::new("workspace"), Path::new("reply"), "SYS", "P", &files)
@@ -4331,6 +4825,57 @@ mod plan_tests {
             let chat = planned(kind, Access::Chat);
             assert!(has(&chat, &[flag, "attachments"]));
             assert!(!has(&chat, &[flag, "recoverable"]));
+        }
+    }
+
+    #[test]
+    fn automatic_edit_limits_search_and_shell_guidance_to_file_only_clis() {
+        let plan_for = |kind, access, automatic_workspace, prompt| {
+            let files = crate::attach::Files {
+                automatic_workspace,
+                dir: Some(PathBuf::from("attachments")),
+                ..Default::default()
+            };
+            plan_with_files(kind, access, Path::new("work"), Path::new("reply"), "SYS", prompt, &files)
+        };
+        for kind in [Kind::ClaudeCode, Kind::Antigravity] {
+            let p = plan_for(kind, Access::Edit, true, "QUESTION");
+            let args: Vec<_> = p.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(has(&args, &["--add-dir", "attachments"]));
+            assert!(!args.iter().any(|a| a == "--settings" || a.contains("skip-permissions")));
+            let input = if kind == Kind::Antigravity {
+                let message: serde_json::Value = serde_json::from_str(&p.input).unwrap();
+                message["message"]["content"].as_str().unwrap().to_owned()
+            } else {
+                assert!(has(&args, &["--tools", "Read,Grep,Glob,Edit,Write"]));
+                p.input
+            };
+            assert!(input.contains("relative paths") && input.contains("attachments only at their listed paths"));
+            assert!(input.contains("Keep Glob and other searches inside this folder"));
+            assert!(input.contains("Do not run shell commands") && input.contains("+ Add project folder"));
+            assert!(input.ends_with("QUESTION"));
+            assert!(!plan_for(kind, Access::Edit, false, "P").input.contains("+ Add project folder"));
+            assert!(!plan_for(kind, Access::Read, true, "P").input.contains("+ Add project folder"));
+        }
+        assert!(plan_for(Kind::ClaudeCode, Access::Edit, true, "").input.is_empty());
+        assert_eq!(plan_for(Kind::Codex, Access::Edit, true, "P").input, "SYS\n\nP");
+    }
+
+    #[test]
+    fn antigravity_automatic_folders_keep_workspace_modes_without_outside_path_grants() {
+        for (access, mode) in [(Access::Chat, "plan"), (Access::Read, "plan"), (Access::Edit, "accept-edits")] {
+            for attached in [false, true] {
+                let files = crate::attach::Files {
+                    automatic_workspace: true,
+                    dir: attached.then(|| PathBuf::from("attachments")),
+                    ..Default::default()
+                };
+                let plan = plan_with_files(Kind::Antigravity, access, Path::new("work"), Path::new("reply"), "SYS", "P", &files);
+                let args: Vec<String> = plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+                assert!(has(&args, &["--mode", mode]));
+                assert_eq!(has(&args, &["--add-dir", "attachments"]), attached);
+                assert!(!args.iter().any(|arg| arg == "--settings" || arg.contains("(*)") || arg.contains("skip-permissions")));
+            }
         }
     }
 
@@ -4389,6 +4934,74 @@ mod plan_tests {
     }
 
     #[test]
+    fn claude_denials_explain_known_stream_reasons() {
+        let event = |id: &str, kind: &str, reason: &str| {
+            serde_json::json!({
+                "type": "system",
+                "subtype": "permission_denied",
+                "tool_use_id": id,
+                "decision_reason_type": kind,
+                "decision_reason": reason,
+            })
+            .to_string()
+        };
+        let result = serde_json::json!({
+            "type": "result",
+            "is_error": false,
+            "result": "ok",
+            "permission_denials": [
+                {"tool_name": "Bash", "tool_use_id": "a"},
+                {"tool_name": "Bash", "tool_use_id": "b"},
+            ],
+        })
+        .to_string();
+        let reply = |events: &[String]| {
+            let stdout = if events.is_empty() {
+                result.clone()
+            } else {
+                format!("{}\n{result}", events.join("\n"))
+            };
+            claude_reply(&stdout, "", true, Access::Unrestricted).unwrap_err()
+        };
+        let plain = format!("{CLAUDE_TOOL_DENIED} Access mode is Unrestricted. Denied tools include Bash.");
+        let removal = event("a", "safetyCheck", "Dangerous rm operation on possibly-empty variable path: private path");
+        let second = event("b", "safetyCheck", "Dangerous rm operation on possibly-empty variable path: private path");
+        let delete = "Claude Code's own safety check stopped a delete command (rm or rmdir). It applies in every access mode.";
+        assert_eq!(reply(&[removal.clone(), second]), format!("{plain} {delete}"));
+        assert_eq!(
+            reply(&[event("a", "safetyCheck", "private reason"), event("b", "safetyCheck", "private reason")]),
+            format!("{plain} Claude Code's own safety check stopped it. It applies in every access mode.")
+        );
+        // One call's reason must not stand for the other, which came without one.
+        assert_eq!(reply(std::slice::from_ref(&removal)), format!("{plain} For 1 of the 2 denied calls: {delete}"));
+        // Unknown kinds, other calls and mixed reasons add nothing.
+        assert_eq!(reply(&[event("a", "private kind", "private reason")]), plain);
+        assert_eq!(reply(&[event("other", "safetyCheck", "Dangerous rm")]), plain);
+        assert_eq!(reply(&[removal.clone(), event("b", "hook", "private hook")]), plain);
+
+        // Per-call denial reasons stay visible even when a command-judge hook error also occurred.
+        let hook_event = event("a", "hook", "PreToolUse hook blocked");
+        let hook_stdout = format!("{hook_event}\n{result}");
+        assert_eq!(
+            claude_reply_with_hook_state(&hook_stdout, "", true, Access::Unrestricted, HookState { linked_error: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} For 1 of the 2 denied calls: A Claude Code hook on this computer stopped it. Consilium's command-judge hook could not judge it.")
+        );
+        let rm_stdout = format!("{removal}\n{result}");
+        assert_eq!(
+            claude_reply_with_hook_state(&rm_stdout, "", true, Access::Unrestricted, HookState { unlinked_error: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} For 1 of the 2 denied calls: {delete} Consilium's command-judge hook also recorded an unlinked error in this turn.")
+        );
+        assert_eq!(
+            claude_reply_with_hook_state(&result, "", true, Access::Unrestricted, HookState { unlinked_error: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} Consilium's command-judge hook could not judge a command, so it stopped it.")
+        );
+        assert_eq!(
+            claude_reply_with_hook_state(&hook_stdout, "", true, Access::Unrestricted, HookState { armed_without_judgements: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} For 1 of the 2 denied calls: A Claude Code hook on this computer stopped it. Consilium's command-judge hook recorded no decision for it.")
+        );
+    }
+
+    #[test]
     fn antigravity_denial_diagnostics_expose_only_known_action_names() {
         let value = serde_json::json!({
             "event": "result",
@@ -4405,7 +5018,10 @@ mod plan_tests {
             }
         }).to_string();
         assert_eq!(antigravity_reply(&value, true).unwrap_err(),
-            "Antigravity denied a tool call. Denied actions include command, read_file.");
+            "Antigravity denied a tool call. Denied actions include command, read_file, unknown action.");
+        let mixed = r#"{"event":"result","result":{"denied_actions":[{"action":"command"},{"action":"private_label"}]}}"#;
+        assert_eq!(antigravity_reply(mixed, true).unwrap_err(),
+            "Antigravity denied a tool call. Denied actions include command, unknown action.");
         assert_eq!(antigravity_denial_message(&[serde_json::json!({"action":"unknown_private_label"})]),
             ANTIGRAVITY_TOOL_DENIED);
     }
@@ -4668,6 +5284,21 @@ not json"#;
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[tokio::test]
+    async fn codex_catalog_reads_multiple_pages_and_passes_the_model_slug() {
+        let path = fake(r#"read -r init
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r first
+printf '%s\n' '{"method":"notice"}' '{"id":2,"result":{"data":[{"id":"internal","model":"gpt-6.3-astra","displayName":"GPT-6.3 Astra"}],"nextCursor":"page2"}}'
+read -r second
+case "$second" in *page2*) printf '%s\n' '{"id":3,"result":{"data":[{"model":"gpt-6.2-sol"}],"nextCursor":null}}';; esac
+"#);
+        let choices = codex_model_choices(&path).await.expect("catalog");
+        assert_eq!(choices.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.3-astra", "gpt-6.2-sol"]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn agy_model_list_keeps_only_gemini_models() {
         let out = "Fetching available models...\ngemini-3.8-flash-high\tGemini 3.8 Flash (High)\nclaude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)\ngemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n";
@@ -4715,6 +5346,55 @@ mod tests {
             }
         }
         run_at(p, kind, access, ws, system, "convo", &CancellationToken::new(), RUN_TIMEOUT).await
+    }
+
+    /// `run_observed_at` with a live draft, and the drafts it showed.
+    async fn go_live(p: &Path, kind: Kind) -> (Result<String, String>, Vec<String>) {
+        for _ in 0..20 {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let into = seen.clone();
+            let sink: crate::draft::Sink = std::sync::Arc::new(move |text| into.lock().unwrap().push(text));
+            let files = crate::attach::Files::default();
+            let cancel = CancellationToken::new();
+            let reply = crate::draft::shown(Some(sink), run_observed_at(
+                p, kind, Access::Chat, p.parent(), "system", "convo", &files, &cancel, None, Vec::new(), None,
+            )).await;
+            if reply.as_ref().is_err_and(|e| e.contains("Text file busy")) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            let seen = seen.lock().unwrap().clone();
+            return (reply.map(|reply| reply.text), seen);
+        }
+        panic!("the fake tool never started");
+    }
+
+    // One test, because both halves share the note of whether the installed Claude Code knows
+    // the option.
+    #[tokio::test]
+    async fn claude_shows_its_answer_as_it_writes_and_an_older_one_still_answers() {
+        let result = r#"{"type":"result","is_error":false,"result":"The loop stops."}"#;
+        let delta = |text: &str| format!(r#"{{"type":"stream_event","parent_tool_use_id":null,"event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{text}"}}}}}}"#);
+        let current = fake(&format!(
+            "cat >/dev/null\ncase \"$*\" in *--include-partial-messages*) ;; *) echo 'not asked for pieces' >&2; exit 1;; esac\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{}' '{result}'",
+            delta("The loop "), delta("stops."),
+        ));
+        let (reply, seen) = go_live(&current, Kind::ClaudeCode).await;
+        assert_eq!(reply.unwrap(), "The loop stops.");
+        assert_eq!(seen, ["", "The loop"], "the end of the answer is the message itself");
+        // Without a draft the option is not used.
+        let error = go(&current, Kind::ClaudeCode, Access::Chat, current.parent(), "system").await.unwrap_err();
+        assert!(error.contains("not asked for pieces"), "{error}");
+
+        let older = fake(&format!(
+            "echo run >> \"$(dirname \"$0\")/count\"\ncase \"$*\" in *--include-partial-messages*) echo \"error: unknown option '--include-partial-messages'\" >&2; exit 1;; esac\ncat >/dev/null\nprintf '%s\\n' '{result}'",
+        ));
+        let runs = || std::fs::read_to_string(older.parent().unwrap().join("count")).unwrap().lines().count();
+        assert_eq!(go_live(&older, Kind::ClaudeCode).await.0.unwrap(), "The loop stops.");
+        let first = runs();
+        assert_eq!(go_live(&older, Kind::ClaudeCode).await.0.unwrap(), "The loop stops.");
+        assert_eq!(runs(), first + 1, "after one refusal it is not asked for pieces again");
+        CLAUDE_KNOWS_NO_PIECES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[tokio::test]
@@ -4792,6 +5472,61 @@ sleep 30"#,
     }
 
     #[tokio::test]
+    async fn antigravity_164_command_event_stops_before_execution() {
+        let p = fake(
+            r#"cat >/dev/null
+echo '{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}'
+sleep 30
+touch "$(dirname "$0")/executed""#,
+        );
+        let marker = p.parent().unwrap().join("executed");
+        let ws = std::env::temp_dir().join(format!("consilium-agy-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let started = std::time::Instant::now();
+        let error = go(&p, Kind::Antigravity, Access::Unrestricted, Some(&ws), "system")
+            .await
+            .unwrap_err();
+        assert!(error.contains("safety stop") && error.contains("git reset --hard"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!marker.exists(), "the fake provider reached command execution after its ACTIVE event");
+        let _ = std::fs::remove_dir_all(ws);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn antigravity_granted_command_is_checked_once_at_the_active_boundary() {
+        let command = "sudo apt-get install widget";
+        let script = format!(
+            r#"cat >/dev/null
+echo '{{"event":"step_update","step_update":{{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"{command}"}}}}}}}}'
+echo '{{"event":"step_update","step_update":{{"conversation_id":"fixture","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"{command}"}}}}}}}}'
+echo '{{"event":"result","result":{{"status":"SUCCESS","response":"done","error":""}}}}'"#,
+        );
+        let ws = std::env::temp_dir().join(format!("consilium-agy-grant-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let p = fake(&script);
+        let reply = run_at_with_usage(
+            &p,
+            Kind::Antigravity,
+            Access::Unrestricted,
+            Some(&ws),
+            "system",
+            "prompt",
+            &crate::attach::Files::default(),
+            &CancellationToken::new(),
+            RUN_TIMEOUT,
+            None,
+            vec![command.into()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.text, "done");
+        let _ = std::fs::remove_dir_all(ws);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[tokio::test]
     async fn elevated_command_needs_an_exact_grant_and_consumes_it_once() {
         let command = "sudo apt-get install widget";
         let script = format!(
@@ -4853,6 +5588,49 @@ printf 'done' > "$out""#
         let ok = run(vec![format!("{}{command}", crate::prompt::INSTALL_GRANT_PREFIX)]).await.unwrap();
         assert_eq!(ok.text, "done");
         let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[tokio::test]
+    async fn direct_project_venv_install_does_not_need_an_install_grant() {
+        let command = ".venv/bin/python -m pip install pytest==8.3.5";
+        let script = format!(
+            r#"while [ "$1" != "-o" ]; do shift; done; out="$2"; cat >/dev/null
+echo '{{"type":"item.started","item":{{"type":"command_execution","command":"{command}"}}}}'
+printf 'done' > "$out""#
+        );
+        let ws = std::env::temp_dir().join(format!("consilium-project-venv-install-{}", uuid::Uuid::new_v4()));
+        let bin = ws.join(".venv/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(ws.join(".venv/pyvenv.cfg"), "home = test\n").unwrap();
+        std::fs::write(bin.join("python"), "").unwrap();
+        let p = fake(&script);
+
+        let reply = go(&p, Kind::Codex, Access::Unrestricted, Some(&ws), "system")
+            .await
+            .unwrap();
+        assert_eq!(reply, "done");
+
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn project_venv_symlink_outside_workspace_still_needs_an_install_grant() {
+        let workspace = std::env::temp_dir().join(format!("consilium-project-venv-link-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("consilium-outside-venv-{}", uuid::Uuid::new_v4()));
+        let root = outside.join("venv");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("pyvenv.cfg"), "home = test\n").unwrap();
+        std::fs::write(root.join("bin/python"), "").unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::os::unix::fs::symlink(&root, workspace.join(".venv")).unwrap();
+
+        assert!(crate::toolbox::install_command_in(
+            ".venv/bin/python -m pip install pytest",
+            &workspace,
+        ));
+
+        let _ = std::fs::remove_dir_all(workspace);
+        let _ = std::fs::remove_dir_all(outside);
     }
 
     #[test]
@@ -5835,6 +6613,46 @@ printf '{"type":"turn.completed"}\n'"#;
     }
 
     #[tokio::test]
+    async fn renewing_a_revoked_full_capacity_grant_cannot_start_a_cli_retry() {
+        let path = fake(r#"project="$(dirname "$0")"
+printf 'launch\n' >> "$project/count"
+cat >/dev/null
+printf '[]' > "$project/chats/revoked.json"
+mv "$project/chats/revoked.json" "$project/chats/auto-run.json"
+mv "$project/chats/reapproved.json" "$project/chats/auto-run.json"
+printf '{"type":"thread.started"}\n{"type":"turn.started"}\n'
+echo 'ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Tls' >&2
+exit 1"#);
+        let project = path.parent().unwrap().canonicalize().unwrap();
+        let store = Arc::new(crate::store::Store::new(project.join("chats")).unwrap());
+        let conversation = store.create("Test project").unwrap().id;
+        store.set_workspace(&conversation, project.to_str()).unwrap();
+        let authorize = || crate::auto_run::set_with_project(store.dir(), &conversation, true, Some(project.clone())).unwrap();
+        authorize();
+        let approval = crate::auto_run::active_project(&store, &conversation, &project).unwrap();
+        let state = store.dir().join("auto-run.json");
+        let original = std::fs::read(&state).unwrap();
+        crate::auto_run::set(store.dir(), &conversation, false).unwrap();
+        authorize();
+        let renewed = crate::auto_run::active_project(&store, &conversation, &project).unwrap();
+        std::fs::rename(&state, store.dir().join("reapproved.json")).unwrap();
+        std::fs::write(state, original).unwrap();
+        let grant = crate::auto_run::TurnGrant { store: store.clone(), conversation: conversation.clone(), project: approval };
+        let files = crate::attach::Files::default();
+        let cancel = CancellationToken::new();
+
+        let error = crate::auto_run::with_turn_grant(Some(grant), run_observed_at(
+            &path, Kind::Codex, Access::Unrestricted, Some(&project), "system", "prompt",
+            &files, &cancel, None, Vec::new(), None,
+        )).await.expect_err("a revoked grant must prevent a retry");
+
+        assert!(error.contains("Full capacity for this chat was revoked"), "{error}");
+        assert!(renewed.is_current(&store, &conversation), "the CLI fixture must restore a fresh approval");
+        assert_eq!(std::fs::read_to_string(project.join("count")).unwrap(), "launch\n");
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[tokio::test]
     async fn elevated_model_failure_never_starts_a_fallback_process() {
         let p = fake(
             r#"count_file="$(dirname "$0")/count"
@@ -5990,6 +6808,20 @@ exit 1"#
         assert_eq!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.unwrap(), "done");
         // Well under the 30 seconds a hang would take; GitHub's busy Mac runners need the slack.
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn a_command_shown_for_approval_is_whole_when_a_read_ends_inside_a_letter() {
+        // The two bytes of the letter arrive apart, and so do the two halves of the line.
+        let p = fake(
+            r#"cat >/dev/null
+printf '{"type":"item.started","item":{"type":"command_execution","command":"sudo touch Gr\303'
+sleep 1
+printf '\266\303\237e"}}\n'
+sleep 30"#,
+        );
+        let denied = go(&p, Kind::Codex, Access::Unrestricted, Some(&std::env::temp_dir()), "s").await.unwrap_err();
+        assert!(denied.contains(r#"ELEVATED_COMMAND_JSON: "sudo touch Größe""#), "{denied}");
     }
 
     #[tokio::test]

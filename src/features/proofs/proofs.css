@@ -1,0 +1,28 @@
+/* A proof and what its checker said. */
+.proof-tools { display: flex; flex-wrap: wrap; gap: var(--k-2) var(--k-5); margin: 0; padding: 0; list-style: none; }
+.proof-tools li { display: flex; align-items: center; gap: var(--k-2); min-width: 0; }
+.proof-tools .kit-note { overflow-wrap: anywhere; }
+.proof-work { display: grid; grid-template-columns: minmax(200px, 280px) 1fr; gap: var(--k-5); align-items: start; }
+.proof-list { display: flex; flex-direction: column; border-top: 1px solid var(--k-line); }
+.proof-list > p { padding: var(--k-3) 0; }
+.proof-list > button { display: flex; flex-direction: column; gap: var(--k-1); padding: var(--k-3); min-height: 40px; border: 0; border-bottom: 1px solid var(--k-line); border-left: 3px solid transparent; background: none; color: var(--text); font: var(--k-type-3)/1.45 var(--font); text-align: left; cursor: pointer; }
+.proof-list > button:hover { background: color-mix(in srgb, var(--k-raised) 60%, transparent); }
+.proof-list > button[aria-pressed="true"] { border-left-color: var(--accent); background: var(--k-raised); }
+.proof-list code { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font: var(--k-type-2)/1.5 var(--mono); background: none; padding: 0; }
+.proof-one { display: flex; flex-direction: column; gap: var(--k-3); min-width: 0; }
+.proof-language { display: flex; align-items: center; gap: var(--k-2); color: var(--k-dim); font-size: var(--k-type-2); }
+.proof-language select { height: 32px; padding: 0 var(--k-2); color: var(--text); background: var(--k-well); border: 1px solid var(--k-edge); border-radius: var(--k-corner-small); font: var(--k-type-3) var(--font); }
+.proof-text { width: 100%; box-sizing: border-box; padding: var(--k-3); resize: vertical; font: var(--k-type-3)/1.6 var(--mono); color: var(--text); background: var(--k-well); border: 1px solid var(--k-edge); border-radius: var(--k-corner-small); tab-size: 2; }
+.proof-text::placeholder { color: var(--k-dim); opacity: 1; }
+.proof-verdict { display: flex; flex-wrap: wrap; align-items: center; gap: var(--k-2) var(--k-3); }
+.proof-theorems, .proof-notes { display: flex; flex-direction: column; gap: var(--k-3); margin: 0; padding: 0; list-style: none; }
+.proof-theorems li { display: flex; flex-direction: column; align-items: flex-start; gap: var(--k-1); }
+.proof-theorems code { font: var(--k-type-2)/1.6 var(--mono); overflow-wrap: anywhere; background: none; padding: 0; }
+.proof-assumes { display: flex; flex-direction: column; gap: 2px; padding-left: var(--k-3); border-left: 2px solid var(--k-warn); }
+.proof-notes li { display: grid; grid-template-columns: 72px 1fr; gap: var(--k-3); font-size: var(--k-type-2); }
+.proof-notes strong { color: var(--k-dim); }
+.proof-notes [data-error] strong { color: var(--k-bad); }
+.proof-notes pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: var(--k-type-2)/1.5 var(--mono); }
+@media (max-width: 860px) { .proof-work { grid-template-columns: 1fr; } }
+/* What is allowed is read letter by letter, so no two of them may be drawn as one. */
+.proof-text, .proof-one .kit-exact, .proof-theorems code { font-variant-ligatures: none; }

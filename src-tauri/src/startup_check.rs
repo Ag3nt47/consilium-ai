@@ -364,6 +364,13 @@ async fn gather(engine: &Arc<Engine>, data: &Path, workspace: Option<PathBuf>, w
             format!("Task sync failed: {error}. Consilium will retry."),
         ));
     }
+    let later = engine.clone();
+    let files = crate::saved::report_to(move |text| {
+        if let Some(chat) = later.store.list().into_iter().find(|chat| !crate::peer_sync::is_mirror(&chat.id)) {
+            let _ = later.note(&chat.id, &text);
+        }
+    });
+    lines.extend(files.into_iter().map(|text| line(Mark::Bad, text)));
     // The council's AIs, checked at the same time so a slow CLI doesn't hold up the others.
     let config = engine.config.clone();
     let members = config.get().members;
@@ -449,7 +456,7 @@ mod tests {
             node_id: format!("node-{name}"),
             name: name.into(),
             connected,
-            supports_lan_notes: false,
+            hybrid: false, supports_lan_notes: false,
             route: connected.then(|| "192.168.1.157:8470".into()),
             local_interface: None,
             route_evidence: None,

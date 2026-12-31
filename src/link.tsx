@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, buildCompare, buildLabel, type Build, type LinkPeer, type LinkStatus, type PeerTestReport, type ProbeSource, type StressReport } from "./api";
-import { LocalModelFit } from "./LocalModelFit";
+import { api, buildCompare, buildLabel, type BackupWifiOption, type BackupWifiProfile, type Build, type LinkPeer, type LinkStatus, type PeerTestReport, type ProbeSource, type StressReport } from "./api";
+import { later } from "./later";
 import { LinkTransferTrial } from "./LinkTransferTrial";
 import { LanNotes } from "./LanNotes";
 import { NativeBluetooth } from "./NativeBluetooth";
 import { NativeBluetoothPairing } from "./NativeBluetoothPairing";
 import { OS } from "./platform";
+
+const LocalModelFit = later(() => import("./LocalModelFit").then((module) => module.LocalModelFit));
 
 /** Topbar status light and button for multi-computer sync (Mac & Windows).
  *  Displays connection health, fastest active route, and opens the sync setup modal on click. */
@@ -645,6 +647,7 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
       </div>
 
       <NativeBluetooth directEnabled={status.enabled} />
+      {OS === "windows" && <BackupWifiSettings />}
       {status.enabled && (
         <>
           <div className="section-label" style={{ marginTop: "16px" }}>
@@ -821,6 +824,66 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
         </>
       )}
     </div>
+  );
+}
+
+function wifiProfileKey(profile: BackupWifiProfile) {
+  return JSON.stringify([profile.interface_id, profile.name]);
+}
+
+function BackupWifiSettings() {
+  const [profiles, setProfiles] = useState<BackupWifiOption[]>([]);
+  const [selected, setSelected] = useState<BackupWifiProfile | null | undefined>(undefined);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const key = selected ? wifiProfileKey(selected) : "";
+  const unavailable = selected && !profiles.some(({ profile }) => wifiProfileKey(profile) === key);
+
+  async function load() {
+    setBusy(true);
+    setError("");
+    const [saved, available] = await Promise.allSettled([api.linkBackupWifi(), api.linkBackupWifiProfiles()]);
+    if (saved.status === "fulfilled") setSelected(saved.value);
+    if (available.status === "fulfilled") setProfiles(available.value);
+    else setProfiles([]);
+    if (saved.status === "rejected") setError(String(saved.reason));
+    else if (available.status === "rejected") setError(String(available.reason));
+    setBusy(false);
+  }
+
+  async function choose(next: string) {
+    const profile = profiles.find(({ profile }) => wifiProfileKey(profile) === next)?.profile ?? null;
+    setBusy(true);
+    setError("");
+    try {
+      await api.linkSetBackupWifi(profile);
+      setSelected(profile);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <details className="link-card small" onToggle={(event) => {
+      if (event.currentTarget.open && !busy) void load();
+    }}>
+      <summary>Backup Wi-Fi</summary>
+      <p className="muted">While computer sync is on, Windows can join this saved network after Ethernet drops.</p>
+      <label>
+        Saved Windows profile{" "}
+        <select value={key} disabled={busy || selected === undefined} onChange={(event) => void choose(event.target.value)}>
+          <option value="">No backup profile selected</option>
+          {unavailable && <option value={key} disabled>{selected.name} (unavailable)</option>}
+          {profiles.map(({ profile, adapter }) => (
+            <option key={wifiProfileKey(profile)} value={wifiProfileKey(profile)}>{profile.name} · {adapter}</option>
+          ))}
+        </select>
+      </label>
+      <button type="button" className="btn small ghost" disabled={busy} onClick={() => void load()}>Refresh profiles</button>
+      {error && <p role="alert">{error}</p>}
+    </details>
   );
 }
 

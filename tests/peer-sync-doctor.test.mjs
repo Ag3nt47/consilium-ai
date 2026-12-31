@@ -38,6 +38,29 @@ test("queue health reports fill, sync frames, oldest age and kind, and self rout
   assert.ok(!JSON.stringify(mac).includes("10.2.0.2"), "the report must not carry the saved address");
 });
 
+test("blocked interface discovery leaves queue checks available and reports unknown self routes once", (t) => {
+  const lookup = t.mock.method(os, "networkInterfaces", () => { throw new Error("restricted 10.2.0.2"); });
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sync-doctor-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(path.join(dir, "link"));
+  const peers = [
+    { node_id: "phone", addrs: ["rfcomm://AA"] },
+    { node_id: "pc", addrs: ["10.2.0.2:8470"] },
+    { node_id: "mac", addrs: ["10.2.0.3:8470"] },
+  ];
+  inspectQueues({}, [peers[0]]);
+  assert.equal(lookup.mock.callCount(), 0, "Bluetooth routes need no interface lookup");
+  writeFileSync(path.join(dir, "link", "link.json"), JSON.stringify({ peers }));
+  writeFileSync(path.join(dir, "link", "outbox.json"), JSON.stringify({ pc: [chat("message", 90, Date.now())] }));
+  const report = inspectDurableState(dir);
+  assert.equal(lookup.mock.callCount(), 1);
+  assert.deepEqual(report.problems, []);
+  assert.deepEqual(report.queueHealth.map((queue) => queue.selfRoutes), [0, null, null]);
+  assert.equal(report.warnings.filter((warning) => /Network interfaces unavailable/.test(warning)).length, 1);
+  assert.match(report.warnings.join("\n"), /oldest waiting 90 min/);
+  assert.doesNotMatch(JSON.stringify(report), /10\.2\.0\.|restricted/);
+});
+
 test("an old packet is reported with its age and kind, not as stopped delivery, and the queue is untouched", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "sync-doctor-"));
   try {

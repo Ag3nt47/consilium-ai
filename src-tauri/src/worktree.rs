@@ -84,6 +84,36 @@ fn shared_target(repos: &[PathBuf]) -> Option<PathBuf> {
     repos.iter().flat_map(|r| [r.join("target"), r.join("src-tauri").join("target")]).find(|t| t.is_dir())
 }
 
+/// `path` the way other programs read it. Windows itself understands `\\?\C:\...`, which is how a
+/// chosen project folder is saved; Git takes that for the name of a server, and `mklink` and
+/// compilers refuse it.
+pub(crate) fn plain(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Lets `copy` use the packages the project has installed.
+pub(crate) fn link_packages(repo: &Path, copy: &Path) {
+    link_dir(&repo.join("node_modules"), &copy.join("node_modules"));
+}
+
+/// Takes the link of `link_packages` away before `copy` is removed: what it points to is the
+/// project's own. A real folder of that name is left for the removal itself.
+pub(crate) fn unlink_packages(copy: &Path) -> Result<(), String> {
+    let link = copy.join("node_modules");
+    if link.symlink_metadata().is_ok_and(|about| about.file_type().is_symlink()) || (cfg!(windows) && link.read_link().is_ok()) {
+        let gone = if cfg!(windows) { std::fs::remove_dir(&link) } else { std::fs::remove_file(&link) };
+        gone.map_err(|e| format!("couldn't unlink {}: {e}", link.display()))?;
+    }
+    Ok(())
+}
+
 fn link_dir(original: &Path, link: &Path) {
     if !original.is_dir() || link.exists() || link.symlink_metadata().is_ok() {
         return;
@@ -96,11 +126,28 @@ fn link_dir(original: &Path, link: &Path) {
         use std::os::windows::process::CommandExt;
         let _ = Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(original)
+            .arg(plain(link))
+            .arg(plain(original))
             .creation_flags(0x0800_0000)
             .output();
     }
+}
+
+/// Points every Rust build below `root` at the main checkout's build folder, if it has one.
+fn share_target(repos: &[PathBuf], root: &Path) {
+    if let Some(target) = shared_target(repos) {
+        let cargo = root.join(".cargo");
+        let _ = std::fs::create_dir_all(&cargo);
+        // TOML basic string: escape backslashes and quotes (Windows paths).
+        let t = plain(&target).to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = std::fs::write(cargo.join("config.toml"), format!("[build]\ntarget-dir = \"{t}\"\n"));
+    }
+}
+
+/// Lets a copy of `repo` in `copy` (inside `root`) use the packages and builds the project has.
+pub(crate) fn share_builds(repo: &Path, copy: &Path, root: &Path) {
+    link_packages(repo, copy);
+    share_target(&[repo.to_path_buf()], root);
 }
 
 /// Makes or refreshes one repository's copy on the AI's branch.
@@ -122,7 +169,7 @@ fn prepare_repo(repo: &Path, copy: &Path, branch: &str) -> Result<(), String> {
     if let Some(parent) = copy.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("couldn't create {}: {e}", parent.display()))?;
     }
-    let copy_s = copy.to_string_lossy().into_owned();
+    let copy_s = plain(copy).to_string_lossy().into_owned();
     let exists = git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
     if exists {
         git(repo, &["worktree", "add", "--quiet", &copy_s, branch])?;
@@ -153,15 +200,9 @@ pub fn prepare(data: &Path, workspace: &Path, agent: &str) -> Result<Option<Isol
     for repo in &found {
         let copy = root.join(name_of(repo));
         prepare_repo(repo, &copy, &branch)?;
-        link_dir(&repo.join("node_modules"), &copy.join("node_modules"));
+        link_packages(repo, &copy);
     }
-    if let Some(target) = shared_target(&found) {
-        let cargo = root.join(".cargo");
-        let _ = std::fs::create_dir_all(&cargo);
-        // TOML basic string: escape backslashes and quotes (Windows paths).
-        let t = target.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-        let _ = std::fs::write(cargo.join("config.toml"), format!("[build]\ntarget-dir = \"{t}\"\n"));
-    }
+    share_target(&found, &root);
     let dir = if found.len() == 1 && found[0] == workspace { root.join(name_of(workspace)) } else { root.clone() };
     let note = format!(
         "ISOLATED COPY: you are working in your own copy of the project at {}, not in the person's \
@@ -256,7 +297,8 @@ pub fn discard(data: &Path, workspace: &Path, repo: &str, agent: &str) -> Result
     let main = find_repo(workspace, repo)?;
     let copy = agent_root(data, workspace, agent).join(repo);
     if copy.exists() {
-        git(&main, &["worktree", "remove", "--force", &copy.to_string_lossy()])?;
+        unlink_packages(&copy)?;
+        git(&main, &["worktree", "remove", "--force", &plain(&copy).to_string_lossy()])?;
     }
     let _ = git(&main, &["worktree", "prune"]);
     let _ = git(&main, &["branch", "-D", &branch(agent)]);

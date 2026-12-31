@@ -1,0 +1,23 @@
+.deconstruct-ask { display: grid; grid-template-columns: 1fr 1.4fr auto; gap: var(--k-3); align-items: end; }
+.deconstruct-ask label, .deconstruct-goal { display: grid; gap: var(--k-1); font-size: var(--k-type-2); color: var(--k-dim); }
+.deconstruct-ask input, .deconstruct-goal input, .deconstruct-command textarea, .deconstruct-which select {
+  min-width: 0; padding: var(--k-2) var(--k-3); font: inherit; font-size: var(--k-type-3); color: inherit;
+  background: var(--k-well); border: 1px solid var(--k-line); border-radius: var(--k-corner-small);
+}
+.deconstruct-ask input, .deconstruct-goal input, .deconstruct-command textarea { color: var(--text); }
+.deconstruct-which { display: flex; flex-wrap: wrap; gap: var(--k-3); align-items: center; margin-top: var(--k-3); font-size: var(--k-type-2); }
+.deconstruct-facts { margin: var(--k-3) 0 0; }
+.deconstruct-check { display: inline-flex; gap: var(--k-2); align-items: center; font-size: var(--k-type-2); }
+.deconstruct-picks { display: flex; flex-wrap: wrap; gap: var(--k-2) var(--k-4); margin-bottom: var(--k-3); }
+.deconstruct-part { margin-top: var(--k-3); padding: var(--k-3) var(--k-4); background: var(--k-raised); border: 1px solid var(--k-line); border-radius: var(--k-corner-small); }
+.deconstruct-part h5 { margin: 0 0 var(--k-2); font-size: var(--k-type-4); }
+.deconstruct-part p { margin: 0 0 var(--k-2); }
+.deconstruct-list, .deconstruct-files, .deconstruct-stages, .deconstruct-steps ol { margin: var(--k-1) 0 var(--k-2); padding-left: var(--k-5); overflow-wrap: anywhere; }
+.deconstruct-list li, .deconstruct-stages li, .deconstruct-steps li { margin: var(--k-1) 0; }
+.deconstruct-files { max-height: 30vh; overflow: auto; font: var(--k-type-2) var(--k-figures); }
+.deconstruct-command { display: grid; gap: var(--k-2); justify-items: start; }
+.deconstruct-command textarea { width: 100%; font-family: var(--k-figures); resize: vertical; }
+.deconstruct-caution { padding-left: var(--k-3); border-left: 3px solid var(--k-warn); }
+@media (max-width: 720px) { .deconstruct-ask { grid-template-columns: 1fr; } }
+.deconstruct-facts + .kit-section, .deconstruct-which ~ .kit-section, .deconstruct-which ~ .kit-note + .kit-section { margin-top: var(--k-4); }
+.deconstruct-steps p { margin: var(--k-2) 0; }

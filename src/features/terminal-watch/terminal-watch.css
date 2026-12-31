@@ -1,0 +1,8 @@
+.kit-drawer.terminal-drawer { width: min(600px, 100vw); }
+.terminal { display: flex; flex-direction: column; gap: var(--k-2); }
+.terminal > header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--k-2); }
+.terminal > header strong { margin-right: auto; }
+.terminal-lines { max-height: 38vh; overflow: auto; overscroll-behavior: contain; padding: var(--k-3); border: 1px solid var(--k-line); border-radius: var(--k-corner-small); background: var(--k-well); font: var(--k-type-2)/1.55 var(--mono, monospace); white-space: pre-wrap; overflow-wrap: anywhere; }
+.terminal-lines > [data-from="command"] { color: var(--k-info); font-weight: 600; }
+.terminal-lines > [data-from="command"]::before { content: "$ "; }
+.terminal-lines > [data-from="err"] { color: var(--k-warn); }

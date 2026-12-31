@@ -1,4 +1,4 @@
-/** How long the council list is left alone after the pointer, wheel, touch or keyboard used it. */
+/** How long to wait after keyboard or touch interaction outside a mouse hover. */
 export const COUNCIL_FOCUS_IDLE_MS = 4000;
 /** Once the pointer leaves the list, it returns to its resting card after this long. */
 export const COUNCIL_FOCUS_LEAVE_MS = 600;
@@ -27,8 +27,12 @@ export function followCouncilFocus(list) {
   const view = list.ownerDocument.defaultView;
   if (!view) return { rest() {}, stop() {} };
 
+  // The header, scrollbar and specialist controls all belong to the same Council box.
+  const box = list.closest(".agents") ?? list;
+  let hovering = box.matches(":hover") && view.matchMedia("(any-hover: hover)").matches;
   let target = null;
   let smooth = false;
+  let glidingTo = null;
   let timer = 0;
   let frame = 0;
   let touched = -Infinity;
@@ -40,6 +44,7 @@ export function followCouncilFocus(list) {
     timer = view.setTimeout(() => { timer = 0; settle(); }, delay);
   };
   const settle = () => {
+    if (hovering) return;
     const element = target === null ? undefined : card();
     if (!element) return;
     const wait = touched + COUNCIL_FOCUS_IDLE_MS - now();
@@ -51,23 +56,46 @@ export function followCouncilFocus(list) {
     const top = /auto|scroll/.test(style.overflowY)
       ? councilRestTop(list, element, Number.parseFloat(style.paddingTop) || 0)
       : 0;
-    if (Math.abs(top - list.scrollTop) >= 1) list.scrollTo({ top, behavior: smooth ? "smooth" : "auto" });
+    if (Math.abs(top - list.scrollTop) >= 1) {
+      glidingTo = smooth ? top : null;
+      list.scrollTo({ top, behavior: smooth ? "smooth" : "auto" });
+    }
   };
   const schedule = () => {
-    if (!frame) frame = view.requestAnimationFrame(() => { frame = 0; settle(); });
+    if (!hovering && !timer && !frame) frame = view.requestAnimationFrame(() => { frame = 0; settle(); });
   };
   const used = () => {
     touched = now();
-    if (target !== null) later(COUNCIL_FOCUS_IDLE_MS);
+    if (!hovering && target !== null) later(COUNCIL_FOCUS_IDLE_MS);
   };
-  const left = () => {
-    touched = Math.min(touched, now() - COUNCIL_FOCUS_IDLE_MS + COUNCIL_FOCUS_LEAVE_MS);
+  const cancelMove = () => {
+    view.clearTimeout(timer);
+    if (frame) view.cancelAnimationFrame(frame);
+    timer = frame = 0;
+    // Cancelling a frame does not stop a smooth scroll the browser has already started.
+    if (glidingTo !== null && Math.abs(glidingTo - list.scrollTop) >= 1) {
+      list.scrollTo({ top: list.scrollTop, behavior: "instant" });
+    }
+    glidingTo = null;
+  };
+  const entered = (event) => {
+    if (event.pointerType === "touch") return;
+    hovering = true;
+    cancelMove();
+  };
+  const left = (event) => {
+    if (event.pointerType === "touch") return;
+    hovering = false;
+    touched = now() - COUNCIL_FOCUS_IDLE_MS + COUNCIL_FOCUS_LEAVE_MS;
     if (target !== null) later(COUNCIL_FOCUS_LEAVE_MS);
   };
+  const finished = () => { glidingTo = null; };
 
   const events = ["pointermove", "pointerdown", "wheel", "touchstart", "touchmove", "keydown"];
   for (const name of events) list.addEventListener(name, used, { passive: true });
-  list.addEventListener("pointerleave", left);
+  box.addEventListener("pointerenter", entered);
+  box.addEventListener("pointerleave", left);
+  list.addEventListener("scrollend", finished);
   // A card that starts or stops showing live progress changes height and moves the cards below.
   const resize = new view.ResizeObserver(schedule);
 
@@ -83,10 +111,11 @@ export function followCouncilFocus(list) {
     },
     stop() {
       for (const name of events) list.removeEventListener(name, used);
-      list.removeEventListener("pointerleave", left);
+      box.removeEventListener("pointerenter", entered);
+      box.removeEventListener("pointerleave", left);
+      list.removeEventListener("scrollend", finished);
       resize.disconnect();
-      view.clearTimeout(timer);
-      if (frame) view.cancelAnimationFrame(frame);
+      cancelMove();
     },
   };
 }

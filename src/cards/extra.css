@@ -1,0 +1,27 @@
+/* The bodies of the decision, heat map and network cards. */
+.card-decision { display: grid; gap: var(--k-3); }
+.card-weights { display: grid; gap: var(--k-1); }
+.card-weights label { display: grid; grid-template-columns: minmax(80px, 11em) minmax(0, 1fr) 2em; align-items: center; gap: var(--k-2); font-size: var(--k-type-2); }
+.card-weights input { min-width: 0; accent-color: var(--accent); }
+.card-weights output, .card-score { font-family: var(--k-figures); text-align: right; }
+.card-decision ol { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--k-2); }
+.card-decision li { display: flex; align-items: center; gap: var(--k-3); padding: var(--k-2) 0; border-top: 1px solid var(--k-line); }
+.card-decision li > div { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px var(--k-2); }
+.card-decision li small { grid-column: 1 / -1; color: var(--muted); overflow-wrap: anywhere; }
+.card-decision li div > i { grid-column: 1 / -1; height: 4px; background: var(--k-line); }
+.card-decision li div > i > i { display: block; height: 100%; background: var(--accent); }
+.card-heat { display: grid; gap: var(--k-2); }
+.card-heat-scroll { overflow-x: auto; }
+.card-heat table { border-collapse: separate; border-spacing: 2px; width: 100%; font: var(--k-type-1)/1.3 var(--k-figures); }
+.card-heat caption { text-align: left; padding: 0 0 var(--k-1); font: var(--k-type-2)/1.4 var(--font); color: var(--muted); }
+.card-heat th { padding: 2px 4px; font-weight: 400; color: var(--muted); text-align: center; white-space: nowrap; }
+.card-heat th[scope="row"] { text-align: right; }
+.card-heat tbody td { min-width: 14px; height: 26px; padding: 0 3px; text-align: center; color: var(--text); background: color-mix(in srgb, var(--accent) var(--part), var(--k-well)); }
+/* The number has a ground of its own, so that it is readable on every strength of every theme. */
+.card-heat-number { padding: 1px 4px; border-radius: var(--k-corner-small); background: color-mix(in srgb, var(--k-well) 82%, transparent); }
+.card-heat tbody td[data-none] { background: none; box-shadow: inset 0 0 0 1px var(--k-line); }
+.card-heat-key { display: flex; align-items: center; gap: var(--k-2); font: var(--k-type-1) var(--k-figures); color: var(--muted); }
+.card-heat-key i { width: 90px; height: 8px; background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 8%, var(--k-well)), color-mix(in srgb, var(--accent) 92%, var(--k-well))); }
+.card-network { display: grid; gap: var(--k-2); }
+.card-network-node { display: grid; gap: 2px; min-height: 3.2em; align-content: start; font-size: var(--k-type-2); }
+.card-network-node small { color: var(--muted); overflow-wrap: anywhere; }

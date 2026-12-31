@@ -1,6 +1,7 @@
 //! Only this installer writes to the optional voice cache. Downloaded assets are never executed
 //! until they match the manifest. Python runtime dependencies live in each engine's own venv.
 use super::{Artifact, Pack};
+use crate::one_shot::{self, End};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
@@ -119,17 +120,17 @@ async fn checksum(path: &Path, asset: &Artifact) -> Result<bool, String> {
     Ok(crate::watchdog::hex_encode(&digest.finalize()) == asset.sha256)
 }
 
-async fn run(mut cmd: Command, token: &CancellationToken, timeout: Duration) -> Result<(), String> {
-    tokio::select! {
-        _ = token.cancelled() => Err("Voice pack operation cancelled.".into()),
-        result = tokio::time::timeout(timeout, cmd.status()) => {
-            match result {
-                Ok(Ok(status)) if status.success() => Ok(()),
-                Ok(Ok(status)) => Err(format!("Optional Python runtime setup failed ({status}).")),
-                Ok(Err(_)) => Err("Optional Python runtime could not start.".into()),
-                Err(_) => Err("Optional Python runtime setup timed out.".into()),
-            }
-        }
+async fn run(cmd: Command, token: &CancellationToken, timeout: Duration) -> Result<(), String> {
+    // Nothing reads what it prints.
+    let limits = one_shot::Limits { time: timeout, keep: one_shot::Keep::Ends(0), stop: Some(token) };
+    let done = one_shot::run(cmd, None, limits)
+        .await
+        .map_err(|_| "Optional Python runtime could not start.")?;
+    match done.end {
+        End::Exited(status) if status.success() => Ok(()),
+        End::Exited(status) => Err(format!("Optional Python runtime setup failed ({status}).")),
+        End::Stopped => Err("Voice pack operation cancelled.".into()),
+        End::OutOfTime | End::TooMuch => Err("Optional Python runtime setup timed out.".into()),
     }
 }
 

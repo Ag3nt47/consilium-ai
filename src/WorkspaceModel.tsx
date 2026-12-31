@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ProjectWorkspacePreview } from "./api";
+import { createDrawingLoop } from "./drawing-loop.mjs";
 
 export default function WorkspaceModel({ preview, url, eco }: { preview: ProjectWorkspacePreview; url: string; eco: boolean }) {
   const host = useRef<HTMLDivElement>(null);
@@ -10,12 +11,10 @@ export default function WorkspaceModel({ preview, url, eco }: { preview: Project
     const previewUrl = url;
     if (!element || !previewUrl) return;
     let disposed = false;
-    let frame = 0;
     let observer: ResizeObserver | null = null;
     const cleanups: Array<() => void> = [];
     const abort = new AbortController();
     const release = () => {
-      if (frame) window.cancelAnimationFrame(frame);
       observer?.disconnect();
       for (const cleanup of cleanups.splice(0).reverse()) cleanup();
       element.replaceChildren();
@@ -48,7 +47,8 @@ export default function WorkspaceModel({ preview, url, eco }: { preview: Project
         controls.enableDamping = true;
         controls.dampingFactor = 0.08;
         controls.screenSpacePanning = true;
-        cleanups.push(() => controls.dispose(), () => renderer.dispose());
+        // dispose() frees what was drawn but keeps the context, and a browser allows only a few.
+        cleanups.push(() => { renderer.dispose(); renderer.forceContextLoss(); }, () => controls.dispose());
 
         let object: InstanceType<typeof THREE.Object3D>;
         const extension = preview.path.split(".").pop()?.toLowerCase();
@@ -118,26 +118,28 @@ export default function WorkspaceModel({ preview, url, eco }: { preview: Project
         controls.target.set(0, 0, 0);
         controls.update();
 
+        const drawing = createDrawingLoop({
+          move: () => controls.update(),
+          render: () => renderer.render(scene, camera),
+          everyMs: eco ? 180 : 0,
+        });
+        cleanups.push(() => drawing.stop());
+        // The computer's graphics can restart on their own; the picture is then gone.
+        renderer.domElement.addEventListener("webglcontextrestored", drawing.redraw);
         const resize = () => {
-          const width = Math.max(1, element.clientWidth);
-          const height = Math.max(1, element.clientHeight);
+          const width = element.clientWidth;
+          const height = element.clientHeight;
+          // A pane that is put away has no size.
+          drawing.show(width > 0 && height > 0);
+          if (!width || !height) return;
           renderer.setSize(width, height, false);
           camera.aspect = width / height;
           camera.updateProjectionMatrix();
+          drawing.redraw();
         };
         observer = new ResizeObserver(resize);
         observer.observe(element);
         resize();
-        let last = 0;
-        const draw = (now: number) => {
-          if (disposed) return;
-          frame = window.requestAnimationFrame(draw);
-          if (eco && now - last < 180) return;
-          last = now;
-          controls.update();
-          renderer.render(scene, camera);
-        };
-        frame = window.requestAnimationFrame(draw);
         setError(null);
       } catch (reason) {
         if (!disposed) {

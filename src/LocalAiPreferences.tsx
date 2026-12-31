@@ -1,7 +1,12 @@
 import { useId, useRef, useState } from "react";
-import type { AgentInfo, ScoutCandidate, ScoutReport } from "./api";
+import { api, type AgentInfo, type ScoutCandidate, type ScoutReport } from "./api";
+import { blueModel } from "./blue-models.mjs";
+import { hiveCapacity } from "./hive-fit.mjs";
 import { wrappedFocusIndex } from "./feature-request.mjs";
+import { later } from "./later";
 import { isLocalOffline } from "./localpower";
+
+const LocalWorkLog = later(() => import("./LocalWorkLog").then((module) => module.LocalWorkLog));
 
 /** Mirrors the priority rule for the Council's local fallback candidates. */
 export function orderLocalAis(agents: AgentInfo[], favorite: string | null, order: string[]): AgentInfo[] {
@@ -27,14 +32,59 @@ const FIT_LABEL: Record<ScoutCandidate["fit"], string> = {
 
 const gigabytes = (mb: number) => `${(mb / 1024).toFixed(1)} GB`;
 
-export function LocalAiPreferences({ agents, favorite, order, customOrder, onSave, onScout, onAdopt, onPractice, onPracticeReport, onClose }: {
+const RAM_RESERVE_OPTIONS = [
+  { mb: 768, label: "0.8 GB (default)" },
+  { mb: 1536, label: "1.5 GB" },
+  { mb: 2048, label: "2.0 GB" },
+  { mb: 3072, label: "3.0 GB" },
+  { mb: 4096, label: "4.0 GB" },
+  { mb: 6144, label: "6.0 GB" },
+  { mb: 8192, label: "8.0 GB" },
+];
+
+const CLOUD_THRESHOLD_OPTIONS = [
+  { percent: 0, label: "Only when all cloud AIs are out" },
+  { percent: 10, label: "When cloud usage is at or below 10%" },
+  { percent: 20, label: "When cloud usage is at or below 20%" },
+  { percent: 30, label: "When cloud usage is at or below 30%" },
+  { percent: 50, label: "When cloud usage is at or below 50%" },
+];
+
+export interface LocalAiBackupOptions {
+  autoBackup?: boolean;
+  minFreeRamMb?: number;
+  cloudBelowPercent?: number;
+}
+
+export function LocalAiPreferences({
+  agents,
+  favorite,
+  order,
+  customOrder,
+  autoBackup,
+  minFreeRamMb,
+  cloudBelowPercent,
+  onSave,
+  onScout,
+  onMove,
+  archiveError,
+  onAdopt,
+  onPractice,
+  onPracticeReport,
+  onClose,
+}: {
   agents: AgentInfo[];
   favorite: string | null;
   order: string[];
   customOrder: boolean;
-  onSave: (favorite: string | null, order: string[]) => Promise<void>;
+  autoBackup: boolean;
+  minFreeRamMb: number;
+  cloudBelowPercent: number;
+  onSave: (favorite: string | null, order: string[], options?: LocalAiBackupOptions) => Promise<void>;
   /** Ranks the models installed on this computer, including those not in the council. */
   onScout: () => Promise<ScoutReport>;
+  onMove: (model: string, after: () => void) => Promise<void>;
+  archiveError: string;
   /** Makes an installed model the favourite, adding it to the council if needed. */
   onAdopt: (model: string) => Promise<void>;
   /** Starts a practice run for this local AI in a new conversation and opens it. */
@@ -49,9 +99,12 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
   const [error, setError] = useState("");
   const [scouting, setScouting] = useState(false);
   const [report, setReport] = useState<ScoutReport | null>(null);
+  const [splitMb, setSplitMb] = useState(0);
   const ids = agents.map((agent) => agent.id);
   const [practising, setPractising] = useState(false);
   const [practiceResult, setPracticeResult] = useState("");
+  // The work log is a wider window of its own; it takes this one's place while it is open.
+  const [showWorkLog, setShowWorkLog] = useState(false);
   // The favourite is the one that takes over, so it is the one worth trying; else the first backup.
   const practiceAgent = agents.find((agent) => agent.id === favorite) ?? agents[0] ?? null;
 
@@ -78,12 +131,29 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
     }
   }
 
+  async function scanModels() {
+    const next = await onScout();
+    const candidates = next.candidates.filter((item) => !blueModel(item.model));
+    setSplitMb(candidates.some((item) => item.fit === "too_big") ? await hiveCapacity(api, next.machine) : 0);
+    setReport({ ...next, candidates });
+  }
+
+  async function chooseArchive(model: string) {
+    if (saving || scouting) return;
+    setError("");
+    try {
+      await onMove(model, () => void scout());
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
   async function scout() {
     if (scouting || saving) return;
     setScouting(true);
     setError("");
     try {
-      setReport(await onScout());
+      await scanModels();
     } catch (error) {
       setReport(null);
       setError(`Couldn't scan this computer's models: ${error}`);
@@ -98,7 +168,7 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
     setError("");
     try {
       await onAdopt(model);
-      setReport(await onScout());
+      await scanModels();
     } catch (error) {
       setError(`Couldn't make ${model} the favorite: ${error}`);
     } finally {
@@ -106,19 +176,19 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
     }
   }
 
-  async function save(nextFavorite: string | null, nextOrder: string[]) {
+  async function save(nextFavorite: string | null, nextOrder: string[], options?: LocalAiBackupOptions) {
     if (saving) return;
     const focused = document.activeElement;
     setSaving(true);
     setError("");
     try {
-      await onSave(nextFavorite, nextOrder);
+      await onSave(nextFavorite, nextOrder, options);
     } catch (error) {
       setError(`Couldn't save local AI preferences: ${error}`);
     } finally {
       setSaving(false);
       // Moving a keyed row can blur its focused button. Keep keyboard navigation in the dialog.
-      if (focused instanceof HTMLButtonElement) {
+      if (focused instanceof HTMLElement) {
         requestAnimationFrame(() => {
           if (document.activeElement === document.body && dialog.current?.contains(focused)) {
             focused.focus();
@@ -141,6 +211,8 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
     if (!saving) onClose();
   }
 
+  if (showWorkLog) return <LocalWorkLog onClose={() => setShowWorkLog(false)} />;
+
   return (
     <div className="modal-backdrop" onClick={close}>
       <div
@@ -157,11 +229,13 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
             close();
           }
           if (event.key !== "Tab") return;
-          const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button"));
-          const next = wrappedFocusIndex(buttons.indexOf(document.activeElement as HTMLButtonElement), buttons.length, event.shiftKey);
+          const focusable = Array.from(
+            event.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled)"),
+          );
+          const next = wrappedFocusIndex(focusable.indexOf(document.activeElement as HTMLElement), focusable.length, event.shiftKey);
           if (next >= 0) {
             event.preventDefault();
-            buttons[next].focus();
+            focusable[next].focus();
           }
         }}
       >
@@ -222,7 +296,58 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
         )}
         <div className="local-ai-scout">
           <div className="local-ai-scout-head">
-            <strong>Best model for this computer</strong>
+            <strong>Automatic backup</strong>
+          </div>
+          <label className="local-ai-backup-toggle">
+            <input
+              type="checkbox"
+              checked={autoBackup}
+              disabled={saving}
+              onChange={(event) => void save(favorite, order, { autoBackup: event.target.checked })}
+            />
+            <span>Start ranked local AIs automatically when cloud AIs cannot answer</span>
+          </label>
+          <div className="local-ai-backup-fields">
+            <label className="local-ai-backup-field">
+              <span>Minimum free RAM to keep</span>
+              <select
+                value={minFreeRamMb}
+                disabled={saving || !autoBackup}
+                onChange={(event) => void save(favorite, order, { minFreeRamMb: Number(event.target.value) })}
+              >
+                {!RAM_RESERVE_OPTIONS.some((option) => option.mb === minFreeRamMb) && (
+                  <option value={minFreeRamMb}>{gigabytes(minFreeRamMb)} (custom)</option>
+                )}
+                {RAM_RESERVE_OPTIONS.map((option) => (
+                  <option key={option.mb} value={option.mb}>{option.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="local-ai-backup-field">
+              <span>Cloud availability trigger</span>
+              <select
+                value={cloudBelowPercent}
+                disabled={saving || !autoBackup}
+                onChange={(event) => void save(favorite, order, { cloudBelowPercent: Number(event.target.value) })}
+              >
+                {!CLOUD_THRESHOLD_OPTIONS.some((option) => option.percent === cloudBelowPercent) && (
+                  <option value={cloudBelowPercent}>When cloud usage is at or below {cloudBelowPercent}%</option>
+                )}
+                {CLOUD_THRESHOLD_OPTIONS.map((option) => (
+                  <option key={option.percent} value={option.percent}>{option.label}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <p className="muted small">
+            {autoBackup
+              ? "A backup model only starts automatically if the computer still keeps at least this much free memory on top of its weights."
+              : "Automatic backup is off. Manual Turn On, Turn On All, and Practice Run still use your favorite and order above."}
+          </p>
+        </div>
+        <div className="local-ai-scout">
+          <div className="local-ai-scout-head">
+            <strong>Model fit and storage</strong>
             <button type="button" className="btn ghost small-btn" aria-disabled={scouting || saving} onClick={() => void scout()}>
               {scouting ? "Scanning…" : report ? "Scan again" : "Scan installed models"}
             </button>
@@ -232,43 +357,53 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
               Checks every model Ollama has on this computer, including ones never added to the Council, against its memory and processor.
             </p>
           )}
+          {archiveError && <p className="error small" role="alert">{archiveError}</p>}
           {report && (
             <>
               <p className="small" role="status">{report.summary}</p>
               {report.candidates.length > 0 && (
                 <ol className="local-ai-scout-list" role="list" aria-label="Installed models, best first">
-                  {report.candidates.slice(0, 8).map((candidate) => {
+                  {report.candidates.map((candidate) => {
                     const usable = candidate.fit === "comfortable" || candidate.fit === "tight";
+                    const split = candidate.fit === "too_big" && candidate.size_mb > 0 && candidate.size_mb <= splitMb;
                     const isFavorite = candidate.agent !== null && candidate.agent === favorite;
                     return (
                       <li key={candidate.model} className={`local-ai-scout-row fit-${candidate.fit}${candidate.model === report.best ? " is-best" : ""}`}>
                         <span className="local-ai-scout-name">
                           <strong>{candidate.model}</strong>
-                          <small className="local-ai-scout-fit">{FIT_LABEL[candidate.fit]}</small>
+                          <small className="local-ai-scout-fit">{split ? "Possible hive split" : FIT_LABEL[candidate.fit]}</small>
                           {candidate.model === report.best && <small className="local-ai-scout-best">Best fit</small>}
                           {usable && !candidate.in_council && <small className="muted">Not in the Council</small>}
                         </span>
                         <small className="muted local-ai-scout-why" title={`File ${gigabytes(candidate.size_mb)}; needs about ${gigabytes(candidate.needs_mb)}`}>{candidate.why}</small>
-                        {usable && (
-                          isFavorite ? (
-                            <span className="local-ai-scout-current"><span className="agent-favorite-star" aria-hidden="true">{"\u2605"}</span> Favorite</span>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn ghost small-btn"
-                              aria-disabled={saving || scouting}
-                              title={candidate.in_council ? `Make ${candidate.model} the favorite` : `Add ${candidate.model} to the Council and make it the favorite`}
-                              onClick={() => void adopt(candidate.model)}
-                            >
-                              {candidate.in_council ? "Make favorite" : "Add as favorite"}
-                            </button>
-                          )
-                        )}
+                        <div className="local-ai-scout-actions">
+                          {usable && (
+                            isFavorite ? (
+                              <span className="local-ai-scout-current"><span className="agent-favorite-star" aria-hidden="true">{"\u2605"}</span> Favorite</span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn ghost small-btn"
+                                aria-disabled={saving || scouting}
+                                title={candidate.in_council ? `Make ${candidate.model} the favorite` : `Add ${candidate.model} to the Council and make it the favorite`}
+                                onClick={() => void adopt(candidate.model)}
+                              >
+                                {candidate.in_council ? "Make favorite" : "Add as favorite"}
+                              </button>
+                            )
+                          )}
+                          {candidate.size_mb >= 50 && <button type="button" className="link"
+                            disabled={saving || scouting}
+                            aria-label={`Move ${candidate.model} to another drive`}
+                            onClick={() => void chooseArchive(candidate.model)}>Move to drive…</button>}
+                        </div>
+                        {split && <small className="local-ai-split">Linked computers report enough combined memory for the weights. Verify the split in Model fit before moving.</small>}
                       </li>
                     );
                   })}
                 </ol>
               )}
+              <p className="muted small">Turn off a model before moving it. Choose a folder on a second drive. The Council keeps a card to restore it. Moving frees disk space only.</p>
               <p className="muted small">
                 An estimate from each model's size against {gigabytes(report.machine.total_memory_mb)} of memory and {report.machine.cores} processor cores.{" "}
                 {report.machine.gpu_memory_mb
@@ -298,6 +433,18 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
             other AIs are switched off in it. Come back here for the result when it stops.
           </p>
           {practiceResult && <pre className="small local-ai-practice-result" role="status">{practiceResult}</pre>}
+        </div>
+        <div className="local-ai-scout">
+          <div className="local-ai-scout-head">
+            <strong>Work log</strong>
+            <button type="button" className="btn ghost small-btn" aria-haspopup="dialog" aria-disabled={saving} onClick={() => { if (!saving) setShowWorkLog(true); }}>
+              Show the work log
+            </button>
+          </div>
+          <p className="muted small">
+            What each local AI was asked, how long it took, what it was thinking when its model says, and what Consilium sent back or held: one line for
+            each turn, with a summary for each model. Kept on this computer only.
+          </p>
         </div>
         {error && <p className="error small" role="alert">{error}</p>}
         {saving && <span className="visually-hidden" role="status">Saving local AI preferences…</span>}

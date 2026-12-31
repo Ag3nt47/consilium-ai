@@ -1,0 +1,251 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_release_24",
+  "phase": "CHAIN",
+  "ttl_seconds": 600,
+  "title": "Release 2.4: is it ready?",
+  "anchor": {
+    "mode": "screen",
+    "screen_coords": [
+      960,
+      500
+    ]
+  },
+  "windows": [
+    {
+      "id": "card_suites",
+      "component": "table",
+      "title": "Test suites",
+      "slot": "primary_left",
+      "severity": "warning",
+      "version": 1,
+      "payload": {
+        "columns": [
+          "Suite",
+          "Passed",
+          "Failed",
+          "Time (s)"
+        ],
+        "rows": [
+          [
+            "api",
+            412,
+            0,
+            38.2
+          ],
+          [
+            "checkout",
+            187,
+            6,
+            121.5
+          ],
+          [
+            "search",
+            240,
+            1,
+            44
+          ],
+          [
+            "mobile",
+            301,
+            0,
+            96.4
+          ],
+          [
+            "billing",
+            144,
+            0,
+            27.9
+          ]
+        ],
+        "caption": "Build 2.4.0-rc3 against the staging data set"
+      }
+    },
+    {
+      "id": "card_failures",
+      "component": "chart",
+      "title": "Failures by suite",
+      "slot": "secondary_right",
+      "severity": "warning",
+      "version": 1,
+      "payload": {
+        "kind": "bar",
+        "categories": [
+          "api",
+          "checkout",
+          "search",
+          "mobile",
+          "billing"
+        ],
+        "series": [
+          {
+            "name": "Last build",
+            "values": [
+              0,
+              1,
+              1,
+              0,
+              0
+            ]
+          },
+          {
+            "name": "This build",
+            "values": [
+              0,
+              6,
+              1,
+              0,
+              0
+            ]
+          }
+        ],
+        "x_label": "suite",
+        "y_label": "failed tests"
+      }
+    },
+    {
+      "id": "card_numbers",
+      "component": "stats",
+      "title": "The build in numbers",
+      "slot": "float_anchor",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "items": [
+          {
+            "label": "Tests passed",
+            "value": "1,284",
+            "state": "ok",
+            "note": "of 1,291"
+          },
+          {
+            "label": "Failed",
+            "value": 7,
+            "state": "bad",
+            "note": "6 in checkout"
+          },
+          {
+            "label": "Coverage",
+            "value": 86,
+            "unit": "%",
+            "percent": 86,
+            "state": "ok"
+          },
+          {
+            "label": "Build time",
+            "value": "14 min",
+            "state": "warn",
+            "note": "3 min slower"
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_pipeline",
+      "component": "steps",
+      "title": "Pipeline",
+      "slot": "bottom_strip",
+      "severity": "critical",
+      "version": 1,
+      "payload": {
+        "steps": [
+          {
+            "id": "build",
+            "title": "Build the release candidate",
+            "state": "done",
+            "command": "make release RC=3",
+            "seconds": 212
+          },
+          {
+            "id": "unit",
+            "title": "Unit tests",
+            "state": "done",
+            "seconds": 96.4
+          },
+          {
+            "id": "integration",
+            "title": "Integration tests",
+            "state": "failed",
+            "command": "make integration SUITE=all",
+            "output": "checkout: 6 failed\n  test_refund_after_partial_capture\n  test_currency_rounding (5 cases)",
+            "seconds": 327.6
+          },
+          {
+            "id": "stage",
+            "title": "Deploy to staging",
+            "state": "todo"
+          },
+          {
+            "id": "smoke",
+            "title": "Smoke test on staging",
+            "state": "todo"
+          }
+        ]
+      }
+    }
+  ],
+  "links": [
+    {
+      "from_window": "card_suites",
+      "from_key": "checkout",
+      "to_window": "card_failures",
+      "to_key": "checkout",
+      "relation": "SAME_KEY"
+    },
+    {
+      "from_window": "card_numbers",
+      "from_key": "Failed",
+      "to_window": "card_suites",
+      "to_key": "checkout",
+      "relation": "CAUSAL_SUSPECT"
+    },
+    {
+      "from_window": "card_pipeline",
+      "from_key": "integration",
+      "to_window": "card_suites",
+      "to_key": "checkout",
+      "relation": "CAUSAL_SUSPECT"
+    },
+    {
+      "from_window": "card_suites",
+      "from_key": "search",
+      "to_window": "card_failures",
+      "to_key": "search",
+      "relation": "SAME_KEY"
+    }
+  ],
+  "briefing": {
+    "headline": "Release 2.4 is held by one suite.",
+    "beats": [
+      {
+        "id": "b1",
+        "say": "Seven tests failed in this build, out of twelve hundred and ninety one.",
+        "window": "card_numbers",
+        "focus_key": "Failed"
+      },
+      {
+        "id": "b2",
+        "say": "Six of them are in the checkout suite, which had one failure last build.",
+        "window": "card_suites",
+        "focus_key": "checkout"
+      },
+      {
+        "id": "b3",
+        "say": "The chart shows the jump: checkout is the only suite that got worse.",
+        "window": "card_failures",
+        "focus_key": "checkout"
+      },
+      {
+        "id": "b4",
+        "say": "The pipeline stopped at integration, so nothing has been deployed.",
+        "window": "card_pipeline",
+        "focus_key": "integration"
+      }
+    ],
+    "sources": [
+      {
+        "label": "Build 2.4.0-rc3"
+      }
+    ]
+  }
+}

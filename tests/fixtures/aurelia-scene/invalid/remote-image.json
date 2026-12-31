@@ -1,0 +1,15 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "s",
+  "windows": [
+    {
+      "id": "i",
+      "component": "image_canvas",
+      "title": "Remote",
+      "payload": {
+        "alt": "A remote image",
+        "image": "https://example.com/a.png"
+      }
+    }
+  ]
+}

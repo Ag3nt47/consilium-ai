@@ -82,6 +82,21 @@ fn blueprints() -> Vec<Blueprint> {
         .expect("bundled specialist blueprints")
 }
 
+/// The built-in roles, and with a data folder also those of the Agent Shed.
+pub(crate) fn offered(data: Option<&Path>) -> Vec<Blueprint> {
+    let mut all = blueprints();
+    all.extend(data.map(crate::agent_shed::active).unwrap_or_default());
+    all
+}
+
+pub(crate) fn built_in(role: &str) -> bool {
+    blueprints().iter().any(|blueprint| blueprint.role.eq_ignore_ascii_case(role))
+}
+
+pub(crate) fn check(blueprint: &Blueprint) -> Result<(), String> {
+    blueprint.validate()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpecialistStatus {
@@ -275,7 +290,7 @@ impl AgentPoolManager {
         }
         Ok(RosterSnapshot {
             limits: state.saved.limits.clone(),
-            blueprints: blueprints(),
+            blueprints: offered(self.path.parent()),
             specialists: state.saved.specialists.clone(),
         })
     }
@@ -685,7 +700,7 @@ fn choose_provider(
     config
         .members
         .iter()
-        .filter(|id| eligible(id))
+        .filter(|id| !crate::red_team::specialist(id) && eligible(id))
         .min_by_key(|id| {
             let mismatch = agents::is_local_id(id) != wants_local;
             let api_for_edit = blueprint.tool_allowlist.iter().any(|tool| tool == "edit")
@@ -891,20 +906,22 @@ async fn run_turn(
         None => None,
     };
     let chosen = engine.config.model(agent.id);
-    let reply = agents::run_with_files_observed(
+    if let Some(why) = crate::limits::sits_out(&engine.data, &engine.store, engine.ui.as_ref(), &specialist.conversation, agent) { return Err(why); }
+    let files = crate::attach::Files::default();
+    let work = agents::run_with_files_observed(
         agent,
         access,
         Some(&isolated.dir),
         &system,
         &prompt,
-        &crate::attach::Files::default(),
+        &files,
         token,
         Some(activity),
         Vec::new(),
         chosen.as_deref(),
         local_window,
-    )
-    .await?;
+    );
+    let reply = crate::live_runs::beside(&engine.data, &specialist.conversation, agent.id, token, work).await?;
     // Keep provider quota accounting in the same conversation store as ordinary council turns.
     let _ = engine
         .store
@@ -990,10 +1007,10 @@ pub(crate) async fn delegate(
         }
         let request = request?;
         let workspace = conversation_workspace(&engine, conversation)?;
-        let blueprint = blueprints()
+        let blueprint = offered(Some(&engine.data))
             .into_iter()
             .find(|blueprint| blueprint.role.eq_ignore_ascii_case(request.role.trim()))
-            .ok_or("Use one of the built-in specialist roles.")?;
+            .ok_or("Use one of the built-in specialist roles, or one that is in use in the Agent Shed.")?;
         let provider = choose_provider(
             &engine,
             conversation,

@@ -3,11 +3,14 @@
 //! Connects to an Ollama instance (default: `http://127.0.0.1:11434`), probes installed models
 //! via `/api/tags`, and formats them for integration into Consilium's council.
 
+use crate::web_answer;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// A local power-on must refresh resident weights even when the disk is busy listing tags.
+pub(crate) const LOCAL_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OllamaTagModel {
@@ -65,9 +68,13 @@ async fn query_models(base_url: Option<&str>, route: &str) -> Result<Vec<OllamaT
     let url = normalize_url(base_url)?;
     let endpoint = format!("{url}/api/{route}");
 
-    let client = reqwest::Client::builder()
-        .user_agent("Consilium")
-        .timeout(PROBE_TIMEOUT)
+    let client = reqwest::Client::builder().user_agent("Consilium");
+    let client = if route == "ps" && crate::ollama_down::is_ollama_here(&url) {
+        client.no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(LOCAL_STATUS_TIMEOUT)
+    } else {
+        client.timeout(PROBE_TIMEOUT)
+    };
+    let client = client
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
@@ -78,10 +85,10 @@ async fn query_models(base_url: Option<&str>, route: &str) -> Result<Vec<OllamaT
         .map_err(|e| format!("could not reach Ollama at {url}: {e}"))?;
 
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Ollama at {url} returned HTTP {status}: {body}"));
+        return Err(format!("Ollama at {url} returned HTTP {status}: {}", web_answer::refusal(resp).await));
     }
+    let body = web_answer::text(resp).await.map_err(|why| format!("Ollama at {url}: {why}"))?;
 
     let parsed: TagsResponse = serde_json::from_str(&body)
         .map_err(|e| format!("invalid response from Ollama at {url}: {e}"))?;
@@ -132,7 +139,7 @@ pub fn keep_warm(config: std::sync::Arc<crate::config::Config>) {
     tauri::async_runtime::spawn(async move {
         let Ok(client) = reqwest::Client::builder().user_agent("Consilium").timeout(Duration::from_secs(300)).build() else { return };
         loop {
-            let members = config.get().members;
+            let members = config.regular().members;
             let mut targets: Vec<(String, String)> = members
                 .iter()
                 .filter_map(|m| crate::agents::by_id(m))
@@ -142,18 +149,52 @@ pub fn keep_warm(config: std::sync::Arc<crate::config::Config>) {
                 .collect();
             targets.dedup();
             for (base, model) in targets {
-                let body = serde_json::json!({ "model": model, "keep_alive": KEEP_ALIVE });
                 // One at a time: loading two models at once on a small GPU only slows both.
-                let _ = client.post(format!("{base}/api/generate")).json(&body).send().await;
+                warm(&client, &base, &model).await;
             }
             tokio::time::sleep(WARM_EVERY).await;
         }
     });
 }
 
+/// Loads `model`, or keeps it loaded. When it turns out to have a window that is too small it
+/// is loaded again right away, so that no prompt has to wait for that.
+async fn warm(client: &reqwest::Client, base: &str, model: &str) {
+    for _ in 0..2 {
+        let window = crate::ollama_window::asked(base, model);
+        let mut body = serde_json::json!({ "model": model, "keep_alive": KEEP_ALIVE });
+        if let Some(window) = window {
+            body["options"] = serde_json::json!({ "num_ctx": window });
+        }
+        let Ok(answer) = client.post(format!("{base}/api/generate")).json(&body).send().await else { return };
+        if crate::ollama_window::refused(base, &body, answer.status()).is_some() {
+            continue; // once more, with its own window
+        }
+        if window.is_some() || !answer.status().is_success() {
+            return;
+        }
+        crate::apiagent::settle_window(base, model).await;
+        if crate::ollama_window::asked(base, model).is_none() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn warm_once(base: &str, model: &str) {
+    warm(&reqwest::Client::new(), base, model).await;
+}
+
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_model_list_that_breaks_off_is_said_to_have_broken_off() {
+        let base = web_answer::tests::serve(web_answer::tests::BROKEN_OFF, b"{\"models\":[", false).await;
+        let why = list_models(Some(&base)).await.unwrap_err();
+        assert!(why.contains("broke off") && !why.contains("invalid"), "{why}");
+    }
 
     #[test]
     fn ollama_is_started_with_a_larger_window_only_where_that_is_safe() {

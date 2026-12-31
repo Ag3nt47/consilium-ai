@@ -8,8 +8,10 @@ use crate::peer_protocol::{PacketKind, PeerPacket};
 use crate::store::TokenUsage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -30,6 +32,10 @@ struct ModelRequest {
     model: String,
     system: String,
     prompt: String,
+    /// The computer that asks chose this one by itself, so this one's own word counts (`mesh`).
+    /// Without it the person chose this computer for the model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    moved: bool,
 }
 #[derive(Debug, Serialize, Deserialize)]
 struct ModelResponse {
@@ -75,6 +81,11 @@ fn waiting() -> &'static Mutex<HashMap<String, Waiting>> {
 
 fn hosted() -> &'static Mutex<HostedRequests> {
     HOSTED.get_or_init(|| Mutex::new(HostedRequests::default()))
+}
+
+/// Whether a model here is answering a linked computer now.
+pub(crate) fn hosting() -> bool {
+    !hosted().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).active.is_empty()
 }
 
 impl HostedRequests {
@@ -223,10 +234,29 @@ fn send_cancel(node_id: &str, request_id: &str) {
     }
 }
 
+/// A connection that drops is usually back within seconds, and the answer then still comes. A host
+/// gone for this long without a break is not waited for.
+const GONE_AFTER: Duration = Duration::from_secs(90);
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+
+/// Ends once `connected` has said no, at every look, for `gone_after`.
+async fn gone(connected: impl Fn() -> bool, look_every: Duration, gone_after: Duration) {
+    let mut since = None;
+    loop {
+        if connected() {
+            since = None;
+        } else if since.get_or_insert_with(Instant::now).elapsed() >= gone_after {
+            return;
+        }
+        tokio::time::sleep(look_every).await;
+    }
+}
+
 async fn await_response(
     receiver: oneshot::Receiver<ModelResponse>,
     cancel: &CancellationToken,
     timeout: Duration,
+    host_gone: impl Future<Output = ()>,
 ) -> (Result<ModelResponse, String>, bool) {
     tokio::select! {
         biased;
@@ -236,10 +266,35 @@ async fn await_response(
             response.map_err(|_| "The paired model host stopped before replying.".to_string()),
             false,
         ),
+        _ = host_gone => (
+            Err("The paired computer that runs this model disconnected and did not come back, so its answer was given up. Ask again once it is connected, or choose another computer for this model.".into()),
+            true,
+        ),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Moved answers that run here now.
+static MOVED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn moved_here() -> usize {
+    MOVED.load(Ordering::SeqCst)
+}
+
+/// Holds the one place for a moved answer.
+struct MovedPlace;
+
+impl MovedPlace {
+    fn take() -> Option<Self> {
+        MOVED.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).ok().map(|_| MovedPlace)
+    }
+}
+
+impl Drop for MovedPlace {
+    fn drop(&mut self) {
+        MOVED.store(0, Ordering::SeqCst);
+    }
+}
+
 pub(crate) async fn run(
     node_id: &str,
     agent: &str,
@@ -249,6 +304,33 @@ pub(crate) async fn run(
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> Result<(String, Option<TokenUsage>, String), String> {
+    send_and_wait(node_id, agent, model, system, prompt, cancel, timeout, false).await
+}
+
+/// `run` for a computer that `mesh` chose and not the person.
+pub(crate) async fn run_moved(
+    node_id: &str,
+    agent: &str,
+    model: &str,
+    system: &str,
+    prompt: &str,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> Result<(String, Option<TokenUsage>, String), String> {
+    send_and_wait(node_id, agent, model, system, prompt, cancel, timeout, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_and_wait(
+    node_id: &str,
+    agent: &str,
+    model: &str,
+    system: &str,
+    prompt: &str,
+    cancel: &CancellationToken,
+    timeout: Duration,
+    moved: bool,
+) -> Result<(String, Option<TokenUsage>, String), String> {
     let link = crate::link_handle().ok_or("No paired computers are available.")?;
     let request_id = uuid::Uuid::new_v4().to_string();
     let request = ModelRequest {
@@ -257,6 +339,7 @@ pub(crate) async fn run(
         model: model.to_string(),
         system: system.to_string(),
         prompt: prompt.to_string(),
+        moved,
     };
     let text = serde_json::to_string(&request).map_err(|error| error.to_string())?;
     if request.system.len().saturating_add(request.prompt.len()) > MAX_CONTENT_BYTES {
@@ -278,7 +361,8 @@ pub(crate) async fn run(
         return Err(format!("No compatible model host: {error}"));
     }
 
-    let (result, cancel_remote) = await_response(receiver, cancel, timeout).await;
+    let host_gone = gone(|| active_nodes().iter().any(|node| node == node_id), LOOK_EVERY, GONE_AFTER);
+    let (result, cancel_remote) = await_response(receiver, cancel, timeout, host_gone).await;
     waiting().lock().unwrap().remove(&request_id);
     if cancel_remote {
         send_cancel(node_id, &request_id);
@@ -375,8 +459,26 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
         );
         return;
     }
+    let place = if request.moved {
+        // Asked now and not at the last heartbeat: a switch that is off since then is off.
+        let place = crate::mesh::takes_work().then(MovedPlace::take).flatten();
+        if place.is_none() {
+            hosted().lock().unwrap().finish(&packet.node_id, &request.request_id);
+            send_response(&packet.node_id, ModelResponse {
+                request_id: request.request_id,
+                reply: None,
+                error: Some("That computer takes no moved work right now.".into()),
+            });
+            return;
+        }
+        place
+    } else {
+        None
+    };
     let node_id = packet.node_id.clone();
     tauri::async_runtime::spawn(async move {
+        let _place = place;
+        let _answering = crate::mesh::Answering::here();
         let result = async {
             let agent = crate::agents::by_id(&request.agent)
                 .ok_or("The model is no longer configured on its selected host.")?;
@@ -525,6 +627,24 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_answer_says_so_and_only_one_runs_at_a_time() {
+        let mut request = ModelRequest {
+            request_id: "r".into(), agent: "qwen".into(), model: "qwen:3b".into(), system: String::new(), prompt: "hello".into(), moved: false,
+        };
+        // A computer chosen by hand gets the same words as before, so older versions agree on them.
+        assert!(!serde_json::to_string(&request).unwrap().contains("moved"));
+        request.moved = true;
+        assert!(serde_json::from_str::<ModelRequest>(&serde_json::to_string(&request).unwrap()).unwrap().moved);
+        let earlier = r#"{"request_id":"r","agent":"qwen","model":"qwen:3b","system":"","prompt":"hello"}"#;
+        assert!(!serde_json::from_str::<ModelRequest>(earlier).unwrap().moved);
+
+        let place = MovedPlace::take().unwrap();
+        assert!(MovedPlace::take().is_none() && moved_here() == 1);
+        drop(place);
+        assert!(moved_here() == 0 && MovedPlace::take().is_some());
+    }
+
+    #[test]
     fn malformed_or_oversized_requests_are_rejected_before_inference() {
         let request = ModelRequest {
             request_id: uuid::Uuid::new_v4().to_string(),
@@ -532,6 +652,7 @@ mod tests {
             model: "qwen:3b".into(),
             system: String::new(),
             prompt: "hello".into(),
+            moved: false,
         };
         assert!(valid_request(&request));
         assert!(!valid_request(&ModelRequest {
@@ -551,6 +672,7 @@ mod tests {
             model: "qwen:3b".into(),
             system: String::new(),
             prompt: "\\".repeat(MAX_CONTENT_BYTES / 2),
+            moved: false,
         };
         assert!(valid_request(&request), "raw request bytes remain bounded");
         assert!(
@@ -621,18 +743,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_host_that_stays_away_is_given_up_and_told_to_stop() {
+        let (_sender, receiver) = oneshot::channel();
+        let host_gone = gone(|| false, Duration::from_millis(10), Duration::from_millis(100));
+        let (result, cancel_remote) =
+            await_response(receiver, &CancellationToken::new(), Duration::from_secs(600), host_gone).await;
+        assert!(result.unwrap_err().contains("disconnected and did not come back"));
+        assert!(cancel_remote);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_comes_back_is_waited_for_from_the_start_again() {
+        let started = Instant::now();
+        let back = std::cell::Cell::new(false);
+        // Away, there once after 300 ms, and away again.
+        let connected = || started.elapsed() >= Duration::from_millis(300) && !back.replace(true);
+        gone(connected, Duration::from_millis(10), Duration::from_millis(500)).await;
+        assert!(back.get() && started.elapsed() >= Duration::from_millis(800), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn an_answer_after_a_short_drop_still_counts() {
+        let (sender, receiver) = oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = sender.send(ModelResponse { request_id: "r".into(), reply: None, error: Some("said".into()) });
+        });
+        let host_gone = gone(|| false, Duration::from_millis(10), GONE_AFTER);
+        let (result, cancel_remote) =
+            await_response(receiver, &CancellationToken::new(), Duration::from_secs(600), host_gone).await;
+        assert_eq!(result.unwrap().error.as_deref(), Some("said"));
+        assert!(!cancel_remote);
+    }
+
+    #[tokio::test]
     async fn stop_and_timeout_both_require_remote_cancellation() {
         let stopped = CancellationToken::new();
         stopped.cancel();
         let (_sender, receiver) = oneshot::channel();
         let (result, cancel_remote) =
-            await_response(receiver, &stopped, Duration::from_secs(60)).await;
+            await_response(receiver, &stopped, Duration::from_secs(60), std::future::pending()).await;
         assert_eq!(result.unwrap_err(), "stopped");
         assert!(cancel_remote);
 
         let running = CancellationToken::new();
         let (_sender, receiver) = oneshot::channel();
-        let (result, cancel_remote) = await_response(receiver, &running, Duration::ZERO).await;
+        let (result, cancel_remote) = await_response(receiver, &running, Duration::ZERO, std::future::pending()).await;
         assert_eq!(result.unwrap_err(), "The paired model host timed out.");
         assert!(cancel_remote);
     }

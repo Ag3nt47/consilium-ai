@@ -31,6 +31,9 @@ pub struct Dispatch {
     /// was sent from the desktop and a later desktop request has already arrived.
     #[serde(default)]
     recovered: bool,
+    /// The human ran a harness with this request (see `is_harness`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    harness: bool,
 }
 
 impl From<&crate::store::Event> for Dispatch {
@@ -38,7 +41,7 @@ impl From<&crate::store::Event> for Dispatch {
         let peer_receipt = event.sender == "human" && event.via.is_some()
             && event.source_event.is_some() && event.trigger.is_some()
             && crate::signal_chat::signal_text::command_outcome(event).is_some();
-        Self { id: event.id.clone(), seq: event.seq, peer_receipt, recovered: false }
+        Self { id: event.id.clone(), seq: event.seq, peer_receipt, recovered: false, harness: event.harness }
     }
 }
 
@@ -47,24 +50,60 @@ impl Dispatch {
         self.peer_receipt
     }
 
+    /// A harness runs with the one AI the human chose for it. It joins a busy council without
+    /// waiting for it: a request of its own that no later message replaces and no other AI takes
+    /// over, and that gives the other AIs nothing to answer.
+    pub(crate) fn is_harness(&self) -> bool {
+        self.harness
+    }
+
     pub(crate) fn requires_exact_reply(&self, events: &[crate::store::Event]) -> bool {
-        self.recovered || self.comes_from_signal(events) || crate::cloud_review::invitation_for_dispatch(events, &self.id)
+        self.has_scoped_history(events) || self.is_recoverable_approval(events)
+    }
+
+    pub(crate) fn is_recoverable_approval(&self, events: &[crate::store::Event]) -> bool {
+        !self.is_peer_receipt()
+            && events.iter().rev().any(|event| {
+                event.seq == self.seq
+                    && event.id == self.id
+                    && crate::autocontinue::is_recoverable_auto_run_approval(event)
+            })
+    }
+
+    // Recovery can mark a deferred dispatch as recovered. Its exact
+    // identity must survive without hiding newer human instructions.
+    pub(crate) fn requires_history_cutoff(&self, events: &[crate::store::Event]) -> bool {
+        self.has_scoped_history(events) && !self.is_recoverable_approval(events)
+    }
+
+    fn has_scoped_history(&self, events: &[crate::store::Event]) -> bool {
+        self.recovered || self.harness || self.comes_from_signal(events) || crate::cloud_review::invitation_for_dispatch(events, &self.id)
+    }
+
+    pub(crate) fn comes_from_signal(&self, events: &[crate::store::Event]) -> bool {
+        self.signal_origin(events).is_some()
+    }
+
+    /// An imported Signal request is still a real request. Only the machine that
+    /// received it from Signal should answer command receipts from other computers.
+    /// The journal retains that distinction even before peer sync starts on resume.
+    pub(crate) fn comes_from_local_signal(&self, events: &[crate::store::Event]) -> bool {
+        self.signal_origin(events).is_some_and(|root| root.source_event.is_none())
     }
 
     /// Follow exact earlier journal links, including the suggestion behind a command receipt.
-    pub(crate) fn comes_from_signal(&self, events: &[crate::store::Event]) -> bool {
+    fn signal_origin<'a>(&self, events: &'a [crate::store::Event]) -> Option<&'a crate::store::Event> {
         let mut trigger = self.id.as_str();
         for event in events.iter().rev().filter(|event| event.seq <= self.seq) {
             if event.id != trigger && event.source_event.as_deref() != Some(trigger) {
                 continue;
             }
             if event.kind == "message" && event.sender == "human" && event.signal_group.is_some() {
-                return true;
+                return Some(event);
             }
-            let Some(previous) = event.trigger.as_deref() else { return false; };
-            trigger = previous;
+            trigger = event.trigger.as_deref()?;
         }
-        false
+        None
     }
 }
 
@@ -103,6 +142,10 @@ pub struct Pending {
     /// A standby-card activation before normal task ownership/dispatch is recomputed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fallback_activation: Option<String>,
+    /// Written by 0.6.0 and earlier, whose harness runs had a turn of their own, and still kept to
+    /// when such a turn resumes. A run is now marked on its own request (`Dispatch::is_harness`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) harness_agent: Option<String>,
     /// Dispatches already admitted in this turn, including ones that have left the queue.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     recorded_dispatches: HashMap<String, HashSet<String>>,
@@ -117,6 +160,7 @@ impl Pending {
             dispatches: HashMap::new(),
             dispatch_start: None,
             fallback_activation: None,
+            harness_agent: None,
             recorded_dispatches: HashMap::new(),
         }
     }
@@ -131,11 +175,53 @@ impl Pending {
 
     /// A Stop can be durable even when retiring the pending turn failed. A target still
     /// needed by another queued request keeps its place in the turn.
-    pub(crate) fn prune_stopped_peer_receipts(&mut self, stopped: &HashSet<String>) {
+    pub(crate) fn prune_peer_receipts(&mut self, stopped: &HashSet<String>, events: &[crate::store::Event]) {
+        // Older builds queued the owner's reports on a mirror as well.
+        self.retain_dispatches(|_, dispatch| !dispatch.is_peer_receipt() || (!stopped.contains(&dispatch.id)
+            && dispatch.signal_origin(events).is_none_or(|root| root.source_event.is_none())));
+    }
+
+    /// The journal can still contain a dispatch that just finished, or have
+    /// an empty queue with its original target while the turn is winding down.
+    pub(crate) fn prune_finished_approvals(&mut self, cutoff: Option<u64>, events: &[crate::store::Event]) {
+        let mut outcomes = HashSet::new();
+        let mut retired = HashSet::new();
+        for event in events.iter().rev() {
+            if self.dispatch_start.is_some_and(|start| event.seq < start) { break; }
+            if let Some(outcome) = crate::autocontinue::approval_outcome(event) {
+                outcomes.insert(outcome);
+            } else if let Some(refs) = crate::autocontinue::approval_refs(event) {
+                // An older build could save a receipt after Stop for an earlier
+                // request. The interrupted journal must not resurrect it either.
+                let cancelled = cutoff.is_some_and(|seq| event.seq <= seq || events.iter()
+                    .take_while(|source| source.seq <= seq)
+                    .any(|source| refs.iter().any(|(id, _)| source.id == *id)));
+                if !cancelled && !crate::autocontinue::is_recoverable_auto_run_approval(event) {
+                    continue;
+                }
+                for agent in &event.to {
+                    let key = (agent.as_str(), event.id.as_str());
+                    if cancelled || outcomes.contains(&key) {
+                        retired.insert(key);
+                    }
+                }
+            }
+        }
+        if retired.is_empty() { return; }
+        self.retain_dispatches(|agent, dispatch| !retired.contains(&(agent, dispatch.id.as_str())));
+        self.targets.retain(|agent| {
+            self.dispatches.contains_key(agent) || self.extra.contains_key(agent)
+                || !self.recorded_dispatches.get(agent).is_some_and(|recorded| {
+                    !recorded.is_empty() && recorded.iter().all(|id| retired.contains(&(agent.as_str(), id.as_str())))
+                })
+        });
+    }
+
+    fn retain_dispatches(&mut self, mut keep: impl FnMut(&str, &Dispatch) -> bool) {
         let mut emptied = HashSet::new();
         self.dispatches.retain(|agent, queue| {
             let before = queue.len();
-            queue.retain(|dispatch| !dispatch.is_peer_receipt() || !stopped.contains(&dispatch.id));
+            queue.retain(|dispatch| keep(agent, dispatch));
             if before != 0 && queue.is_empty() {
                 emptied.insert(agent.clone());
                 return false;
@@ -212,7 +298,10 @@ impl Pending {
                     if accepts(event, agent, true) && !answered.contains(&(agent.as_str(), dispatch.id.as_str()))
                         && dispatch.requires_exact_reply(events)
                     {
-                        recovered |= self.insert_dispatch(agent, dispatch);
+                        // Only a new external request supersedes a CI wait.
+                        // An inherited approval must still respect that wait.
+                        recovered |= self.insert_dispatch(agent, dispatch)
+                            && !crate::autocontinue::is_recoverable_auto_run_approval(event);
                     }
                 }
             }
@@ -235,6 +324,24 @@ impl Pending {
                     continue;
                 }
                 recovered |= self.insert_dispatch(agent, &dispatch);
+            }
+        }
+        // A run can finish just before a restart, on either side of its queue save.
+        // A target added solely for that run has no ordinary answer to give on resume.
+        if previous.is_none() && !recovering_stopped {
+            let runs: HashSet<_> = events.iter().filter(|e| e.seq >= start && e.harness)
+                .map(|e| e.id.as_str()).collect();
+            if !runs.is_empty() {
+                self.dispatches.retain(|agent, queue| {
+                    queue.retain(|d| !d.is_harness() || !answered.contains(&(agent.as_str(), d.id.as_str())));
+                    !queue.is_empty()
+                });
+                self.targets.retain(|agent| {
+                    self.dispatches.contains_key(agent) || self.extra.contains_key(agent)
+                        || !self.recorded_dispatches.get(agent).is_some_and(|recorded| {
+                            !recorded.is_empty() && recorded.iter().all(|id| runs.contains(id.as_str()))
+                        })
+                });
             }
         }
         recovered
@@ -742,6 +849,39 @@ mod tests {
     }
 
     #[test]
+    fn restart_keeps_the_discussion_and_unfinished_runs_but_retires_a_finished_harness_guest() {
+        let dir = std::env::temp_dir().join(format!("consilium-harness-resume-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(dir.clone()).unwrap();
+        let conversation = store.create("Harness recovery").unwrap().id;
+        let ask = store.append(&conversation, "human", "message", vec!["gpt".into()], "Review the invoice").unwrap();
+        let done = store.append_harness_run(&conversation, "claude", "Check the margins").unwrap();
+        let waiting = store.append_harness_run(&conversation, "gemini", "Check the totals").unwrap();
+        let path = dir.join("turns.json");
+        let journal = Journal::load(path.clone());
+        let mut pending = Pending::for_event(&conversation, vec!["gpt".into()], 2, &ask);
+        journal.begin(pending.clone());
+        pending.insert_dispatch("claude", &Dispatch::from(&done));
+        pending.insert_dispatch("gemini", &Dispatch::from(&waiting));
+        journal.dispatches(&conversation, &pending.turn, &pending.dispatches).unwrap();
+        store.append_answer_with_trigger(&conversation, "claude", vec![], "Margins checked", None,
+            vec![done.id.clone()], Some(done.id)).unwrap();
+        let events = store.load(&conversation).unwrap();
+        for saved in [false, true] {
+            if saved {
+                pending.dispatches.remove("claude");
+                journal.dispatches(&conversation, &pending.turn, &pending.dispatches).unwrap();
+            }
+            let mut resumed = Journal::load(path.clone()).pending(&conversation).unwrap();
+            resumed.recover_dispatches(&events, None, |_, _, _| true);
+            assert_eq!(resumed.targets, ["gpt", "gemini"]);
+            assert!(!resumed.dispatches.contains_key("claude"));
+            assert_eq!(resumed.dispatches["gemini"].front(), Some(&Dispatch::from(&waiting)));
+            assert_eq!(resumed.dispatches["gpt"].front(), Some(&Dispatch::from(&ask)));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn position_survives_a_restart_and_finished_turns_are_forgotten() {
         let path = temp();
         let j = Journal::load(path.clone());
@@ -990,7 +1130,7 @@ mod tests {
         let path = temp();
         let journal = Journal::load(path.clone());
         let mut pending = Pending::new("active", vec!["gpt".into()], 1);
-        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true, recovered: false };
+        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true, recovered: false, harness: false };
         pending.dispatches.insert("gpt".into(), VecDeque::from([receipt]));
         journal.begin(pending.clone());
         let legacy = serde_json::from_str::<HashMap<String, Pending>>(&std::fs::read_to_string(&path).unwrap()).unwrap();

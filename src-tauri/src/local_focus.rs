@@ -275,6 +275,53 @@ fn evidence(report: &str) -> String {
     clipped(telling.or(output.last()).copied().unwrap_or("no output"), EVIDENCE_CHARS)
 }
 
+/// Replaces command references that name no box in this chat. A shortened id of at least eight
+/// characters counts, and a message copied from a linked computer keeps its original id too.
+/// Text inside a fence is left alone, so a command is never changed.
+pub(crate) fn replace_unknown_command_refs(text: &str, events: &[Event]) -> Option<(String, usize)> {
+    const OPENS: &str = "command ref ";
+    let known = |id: &str, index: usize| {
+        let matches = |full: &str| full == id || (id.len() >= 8 && full.starts_with(id));
+        events.iter().any(|event| {
+            let original = event.source_event.as_deref().and_then(|source| source.rsplit('/').next());
+            (matches(&event.id) || original.is_some_and(matches))
+                && runcmd::fenced_blocks(&event.text)
+                    .into_iter()
+                    .nth(index)
+                    .is_some_and(|block| runcmd::closed_shell_box(&block))
+        })
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut fenced = false;
+    let mut count = 0;
+    for line in text.split_inclusive('\n') {
+        if fenced {
+            fenced = !runcmd::fenced_block_end(line);
+            out.push_str(line);
+            continue;
+        }
+        fenced = runcmd::fenced_block_start(line).is_some();
+        let mut rest = line;
+        while let Some(at) = rest.find(OPENS) {
+            let after = &rest[at + OPENS.len()..];
+            let end = after.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '#')).unwrap_or(after.len());
+            let unknown = after[..end].split_once('#')
+                .and_then(|(id, index)| Some((id, index.parse::<usize>().ok()?)))
+                .is_some_and(|(id, index)| !known(id, index));
+            if unknown {
+                out.push_str(&rest[..at]);
+                out.push_str("unknown command reference");
+                count += 1;
+            } else {
+                out.push_str(&rest[..at + OPENS.len() + end]);
+            }
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+    }
+    (count > 0).then_some((out, count))
+}
+
 /// The command boxes these messages report as run, each as `runcmd::reference` writes it, with
 /// what failed for one that did not succeed. A report closes with the reference, so it is read
 /// once here and not searched for per box.
@@ -316,6 +363,21 @@ fn said(text: &str) -> String {
 /// message. Once a model has a targeted assignment, an unaddressed note is context for that
 /// assignment. Older journals without recipient metadata still have their broadcast fallback.
 fn focus_index(events: &[Event], me: &str) -> Option<usize> {
+    // None is less than any request, so a request taken over counts when it is the newer one.
+    own_request(events, me).max(taken_over(events, me))
+}
+
+/// The request `me` answers in place of an AI that could not. It was addressed to that AI, so
+/// without this the stand-in went back to the last thing it had been asked itself.
+fn taken_over(events: &[Event], me: &str) -> Option<usize> {
+    let name = crate::agents::by_id(me)?.name;
+    let note = events.iter().rposition(|event| event.sender == crate::council::CONSILIUM && event.kind == "system"
+        && event.text.strip_prefix(name).is_some_and(|rest| (rest.starts_with(" is taking ") || rest.starts_with(" is on and is taking ")) && rest.ends_with("'s turn.")))?;
+    events[..note].iter().rposition(|event| event.sender == "human" && event.kind == "message"
+        && crate::completion_audit::is_human_request(event) && !event.text.trim().is_empty())
+}
+
+fn own_request(events: &[Event], me: &str) -> Option<usize> {
     events.iter().rposition(|event| addressed_to(event, me) && (event.sender != "human"
         || event.to.iter().any(|id| id == me) || prompt::mentioned_agents(&event.text).iter().any(|id| id == me)))
         .or_else(|| events.iter().rposition(|event| addressed_to(event, me)))
@@ -351,8 +413,24 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
     // Those of them that are Consilium's own checks.
     let mut checks: HashSet<String> = HashSet::new();
     let mut own_references = HashSet::new();
+    // Tasks this AI has closed since the request, so closing one twice counts once.
+    let mut closed: HashSet<String> = HashSet::new();
     for e in events[at + 1..].iter().filter(|e| e.sender == me && e.kind == "message") {
         focus.said.insert(said(&e.text));
+        // A closed task ends that piece of work, and the next one gets its own share of looking.
+        // Without this, a model that read its way to an answer was held on its very next task,
+        // until the human wrote again. Only a task not closed before counts, so writing the
+        // same line again buys nothing, and what was already read still counts as read (`seen`).
+        let closes_one = crate::tasks::task_lines(&e.text).into_iter().any(|op| match op {
+            crate::tasks::Op::Done { task } | crate::tasks::Op::Block { task, .. } | crate::tasks::Op::Hand { task, .. } => {
+                closed.insert(task.trim().to_lowercase())
+            }
+            _ => false,
+        });
+        if closes_one {
+            focus.looks = 0;
+            focus.recent.clear();
+        }
         // What was handed over is no longer this model's to count.
         if says_beyond(&e.text) {
             failing.clear();
@@ -418,9 +496,12 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
             }
         }
     }
+    let newest = events.last().map(|event| event.id.as_str());
     focus.latest_receipt = events[at + 1..].iter().rev().find_map(|event| {
         let (header, output, reference) = prompt::command_output(event)?;
         if !own_references.contains(reference) { return None; }
+        // The newest message stands whole just above; its output is not said twice.
+        if newest == Some(event.id.as_str()) { return Some(clipped(header, 150)); }
         Some(format!("{} {}", clipped(header, 150), clipped(&crate::redact::scrub(output), 280)))
     });
     focus.failed_checks = failing.iter().filter(|stuck| checks.contains(&stuck.command)).map(|stuck| (stuck.command.clone(), stuck.times)).collect();
@@ -464,20 +545,24 @@ impl Focus {
     }
 
     /// Whether `reply` reports work finished that Consilium has not checked yet: this AI has
-    /// changed, built or tested something since the checks last passed, and now marks a task
-    /// done or writes a report with no command in it.
+    /// changed, built or tested something since the checks last passed, and now writes a report
+    /// with no pending command. A check now would test the state before the command runs.
     pub fn reports_finished(&self, reply: &str) -> bool {
         if !self.can_act || !self.acted || self.checked_clean || self.mode == Mode::Plan || says_beyond(reply) || crate::local_edit::refused(reply) {
             return false;
         }
-        let done = crate::tasks::task_lines(reply).iter().any(|op| matches!(op, crate::tasks::Op::Done { .. }));
-        done || !runcmd::fenced_blocks(reply).iter().any(|block| step_of(block).is_some())
+        !proposes_action(reply)
     }
 
     /// This focus in the mode the human chose in Settings, unless the request names its own.
     pub fn in_mode(mut self, chosen: Mode) -> Self {
         self.mode = asked_mode(&self.task).unwrap_or(chosen);
         self
+    }
+
+    /// How it works on this request: the mode from Settings, or the one the request named.
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
     /// A command box the mode does not allow: in plan mode one that changes, builds or runs
@@ -792,24 +877,15 @@ be run until something has been seen to fail.",
     pub fn settle(&self, first: AgentReply, second: Result<AgentReply, String>) -> Result<AgentReply, String> {
         let mut reply = match second {
             Ok(mut second) => {
-                second.usage = match (first.usage, second.usage) {
-                    (Some(mut total), Some(again)) => {
-                        let rate = again.output_rate_milli.or(total.output_rate_milli);
-                        total.add(again);
-                        total.output_rate_milli = rate;
-                        Some(total)
-                    }
-                    (first, second) => second.or(first),
-                };
+                second.usage = crate::store::usage_of_both(first.usage, second.usage);
                 second
             }
             Err(error) if error == "stopped" => return Err(error),
             Err(_) => first,
         };
-        if let Some(handed) = self.give_up(&reply.text) {
-            reply.text = handed;
-        } else if let Some(held) = self.hold(&reply.text) {
-            reply.text = held;
+        if let Some(held) = self.give_up(&reply.text).or_else(|| self.hold(&reply.text)) {
+            // These paths retag commands as text before the final command filter sees them.
+            reply.text = crate::work_check::hold_done_for_command(&held);
         }
         Ok(reply)
     }
@@ -921,6 +997,10 @@ be run until something has been seen to fail.",
     }
 }
 
+pub(crate) fn proposes_action(reply: &str) -> bool {
+    runcmd::fenced_blocks(reply).iter().any(|block| runcmd::closed_shell_box(block) || crate::mcp::is_call(block))
+}
+
 /// A local model sometimes emits an entire batch of shell command boxes without waiting for a receipt.
 /// A multi-box reply is invalid: remove every closed shell block, including its contents, so no
 /// command from that batch is stored or offered for execution. Preserve all other text verbatim.
@@ -932,6 +1012,28 @@ pub(crate) fn hold_local_command_batch(local: bool, reply: &str) -> Option<(Stri
         return None;
     }
     Some((remove_held_fences(reply, &blocks, runcmd::closed_shell_box), count))
+}
+
+/// A bare pull needs a checkout in the command's working directory. Only inspect a leading
+/// Git invocation: an earlier `cd`, an explicit checkout or a script may set its own context.
+/// Resolve the working folder only for a matching command, never for ordinary conversation.
+pub(crate) fn hold_unscoped_local_pull(local: bool, reply: &str, in_checkout: impl FnOnce() -> bool) -> Option<String> {
+    if !local { return None; }
+    let blocks = runcmd::fenced_blocks(reply);
+    let unscoped = |block: &runcmd::Block| {
+        if !runcmd::closed_shell_box(block) { return false; }
+        let parsed = parse(&block.code);
+        let Some(words) = parsed.pipelines.first().and_then(|p| p.first()) else { return false };
+        let (name, args) = program(words);
+        if name != "git" || words.iter().any(|word| {
+            word.starts_with("-C") || word.starts_with("--git-dir") || word.starts_with("--work-tree")
+                || word.starts_with("GIT_DIR=") || word.starts_with("GIT_WORK_TREE=")
+        }) { return false; }
+        let (sub, after) = git_command(&args);
+        sub == Some("pull") && !after.iter().any(|arg| matches!(*arg, "--help" | "-h"))
+    };
+    if !blocks.iter().any(unscoped) || in_checkout() { return None; }
+    Some(remove_held_fences(reply, &blocks, unscoped))
 }
 
 /// A small model may wrap a Consilium directive in a shell fence, for example
@@ -1126,7 +1228,7 @@ pub(crate) fn hold_bare_local_requests(local: bool, reply: &str) -> Option<(Stri
 }
 
 /// The `BEYOND:` line of a reply: the task number it names, if any, and the reason.
-fn beyond_in(reply: &str) -> Option<(Option<u32>, String)> {
+pub(crate) fn beyond_in(reply: &str) -> Option<(Option<u32>, String)> {
     let mut fenced = false;
     for line in reply.lines() {
         let line = line.trim();
@@ -1154,12 +1256,12 @@ fn beyond_in(reply: &str) -> Option<(Option<u32>, String)> {
     None
 }
 
-/// What is added to a reply when one of Consilium's checks has failed `times` times for the
-/// request, which is the cap: the request is handed over, with a `BEYOND:` line for `hand_over`.
-pub fn check_gave_up(check: &str, times: usize, evidence: &str) -> String {
+/// Report the retry cap without claiming a transfer before the board accepts it.
+pub fn check_gave_up(check: &str, times: usize, evidence: &str, task: Option<u32>) -> String {
+    let target = task.map(|id| format!("#{id} ")).unwrap_or_default();
     let first = evidence.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no output");
     format!(
-        "[Consilium focus] The check `{check}` has failed {times} times for this request, which is the limit for a local AI, so the request is handed over.\nBEYOND: `{check}` fails {times} times: {}",
+        "[Consilium focus] The check `{check}` has failed {times} times for this request, which is the limit for a local AI.\nBEYOND: {target}`{check}` fails {times} times: {}",
         clipped(first, EVIDENCE_CHARS)
     )
 }
@@ -1176,31 +1278,50 @@ pub fn says_beyond(reply: &str) -> bool {
 
 /// Acts on a local model's `BEYOND:` line. The task it names is handed to `cloud` (a cloud AI of
 /// this council) with the reason; with no cloud AI in the council it is marked blocked, so the
-/// board shows why and the next task can start. A line that names no task hands over the task
-/// this model is doing only when it is working the board (`continuing`): after a request of the
+/// board shows why and the next task can start. A line that names no task hands over a single
+/// active task only when the model is working the board (`continuing`): after a request of the
 /// human's own, the thing beyond it is that request, whatever the board says. A task that is
-/// someone else's is never moved. Returns the reply with those lines added, or None when it has
-/// no `BEYOND:` line.
-pub fn hand_over(reply: &str, me: &str, board: &crate::tasks::Board, cloud: Option<&str>, continuing: bool) -> Option<String> {
+/// someone else's is never moved. Returns None when there is no BEYOND line or a failed
+/// check no longer identifies an active assignment. The caller keeps the original reply.
+pub fn hand_over(
+    reply: &str, me: &str, board: &crate::tasks::Board, cloud: Option<&str>,
+    continuing: bool, check: Option<&crate::tasks::CheckHandoff>,
+) -> Option<String> {
     use crate::tasks::{Op, Status};
     let (number, why) = beyond_in(reply)?;
+    // A corrective reply may omit the number. Use only the original check's assignment.
+    let number = check.map_or(number, crate::tasks::CheckHandoff::number);
     let mine = |t: &&crate::tasks::Task| t.owner.as_deref().is_none_or(|owner| owner == me);
     let task = match number {
         Some(n) => board.tasks.iter().filter(mine).find(|t| t.id == n && t.status != Status::Done),
-        None if continuing => board.tasks.iter().find(|t| t.owner.as_deref() == Some(me) && t.status == Status::Doing),
+        None if continuing && check.is_none() => {
+            let mut active = board.tasks.iter().filter(|t| t.owner.as_deref() == Some(me) && t.status == Status::Doing);
+            let first = active.next();
+            first.filter(|_| active.next().is_none())
+        }
         None => None,
     };
+    // A bare helper mention would bypass the checked board write and clear the helper's
+    // wait. Only ordinary requests may fall back to an unnumbered cloud question.
+    if check.is_some() && task.is_none_or(|t| t.owner.as_deref() != Some(me) || t.status != Status::Doing) {
+        return None;
+    }
     // The model may have moved the task itself; never do it twice, and never tell one AI a task
     // is its own that the model gave to another.
-    let moved = crate::tasks::task_lines(reply).iter().any(|op| matches!(op, Op::Hand { .. } | Op::Block { .. }));
-    let mut out = reply.trim_end().to_string();
+    let moved = crate::tasks::task_lines(reply).iter().any(|op| match op {
+        Op::Hand { task: reference, .. } | Op::Block { task: reference, .. } => {
+            task.is_none_or(|target| board.reference_matches(reference, target.id))
+        }
+        _ => false,
+    });
+    let mut out = String::new();
     match (task, cloud) {
         _ if moved => {}
         (Some(task), Some(cloud)) => {
-            out.push_str(&format!(
-                "\nTASK: hand #{} to @{cloud}\n@{cloud} #{} is beyond a local model ({why}). It is yours when you can take it.",
-                task.id, task.id
-            ));
+            out.push_str(&format!("\nTASK: hand #{} to @{cloud}", task.id));
+            if check.is_none() {
+                out.push_str(&format!("\n@{cloud} #{} is beyond a local model ({why}). It is yours when you can take it.", task.id));
+            }
         }
         (Some(task), None) => {
             out.push_str(&format!("\nTASK: blocked #{} - beyond a local model: {why}", task.id));
@@ -1213,7 +1334,13 @@ pub fn hand_over(reply: &str, me: &str, board: &crate::tasks::Board, cloud: Opti
     if cloud.is_none() && !moved {
         out.push_str("\n\n[Consilium focus] No cloud AI is in this council to take this over. Add one, or do this part yourself.");
     }
-    Some(out)
+    Some(if out.is_empty() {
+        reply.trim_end().to_string()
+    } else if crate::runcmd::fenced_blocks(reply).last().is_some_and(|block| !block.closed) {
+        crate::work_check::with_note(reply, out.trim_start())
+    } else {
+        format!("{}{out}", reply.trim_end())
+    })
 }
 
 /// Words that open a request for text, not for a change to the project.
@@ -1704,7 +1831,7 @@ fn surveys(pipeline: &[Vec<String>], windows: bool) -> bool {
 /// reply works, and how to act through command boxes. A capability's instructions are added only
 /// when the current request is about it, so a small context window holds the request and not a
 /// manual.
-pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context, focus: Option<&Focus>, os: &str, auto_run: bool) -> String {
+pub fn system(me: &str, ctx: &Context, focus: Option<&Focus>, os: &str, auto_run: bool) -> String {
     let others: Vec<String> = ctx
         .members
         .iter()
@@ -1778,6 +1905,10 @@ rather than guessing."
     if prompt::may_prepare_offline_update(true, ctx) && about(&["update", "upgrade", "offline"]) {
         s.push_str(prompt::OFFLINE_UPDATE_GUIDANCE);
     }
+    if ctx.workspace.is_some() {
+        // An installed app (Blender, ffmpeg, ...) the request names: how to hand it a script.
+        s.push_str(&crate::app_harness::guidance_about(&topic));
+    }
     if about(&["remember", "from now on", "always ", "never ", "prefer"]) {
         s.push_str(
             "\n\nTo save one fact every participant should know in later conversations, put it on its own line starting \
@@ -1790,7 +1921,6 @@ REMEMBER:. One short sentence; never a password or key.",
     if let Some(memory) = ctx.memory {
         s.push_str(&format!("\n\nCOUNCIL MEMORY (notes kept across conversations; newest last):\n{memory}"));
     }
-    s.push_str(&prompt::discussion_round(me, round, rounds, ctx));
     s
 }
 
@@ -1818,11 +1948,32 @@ mod tests {
             source_event: None,
             trigger: None,
             signal_group: None,
+            harness: false,
         }
     }
 
     fn boxed(command: &str) -> String {
         format!("```bash\n{command}\n```")
+    }
+
+    #[test]
+    fn local_pull_only_needs_a_checkout_when_it_relies_on_the_current_folder() {
+        for command in ["git pull", "git.exe pull --ff-only origin main", "git -c pull.rebase=false pull", "git pull && git status"] {
+            let reply = format!("Before.\n{}\nAfter.", boxed(command));
+            assert_eq!(hold_unscoped_local_pull(true, &reply, || false).as_deref(), Some("Before.\nAfter."), "{command}");
+            assert!(hold_unscoped_local_pull(true, &reply, || true).is_none());
+            assert!(hold_unscoped_local_pull(false, &reply, || panic!("cloud")).is_none());
+        }
+        for command in [
+            "git -C '/work/tree one' pull", "git --git-dir=/repo/.git --work-tree=/repo pull",
+            "GIT_DIR=/repo/.git git pull", "cd /repo && git pull", "git status", "git clone origin",
+            "git pull --help", "echo 'git pull'", "git log --grep=pull",
+        ] {
+            assert!(hold_unscoped_local_pull(true, &boxed(command), || panic!("{command}")).is_none());
+        }
+        for reply in ["```text\ngit pull\n```", "```bash\ngit pull"] {
+            assert!(hold_unscoped_local_pull(true, reply, || panic!("{reply}")).is_none());
+        }
     }
 
     #[test]
@@ -1927,6 +2078,49 @@ mod tests {
         assert_eq!(store::requests_in(&kept), vec!["May I run `cargo test` for #4971?", "[HUMAN_ONLY] Install the driver for #12?"]);
         assert!(hold_bare_local_requests(false, reply).is_none());
         assert!(hold_bare_local_requests(true, "REQUEST: Approve installing `ripgrep`?").is_none());
+    }
+
+    #[test]
+    fn only_command_refs_without_a_box_in_the_chat_are_replaced() {
+        let fence = "`".repeat(3);
+        let boxed = format!("Run this:\n{fence}powershell\nGet-Date\n{fence}");
+        let mut copied = ev("local-copy", "claude", &boxed);
+        copied.source_event = Some("ev:node/689fd4d5-8d27-462d-80dc-752f1bcf8f94".into());
+        let prose = format!("An example:\n{fence}text\nnot a command\n{fence}");
+        let unfinished = format!("Run this:\n{fence}bash\necho unfinished");
+        let events = [
+            ev("40e57c2a-1111-4222-8333-444455556666", "claude", &boxed),
+            copied,
+            ev("prose-ref", "claude", &prose),
+            ev("unfinished-ref", "claude", &unfinished),
+        ];
+        for real in [
+            "(command ref 40e57c2a-1111-4222-8333-444455556666#0)",
+            "command ref 40e57c2a#0",
+            "command ref 689fd4d5#0",
+            "see the command ref above",
+        ] {
+            assert_eq!(replace_unknown_command_refs(real, &events), None, "{real}");
+        }
+        for invented in [
+            "(command ref 12345678#0)",
+            "(command ref 40e57c2a#3)",
+            "(command ref 40e5#0)",
+            "(command ref prose-ref#0)",
+            "(command ref unfinished-ref#0)",
+        ] {
+            assert_eq!(
+                replace_unknown_command_refs(invented, &events),
+                Some(("(unknown command reference)".into(), 1)),
+                "{invented}"
+            );
+        }
+        let command = format!("{fence}bash\ngrep 'command ref 12345678#0' chat.log\n{fence}\n");
+        assert_eq!(replace_unknown_command_refs(&command, &events), None, "a command is never changed");
+        assert_eq!(
+            replace_unknown_command_refs(&format!("{command}See command ref 12345678#0."), &events),
+            Some((format!("{command}See unknown command reference."), 1)),
+        );
     }
 
     #[test]
@@ -2214,6 +2408,42 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_task_starts_the_count_of_looks_again_once() {
+        let commands = ["git status --short", "ls src", "cat src/pager.rs", "cat src/lib.rs", "cat src/main.rs", "ls tests"];
+        let next = boxed("cat docs/paging.md");
+        let mut events = worked(TASK, &commands);
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // An answer in words alone does not: look, talk, look would have no end.
+        events.push(ev("a-talk", "qwen", "Still reading; the bound looks wrong somewhere."));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // Taking a task does not either: a task can be taken again and again.
+        events.push(ev("a-take", "qwen", "TASK: take #4"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // Closing one does, and the next task has its own six.
+        events.push(ev("a-done", "qwen", "The bound on line 44 is one short.\nTASK: done #4"));
+        let f = focus(&events, "qwen", true).unwrap();
+        assert_eq!(f.looks, 0);
+        assert_eq!(f.review(&next), None);
+        assert!(f.review(&boxed("cat src/pager.rs")).is_some(), "what was read before the task closed is still a repeat");
+        // The same line again buys nothing.
+        let more = ["cat a.md", "cat b.md", "cat c.md", "cat d.md", "cat e.md", "cat f.md"];
+        for (n, command) in more.iter().enumerate() {
+            let id = format!("b{n}");
+            events.push(ev(&id, "qwen", &boxed(command)));
+            events.push(ev(&format!("r{n}"), "human", &format!("Ran command from Qwen's message (exit 0, succeeded, 0.1 s):\n```text\nok\n```\n{}", runcmd::reference(&id, 0))));
+        }
+        assert_eq!(focus(&events, "qwen", true).unwrap().looks, 6);
+        events.push(ev("a-again", "qwen", "TASK: done #4"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // A line inside a code block is an example, not a closed task.
+        events.push(ev("a-fenced", "qwen", "```text\nTASK: done #5\n```"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // Handing a different task on closes it for this AI.
+        events.push(ev("a-hand", "qwen", "TASK: hand #5 to @claude"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), None);
+    }
+
+    #[test]
     fn looking_without_end_is_sent_back_and_then_held() {
         let commands = ["git status --short", "ls src", "cat src/pager.rs", "cat src/lib.rs", "cat src/main.rs", "ls tests"];
         let f = focus(&worked(TASK, &commands[..5]), "qwen", true).unwrap();
@@ -2354,7 +2584,7 @@ Shall I proceed with these changes?",
         assert_eq!(looked.review(&again), Some(Drift::Repeat("cat src/pager.rs".into())));
         assert!(looked.hold(&again).unwrap().contains("```text\ncat src/pager.rs"));
         // Working the board, the task this AI is doing goes to the cloud AI, which is told why.
-        let handed = hand_over(reply, "qwen", &board, Some("claude"), true).unwrap();
+        let handed = hand_over(reply, "qwen", &board, Some("claude"), true, None).unwrap();
         assert!(handed.starts_with(reply));
         assert!(handed.ends_with(
             "\nTASK: hand #4 to @claude\n@claude #4 is beyond a local model (it needs the internet to download the font files). It is yours when you can take it."
@@ -2362,28 +2592,58 @@ Shall I proceed with these changes?",
         let ops = crate::tasks::task_lines(&handed);
         assert!(ops.contains(&crate::tasks::Op::Hand { task: "#4".into(), to: "@claude".into() }), "{ops:?}");
         assert!(ops.contains(&crate::tasks::Op::Take { task: "#5".into() }), "and the next task is taken in the same reply");
+        let unfinished = format!("{reply}\n```bash\necho partial");
+        for cloud in [Some("claude"), None] {
+            let shown = hand_over(&unfinished, "qwen", &board, cloud, true, None).unwrap();
+            assert!(shown.ends_with(&unfinished));
+            assert!(crate::tasks::task_lines(&shown).iter().any(|op| matches!(
+                op, crate::tasks::Op::Hand { task, .. } | crate::tasks::Op::Block { task, .. } if task == "#4"
+            )));
+            assert!(!runcmd::fenced_blocks(&shown).last().unwrap().closed);
+        }
+        let mut multiple = board.clone();
+        multiple.tasks.push(task(6, Some("qwen"), Status::Doing));
+        for cloud in [None, Some("claude")] {
+            let ambiguous = hand_over(reply, "qwen", &multiple, cloud, true, None).unwrap();
+            assert_eq!(crate::tasks::task_lines(&ambiguous), crate::tasks::task_lines(reply));
+            let capped = check_gave_up("cargo check", RETRY_CAP, "type error", Some(6));
+            let mixed = format!("TASK: blocked #4 - waiting for review\n{capped}");
+            let resolved = hand_over(&mixed, "qwen", &multiple, cloud, true, None).unwrap();
+            assert!(matches!(crate::tasks::task_lines(&resolved).as_slice(),
+                [crate::tasks::Op::Block { task: first, .. }, crate::tasks::Op::Hand { task, .. } | crate::tasks::Op::Block { task, .. }]
+                    if first == "#4" && task == "#6"));
+            let already = format!("TASK: blocked Task 6 - waiting for review\n{capped}");
+            assert_eq!(hand_over(&already, "qwen", &multiple, cloud, true, None), Some(already));
+        }
         // After a request of the human's own, the thing beyond it is that request: the task this
         // AI happens to be doing stays where it is.
-        let asked = hand_over(reply, "qwen", &board, Some("claude"), false).unwrap();
+        let asked = hand_over(reply, "qwen", &board, Some("claude"), false, None).unwrap();
         assert!(!asked.contains("TASK: hand") && asked.ends_with("@claude this request is beyond a local model (it needs the internet to download the font files). Please take it when you can."), "{asked}");
         // A task it names is handed whichever round this is; a finished one, or one that is
         // someone else's, is never moved or called anyone's.
-        assert!(hand_over("BEYOND: #5 - needs a design decision", "qwen", &board, Some("gpt"), false).unwrap().contains("TASK: hand #5 to @gpt"));
+        assert!(hand_over("BEYOND: #5 - needs a design decision", "qwen", &board, Some("gpt"), false, None).unwrap().contains("TASK: hand #5 to @gpt"));
         let mut finished = board.clone();
         finished.tasks[1].status = Status::Done;
-        let none = hand_over("BEYOND: #4: too large", "qwen", &finished, Some("claude"), true).unwrap();
+        let none = hand_over("BEYOND: #4: too large", "qwen", &finished, Some("claude"), true, None).unwrap();
         assert!(!none.contains("TASK:") && none.contains("@claude this request is beyond a local model (too large)"));
-        let theirs = hand_over("BEYOND: #3 is too large", "qwen", &board, Some("gpt"), true).unwrap();
+        let theirs = hand_over("BEYOND: #3 is too large", "qwen", &board, Some("gpt"), true, None).unwrap();
         assert!(!theirs.contains("TASK:") && !theirs.contains("#3 is beyond") && theirs.contains("@gpt this request is beyond a local model"), "{theirs}");
+        // Failed checks differ from ordinary questions. No fallback request or handover log
+        // for an ambiguous, missing, reassigned, completed or unowned reservation.
+        use crate::tasks::CheckHandoff;
+        let reserved = |id| CheckHandoff::Reserved { id, binding: "issued".into() };
+        for guard in [CheckHandoff::Unresolved, reserved(99), reserved(3), reserved(4), reserved(5)] {
+            assert_eq!(hand_over(reply, "qwen", &finished, Some("gpt"), true, Some(&guard)), None, "{guard:?}");
+        }
         // Without a cloud AI the board says why, and the human is told.
-        let alone = hand_over(reply, "qwen", &board, None, true).unwrap();
+        let alone = hand_over(reply, "qwen", &board, None, true, None).unwrap();
         assert!(alone.contains("\nTASK: blocked #4 - beyond a local model: it needs the internet to download the font files"));
         assert!(alone.ends_with("Add one, or do this part yourself."));
         // A hand-off the model wrote itself is left as it wrote it: not doubled, and nobody else
         // is told the task is theirs.
         let own = "BEYOND: no network\nTASK: hand #4 to @gpt";
-        assert_eq!(hand_over(own, "qwen", &board, Some("claude"), true).as_deref(), Some(own));
-        assert_eq!(hand_over("All good.", "qwen", &board, Some("claude"), true), None);
+        assert_eq!(hand_over(own, "qwen", &board, Some("claude"), true, None).as_deref(), Some(own));
+        assert_eq!(hand_over("All good.", "qwen", &board, Some("claude"), true, None), None);
         assert_eq!(beyond_in("beyond: #12").unwrap(), (Some(12), "no reason given".to_string()));
     }
 
@@ -2429,7 +2689,7 @@ Shall I proceed with these changes?",
             read_attachments: false,
         };
         let f = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap();
-        let s = system("qwen", 1, 1, &ctx, Some(&f), "linux", true);
+        let s = system("qwen", &ctx, Some(&f), "linux", true);
         assert!(s.starts_with("You are ") && s.contains("Claude (@claude)"));
         assert!(s.contains("```bash box") && s.contains("in /proj") && s.contains("by itself") && s.contains("sed -n with the actual file and line range"));
         assert!(!s.contains("fix-login") && !s.contains("path/to/file"));
@@ -2441,21 +2701,20 @@ Shall I proceed with these changes?",
         }
         // Small models reach for REQUEST: first when it is offered, so nothing they read offers it.
         assert!(!f.brief().contains("REQUEST:") && !Drift::Asking(1).correction().contains("REQUEST:"));
-        let full = prompt::system("qwen", 1, 1, &ctx);
+        let full = prompt::system("qwen", &ctx);
         assert!(s.chars().count() * 2 < full.chars().count(), "{} of {} characters", s.chars().count(), full.chars().count());
         assert!(s.chars().count() < 3_600, "{} characters", s.chars().count());
         // A capability's instructions come with a request about it.
-        let about = |task: &str| system("qwen", 1, 1, &ctx, focus(&[ev("h1", "human", task)], "qwen", true).as_ref(), "windows", false);
+        let about = |task: &str| system("qwen", &ctx, focus(&[ev("h1", "human", task)], "qwen", true).as_ref(), "windows", false);
         let diagram = about("Draw me a diagram of how the pager fits together");
         assert!(diagram.contains("Generative materials") && diagram.contains("```powershell box") && diagram.contains("clicks Run"));
         assert!(about("Prepare the offline update for Consilium").contains("npm run update:offline"));
         assert!(about("Show me a preview of docs/index.html beside the chat").contains("WORKSPACE: open"));
         assert!(about("From now on remember that we deploy on Fridays").contains("REMEMBER:"));
-        // Without a project folder there is nothing to act on, and a discussion keeps its round note.
+        // Without a project folder there is nothing to act on.
         let chat = Context { workspace: None, ..ctx };
-        let s = system("qwen", 2, 3, &chat, None, "linux", false);
+        let s = system("qwen", &chat, None, "linux", false);
         assert!(s.contains("You have no tools here") && !s.contains("WORKING ON THE PROJECT"));
-        assert!(s.contains("This is round 2 of 3"));
     }
     /// The request, then each command as a message from `qwen` with a report that it passed or
     /// failed with `output`.
@@ -2475,6 +2734,24 @@ Shall I proceed with these changes?",
             ));
         }
         events
+    }
+
+    #[test]
+    fn local_command_receipts_prevent_early_checks_even_after_an_earlier_edit() {
+        let events = tried(TASK, &[("touch fixed", None)]);
+        let active = focus(&events, "qwen", true).unwrap();
+        let done = "TASK: done #4";
+        assert!(active.reports_finished(done));
+        let pending = format!("{done}\n{}", boxed("cargo test"));
+        assert!(!active.reports_finished(&pending));
+        assert!(!active.reports_finished(&format!("{done}\n```mcp\n{{}}\n```")));
+        assert!(active.reports_finished(&format!("{done}\n```text\ncargo test\n```")));
+
+        let plan = active.in_mode(Mode::Plan);
+        let proposal = AgentReply { text: pending, usage: None, model: None };
+        let held = plan.settle(proposal.clone(), Ok(proposal)).unwrap();
+        assert!(held.text.contains("not run: this request is in plan mode"), "{}", held.text);
+        assert!(crate::tasks::task_lines(&held.text).is_empty(), "{}", held.text);
     }
 
     #[test]
@@ -2590,7 +2867,7 @@ Shall I proceed with these changes?",
         assert!(settled.starts_with("One more idea.\n```text\nsed -i"), "{settled}");
         assert!(runcmd::fenced_blocks(&settled).iter().all(|block| step_of(block).is_none()), "no command is left to run");
         assert!(settled.ends_with("so nothing above was run and the request is handed over.\nBEYOND: `cargo test pager` fails 3 times: test pager::last ... FAILED"), "{settled}");
-        let handed = hand_over(&settled, "qwen", &crate::tasks::Board::default(), Some("claude"), false).unwrap();
+        let handed = hand_over(&settled, "qwen", &crate::tasks::Board::default(), Some("claude"), false, None).unwrap();
         assert!(handed.ends_with("@claude this request is beyond a local model (`cargo test pager` fails 3 times: test pager::last ... FAILED). Please take it when you can."), "{handed}");
         // A reply that hands over by itself is posted as written.
         assert_eq!(thrice.settle(reply(&again), Ok(reply(beyond))).unwrap().text, beyond);

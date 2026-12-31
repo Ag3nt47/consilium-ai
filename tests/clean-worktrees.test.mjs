@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupDue, cleanupNote, findCleanableTargets, healthReport, markCleaned, newestConversation, postNote, runClean } from "../scripts/clean.mjs";
-import { inspectWorktrees, isInside, listWorktrees, samePathKey, worktreeState } from "../scripts/clean-worktrees.mjs";
+import { inspectWorktrees, isInside, listWorktrees, removeWorktree, runGit, samePathKey, worktreeState } from "../scripts/clean-worktrees.mjs";
 
 const DAY = 24 * 60 * 60 * 1000;
 // Every git here, the cleanup's own included, ignores the machine's git settings: a fixed
@@ -44,7 +44,7 @@ function fixture() {
   const repo = join(home, "app");
   mkdirSync(repo);
   git(repo, "init", "-q", "-b", "main");
-  writeFileSync(join(repo, ".gitignore"), "node_modules/\nsrc-tauri/target/\n");
+  writeFileSync(join(repo, ".gitignore"), "node_modules/\ndist/\n.build-tmp/\n/test-artifacts/\nsrc-tauri/target/\nsrc-tauri/gen/schemas/\n.env\n*.gguf\n");
   git(repo, "add", ".gitignore");
   git(repo, "commit", "-q", "-m", "start");
   const worktree = (name, branch = `ai/test/${name}`) => {
@@ -193,6 +193,101 @@ test("cleanup removes finished worktrees, keeps their branches, and leaves unfin
     assert.ok(existsSync(join(dirty, "notes.txt")), "untracked files stay");
     assert.ok(existsSync(join(f.repo, ".gitignore")), "the main checkout stays");
     assert.equal(listWorktrees(f.repo).length, 3);
+  } finally {
+    f.done();
+  }
+});
+
+/** Puts a small file at `path` in a worktree, making its folders. */
+function put(root, path, text = "x\n") {
+  mkdirSync(join(root, path, ".."), { recursive: true });
+  writeFileSync(join(root, path), text);
+}
+
+test("an ignored file that nothing makes again keeps its worktree, and the reason is printed", () => {
+  const f = fixture();
+  try {
+    const built = f.worktree("built");
+    mkdirSync(join(built, "src-tauri"));
+    commit(built, "src-tauri/Cargo.toml", "x\n", "work"); // as in this repository, so git names what is ignored inside it
+    git(f.repo, "merge", "-q", "--no-ff", "-m", "merge", "ai/test/built");
+    for (const output of ["node_modules/a/i.js", "dist/index.html", "src-tauri/gen/schemas/acl.json", ".build-tmp/x", "test-artifacts/shot.png"]) put(built, output);
+
+    const secret = f.worktree("secret");
+    put(secret, ".env", "KEY=1\n");
+    put(secret, "node_modules/a/i.js");
+    const model = f.worktree("model");
+    put(model, "models/own weights é.gguf");
+    const nested = f.worktree("nested");
+    put(nested, "tools/node_modules/a/i.js");
+
+    const lines = [];
+    const { log, warn } = console;
+    console.log = (line) => lines.push(line);
+    console.warn = (line) => lines.push(line);
+    let result;
+    try {
+      result = runClean(clean(f, { force: true }));
+    } finally {
+      console.log = log;
+      console.warn = warn;
+    }
+    assert.equal(result.count, 1);
+    assert.ok(!existsSync(built), "build output may go with its worktree");
+    assert.ok(existsSync(join(secret, ".env")));
+    assert.ok(existsSync(join(model, "models/own weights é.gguf")));
+    assert.ok(existsSync(join(nested, "tools/node_modules/a/i.js")), "only the known folders count as output");
+    const kept = lines.filter((line) => line.startsWith("Kept: "));
+    assert.equal(kept.length, 3, lines.join("\n"));
+    assert.ok(kept.some((line) => /ignored files that would be lost: \.env\)$/.test(line)), kept.join("\n"));
+
+    // Running it again changes nothing and says the same.
+    assert.equal(quiet(() => runClean(clean(f, { force: true }))).count, 0);
+    assert.ok(existsSync(join(secret, ".env")));
+  } finally {
+    f.done();
+  }
+});
+
+test("a .env written after the inspection still stops the removal", () => {
+  const f = fixture();
+  try {
+    const path = f.worktree("late");
+    assert.equal(worktreeState(path, "main").state, "finished");
+    put(path, ".env", "KEY=1\n");
+    assert.throws(() => removeWorktree(f.repo, path), /would be lost: \.env/);
+    assert.ok(existsSync(join(path, ".env")));
+  } finally {
+    f.done();
+  }
+});
+
+test("git gets far longer to delete a worktree than to inspect one", () => {
+  const f = fixture();
+  try {
+    const path = f.worktree("slow");
+    const calls = [];
+    removeWorktree(f.repo, path, (cwd, args, options) => {
+      calls.push({ args, options });
+      return runGit(cwd, args, options);
+    });
+    const removal = calls.find(({ args }) => args[0] === "worktree" && args[1] === "remove");
+    // Stopped part-way, a removal leaves missing files that count as uncommitted work for good.
+    assert.ok(removal.options.timeout >= 10 * 60_000);
+    assert.ok(calls.filter((call) => call !== removal).every(({ options }) => options === undefined));
+    assert.ok(!existsSync(path));
+  } finally {
+    f.done();
+  }
+});
+
+test("a git setting that hides untracked files does not make a worktree look finished", () => {
+  const f = fixture();
+  try {
+    git(f.repo, "config", "status.showUntrackedFiles", "no");
+    const path = f.worktree("hidden");
+    put(path, "notes.txt");
+    assert.deepEqual(worktreeState(path, "main"), { state: "dirty", changes: 1 });
   } finally {
     f.done();
   }
@@ -355,6 +450,9 @@ test("a scheduled cleanup is due on its first check, every N days, and sooner on
     assert.equal(cleanupDue(data, 2, now + DAY, 5 * GB), "low-disk", "a nearly full disk brings it forward");
     assert.equal(cleanupDue(data, 2, now + DAY, 50 * GB), null, "a disk with room does not");
     assert.equal(cleanupDue(data, 2, now + 60 * 60 * 1000, 5 * GB), null, "but not again an hour after a cleanup that could not free enough");
+    assert.equal(cleanupDue(data, 2, now + 4 * 60 * 60 * 1000, 6 * GB), null, "low, not critical: half a day");
+    assert.equal(cleanupDue(data, 2, now + 4 * 60 * 60 * 1000, 4 * GB), "low-disk", "almost full: again after three hours");
+    assert.equal(cleanupDue(data, 2, now + 2 * 60 * 60 * 1000, 4 * GB), null, "but not sooner");
 
     writeFileSync(join(data, "clean-last-run.txt"), "not a time");
     assert.equal(cleanupDue(data, 2, now), "first");
@@ -419,4 +517,52 @@ test("the notice goes to the conversation used last, through the consilium comma
   } finally {
     rmSync(data, { recursive: true, force: true });
   }
+});
+
+test("Windows cleanup uses the installed exe without a shell or a working PATH shim", () => {
+  const env = { LOCALAPPDATA: "C:\\Users\\Test User\\AppData\\Local", ProgramFiles: "C:\\Program Files" };
+  const conversation = "11111111-1111-4111-8111-111111111111";
+  const text = 'Space is low & "quoted" | 5% <free> (check)';
+  const calls = [];
+  const exec = (command, args, options) => {
+    calls.push(command);
+    assert.deepEqual(args, ["say", "-c", conversation, text]);
+    assert.ok(!options.shell);
+    assert.equal(options.windowsHide, true);
+    assert.equal(options.timeout, 60_000);
+  };
+  assert.equal(postNote("", text, { platform: "win32", env, conversation, exec }), null);
+  assert.deepEqual(calls, ["C:\\Users\\Test User\\AppData\\Local\\Consilium\\consilium.exe"]);
+});
+
+test("cleanup falls back only when the executable is missing", () => {
+  const env = { LOCALAPPDATA: "D:\\Apps", ProgramFiles: "C:\\Program Files" };
+  const calls = [];
+  const opts = {
+    platform: "win32", env, conversation: "fixture",
+    exec(command) {
+      calls.push(command);
+      if (command !== "consilium") throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    },
+  };
+  assert.equal(postNote("", "hello", opts), null);
+  assert.deepEqual(calls, [
+    "D:\\Apps\\Consilium\\consilium.exe",
+    "D:\\Apps\\Programs\\Consilium\\consilium.exe",
+    "C:\\Program Files\\Consilium\\consilium.exe",
+    "consilium",
+  ]);
+  calls.length = 0;
+  assert.equal(postNote("", "hello", { ...opts, env: { LOCALAPPDATA: "relative" } }), null);
+  assert.deepEqual(calls, ["consilium"]);
+
+  calls.length = 0;
+  const error = postNote("", "hello", {
+    ...opts, exec(command) {
+      calls.push(command);
+      throw Object.assign(new Error("timed out"), { code: "ETIMEDOUT", stderr: Buffer.alloc(0) });
+    },
+  });
+  assert.equal(error, "ETIMEDOUT");
+  assert.deepEqual(calls, ["D:\\Apps\\Consilium\\consilium.exe"]);
 });

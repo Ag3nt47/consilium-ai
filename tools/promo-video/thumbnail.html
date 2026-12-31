@@ -1,0 +1,99 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Consilium thumbnail</title>
+<style>
+  :root { --cyan: #19e6ff; --green: #3dff8f; --pink: #ff3d8b; --ink: #f2fbfc; --bg: #03080b;
+          --hex: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 1280px; height: 720px; overflow: hidden; background: var(--bg); color: var(--ink); font-family: Inter, system-ui, sans-serif; }
+  #back { position: absolute; inset: 0; background:
+      radial-gradient(620px 520px at 72% 50%, rgba(25, 230, 255, 0.34), transparent 72%),
+      radial-gradient(520px 380px at 4% 104%, rgba(255, 61, 139, 0.26), transparent 70%),
+      linear-gradient(180deg, #061219, #02060a); }
+  /* The comb behind everything: the same six-sided cell, repeated. */
+  #comb { position: absolute; inset: 0; opacity: 0.2; }
+  .cell { position: absolute; width: 210px; height: 242px; margin: -121px 0 0 -105px; filter: drop-shadow(0 0 22px rgba(25, 230, 255, 0.55)) drop-shadow(0 14px 22px rgba(0, 0, 0, 0.7)); }
+  .cell i { position: absolute; inset: 0; clip-path: var(--hex); background: linear-gradient(160deg, #8ff6ff, var(--cyan) 45%, #0a8ea6); }
+  .cell u { position: absolute; inset: 5px; clip-path: var(--hex); background: #061014 center / cover no-repeat; }
+  .cell b { position: absolute; left: 0; right: 0; bottom: 40px; text-align: center; }
+  .cell b span { display: inline-block; padding: 7px 12px 6px; border-radius: 7px; background: rgba(2, 10, 13, 0.88); color: var(--cyan);
+      font: 800 15.5px/1 "JetBrains Mono", "DejaVu Sans Mono", monospace; letter-spacing: 0.08em; text-transform: uppercase; box-shadow: 0 0 0 1.5px rgba(25, 230, 255, 0.7); }
+  #core { filter: drop-shadow(0 0 46px rgba(25, 230, 255, 0.95)) drop-shadow(0 0 16px rgba(255, 61, 139, 0.7)); }
+  #core i { background: linear-gradient(150deg, #fff, var(--cyan) 40%, var(--pink)); }
+  #core u { background: radial-gradient(circle at 50% 42%, #123a4a, #04121a 70%); }
+  #core img { position: absolute; left: 50%; top: 40%; width: 112px; height: 112px; margin: -56px 0 0 -56px; filter: drop-shadow(0 0 18px rgba(25, 230, 255, 0.9)); }
+  #core em { position: absolute; left: 0; right: 0; top: 68%; text-align: center; font: 800 17px/1 "JetBrains Mono", "DejaVu Sans Mono", monospace; font-style: normal; letter-spacing: 0.2em; color: #fff; }
+  #links { position: absolute; inset: 0; }
+  #words { position: absolute; left: 50px; top: 40px; width: 540px; }
+  #brand { display: flex; align-items: center; gap: 14px; font: 800 27px/1 "JetBrains Mono", "DejaVu Sans Mono", monospace; letter-spacing: 0.22em; color: var(--cyan); }
+  #brand img { width: 46px; height: 46px; }
+  h1 { margin: 36px 0 0; font: 900 92px/0.97 Inter, sans-serif; letter-spacing: -0.035em; white-space: nowrap; text-shadow: 0 6px 30px rgba(0, 0, 0, 0.9); }
+  h1 em { display: block; font-style: normal; color: var(--cyan); text-shadow: 0 0 46px rgba(25, 230, 255, 0.6), 0 6px 30px rgba(0, 0, 0, 0.9); }
+  #line { margin-top: 32px; font: 800 30.5px/1.15 Inter, sans-serif; letter-spacing: -0.01em; text-shadow: 0 2px 14px #000; }
+  #names { margin-top: 18px; font: 700 21px/1.45 "JetBrains Mono", "DejaVu Sans Mono", monospace; color: #bfe9ef; text-shadow: 0 2px 12px #000; }
+  #names span { color: var(--cyan); }
+  #tags { position: absolute; left: 50px; bottom: 46px; display: flex; gap: 12px; align-items: center; }
+  #tags span { padding: 13px 20px 12px; border-radius: 10px; font: 900 27px/1 Inter, sans-serif; letter-spacing: 0.01em; white-space: nowrap; }
+  #new { background: var(--pink); color: #fff; box-shadow: 0 0 40px rgba(255, 61, 139, 0.55); }
+  #free { background: var(--green); color: #022312; }
+</style>
+<div id="back"></div>
+<svg id="comb" viewBox="0 0 1280 720"><defs><pattern id="hexes" width="60" height="104" patternUnits="userSpaceOnUse">
+  <path d="M30 0 L60 17 L60 52 L30 69 L0 52 L0 17 Z M30 69 L30 104 M0 52 L0 17 M60 52 L60 17" fill="none" stroke="#19e6ff" stroke-width="1.2"/>
+  <path d="M0 69 L30 87 M60 69 L30 87" fill="none" stroke="#19e6ff" stroke-width="1.2" opacity="0"/>
+</pattern><linearGradient id="fade" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity="0.15"/><stop offset="0.5" stop-color="#fff"/></linearGradient>
+<mask id="right"><rect width="1280" height="720" fill="url(#fade)"/></mask></defs>
+<rect width="1280" height="720" fill="url(#hexes)" mask="url(#right)"/></svg>
+<svg id="links" viewBox="0 0 1280 720"></svg>
+<div id="hive"></div>
+<div id="words">
+  <div id="brand"><img id="icon" alt="">CONSILIUM</div>
+  <h1>THE AI<em>HIVEMIND</em></h1>
+  <div id="line">Every AI you use. One room.</div>
+  <div id="names">ChatGPT <span>+</span> Claude <span>+</span> Gemini<br>Grok <span>+</span> DeepSeek <span>+</span> local AI</div>
+</div>
+<div id="tags"><span id="new"></span><span id="free">FREE · OPEN SOURCE</span></div>
+<script>
+  // The page reads nothing from its address. thumbnail.mjs calls draw() with the version and the cells,
+  // and every element is made here, so no text it is given is ever read as HTML.
+  const SVG = "http://www.w3.org/2000/svg";
+  const element = (name, className) => { const made = document.createElement(name); if (className) made.className = className; return made; };
+  // Three rows of three, the middle row set half a cell to the left, with the core at its centre.
+  const DX = 219, DY = 190, CX = 840.5, CY = 360;
+  const places = [[-0.5, -1], [0.5, -1], [1.5, -1], [-1, 0], [1, 0], [-0.5, 1], [0.5, 1], [1.5, 1]].map(([ax, ay]) => [CX + ax * DX, CY + ay * DY]);
+
+  function cellAt(x, y) {
+    const cell = element("div", "cell");
+    cell.style.left = `${x}px`; cell.style.top = `${y}px`;
+    cell.append(element("i"), element("u"));
+    return cell;
+  }
+
+  /** version: "0.5.9". cells: up to eight of { label, image }, row by row around the core. */
+  window.draw = ({ version, cells }) => {
+    const hive = document.getElementById("hive"), links = document.getElementById("links");
+    hive.replaceChildren(); links.replaceChildren();
+    // Every cell is wired to the cells it touches: one mind, not eight boxes.
+    const all = [[CX, CY], ...places];
+    for (let a = 0; a < all.length; a++) for (let b = a + 1; b < all.length; b++) {
+      if (Math.hypot(all[a][0] - all[b][0], all[a][1] - all[b][1]) > DX * 1.1) continue;
+      const line = document.createElementNS(SVG, "line");
+      for (const [name, value] of [["x1", all[a][0]], ["y1", all[a][1]], ["x2", all[b][0]], ["y2", all[b][1]], ["stroke", "#19e6ff"], ["stroke-width", 5], ["opacity", 0.9]]) line.setAttribute(name, value);
+      links.append(line);
+    }
+    cells.slice(0, places.length).forEach((given, index) => {
+      const cell = cellAt(...places[index]);
+      cell.querySelector("u").style.backgroundImage = `url(${JSON.stringify(String(given.image))})`;
+      const label = element("b"), words = element("span");
+      words.textContent = given.label;
+      label.append(words); cell.append(label);
+      hive.append(cell);
+    });
+    const core = cellAt(CX, CY), icon = element("img"), name = element("em");
+    core.id = "core"; icon.src = ICON; icon.alt = ""; name.textContent = "CONSILIUM";
+    core.append(icon, name); hive.append(core);
+    document.getElementById("new").textContent = `NEW ${version}`;
+  };
+  const ICON = "../../public/icon.png";
+  document.getElementById("icon").src = ICON;
+</script>
