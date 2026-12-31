@@ -590,12 +590,14 @@ if (typeof window !== "undefined" && !(IN_SHELL && !DEMO_TOUR)) {
 
 const demoCouncilForApprovals = { members: isBuild ? ALL : ["gpt", "claude", "gemini"], access: {}, default_workspace: null, default_access: "chat" as const, saved_grants: [] };
 
+const localHarnessChats: Conversation[] = [];
 function listedConversations() {
   const chats = isBuild ? buildConversations : conversations;
-  return chats.map((chat, index) => ({
+  return localHarnessChats.concat(chats.map((chat, index) => ({
     ...chat,
+    ...(params.has("mirroredHarness") && index === 0 ? { mirrored_at: T0 } : {}),
     title: demoTitles.get(chat.id) ?? (demoStep === 0 && index === 0 ? "New conversation" : chat.title),
-  }));
+  })));
 }
 
 // Search by meaning, with an invented model and index. `meaning=1` starts it switched on with a
@@ -1190,7 +1192,8 @@ export const demoApi = {
   searchConversations: async (query: string) =>
     searchLoaded(listedConversations(), (id) => (id === listedConversations()[0]?.id ? loadedEvents : []), query),
   create: async () => (isBuild ? buildConversations[0] : conversations[0]),
-  load: async () => loadedEvents,
+  load: async (id: string) => localHarnessChats.some((chat) => chat.id === id)
+    ? liveSaid.filter((event) => event.conversation === id) : loadedEvents,
   tokenUsage: async () => ({
     conversation: {
       gpt: { input_tokens: 3520, output_tokens: 690, cache_read_tokens: 0, cache_creation_tokens: 0, thinking_tokens: 0, total_tokens: 4210 },
@@ -1442,8 +1445,17 @@ export const demoApi = {
   saveApproval: async () => ({ ...demoCouncilForApprovals }),
   forgetApproval: async () => ({ ...demoCouncilForApprovals }),
   appHarness: async (): Promise<HarnessView> => demoHarness(),
-  runCouncilHarness: async (id: string, agent: string, prompt: string) =>
-    demoLive.say("human", `@${agent} ${prompt}`, "message", [agent], id),
+  runCouncilHarness: async (id: string, agent: string, prompt: string, local?: { workspace: string | null; access: AgentInfo["access"] }) => {
+    if (local) {
+      if (!listedConversations().some((chat) => chat.id === id && chat.mirrored_at != null)
+        || local.workspace !== demoCouncil().default_workspace || local.access !== activeAgents.find((a) => a.id === agent)?.access) {
+        throw new Error("Unexpected harness destination");
+      }
+      id = crypto.randomUUID();
+      localHarnessChats.unshift({ id, title: "Local harness", created: Date.now(), updated: Date.now(), workspace: local.workspace });
+    }
+    return demoLive.say("human", `@${agent} ${prompt}`, "message", [agent], id);
+  },
   refreshAppHarness: async (): Promise<HarnessView> => demoHarness(),
   openAppHarnessFolder: async () => { throw new Error("The adapters folder opens in the app, not the demo"); },
   mcpServers: async (): Promise<McpView> => demoMcp(),
@@ -1496,6 +1508,11 @@ export const demoApi = {
     { name: "REA (Reverse Engineer Anything)", source: "https://github.com/morluto/rea", about: "reverse-engineering MCP server", installed: "/usr/local/bin/rea", detectable: true, install_command: "npm install --global --ignore-scripts rea-agents@6.9.0" },
     { name: "Ghidra", source: "https://github.com/NationalSecurityAgency/ghidra", about: "decompiler REA uses for native programs", installed: null, detectable: true, install_command: null },
     { name: "Cisco Skill Scanner", source: "https://github.com/cisco-ai-defense/skill-scanner", about: "optional scanner for agent skill folders", installed: null, detectable: true, install_command: "pip3 install --user cisco-ai-skill-scanner==2.3.4", approved_singly: true },
+    { name: "OSV-Scanner", source: "https://github.com/google/osv-scanner", about: "Checks dependencies for known vulnerabilities.", installed: null, detectable: true, install_command: null, approved_singly: true },
+    { name: "ast-grep", source: "https://github.com/ast-grep/ast-grep", about: "Searches code by syntax.", installed: null, detectable: true, install_command: null, approved_singly: true },
+    { name: "MarkItDown", source: "https://github.com/microsoft/markitdown", about: "Converts local documents to Markdown.", installed: null, detectable: true, install_command: null, approved_singly: true },
+    { name: "gguf-radar", source: "https://github.com/Root0ne/gguf-radar", about: "Checks local GGUF files for suspicious content.", installed: null, detectable: true, install_command: null, approved_singly: true },
+    { name: "llmfit", source: "https://github.com/AlexsJones/llmfit", about: "Estimates which AI models fit this computer.", installed: null, detectable: true, install_command: null, approved_singly: true },
   ],
   cliStatus: async () => ({ installed: true, path: "~/.local/bin/consilium", command: "consilium chat", note: "" }),
   installCli: async () => ({ installed: true, path: "~/.local/bin/consilium", command: "consilium chat", note: "" }),

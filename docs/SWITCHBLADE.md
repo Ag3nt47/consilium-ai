@@ -46,6 +46,12 @@ Start a harness while the Council is working in a chat on this computer. The run
 - Messages you send meanwhile don't replace a run that is waiting.
 - **Stop** ends the run together with the rest of the turn.
 
+## Running from a linked conversation
+
+When another computer owns the chat, choose a ready local pilot for SwitchBlade. Check the displayed project and pilot setting, then choose **Run in new local chat**. The new chat receives the harness instructions and your typed task. Normal sync settings apply. The original conversation keeps its history, files, drafts and permissions.
+
+The new chat keeps the displayed default project even if you change the default later. Without a default project it follows the usual Chat files rules, which cap access at Edit. If you have a draft, attachments or unsaved edits, Consilium leaves you in the original chat. Open the new chat from Conversations to see the result.
+
 ## Diagnose a slow or incorrect answer
 
 Open the work log under **Local AIs** and expand the turn. Look for the SwitchBlade route, processing time in microseconds, added characters and any diagnostic line and column. Compare these with the model's elapsed time, tokens, requests and errors. A direct result has zero model calls and is excluded from model summaries. Existing work-log privacy, retention and deletion controls apply, including the option to switch logging off. The log can include snippets of your messages and replies.

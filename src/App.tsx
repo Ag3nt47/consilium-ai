@@ -4320,6 +4320,7 @@ export default function App() {
   }, [showUsage, current, loadTokenUsage]);
 
   const meta = conversations.find((c) => c.id === current);
+  const newLocalHarnessChat = meta?.mirrored_at != null;
   const projectWorkspace = useProjectWorkspace(current, events);
   const chosenRoot = meta?.workspace ?? council?.default_workspace ?? null;
   const [chatFolder, setChatFolder] = useState<{ id: string; path: string } | null>(null);
@@ -4805,8 +4806,27 @@ export default function App() {
     }
   }
 
-  async function launchHarness(agent: string, prompt: string) {
-    if (!current || current !== currentRef.current) throw new Error("Open a conversation first.");
+  async function launchHarness(agent: string, prompt: string, access: Access) {
+    if (!current || current !== currentRef.current || !meta) throw new Error("Open a conversation first.");
+    if (newLocalHarnessChat) {
+      if (!council) throw new Error("Wait for Council settings to load.");
+      const message = await api.runCouncilHarness(current, agent, prompt, { workspace: council.default_workspace, access });
+      // The task is already accepted. A refresh error must not invite a second submission.
+      // Check drafts and unsaved edits after the dialog has closed.
+      window.requestAnimationFrame(async () => {
+        const list = await refreshList().catch(() => []);
+        const chat = list.find((item) => item.id === message.conversation && item.mirrored_at == null);
+        if (chat && currentRef.current === current && mayInterrupt(heldWork.current())) {
+          setCurrent(chat.id);
+          return;
+        }
+        const note = chat ? `Harness started in “${chat.title}”. Open it from Conversations to see results.`
+          : "Harness started in a new local chat. Check Conversations for results.";
+        setToast(note);
+        window.setTimeout(() => setToast((shown) => shown === note ? null : shown), 6500);
+      });
+      return;
+    }
     ownSendRef.current = true;
     try {
       const message = await api.runCouncilHarness(current, agent, prompt);
@@ -6214,7 +6234,7 @@ export default function App() {
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
   const readyInChat = (a: AgentInfo) => a.available && !isExhausted(a) && !isLocalOffline(a) && !offHere.includes(a.id);
-  const harnessPilotReady = (a: AgentInfo) => !isExhausted(a) && !offHere.includes(a.id) && (a.available || isLocalOffline(a));
+  const harnessPilotReady = (a: AgentInfo) => !isExhausted(a) && (newLocalHarnessChat || !offHere.includes(a.id)) && (a.available || isLocalOffline(a));
   const harnessAgents = councilList.ordered.filter(harnessPilotReady);
   const pilots = {
     agents: harnessAgents, saved: harnesses, error: harnessSaveError,
@@ -7440,8 +7460,9 @@ export default function App() {
             versionMark={switchBladeMark} switchBladeUpdates={switchBladeUpdates}
             switchBladePilots={switchBladePilots} pausedPilots={offHere} exhausted={isExhausted}
             prepareSwitchBladePilot={prepareSwitchBladePilot} refreshPilots={refreshAgentsAfterPower}
-            mirrored={meta?.mirrored_at != null}
-            initial={harnessPanel ?? ""} conversation={current} workspace={projectWorkspaceRoot} busy={busy}
+            mirrored={newLocalHarnessChat}
+            initial={harnessPanel ?? ""} conversation={current} busy={busy}
+            workspace={newLocalHarnessChat ? council?.default_workspace ?? null : projectWorkspaceRoot}
             launch={launchHarness}
             back={addPanel === "harness" ? () => setAddPanel("choose") : undefined}
             close={addPanel === "harness" ? closeAddPanel : () => setHarnessPanel(null)} />
