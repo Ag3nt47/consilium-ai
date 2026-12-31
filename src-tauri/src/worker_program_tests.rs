@@ -214,31 +214,99 @@ async fn a_windows_worker_is_in_a_private_job_that_closes_with_its_lease() {
     assert!(lease.read().unwrap().is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn only_a_confirmed_missing_group_allows_a_retry() {
+    let error = |code| Err(std::io::Error::from_raw_os_error(code));
+    let mut probes = [
+        Ok(()),
+        error(libc::EPERM),
+        error(libc::EINTR),
+        error(libc::ESRCH),
+    ]
+    .into_iter();
+    let mut pauses = 0;
+    wait_for_group_exit(
+        || probes.next().unwrap(),
+        || {
+            pauses += 1;
+            true
+        },
+    )
+    .unwrap();
+    assert_eq!(pauses, 3);
+    assert!(probes.next().is_none());
+
+    for code in [libc::EPERM, libc::EINTR] {
+        let mut pauses = 0;
+        let result = wait_for_group_exit(
+            || error(code),
+            || {
+                pauses += 1;
+                pauses < 3
+            },
+        );
+        assert_eq!(result.unwrap_err(), UNCERTAIN);
+        assert_eq!(pauses, 3);
+    }
+    assert!(wait_for_group_exit(
+        || error(libc::EINVAL),
+        || panic!("unexpected probe error must stop")
+    )
+    .is_err());
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[tokio::test]
-async fn a_transient_group_can_exit_on_the_runtime_thread_during_an_offloaded_retry() {
-    let (_folder, path) = fixture();
-    let lease = Lease::take(&path).unwrap().unwrap();
-    let cancel = CancellationToken::new();
-    let mut command = sleeper();
-    command.process_group(0);
-    let mut leader = lease.spawn(command, &cancel).await.unwrap();
-    let group = i32::try_from(leader.id().unwrap()).unwrap();
-    let mut helper = sleeper()
-        .process_group(group)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    leader.kill().await.unwrap();
-    // A synchronous launch would occupy this single-thread runtime until the
-    // group timeout. The second future needs that thread to reap our helper.
-    let (next, ()) = tokio::join!(biased; lease.spawn(sleeper(), &cancel), async {
-        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        helper.kill().await.unwrap();
-    });
-    let mut next = next.unwrap();
-    next.kill().await.unwrap();
-    lease.recover().unwrap();
+#[test]
+fn a_transient_group_can_exit_on_the_runtime_thread_during_an_offloaded_retry() {
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (_folder, path) = fixture();
+            let lease = Lease::take(&path).unwrap().unwrap();
+            let cancel = CancellationToken::new();
+            let mut command = sleeper();
+            command.process_group(0);
+            let mut leader = lease.spawn(command, &cancel).await.unwrap();
+            let group = i32::try_from(leader.id().unwrap()).unwrap();
+            let mut helper = sleeper()
+                .process_group(group)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            leader.kill().await.unwrap();
+            // Occupy the sole blocking thread so retry must yield to the runtime.
+            // This tests the handoff without racing a scheduler against the grace period.
+            let (ready, busy) = tokio::sync::oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                gate.recv_timeout(std::time::Duration::from_secs(20))
+            });
+            busy.await.unwrap();
+            let original = lease.read().unwrap().unwrap();
+            let mut retry = std::pin::pin!(lease.spawn(sleeper(), &cancel));
+            poll_fn(|cx| {
+                assert!(retry.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert!(helper.try_wait().unwrap().is_none());
+            assert_eq!(lease.read().unwrap().as_ref(), Some(&original));
+            helper.kill().await.unwrap();
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let mut next = retry.await.unwrap();
+            assert_eq!(lease.read().unwrap().unwrap().pid, next.id());
+            next.kill().await.unwrap();
+            lease.recover().unwrap();
+        });
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

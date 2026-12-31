@@ -56,6 +56,28 @@ struct Receipt {
     generation: Option<String>,
 }
 
+// macOS can report EPERM while the group's last member is a zombie awaiting
+// reaping. Neither a live member nor a failed probe authorizes a retry. Only
+// ESRCH confirms the group is gone, even after the grace period expires.
+#[cfg(unix)]
+fn wait_for_group_exit(
+    mut probe: impl FnMut() -> std::io::Result<()>,
+    mut pause: impl FnMut() -> bool,
+) -> Result<(), String> {
+    loop {
+        match probe() {
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+            Err(e) if !matches!(e.raw_os_error(), Some(libc::EPERM | libc::EINTR)) => {
+                return Err(UNCERTAIN.into());
+            }
+            _ => {}
+        }
+        if !pause() {
+            return Err(UNCERTAIN.into());
+        }
+    }
+}
+
 impl Lease {
     pub(super) fn take(job_path: &Path) -> Result<Option<Arc<Self>>, String> {
         let lock = File::options()
@@ -203,19 +225,21 @@ impl Lease {
             let group = i32::try_from(receipt.pid.ok_or(UNCERTAIN)?).map_err(|_| UNCERTAIN)?;
             // Reparented children and short-lived helpers can take a moment to leave.
             let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
-            loop {
+            let probe = || {
                 // SAFETY: signal zero only probes the positive process group ID.
-                if unsafe { libc::killpg(group, 0) } != 0 {
-                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                        break;
-                    }
-                    return Err(UNCERTAIN.into());
+                if unsafe { libc::killpg(group, 0) } == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
                 }
+            };
+            wait_for_group_exit(probe, || {
                 if std::time::Instant::now() >= until {
-                    return Err(UNCERTAIN.into());
+                    return false;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+                true
+            })?;
         }
         self.clear(receipt)
     }
