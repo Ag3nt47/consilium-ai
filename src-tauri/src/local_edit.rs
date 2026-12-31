@@ -36,6 +36,10 @@ const MATERIAL_CHARS: std::ops::RangeInclusive<usize> = 1_500..=8_000;
 const UNMARKED: &str = "it has only a code block, so the old and new lines can't be told apart. Write the line `<<<<<<< SEARCH`, \
 only the old lines that change, the line `=======`, the new lines, then the line `>>>>>>> REPLACE`";
 
+/// Said when the other two marker lines are there and the first one is not.
+const UNOPENED: &str = "it has no line `<<<<<<< SEARCH`. Right after the EDIT line, write `<<<<<<< SEARCH`, \
+then the old lines that change, copied from the file, and only then the line `=======`";
+
 /// One edit found in a reply, with the lines of the reply it takes up.
 struct Edit {
     path: String,
@@ -69,7 +73,7 @@ fn unlabelled(path: &str) -> &str {
 }
 
 /// The first edit in `reply`. None when there is none; an error when one is started and not
-/// finished, or is only a code block. Any other `EDIT:` line without a SEARCH marker is ordinary text.
+/// finished, has no SEARCH marker, or is only a code block. Any other `EDIT:` line is ordinary text.
 fn find(reply: &str) -> Option<Result<Edit, String>> {
     let lines: Vec<&str> = reply.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
     let mut in_fence = None;
@@ -102,6 +106,13 @@ fn find(reply: &str) -> Option<Result<Edit, String>> {
             }
         }
         if !lines.get(from).is_some_and(|line| line.trim_start().starts_with("<<<<<<<")) {
+            // Phi-4-mini went straight to `=======` and the new lines. The markers must be this
+            // edit's own, not those of the next one.
+            let own = lines[from.min(lines.len())..].iter().take_while(|line| header(line).is_none() && !line.trim_start().starts_with("<<<<<<<"));
+            let mut markers = own.map(|line| line.trim_end()).skip_while(|line| !line.starts_with("======="));
+            if !path.contains(char::is_whitespace) && markers.any(|line| line.starts_with(">>>>>>>")) {
+                return Some(Err(UNOPENED.into()));
+            }
             // Qwen2.5-Coder 7B put the whole changed file in a code block here, with no markers.
             let code = from.checked_sub(1).and_then(|open| runcmd::fenced_block_start(lines[open])).filter(|_| fenced && in_fence.is_none());
             if code.is_some_and(|lang| lang != "text" && runcmd::shell_for(&lang).is_none()) && !path.contains(char::is_whitespace) {
@@ -518,7 +529,8 @@ mod tests {
             assert_eq!(p.on(&written, "linux").unwrap().unwrap(), expected, "{written}");
         }
         for prose in ["I will EDIT: nothing here.", "EDIT: src/pager.rs needs a new last page.", "```bash\ngit status\n```", "Done.",
-            "EDIT: src/pager.rs\n```bash\ngit status\n```", "EDIT: the pager as shown\n```rust\nlet a = 1;\n```"] {
+            "EDIT: src/pager.rs\n```bash\ngit status\n```", "EDIT: the pager as shown\n```rust\nlet a = 1;\n```",
+            "EDIT: src/pager.rs\nPager\n=======\nThe last page is cut off."] {
             assert!(p.on(prose, "linux").is_none(), "{prose}");
         }
     }
@@ -543,6 +555,9 @@ mod tests {
             ("EDIT: twice.txt\n\n```rust\na\nc\na\n```".to_string(), "`<<<<<<< SEARCH`"),
             // Phi-4-mini's reply, word for word.
             ("EDIT: src/pager.rs (the whole file):\n```\nfn last(pages: usize) -> usize {\n    pages\n}\n```".to_string(), "`<<<<<<< SEARCH`"),
+            // Phi-4-mini again: no SEARCH marker, with and without the old lines.
+            ("EDIT: src/pager.rs\n=======\n    let last = pages;\n>>>>>>> REPLACE".to_string(), "no line `<<<<<<< SEARCH`"),
+            ("EDIT: src/pager.rs\n```rust\n    last\n=======\n    pages\n>>>>>>> REPLACE\n```".to_string(), "no line `<<<<<<< SEARCH`"),
             (edit("src/pager.rs (old copy)", "a", "b"), "there is no file"),
         ] {
             let said = p.why(&reply);
@@ -571,6 +586,13 @@ mod tests {
         }
         assert!(p.on(&edit("notes.md", "one", "'@; touch owned"), "windows").unwrap().unwrap_err().contains("can't carry"));
         assert!(p.on(&edit("notes.md", "one", "$ npm test"), "windows").unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_mention_before_a_whole_edit_does_not_hide_it() {
+        let p = Project::new(&[("a.txt", "one\n")]);
+        let out = p.on(&format!("EDIT: a.txt\nis next.\n\n{}", edit("a.txt", "one", "1")), "linux").unwrap().unwrap();
+        assert!(out.contains("one\n---- replace with ----\n1"), "{out}");
     }
 
     #[test]
