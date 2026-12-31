@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Local AI edits** — Local AIs change a file by writing only the old and new lines. Consilium checks them against the file, puts back indentation the model dropped, and turns them into one ordinary command box, which still waits for Run, Auto-run or review as before. An edit that does not fit goes back to the model once with the reason. The files a request names are put into the local AI's prompt as they are now, so it no longer has to write a command to read them first.
+
 ## 0.6.2
 
 - **Windows Firewall** — PeerLink settings can save permission for local connections and discovery on private networks with one Windows administrator approval. The rules persist across restarts and in-place updates and can be removed from the same settings.

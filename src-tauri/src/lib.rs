@@ -45,6 +45,7 @@ mod link;
 mod link_firewall;
 mod lan_notes;
 mod live_turns;
+mod local_edit;
 mod listening;
 mod local_focus;
 mod super_harness;
