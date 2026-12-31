@@ -1,0 +1,42 @@
+name: Rust advisories
+
+# Fails when a crate in Cargo.lock has a published vulnerability. It runs apart from CI, so an
+# advisory published today is reported here without failing pull requests that don't touch the crates.
+on:
+  push:
+    branches: [main]
+    paths: [src-tauri/Cargo.lock, .github/workflows/rust-advisories.yml]
+  pull_request:
+    paths: [src-tauri/Cargo.lock, .github/workflows/rust-advisories.yml]
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-advisories-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Rust advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Get cargo-audit
+        env:
+          VERSION: 0.23.0
+          SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+        run: |
+          name="cargo-audit-x86_64-unknown-linux-musl-v$VERSION"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$RUNNER_TEMP/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$VERSION/$name.tgz"
+          echo "$SHA256  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/cargo-audit"
+          tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP/cargo-audit" --strip-components=1
+      # Unmaintained crates are printed as warnings; only vulnerabilities fail the check.
+      - name: Check Cargo.lock against the RustSec database
+        run: '"$RUNNER_TEMP/cargo-audit/cargo-audit" audit --file src-tauri/Cargo.lock'
