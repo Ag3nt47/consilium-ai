@@ -5335,17 +5335,39 @@ case "$second" in *page2*) printf '%s\n' '{"id":3,"result":{"data":[{"model":"gp
         p
     }
 
-    async fn go(p: &Path, kind: Kind, access: Access, ws: Option<&Path>, system: &str) -> Result<String, String> {
+    async fn run_fake(p: &Path, mut attempt: impl std::ops::AsyncFnMut() -> Result<String, String>) -> Result<String, String> {
         // Linux: a test on another thread can fork while `fake` still has the script open for
         // writing, and the child keeps that handle until it execs, so starting the script fails
         // with "Text file busy" (ETXTBSY) for a moment. Retry that start error only.
+        let busy = format!("couldn't start {}: Text file busy", p.display());
         for _ in 0..20 {
-            match run_at(p, kind, access, ws, system, "convo", &CancellationToken::new(), RUN_TIMEOUT).await {
-                Err(e) if e.contains("Text file busy") => tokio::time::sleep(Duration::from_millis(50)).await,
+            match attempt().await {
+                Err(e) if e.starts_with(&busy) => tokio::time::sleep(Duration::from_millis(50)).await,
                 r => return r,
             }
         }
-        run_at(p, kind, access, ws, system, "convo", &CancellationToken::new(), RUN_TIMEOUT).await
+        attempt().await
+    }
+
+    async fn go(p: &Path, kind: Kind, access: Access, ws: Option<&Path>, system: &str) -> Result<String, String> {
+        run_fake(p, async || {
+            run_at(p, kind, access, ws, system, "convo", &CancellationToken::new(), RUN_TIMEOUT).await
+        }).await
+    }
+
+    #[tokio::test]
+    async fn only_a_busy_fake_executable_is_retried() {
+        let mut attempts = 0;
+        let result = run_fake(Path::new("fixture"), async || {
+            attempts += 1;
+            match attempts {
+                1 => Err("couldn't start fixture: Text file busy (os error 26)".into()),
+                2 => Err("tool output: Text file busy".into()),
+                _ => panic!("an error from a running tool must be returned immediately"),
+            }
+        }).await;
+        assert_eq!(result.unwrap_err(), "tool output: Text file busy");
+        assert_eq!(attempts, 2);
     }
 
     /// `run_observed_at` with a live draft, and the drafts it showed.
@@ -6024,22 +6046,13 @@ printf 'done' > "$out""#
             "while [ \"$1\" != \"-o\" ]; do shift; done; out=\"$2\"; cat >/dev/null\nprintf '%s\\n' '{}'\nprintf 'done' > \"$out\"",
             event.replace('\'', "'\\''")
         ));
-        run_at_with_usage(
-            &p,
-            Kind::Codex,
-            Access::Unrestricted,
-            Some(ws),
-            "system",
-            "prompt",
-            &crate::attach::Files::default(),
-            &CancellationToken::new(),
-            RUN_TIMEOUT,
-            None,
-            grants,
-            None,
-        )
-        .await
-        .map(|reply| reply.text)
+        run_fake(&p, async || {
+            run_at_with_usage(
+                &p, Kind::Codex, Access::Unrestricted, Some(ws), "system", "prompt",
+                &crate::attach::Files::default(), &CancellationToken::new(), RUN_TIMEOUT,
+                None, grants.clone(), None,
+            ).await.map(|reply| reply.text)
+        }).await
     }
 
     #[tokio::test]
