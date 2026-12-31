@@ -11,15 +11,21 @@ test("the scanners and the sandbox are catalogue entries that Install all leaves
     read("src/api.ts"),
   ]);
 
+  const single = catalog.match(/fn approved_singly\([^)]*\) -> bool \{([\s\S]*?)\n\}/)[1];
   for (const [name, source] of [
     ["Cisco Skill Scanner", "https://github.com/cisco-ai-defense/skill-scanner"],
     ["Cisco MCP Scanner", "https://github.com/cisco-ai-defense/mcp-scanner"],
     ["Sandbox Runtime", "https://github.com/anthropics/sandbox-runtime"],
+    ["OSV-Scanner", "https://github.com/google/osv-scanner"],
+    ["ast-grep", "https://github.com/ast-grep/ast-grep"],
+    ["MarkItDown", "https://github.com/microsoft/markitdown"],
+    ["gguf-radar", "https://github.com/Root0ne/gguf-radar"],
+    ["llmfit", "https://github.com/AlexsJones/llmfit"],
   ]) {
     assert.ok(catalog.includes(`name: "${name}"`), name);
     assert.ok(catalog.includes(`source: "${source}"`), source);
+    assert.ok(single.includes(`"${name}"`), `${name} is approved on its own`);
   }
-  assert.match(catalog, /matches!\(name, "Cisco Skill Scanner" \| "Cisco MCP Scanner" \| "Sandbox Runtime"\)/);
   assert.match(api, /approved_singly\?: boolean;/);
 
   // The same filter the page uses decides both the bulk message and the count on its button.
