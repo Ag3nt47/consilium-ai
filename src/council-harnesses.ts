@@ -101,6 +101,15 @@ export function nameTaken(name: string, saved: Harness[], editing: string, adapt
   return matches(SUPER_HARNESS) || PRESETS.some(matches) || references.some(matches) || adapters.some(matches) || saved.some((h) => h.id !== editing && matches(h));
 }
 
+export function switchBladePilotStatus(pilot: AgentInfo | undefined, paused: boolean, exhausted: boolean) {
+  if (!pilot?.local_model) return "choose";
+  if (!pilot.member) return "connect";
+  if (pilot.local_power === "off") return "power";
+  if (pilot.local_power === "starting") return "starting";
+  if (!pilot.available || exhausted) return "unavailable";
+  return paused ? "resume" : "ready";
+}
+
 export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, workspace: string | null,
   adapters: HarnessAdapter[] | undefined): string {
   if (harness.kind === "builtin" && !runner?.local_model) return "Choose a ready local AI to run SwitchBlade.";

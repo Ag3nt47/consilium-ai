@@ -4421,6 +4421,7 @@ export default function App() {
     return () => { active = false; };
   }, []);
   const councilList = useMemo(() => councilGroups(configuredMembers, storage.archives), [configuredMembers, storage.archives]);
+  const switchBladePilots = useMemo(() => councilGroups(agents, storage.archives).local, [agents, storage.archives]);
   const members = councilList.ordered;
   const regularArchives = councilList.archived.filter((item) => !item.blue_team && !item.red_team);
   const archivedLocalCount = regularArchives.length;
@@ -5850,10 +5851,14 @@ export default function App() {
 
   const notReady = members.filter((a) => !a.available);
 
-  // Adding an AI shares the conversations you address to it with that company, so it is the
-  // person's decision, confirmed here; the AIs can only suggest it.
+  function confirmCouncilMember(a: AgentInfo) {
+    const destination = a.local_model ? "its configured model runner"
+      : `${a.company} through the ${a.tool} and your own ${a.company} account`;
+    return confirm(`Add ${a.name} to the council?\n\nMessages you send to ${a.name}, with the conversation so far, will go to ${destination}.`);
+  }
+
   async function addMember(a: AgentInfo) {
-    if (!confirm(`Add ${a.name} to the council?\n\nMessages you send to ${a.name}, with the conversation so far, will go to ${a.company} through the ${a.tool} and your own ${a.company} account.`)) return;
+    if (!confirmCouncilMember(a)) return;
     try {
       await api.setMember(a.id, true);
       setTargets((t) => (t.includes(a.id) ? t : [...t, a.id]));
@@ -5863,6 +5868,20 @@ export default function App() {
     } catch (e) {
       setError(String(e));
     }
+  }
+
+  async function prepareSwitchBladePilot(a: AgentInfo, action: "connect" | "resume") {
+    if (!current || current !== currentRef.current || !meta || meta.mirrored_at != null) {
+      throw new Error("Open the conversation on the computer that owns it.");
+    }
+    if (action === "connect") {
+      if (!confirmCouncilMember(a)) return;
+      await api.setMember(a.id, true);
+      await refreshAgentsAfterPower();
+      return;
+    }
+    const switched = await api.setAiOn(current, a.id, true);
+    if (currentRef.current === current) setOffHere(switched);
   }
 
   // Bring an AI into the council: install or sign in first if needed, then ask the person to add it.
@@ -6231,7 +6250,8 @@ export default function App() {
       Update SwitchBlade automatically
     </label>
   </div>;
-  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h} agents={harnessAgents} versionMark={switchBladeMark} open={(agent) => {
+  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h}
+    agents={h.kind === "builtin" ? switchBladePilots : harnessAgents} versionMark={switchBladeMark} open={(agent) => {
     if (agent !== undefined && h.agent !== agent) pilots.assign(h, agent);
     setHarnessPanel(h.id);
   }} />;
@@ -7416,6 +7436,9 @@ export default function App() {
         <Suspense fallback={null}>
           <CouncilHarnesses pilots={pilots} save={saveHarnesses}
             versionMark={switchBladeMark} switchBladeUpdates={switchBladeUpdates}
+            switchBladePilots={switchBladePilots} pausedPilots={offHere} exhausted={isExhausted}
+            prepareSwitchBladePilot={prepareSwitchBladePilot} refreshPilots={refreshAgentsAfterPower}
+            mirrored={meta?.mirrored_at != null}
             initial={harnessPanel ?? ""} conversation={current} workspace={projectWorkspaceRoot} busy={busy}
             launch={launchHarness}
             back={addPanel === "harness" ? () => setAddPanel("choose") : undefined}
