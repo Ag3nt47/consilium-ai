@@ -1,13 +1,30 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { parseUpgradeProgress } from "../src/upgrade-progress.mjs";
+import { parseUpgradeFollowUps, parseUpgradeProgress } from "../src/upgrade-progress.mjs";
 
 function documentSection(number, status = "✅") {
   return `## Document ${number}: Blueprint ${number}\n\n| Item | Status | Notes |\n|---|---|---|\n| Example | ${status} | |\n`;
 }
 
 const requiredNumbers = [1, 2, 3, 4, 5, 6, 7];
+
+test("Settings shows follow-ups separately without changing document totals or rendering notes", () => {
+  const docs = requiredNumbers.map((n) => documentSection(n)).join("\n");
+  const ledger = docs + [
+    "## Next steps found while building (2026-12-30)",
+    "| Item | Status | Notes |", "|---|---|---|",
+    "| Worker recovery | 🟡 | Unverified on other devices |",
+    "| Board reads | ✅ | See test results |",
+    "## Other work", "| Another task | ⏭ | |",
+  ].join("\r\n");
+  assert.deepEqual(parseUpgradeFollowUps(docs), []);
+  assert.deepEqual(parseUpgradeFollowUps(ledger), [
+    { title: "Worker recovery", status: "Partly verified" },
+    { title: "Board reads", status: "Verified" },
+  ]);
+  assert.deepEqual(parseUpgradeProgress(ledger), parseUpgradeProgress(docs));
+});
 
 test("the upgrade ledger keeps every required document while allowing additional sections", () => {
   const ledger = readFileSync(new URL("../docs/UPGRADE_STATUS.md", import.meta.url), "utf8");

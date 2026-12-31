@@ -1,8 +1,9 @@
 import ledger from "../docs/UPGRADE_STATUS.md?raw";
 import selfMaintenancePlan from "../docs/SELF_MAINTENANCE_PLAN.md?raw";
-import { parseUpgradeProgress } from "./upgrade-progress.mjs";
+import { parseUpgradeFollowUps, parseUpgradeProgress } from "./upgrade-progress.mjs";
 
 const documents = parseUpgradeProgress(ledger);
+const followUps = parseUpgradeFollowUps(ledger);
 
 export default function UpgradeProgress() {
   return (
@@ -27,6 +28,19 @@ export default function UpgradeProgress() {
           ))}
         </tbody>
       </table>
+      {followUps.length > 0 && (
+        <details className="small upgrade-plan">
+          <summary>Follow-up tasks ({followUps.length})</summary>
+          <div className="upgrade-plan-document">
+            <p className="muted">These tasks are tracked separately from the documents above.</p>
+            <ul>
+              {followUps.map(({ title, status }, index) => (
+                <li key={index}>{title} · <strong>{status}</strong></li>
+              ))}
+            </ul>
+          </div>
+        </details>
+      )}
       <details className="small upgrade-plan">
         <summary>Partly built · Autonomous self-maintenance and local continuation</summary>
         <div className="upgrade-plan-document">
