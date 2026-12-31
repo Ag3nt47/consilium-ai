@@ -32,6 +32,10 @@ const MAX_FILES: usize = 2;
 /// a quarter of it.
 const MATERIAL_CHARS: std::ops::RangeInclusive<usize> = 1_500..=8_000;
 
+/// Said when a code block follows the path without the lines that mark old and new.
+const UNMARKED: &str = "it has only a code block, so the old and new lines can't be told apart. Write the line `<<<<<<< SEARCH`, \
+only the old lines that change, the line `=======`, the new lines, then the line `>>>>>>> REPLACE`";
+
 /// One edit found in a reply, with the lines of the reply it takes up.
 struct Edit {
     path: String,
@@ -49,7 +53,7 @@ fn header(line: &str) -> Option<String> {
 }
 
 /// The first edit in `reply`. None when there is none; an error when one is started and not
-/// finished. An `EDIT:` line with no SEARCH marker after it is ordinary text.
+/// finished, or is only a code block. Any other `EDIT:` line without a SEARCH marker is ordinary text.
 fn find(reply: &str) -> Option<Result<Edit, String>> {
     let lines: Vec<&str> = reply.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
     let mut in_fence = None;
@@ -82,6 +86,11 @@ fn find(reply: &str) -> Option<Result<Edit, String>> {
             }
         }
         if !lines.get(from).is_some_and(|line| line.trim_start().starts_with("<<<<<<<")) {
+            // Qwen2.5-Coder 7B put the whole changed file in a code block here, with no markers.
+            let code = from.checked_sub(1).and_then(|open| runcmd::fenced_block_start(lines[open])).filter(|_| fenced && in_fence.is_none());
+            if code.is_some_and(|lang| lang != "text" && runcmd::shell_for(&lang).is_none()) && !path.contains(char::is_whitespace) {
+                return Some(Err(UNMARKED.into()));
+            }
             continue;
         }
         let position = |start: usize, marker: &str| (start..lines.len()).find(|n| lines[*n].trim_end().starts_with(marker));
@@ -490,7 +499,8 @@ mod tests {
         ] {
             assert_eq!(p.on(&written, "linux").unwrap().unwrap(), expected, "{written}");
         }
-        for prose in ["I will EDIT: nothing here.", "EDIT: src/pager.rs needs a new last page.", "```bash\ngit status\n```", "Done."] {
+        for prose in ["I will EDIT: nothing here.", "EDIT: src/pager.rs needs a new last page.", "```bash\ngit status\n```", "Done.",
+            "EDIT: src/pager.rs\n```bash\ngit status\n```", "EDIT: the pager as shown\n```rust\nlet a = 1;\n```"] {
             assert!(p.on(prose, "linux").is_none(), "{prose}");
         }
     }
@@ -512,6 +522,7 @@ mod tests {
             (edit(".env", "A=1", "A=2"), "not a file a local AI may open"),
             (edit("binary.dat", "a", "b"), "not a text file"),
             ("EDIT: twice.txt\n<<<<<<< SEARCH\nb\n>>>>>>> REPLACE".to_string(), "`=======`"),
+            ("EDIT: twice.txt\n\n```rust\na\nc\na\n```".to_string(), "`<<<<<<< SEARCH`"),
         ] {
             let said = p.why(&reply);
             assert!(said.contains(why), "{reply}\n=> {said}");
