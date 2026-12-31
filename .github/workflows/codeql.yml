@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# A newer commit on a pull request replaces the scan still running for the older one.
+# Pushes to main and scheduled scans each get their own group, so they always finish.
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
