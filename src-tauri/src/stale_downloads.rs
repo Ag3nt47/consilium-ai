@@ -155,7 +155,7 @@ mod tests {
             assert!(profile.after_a_day().is_empty());
             assert!(dir.join(asset).exists());
             fs::remove_file(update.join("installing.lock")).unwrap();
-            assert_eq!(profile.after_a_day(), [dir.clone()]);
+            assert_eq!(profile.after_a_day(), std::slice::from_ref(&dir));
             assert!(!dir.exists());
         }
     }
