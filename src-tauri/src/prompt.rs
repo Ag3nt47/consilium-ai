@@ -573,7 +573,7 @@ pub struct Context<'a> {
     pub memory: Option<&'a str>,
     /// The project's CONSILIUM.md, shared by every participant.
     pub project_notes: Option<&'a str>,
-    /// Whether Claude Chat has Read enabled for conversation attachments.
+    /// Whether Claude or Gemini at Chat access may open the conversation's attachments.
     pub read_attachments: bool,
 }
 
@@ -1146,7 +1146,7 @@ the human has already approved for you. Other AI participants may change the sam
 re-read files before changing them. End your message with a short list of what you changed or ran, and why."
         ),
         (_, Access::Chat) if ctx.read_attachments => "Use the transcript for inlined text attachments and \
-command output. Use the Read tool only for exact paths named in attachment markers, including the full file \
+command output. Use your file-reading tool only for exact paths named in attachment markers, including the full file \
 for a truncated preview. For source review, use excerpts in the transcript and ask the human to \
 attach any additional files you need. Put shell commands in a command box (see below). \
 Otherwise answer in text and say what you would check rather than guessing."
@@ -1479,7 +1479,7 @@ fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<
         let preview = recent_command_boundary.filter(|&boundary| i < boundary)
             .filter(|_| Some(i) != latest_human)
             .and_then(|_| command_prompt_preview(e));
-        let body = preview.unwrap_or_else(|| format!("{}{}", e.text, crate::attach::for_transcript(&e.attachments, me)));
+        let body = preview.unwrap_or_else(|| format!("{}{}", e.text, crate::attach::for_transcript(&e.attachments)));
         let body = match limits.per_message {
             Some((ordinary, latest, long_message)) => {
                 let max = if Some(i) == latest_human { latest } else { ordinary };
@@ -1749,7 +1749,7 @@ again at once with what was found; nobody sees that reply. Do this instead of gu
     // Work can go on for hours after the message that asked for it.
     if let Some(event) = request {
         out.push_str(&format!("\n\nTHE HUMAN'S LATEST REQUEST, from before the messages above, in full:\n[{}] {}{}", named(event),
-            crate::offload::compact_in_chat(&event.text, MAX_CLOUD_MESSAGE_CHARS), crate::attach::for_transcript(&event.attachments, me)));
+            crate::offload::compact_in_chat(&event.text, MAX_CLOUD_MESSAGE_CHARS), crate::attach::for_transcript(&event.attachments)));
     }
     out.push_str(&command_boxes_note(events, me, started, crate::runcmd::is_running));
     out.push_str(&open_requests_note(events, me));
@@ -2247,13 +2247,15 @@ mod tests {
         };
         let without_read = system("claude", &ctx);
         assert!(without_read.contains("You have no tools of your own here"));
-        assert!(!without_read.contains("Use the Read tool only"));
+        assert!(!without_read.contains("Use your file-reading tool only"));
 
         ctx.read_attachments = true;
         let with_read = system("claude", &ctx);
-        assert!(with_read.contains("Use the Read tool only for exact paths named in attachment markers"));
+        assert!(with_read.contains("Use your file-reading tool only for exact paths named in attachment markers"));
         assert!(with_read.contains("ask the human to attach any additional files you need"));
         assert!(!with_read.contains("You have no tools of your own here"));
+        let gemini = system("gemini", &ctx);
+        assert!(gemini.contains("Use your file-reading tool only for exact paths") && !gemini.contains("You have no tools of your own here"));
     }
 
     #[test]
