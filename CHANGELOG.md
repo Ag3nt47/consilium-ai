@@ -6,7 +6,7 @@
 - **Auto-approve on linked computers** — The computer that owns a chat can approve ordinary cloud AI requests while Auto-continue is off. Each computer shows its own Auto-run setting.
 - **Auto-run after restart** — Recent eligible command boxes in a linked chat can resume on the computer that posted them when its current Full capacity grant was already active. Stopping Auto-run or changing the project folder revokes queued work.
 - **Short windows** — The sidebar keeps the Add, Modules and Settings controls visible.
-- **SwitchBlade pilots** — Add a configured local AI to the Council, turn it on or resume it in the current chat from the Harnesses panel. SwitchBlade keeps the task you typed while you get the pilot ready.
+- **SwitchBlade pilots** — Add a configured local AI to the Council, turn it on or resume it in the current chat from the Harnesses panel. SwitchBlade keeps the task you typed while you get the pilot ready. If Ollama’s full model list is slow, Run harness can check the selected model directly.
 - **Gemini attachments** — Gemini can open attached pictures and PDFs with its file-reading tool in Consilium chats.
 
 ## 0.6.1

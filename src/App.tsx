@@ -78,7 +78,7 @@ import {
   type OfflineUpdateStatus,
 } from "./api";
 import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpower";
-import { councilGroups } from "./council-groups.mjs";
+import { councilGroups, switchBladeLocalModels } from "./council-groups.mjs";
 import { ArchivedLocals, useModelStorage } from "./ModelStorage";
 import { RedTeamSection } from "./RedTeamSection";
 import { CouncilSection } from "./CouncilSection";
@@ -4421,7 +4421,9 @@ export default function App() {
     return () => { active = false; };
   }, []);
   const councilList = useMemo(() => councilGroups(configuredMembers, storage.archives), [configuredMembers, storage.archives]);
-  const switchBladePilots = useMemo(() => councilGroups(agents, storage.archives).local, [agents, storage.archives]);
+  const assignedSwitchBladePilot = harnesses.find((harness) => harness.kind === "builtin")?.agent;
+  const switchBladePilots = useMemo(() => switchBladeLocalModels(agents, storage.archives, assignedSwitchBladePilot),
+    [agents, storage.archives, assignedSwitchBladePilot]);
   const members = councilList.ordered;
   const regularArchives = councilList.archived.filter((item) => !item.blue_team && !item.red_team);
   const archivedLocalCount = regularArchives.length;

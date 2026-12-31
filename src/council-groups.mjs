@@ -20,6 +20,20 @@ export function councilGroups(members, archives = []) {
   return { cloud, local, redTeam, blueTeam, archived, ordered: [...cloud, ...local] };
 }
 
+/** Offer one discovery entry per model, while preserving explicitly configured pilots. */
+export function switchBladeLocalModels(agents, archives, assigned) {
+  const { local } = councilGroups(agents, archives);
+  const seen = new Set(local.filter((agent) => agent.member || agent.id === assigned)
+    .map((agent) => agent.ollama_tag && tag(agent.ollama_tag)));
+  return local.filter((agent) => {
+    if (agent.member || agent.id === assigned || !agent.ollama_tag) return true;
+    const model = tag(agent.ollama_tag);
+    if (seen.has(model)) return false;
+    seen.add(model);
+    return true;
+  });
+}
+
 /**
  * Configured local AIs shown in Red Team AI even when switched off or not yet in the Council.
  * Council members take priority over non-member aliases for the same Ollama tag, and archived
