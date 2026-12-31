@@ -22,8 +22,11 @@ async fn a_live_job_owns_the_lock_and_only_its_scoped_turn_tracks_processes() {
         })
         .await;
     assert!(current().is_none());
-    let mut missing = Command::new(path.with_extension("missing"));
-    assert!(lease.spawn(&mut missing).is_err());
+    let missing = Command::new(path.with_extension("missing"));
+    assert!(lease
+        .spawn(missing, &CancellationToken::new())
+        .await
+        .is_err());
     assert!(lease.read().unwrap().is_none());
     drop(lease);
     assert!(Lease::take(&path).unwrap().is_some());
@@ -62,23 +65,34 @@ fn sleeper() -> Command {
     child
 }
 
+// Model an already running program from a previous app, separately from
+// the new Windows job guard that would close it with the lease.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn previous_launch(lease: &Lease, owner: u32) -> Child {
+    let mut receipt = Receipt {
+        owner,
+        nonce: uuid::Uuid::new_v4().to_string(),
+        pid: None,
+        generation: None,
+    };
+    let child = sleeper()
+        .env(MARKER, lease.marker(&receipt))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    receipt.pid = Some(pid);
+    receipt.generation = generation(pid).unwrap();
+    lease.write(&receipt).unwrap();
+    child
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test]
 async fn an_active_owner_is_not_reaped_even_if_the_lock_is_missing() {
     let (folder, path) = fixture();
     let lease = Lease::take(&path).unwrap().unwrap();
-    // Simulate a lost lock independently of the Windows job's kill-on-close behavior.
-    let mut child = lease
-        .launch(
-            &mut sleeper(),
-            Receipt {
-                owner: std::process::id(),
-                nonce: uuid::Uuid::new_v4().to_string(),
-                pid: None,
-                generation: None,
-            },
-        )
-        .unwrap();
+    let mut child = previous_launch(&lease, std::process::id());
     drop(lease);
     super::super::recover_programs(&folder.0);
     let lease = Lease::take(&path).unwrap().unwrap();
@@ -102,17 +116,7 @@ async fn only_the_exact_orphan_with_the_matching_launch_marker_is_stopped() {
     let owner = old.id().unwrap();
     old.kill().await.unwrap();
     drop(old);
-    let mut child = lease
-        .launch(
-            &mut sleeper(),
-            Receipt {
-                owner,
-                nonce: uuid::Uuid::new_v4().to_string(),
-                pid: None,
-                generation: None,
-            },
-        )
-        .unwrap();
+    let mut child = previous_launch(&lease, owner);
     let saved = lease.read().unwrap().unwrap();
     assert_eq!(saved.pid, child.id());
     assert!(saved.generation.is_some());
@@ -165,7 +169,12 @@ async fn only_the_exact_orphan_with_the_matching_launch_marker_is_stopped() {
 async fn an_exited_wrapper_with_a_live_group_member_cannot_release_the_folder() {
     let (_folder, path) = fixture();
     let lease = Lease::take(&path).unwrap().unwrap();
-    let mut leader = lease.spawn(sleeper().process_group(0)).unwrap();
+    let mut command = sleeper();
+    command.process_group(0);
+    let mut leader = lease
+        .spawn(command, &CancellationToken::new())
+        .await
+        .unwrap();
     let group = i32::try_from(leader.id().unwrap()).unwrap();
     let mut member = sleeper()
         .process_group(group)
@@ -186,7 +195,10 @@ async fn an_exited_wrapper_with_a_live_group_member_cannot_release_the_folder() 
 async fn a_windows_worker_is_in_a_private_job_that_closes_with_its_lease() {
     let (_folder, path) = fixture();
     let lease = Lease::take(&path).unwrap().unwrap();
-    let mut child = lease.spawn(&mut sleeper()).unwrap();
+    let mut child = lease
+        .spawn(sleeper(), &CancellationToken::new())
+        .await
+        .unwrap();
     assert!(child.try_wait().unwrap().is_none());
     drop(lease);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -200,4 +212,86 @@ async fn a_windows_worker_is_in_a_private_job_that_closes_with_its_lease() {
     let lease = Lease::take(&path).unwrap().unwrap();
     lease.recover().unwrap();
     assert!(lease.read().unwrap().is_none());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_transient_group_can_exit_on_the_runtime_thread_during_an_offloaded_retry() {
+    let (_folder, path) = fixture();
+    let lease = Lease::take(&path).unwrap().unwrap();
+    let cancel = CancellationToken::new();
+    let mut command = sleeper();
+    command.process_group(0);
+    let mut leader = lease.spawn(command, &cancel).await.unwrap();
+    let group = i32::try_from(leader.id().unwrap()).unwrap();
+    let mut helper = sleeper()
+        .process_group(group)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    leader.kill().await.unwrap();
+    // A synchronous launch would occupy this single-thread runtime until the
+    // group timeout. The second future needs that thread to reap our helper.
+    let (next, ()) = tokio::join!(biased; lease.spawn(sleeper(), &cancel), async {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        helper.kill().await.unwrap();
+    });
+    let mut next = next.unwrap();
+    next.kill().await.unwrap();
+    lease.recover().unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test]
+async fn a_cancelled_worker_does_not_launch_late_from_the_blocking_queue() {
+    let (_folder, path) = fixture();
+    let lease = Lease::take(&path).unwrap().unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let failed = lease.spawn(sleeper(), &cancel).await;
+    assert!(matches!(failed, Err(message) if message == "stopped"));
+    assert!(lease.read().unwrap().is_none());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_windows_wrapper_cannot_start_before_private_job_assignment_and_resume() {
+    let (folder, _) = fixture();
+    let marker = folder.0.join("started");
+    let mut command = Command::new("cmd.exe");
+    command
+        .current_dir(&folder.0)
+        .args([
+            "/D",
+            "/Q",
+            "/C",
+            "echo started>started & set /p consilium_worker_fixture=",
+        ])
+        .stdin(std::process::Stdio::piped());
+    let job = crate::windows_job::Job::prepare_worker(&mut command).unwrap();
+    let mut child = command.spawn().unwrap();
+    assert!(
+        job.resume_worker(&child).is_err(),
+        "an unassigned child must not run"
+    );
+    job.assign_worker(&child).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !marker.exists(),
+        "the wrapper ran before we released its primary thread"
+    );
+    job.resume_worker(&child).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !marker.exists() {
+            assert!(child.try_wait().unwrap().is_none());
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(job);
+    tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
 }

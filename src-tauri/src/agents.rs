@@ -1714,7 +1714,7 @@ async fn execute(
             let mut cmd = crate::isolation::around_turn(cmd, access, dir).await?;
             crate::auto_run::check_cli_launch(access)?;
             if let Some(lease) = &worker {
-                lease.spawn(&mut cmd)?
+                lease.spawn(cmd, cancel).await?
             } else {
                 cmd.spawn().map_err(|e| format!("couldn't start {}: {e}", path.display()))?
             }

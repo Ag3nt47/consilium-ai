@@ -208,7 +208,8 @@ async fn recovery_waits_for_a_live_session_and_blocks_an_unverified_retry() {
     assert_eq!(job.status, Status::NeedsYou);
     assert_eq!(job.steps[0].tries[0].end, End::CutOff);
     assert!(job.note.contains("previous worker"));
-    assert!(act(engine, &id, Act::Delete, "").is_err());
+    assert!(job.note.contains(&format!("workers/{id}.program")));
+    assert_eq!(act(engine, &id, Act::Delete, "").unwrap_err(), job.note);
     let second = start(engine, set.job(&["edit the same folder"])).unwrap().id;
     act(engine, &id, Act::GoOn, "").unwrap();
     set.go();
@@ -219,6 +220,33 @@ async fn recovery_waits_for_a_live_session_and_blocks_an_unverified_retry() {
     std::fs::remove_file(receipt).unwrap();
     set.go();
     assert_eq!(set.rest(&second).await.status, Status::Done);
+}
+
+#[tokio::test]
+async fn a_launch_without_a_pid_names_only_its_local_record_and_stays_on_hold() {
+    let set = set_up(COUNCIL);
+    let engine = &set.bench.engine;
+    let id = start(engine, set.job(&["look"])).unwrap().id;
+    let path = path_of(&engine.data, &id).unwrap();
+    let receipt = path.with_extension("program");
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let bytes = serde_json::to_vec(&json!({
+        "owner": 12345, "nonce": nonce, "pid": null, "generation": null
+    })).unwrap();
+    std::fs::write(&receipt, &bytes).unwrap();
+    recover_programs(&engine.data);
+    set.go();
+    let job = set.rest(&id).await;
+    assert_eq!(job.status, Status::NeedsYou);
+    assert!(job.note.contains(&format!("workers/{id}.program")));
+    assert!(job.note.contains("child processes") && job.note.contains("docs/WORKERS.md"));
+    assert!(!job.note.contains(&nonce));
+    assert!(!job.note.contains(engine.data.to_string_lossy().as_ref()));
+    act(engine, &id, Act::Stop, "").unwrap();
+    assert_eq!(act(engine, &id, Act::Delete, "").unwrap_err(), job.note);
+    assert_eq!(std::fs::read(receipt).unwrap(), bytes);
+    assert!(path.is_file());
+    assert!(set.asked().is_empty());
 }
 
 #[tokio::test]

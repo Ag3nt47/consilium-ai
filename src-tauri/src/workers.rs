@@ -167,10 +167,18 @@ fn has_program(data: &Path, id: &str) -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
-fn remove_idle(path: &Path) -> Result<(), String> {
-    let lease = program::Lease::take(path)?.ok_or("Stop the job first.")?;
-    lease.recover()?;
-    std::fs::remove_file(path).map_err(|_| "There is no such job.")?;
+// The note can also appear in a conversation. Use only the validated job ID,
+// never the profile's absolute path, raw OS error or contents of the launch record.
+fn program_review(id: &str) -> String {
+    format!("Could not verify that the previous worker stopped. Inspect {FOLDER}/{id}.program in Consilium's data folder. \
+        Confirm the worker and its child processes have exited before retrying. If the record is incomplete or has no PID, see docs/WORKERS.md.")
+}
+
+fn remove_idle(data: &Path, id: &str) -> Result<(), String> {
+    let path = path_of(data, id)?;
+    let lease = program::Lease::take(&path)?.ok_or("Stop the job first.")?;
+    lease.recover().map_err(|_| program_review(id))?;
+    std::fs::remove_file(&path).map_err(|_| "There is no such job.")?;
     let _ = std::fs::remove_file(path.with_extension("worker-lock"));
     Ok(())
 }
@@ -265,7 +273,7 @@ fn start(engine: &Arc<Engine>, wanted: Wanted) -> Result<Job, String> {
     save(&engine.data, &job)?;
     for old in all(&engine.data).0.into_iter().filter(Job::finished).skip(KEPT) {
         if !has_program(&engine.data, &old.id) {
-            let _ = remove_idle(&path_of(&engine.data, &old.id)?);
+            let _ = remove_idle(&engine.data, &old.id);
         }
     }
     engine.ui.signal("workers/changed", &json!({ "id": job.id }));
@@ -600,8 +608,8 @@ pub(crate) fn recover_programs(data: &Path) {
         let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else { continue };
         if uuid::Uuid::parse_str(id).is_err() { continue; }
         if let Ok(Some(lease)) = program::Lease::take(&path) {
-            if let Err(why) = lease.recover() {
-                eprintln!("[consilium] worker recovery deferred: {why}");
+            if lease.recover().is_err() {
+                eprintln!("[consilium] {}", program_review(id));
             }
         }
     }
@@ -614,7 +622,7 @@ fn hold_for_program(engine: &Engine, id: &str) -> Result<(), String> {
                 last.end = End::CutOff;
             }
             job.status = Status::NeedsYou;
-            job.note = "Could not verify that the previous worker stopped. Check its program before continuing.".into();
+            job.note = program_review(id);
         }
         Ok(())
     })
@@ -681,7 +689,7 @@ fn act(engine: &Arc<Engine>, id: &str, what: Act, answer: &str) -> Result<(), St
     if what == Act::Delete {
         if running().contains_key(&path) { return Err("Stop the job first.".into()); }
         let _one = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-        remove_idle(&path)?;
+        remove_idle(&engine.data, id)?;
         engine.ui.signal("workers/changed", &json!({ "id": id }));
         return Ok(());
     }

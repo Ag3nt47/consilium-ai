@@ -8,6 +8,7 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 
 const MARKER: &str = "CONSILIUM_WORKER_LAUNCH";
 const UNCERTAIN: &str =
@@ -32,6 +33,13 @@ pub(crate) struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(
+            self.tree
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
         // A concurrent fork may briefly inherit the descriptor before exec.
         // Release the lock explicitly instead of waiting for its last close.
         let _ = self.lock.unlock();
@@ -122,29 +130,37 @@ impl Lease {
             .map_err(|e| format!("Could not retire the worker's launch: {e}"))
     }
 
-    pub(crate) fn spawn(&self, command: &mut Command) -> Result<Child, String> {
-        // A provider can retry inside one step. Never overwrite a previous live launch.
+    /// A provider can retry inside one step. Keep recovery, receipt flushes and OS
+    /// setup off the runtime thread, and retain the lease even if the waiter exits.
+    pub(crate) async fn spawn(
+        self: &Arc<Self>,
+        mut command: Command,
+        cancel: &CancellationToken,
+    ) -> Result<Child, String> {
+        let (lease, cancel) = (self.clone(), cancel.clone());
+        tokio::task::spawn_blocking(move || lease.launch(&mut command, &cancel))
+            .await
+            .map_err(|e| format!("Could not start the worker: {e}"))?
+    }
+
+    fn launch(&self, command: &mut Command, cancel: &CancellationToken) -> Result<Child, String> {
+        if cancel.is_cancelled() {
+            return Err("stopped".into());
+        }
         self.recover()?;
-        let receipt = Receipt {
+        let mut receipt = Receipt {
             owner: std::process::id(),
             nonce: uuid::Uuid::new_v4().to_string(),
             pid: None,
             generation: None,
         };
-        let child = self.launch(command, receipt)?;
-        // Keep descendants of Windows command shims in the private job before
-        // delivering the prompt. Closing its last handle also covers a crash.
         #[cfg(windows)]
-        {
-            let job = crate::windows_job::Job::assign_worker(&child)
-                .map_err(|e| format!("Could not contain the worker's program: {e}"))?;
-            *self.tree.lock().unwrap_or_else(|e| e.into_inner()) = Some(job);
-        }
-        Ok(child)
-    }
-
-    fn launch(&self, command: &mut Command, mut receipt: Receipt) -> Result<Child, String> {
+        let job = crate::windows_job::Job::prepare_worker(command).map_err(|e| e.to_string())?;
         self.write(&receipt)?;
+        if cancel.is_cancelled() {
+            self.clear(&receipt)?;
+            return Err("stopped".into());
+        }
         command
             .env(MARKER, self.marker(&receipt))
             .kill_on_drop(true);
@@ -155,12 +171,25 @@ impl Lease {
                 return Err(format!("Could not start the worker's program: {e}"));
             }
         };
+        // Windows starts suspended. Attach immediately, then record the PID even
+        // on refusal. Returning early drops the owned kill-on-drop child and job.
+        #[cfg(windows)]
+        let assigned = job.assign_worker(&child);
         let pid = child.id().ok_or(UNCERTAIN)?;
         receipt.pid = Some(pid);
-        // Keep the PID even if the OS refuses inspection. It then only allows us to
-        // confirm exit, never to request a stop. A write failure drops the owned child.
+        // A PID without a birth can only confirm exit. It can never authorize a stop.
         receipt.generation = generation(pid).ok().flatten();
         self.write(&receipt)?;
+        if cancel.is_cancelled() {
+            return Err("stopped".into());
+        }
+        #[cfg(windows)]
+        {
+            assigned
+                .and_then(|()| job.resume_worker(&child))
+                .map_err(|e| format!("Could not start the worker in its private job: {e}"))?;
+            *self.tree.lock().unwrap_or_else(|e| e.into_inner()) = Some(job);
+        }
         Ok(child)
     }
 
@@ -172,11 +201,20 @@ impl Lease {
             // The provider leads a private process group. Never signal descendants
             // by number. A surviving wrapper child must prevent an overlapping edit.
             let group = i32::try_from(receipt.pid.ok_or(UNCERTAIN)?).map_err(|_| UNCERTAIN)?;
-            // SAFETY: signal zero only probes the positive process group ID.
-            if unsafe { libc::killpg(group, 0) } == 0
-                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-            {
-                return Err(UNCERTAIN.into());
+            // Reparented children and short-lived helpers can take a moment to leave.
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            loop {
+                // SAFETY: signal zero only probes the positive process group ID.
+                if unsafe { libc::killpg(group, 0) } != 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                        break;
+                    }
+                    return Err(UNCERTAIN.into());
+                }
+                if std::time::Instant::now() >= until {
+                    return Err(UNCERTAIN.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
         self.clear(receipt)
