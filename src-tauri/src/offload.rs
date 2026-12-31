@@ -10,6 +10,7 @@
 //! every turn and the prompt stays identical (and cacheable). Files older than a week are pruned.
 
 use sha2::{Digest, Sha256};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -81,7 +82,7 @@ enum FullText<'a> {
 
 /// `text` cut to about `max` characters. Callers provide the already-counted Unicode length so
 /// even a huge pasted log is scanned once and never copied into a full-size `Vec<char>`.
-fn compact_counted(text: &str, max: usize, chars: usize, full: FullText<'_>) -> String {
+fn compact_counted(text: &str, max: usize, chars: usize, full: FullText<'_>, media: &[Range<usize>]) -> String {
     if chars <= max {
         return text.to_string();
     }
@@ -99,18 +100,31 @@ fn compact_counted(text: &str, max: usize, chars: usize, full: FullText<'_>) -> 
             break;
         }
     }
+    // Expand the gap to cover any media marker crossing a cut. Keep whole markers
+    // in attachment order, outside the error scan (a file might be named error.png).
+    let first = media.partition_point(|r| r.end <= head_end);
+    let last = media.partition_point(|r| r.start < tail_start);
+    let omitted = &media[first..last];
+    if let Some(marker) = omitted.first() { head_end = head_end.min(marker.start); }
+    if let Some(marker) = omitted.last() { tail_start = tail_start.max(marker.end); }
     let head = &text[..head_end];
-    let middle = &text[head_end..tail_start];
     let tail = &text[tail_start..];
     let lines = text.lines().count();
-    let errors: Vec<String> = middle
-        .lines()
+    let mut start = head_end;
+    let errors: Vec<String> = omitted.iter().map(|r| (r.start, r.end))
+        .chain(std::iter::once((tail_start, tail_start)))
+        .flat_map(|(end, next)| {
+            let chunk = &text[start..end];
+            start = next;
+            chunk.lines()
+        })
         .map(str::trim)
         .filter(|l| !l.is_empty() && notable(l))
         .take(MAX_ERROR_LINES)
         .map(|l| format!("  {}", shorten(l, MAX_ERROR_LINE_CHARS)))
         .collect();
-    let left_out = chars - head_len - tail_len;
+    let kept = if omitted.is_empty() { head_len + tail_len } else { head.chars().count() + tail.chars().count() };
+    let left_out = chars - kept;
     let mut note = format!("\n… [{left_out} of {chars} characters ({lines} lines) left out");
     match full {
         FullText::Saved(path, read_with) => note.push_str(&format!(
@@ -125,7 +139,19 @@ fn compact_counted(text: &str, max: usize, chars: usize, full: FullText<'_>) -> 
         note.push_str("\n[lines from the part left out that look like errors:]\n");
         note.push_str(&errors.join("\n"));
     }
-    note.push_str(" …\n");
+    const END: &str = " …\n";
+    if !omitted.is_empty() {
+        let mut room = max.saturating_sub(kept + note.chars().count() + END.chars().count());
+        for range in omitted {
+            let marker = &text[range.clone()];
+            let cost = marker.chars().count();
+            if cost <= room {
+                note.push_str(marker);
+                room -= cost;
+            }
+        }
+    }
+    note.push_str(END);
     format!("{head}{note}{tail}")
 }
 
@@ -139,28 +165,29 @@ pub fn offload(data: Option<&Path>, text: &str, max: usize) -> String {
     let full = saved
         .as_deref()
         .map_or(FullText::Missing, |path| FullText::Saved(path, "with a command box"));
-    compact_counted(text, max, chars, full)
+    compact_counted(text, max, chars, full, &[])
 }
 
-/// Offloads a long cloud-CLI message to a stable file that the CLI can inspect with its native
-/// file or shell tools. Unlike [`compact_in_chat`], the omitted middle is actually recoverable
-/// from the prompt the CLI receives.
-pub fn offload_for_tools(data: &Path, text: &str, max: usize) -> String {
+/// Shorten a cloud prompt, retaining generated media markers (sorted, disjoint byte
+/// ranges) where they fit. Only CLIs with native tools get a saved copy of the full text.
+pub(crate) fn compact_cloud(text: &str, max: usize, data: Option<&Path>, media: &[Range<usize>]) -> String {
     let chars = text.chars().count();
     if chars <= max {
         return text.to_string();
     }
-    let saved = store(data, text);
-    let full = saved
-        .as_deref()
-        .map_or(FullText::Missing, |path| FullText::Saved(path, "with your file or shell tools"));
-    compact_counted(text, max, chars, full)
+    let saved = data.and_then(|dir| store(dir, text));
+    let full = match saved.as_deref() {
+        Some(path) => FullText::Saved(path, "with your file or shell tools"),
+        None if data.is_some() => FullText::Missing,
+        None => FullText::InChat,
+    };
+    compact_counted(text, max, chars, full, media)
 }
 
 /// Compacts only the copy sent to a cloud model. The authoritative text remains in the chat, so
 /// don't describe it as lost merely because no separate offload file was needed.
 pub fn compact_in_chat(text: &str, max: usize) -> String {
-    compact_counted(text, max, text.chars().count(), FullText::InChat)
+    compact_cloud(text, max, None, &[])
 }
 
 #[cfg(test)]
@@ -229,10 +256,32 @@ mod tests {
     }
 
     #[test]
+    fn cloud_compaction_preserves_whole_media_markers_at_both_cuts() {
+        let start = "é".repeat(3_960);
+        let middle = "λ".repeat(4_000);
+        let first = format!("\n\n[error {}]", "α".repeat(100));
+        let last = format!("\n\n[warning {}]", "β".repeat(100));
+        let text = format!("{start}{first}{middle}{last}{start}");
+        let a = start.len();
+        let b = a + first.len() + middle.len();
+        let shown = compact_cloud(&text, 10_000, None, &[a..a + first.len(), b..b + last.len()]);
+        assert!(shown.contains(&format!("{first}{last}")));
+        assert_eq!(shown.matches('α').count(), 100);
+        assert_eq!(shown.matches('β').count(), 100);
+        assert!(shown.chars().count() <= 10_000);
+
+        let large = format!("{start}{middle}{start}");
+        let range = start.len()..start.len() + middle.len();
+        let shown = compact_cloud(&large, 10_000, None, std::slice::from_ref(&range));
+        assert!(!shown.contains('λ'), "an oversized marker must never be split");
+        assert!(shown.chars().count() <= 10_000);
+    }
+
+    #[test]
     fn cloud_cli_compaction_saves_recoverable_text_for_native_tools() {
         let d = temp();
         let text = "log line\n".repeat(1_000);
-        let out = offload_for_tools(&d, &text, 500);
+        let out = compact_cloud(&text, 500, Some(&d), &[]);
         let saved = store(&d, &text).unwrap();
         assert!(out.contains(&saved.display().to_string()));
         assert!(out.contains("with your file or shell tools"));
