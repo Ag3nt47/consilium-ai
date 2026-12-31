@@ -35,7 +35,7 @@ export default function UpgradeProgress() {
             <p className="muted">These tasks are tracked separately from the documents above.</p>
             <ul>
               {followUps.map(({ title, status }, index) => (
-                <li key={index}>{title} · <strong>{status}</strong></li>
+                <li key={index}><h4>{title} · {status}</h4></li>
               ))}
             </ul>
           </div>

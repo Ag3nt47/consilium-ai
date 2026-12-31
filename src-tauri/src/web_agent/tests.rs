@@ -52,7 +52,7 @@ fn serve(other: u16) -> Site {
 }
 
 /// The open browsers are the app's, not one test's, so the tests take turns.
-static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Whether there is a browser to try this with. A computer that builds Consilium need not have one.
 fn browser_here() -> bool {

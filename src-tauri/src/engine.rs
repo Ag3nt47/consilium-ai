@@ -141,6 +141,20 @@ struct WatchState {
     shown: HashMap<String, store::LogMark>,
 }
 
+impl WatchState {
+    fn seed_mirror(&mut self, store: &Store, last_seq: impl Fn(&Store, &str) -> u64) {
+        for m in store.list() {
+            let len = store.log_len(&m.id);
+            let last = last_seq(store, &m.id);
+            // An append during the read could pair an old cursor with the new length.
+            // Leave that log for the first poll to replay. The window drops duplicates.
+            if store.log_len(&m.id) == len {
+                self.seen.insert(m.id, (len, last));
+            }
+        }
+    }
+}
+
 /// A turn this process is running.
 #[derive(Clone)]
 struct Running {
@@ -3522,11 +3536,7 @@ don't repeat changes that are already made.",
             let engine = self.clone();
             state = match tokio::task::spawn_blocking(move || {
                 if baseline {
-                    for m in engine.store.list() {
-                        let last = engine.store.last_seq(&m.id);
-                        let len = engine.store.log_len(&m.id);
-                        state.seen.insert(m.id, (len, last));
-                    }
+                    state.seed_mirror(&engine.store, Store::last_seq);
                 } else {
                     engine.watch_once(mirror, &mut state);
                 }
@@ -5460,6 +5470,38 @@ mod tests {
             signalled
         });
         (release, holder)
+    }
+
+    #[test]
+    fn first_watch_poll_replays_only_the_log_that_changed_while_reading_its_cursor() {
+        #[derive(Default)]
+        struct Window(Mutex<Vec<String>>);
+        impl Ui for Window {
+            fn event(&self, event: &Event) { self.0.lock().unwrap().push(event.text.clone()); }
+            fn turn(&self, _: TurnState) {}
+            fn activity(&self, _: &AgentActivity) {}
+        }
+        let folder = crate::test_support::temp("watch-start");
+        let window = Arc::new(Window::default());
+        let engine = Arc::new(Engine::open(&folder.0, window.clone(), Box::new(|_| {})).unwrap());
+        let store = &engine.store;
+        let stable = store.create("Stable").unwrap().id;
+        store.append(&stable, "human", "message", vec![], "already shown").unwrap();
+        let chat = store.create("Changing").unwrap().id;
+        store.append(&chat, "human", "message", vec![], "before").unwrap();
+        let mut state = WatchState::default();
+        state.seed_mirror(store, |store, id| {
+            let last = store.last_seq(id);
+            if id == chat {
+                store.append(id, "human", "message", vec![], "peer append").unwrap();
+            }
+            last
+        });
+        engine.watch_once(true, &mut state);
+        assert_eq!(*window.0.lock().unwrap(), ["before", "peer append"]);
+        window.0.lock().unwrap().clear();
+        engine.watch_once(true, &mut state);
+        assert!(window.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

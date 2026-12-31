@@ -72,6 +72,34 @@ fn cleanup_unlinks_but_never_follows_browser_links() {
     assert!(target.join("keep").exists());
 }
 
+#[test]
+fn preflight_checks_nested_directories_before_removal() {
+    let data = temp("web-agent-deep");
+    let profile = Profile::create(&data.0).unwrap();
+    let nested = profile.path.join("Default").join("Cache");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("keep"), b"file").unwrap();
+    assert!(check_tree(&profile.path, 2).is_err());
+    assert!(nested.join("keep").exists());
+    check_tree(&profile.path, 3).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_the_marker_does_not_transfer_ownership_to_a_replacement_directory() {
+    let data = temp("web-agent-replaced");
+    let profile = Profile::create(&data.0).unwrap();
+    let original = data.0.join("original");
+    fs::rename(&profile.path, &original).unwrap();
+    fs::create_dir(&profile.path).unwrap();
+    fs::rename(original.join(MARKER), profile.path.join(MARKER)).unwrap();
+    let unrelated = profile.path.join("keep");
+    fs::write(&unrelated, b"private").unwrap();
+    assert!(!profile.still_owned().unwrap());
+    assert!(profile.finish().is_err());
+    assert!(unrelated.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn no_profile_or_root_link_is_followed() {
@@ -134,7 +162,13 @@ async fn only_the_abandoned_launch_can_be_closed_on_its_verified_connection() {
                 "Browser.getBrowserCommandLine"
             );
             let reply = json!({"id":1,"result":{"arguments": flags}});
+            // A control packet can arrive during the browser's first response.
+            client.write_all(&[0x89, 1, b'!']).await.unwrap();
             socket::send(&mut client, &reply.to_string()).await.unwrap();
+            let mut pong = [0; 7];
+            client.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong[..2], &[0x8a, 0x81]);
+            assert_eq!(pong[6] ^ pong[2], b'!');
             if !correct {
                 assert!(socket::receive(&mut client, &mut parts).await.is_err());
                 return;
@@ -173,6 +207,7 @@ fn recovery_closes_a_real_browser_only_after_the_owner_exits() {
         eprintln!("skipped: no Chromium browser is installed here");
         return;
     };
+    let _turn = super::super::tests::TURN.blocking_lock();
     struct Guard(Child);
     impl Drop for Guard {
         fn drop(&mut self) {

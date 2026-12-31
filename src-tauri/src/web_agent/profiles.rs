@@ -18,6 +18,7 @@ const CLOSED: &str = "\nclosed";
 pub(super) struct Profile {
     pub path: PathBuf,
     pub session: String,
+    directory: same_file::Handle,
     lease: File,
     closed: bool,
 }
@@ -30,6 +31,30 @@ fn small(file: &File) -> Option<String> {
     let mut text = String::new();
     file.take(257).read_to_string(&mut text).ok()?;
     (text.len() <= 256).then_some(text)
+}
+
+// remove_dir_all unlinks symlinks but would cross a nested mount. Refuse an
+// unexpected directory tree before deleting its contents.
+fn check_tree(path: &Path, remaining: usize) -> io::Result<()> {
+    let depth = remaining.checked_sub(1).ok_or(io::ErrorKind::InvalidData)?;
+    plain(path, true)?;
+    for child in fs::read_dir(path)? {
+        let child = child?;
+        if child.file_type()?.is_dir() {
+            check_tree(&child.path(), depth)?;
+        }
+    }
+    Ok(())
+}
+
+async fn response(stream: &mut tokio::net::TcpStream) -> io::Result<Message> {
+    let mut parts = Vec::new();
+    loop {
+        match socket::receive(stream, &mut parts).await? {
+            Message::Ping(body) => socket::pong(stream, &body).await?,
+            reply => return Ok(reply),
+        }
+    }
 }
 
 pub(super) fn endpoint(profile: &Path) -> Option<(u16, String)> {
@@ -53,6 +78,7 @@ impl Profile {
         let path = root.join(id.to_string());
         fs::create_dir(&path)?;
         plain(&path, true)?;
+        let directory = same_file::Handle::from_path(&path)?;
         let mut lease = File::create_new(path.join(MARKER))?;
         lease.try_lock()?;
         let session = Uuid::new_v4().to_string();
@@ -60,6 +86,7 @@ impl Profile {
         Ok(Self {
             path,
             session,
+            directory,
             lease,
             closed: false,
         })
@@ -71,6 +98,7 @@ impl Profile {
             return None;
         }
         plain(&path, true).ok()?;
+        let directory = same_file::Handle::from_path(&path).ok()?;
         let marker = path.join(MARKER);
         plain(&marker, false).ok()?;
         let lease = File::options().read(true).write(true).open(marker).ok()?;
@@ -84,15 +112,23 @@ impl Profile {
         Some(Self {
             path,
             session: session.to_owned(),
+            directory,
             lease,
             closed: closed.is_some(),
         })
     }
 
     // The folder may have moved, been exchanged or become a link while Chrome ran.
-    fn still_owned(&self) -> io::Result<bool> {
+    fn same_directory(&self) -> io::Result<bool> {
         plain(self.path.parent().ok_or(io::ErrorKind::InvalidInput)?, true)?;
         plain(&self.path, true)?;
+        Ok(self.directory == same_file::Handle::from_path(&self.path)?)
+    }
+
+    fn still_owned(&self) -> io::Result<bool> {
+        if !self.same_directory()? {
+            return Ok(false);
+        }
         let marker = self.path.join(MARKER);
         plain(&marker, false)?;
         Ok(same_file::Handle::from_file(self.lease.try_clone()?)?
@@ -124,8 +160,10 @@ impl Profile {
             let path = child.path();
             let kind = child.file_type()?;
             if kind.is_dir() {
-                plain(&path, true)?;
-                // remove_dir_all does not follow nested symbolic links.
+                check_tree(&path, 64)?;
+                if !self.still_owned()? {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 fs::remove_dir_all(path)?;
             } else if kind.is_symlink() {
                 // Chromium itself uses symlinks for singleton locks on Unix.
@@ -154,7 +192,19 @@ impl Profile {
             if quiet >= 3 && self.still_owned()? {
                 fs::remove_file(self.path.join(MARKER))?;
                 drop(self.lease);
-                return fs::remove_dir(self.path);
+                let result = fs::remove_dir(&self.path);
+                // A final write can race the very last empty check. Recreate a
+                // closed marker only in the exact directory we still hold.
+                if result.is_err()
+                    && plain(&self.path, true).is_ok()
+                    && self.directory == same_file::Handle::from_path(&self.path)?
+                {
+                    let id = self.path.file_name().ok_or(io::ErrorKind::InvalidData)?;
+                    let mut record = File::create_new(self.path.join(MARKER))?;
+                    write!(record, "{} {}{CLOSED}", id.to_string_lossy(), self.session)?;
+                    record.sync_data()?;
+                }
+                return result;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -184,12 +234,22 @@ impl Profile {
             && arguments.iter().any(|arg| arg == "--enable-automation")
     }
 
-    async fn close(&self) -> Option<()> {
+    async fn verified_connection(&self) -> Option<tokio::net::TcpStream> {
         let (port, path) = endpoint(&self.path)?;
-        let mut stream = socket::connect(port, &path).await.ok()?;
+        let mut attempts = 0;
+        let mut stream = loop {
+            match socket::connect(port, &path).await {
+                Ok(stream) => break stream,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused && attempts < 2 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(_) => return None,
+            }
+        };
         let probe = json!({"id": 1, "method": "Browser.getBrowserCommandLine"});
         socket::send(&mut stream, &probe.to_string()).await.ok()?;
-        let Message::Text(reply) = socket::receive(&mut stream, &mut Vec::new()).await.ok()? else {
+        let Message::Text(reply) = response(&mut stream).await.ok()? else {
             return None;
         };
         let reply: Value = serde_json::from_str(&reply).ok()?;
@@ -198,11 +258,17 @@ impl Profile {
         if reply["id"] != 1 || !self.matches(&arguments) || !self.still_owned().ok()? {
             return None;
         }
+        Some(stream)
+    }
 
+    async fn close(&self) -> Option<()> {
+        let mut stream = tokio::time::timeout(Duration::from_secs(2), self.verified_connection())
+            .await
+            .ok()??;
         socket::send(&mut stream, r#"{"id":2,"method":"Browser.close"}"#)
             .await
             .ok()?;
-        let Message::Text(reply) = socket::receive(&mut stream, &mut Vec::new()).await.ok()? else {
+        let Message::Text(reply) = response(&mut stream).await.ok()? else {
             return None;
         };
         let reply: Value = serde_json::from_str(&reply).ok()?;
@@ -210,7 +276,7 @@ impl Profile {
             return None;
         }
         // Wait for the verified browser to disconnect before removing its files.
-        match socket::receive(&mut stream, &mut Vec::new()).await {
+        match response(&mut stream).await {
             Ok(Message::Closed) => Some(()),
             Err(e)
                 if matches!(
@@ -255,7 +321,7 @@ pub(crate) fn recover_profiles(data: &Path) {
             };
             if profile.closed
                 || matches!(
-                    tokio::time::timeout(Duration::from_secs(2), profile.close()).await,
+                    tokio::time::timeout(Duration::from_secs(7), profile.close()).await,
                     Ok(Some(()))
                 )
             {
