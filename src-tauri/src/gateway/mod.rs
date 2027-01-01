@@ -273,7 +273,7 @@ async fn open_tunnel(engine: &Arc<Engine>, id: &str) -> Result<(), String> {
     tunnel::open(program, &path, port).await?;
     // The switch may have been turned off while the program started.
     if live(&engine.data, |live| live.listening) != Some(port) {
-        tunnel::close();
+        tunnel::close_for_port(port);
         return Err("The gateway was closed in the meantime, so the tunnel was closed too.".into());
     }
     let engine_ = engine.clone();
@@ -359,7 +359,7 @@ pub async fn serve(engine: Arc<Engine>) {
                 };
                 tokio::select! { _ = accept(&engine, listener, port) => {} _ = over => {} }
                 live(&engine.data, |live| live.listening = None);
-                tunnel::close();
+                tunnel::close_for_port(port);
             }
             Err(why) => {
                 live(&engine.data, |live| live.problem = why);
