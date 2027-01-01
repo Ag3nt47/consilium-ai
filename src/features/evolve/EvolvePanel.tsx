@@ -6,7 +6,7 @@ import { ApprovalRow, Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Gr
 import type { FeatureContext, PanelProps } from "../registry";
 import { askEvolve, askEvolveMerge, evolveFiles, evolvePatch, evolveView, removeEvolve, said, stopEvolve, type EvolveView } from "./api";
 import { Changes } from "./Changes";
-import { gain, measured, planProblem, runState, tree, type Candidate, type Plan, type Run } from "./runs.mjs";
+import { gain, measured, planProblem, trialInputs, runState, tree, type Candidate, type Plan, type Run } from "./runs.mjs";
 
 type NameOf = (id: string) => string;
 
@@ -50,6 +50,7 @@ function RunView({ run, nameOf, ctx, onClose, onChanged }: { run: Run; nameOf: N
 function NewRun({ view, conversation, nameOf, ctx, onClose }: { view: EvolveView; conversation: string; nameOf: NameOf; ctx: FeatureContext; onClose: () => void }) {
   const [plan, setPlan] = useState<Plan>({ goal: "", files: [], measure: "", reading: "score", better: "lower", rounds: 3, children: 3, agents: view.ready.slice(0, 2) });
   const [file, setFile] = useState(""), [error, setError] = useState(""), [asking, setAsking] = useState(false);
+  const overlap = trialInputs(plan.files, plan.measure, view.checks);
   const { data: files } = useEngine(() => evolveFiles({ conversation }), undefined, [conversation]);
   const set = (change: Partial<Plan>) => setPlan((now) => ({ ...now, ...change }));
   const add = () => {
@@ -89,6 +90,10 @@ function NewRun({ view, conversation, nameOf, ctx, onClose }: { view: EvolveView
         <div className="evolve-choice">{view.ready.map((id) => <label key={id}><input type="checkbox" checked={plan.agents.includes(id)} onChange={(event) => set({ agents: event.target.checked ? [...plan.agents, id] : plan.agents.filter((other) => other !== id) })} />{nameOf(id)}</label>)}</div>
         {!view.ready.length && <p className="kit-note">No AI can answer now.</p>}</fieldset>
       <p className="kit-note evolve-whole">{view.checks.length ? `Each change also has to pass ${view.checks.map((check) => `“${check}”`).join(", ")}.` : "This project has no checks that Consilium knows, so only the measurement decides. A change could then break something nobody notices."} Up to {num(plan.rounds * plan.children)} changes, tried one after another.</p>
+      {overlap.length > 0 && <p role="status" className="kit-note evolve-whole">
+        Review {overlap.join(", ")} before starting. These files may define a check or measurement.
+        Keep the scoring code outside the files the AIs can edit.
+      </p>}
       {error && <p className="kit-error evolve-whole" role="alert">{error}</p>}
       <div className="kit-row evolve-whole"><button type="submit" className="btn primary" disabled={asking}>Ask to start</button><span className="kit-note">You approve the exact commands on a card in the chat.</span></div>
     </form>

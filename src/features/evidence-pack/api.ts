@@ -2,6 +2,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { IN_APP } from "../../api";
 import { command } from "../backend";
 import type { Checked, Pack } from "./packs.mjs";
+import type { Inventory } from "./npm-audit.mjs";
 
 export interface View { packs: Pack[]; fingerprint: string | null; project: string | null; why_not: string | null }
 
@@ -16,6 +17,7 @@ export const makePack = command<{ conversation: string }, string>("evidence_pack
   return id;
 });
 export const checkPack = command<{ id?: string; folder?: string }, Checked>("evidence_pack_check", ({ id }) => ({ good: true, faults: [], signer: FINGERPRINT, ours: !!id, project: "lantern", created_ms: Date.now() - 86_400_000 }));
+export const npmInventory = command<{ id: string }, Inventory>("evidence_pack_npm_inventory", () => ({ packages: [["lantern-demo", "1.0.0"]], other: 1, omitted: 0 }));
 export const copyPack = command<{ id: string; folder: string }, string>("evidence_pack_copy", () => { throw new Error("The demo writes no files."); });
 export const removePack = command<{ id: string }, void>("evidence_pack_remove", ({ id }) => { demo = demo.filter((pack) => pack.id !== id); });
 

@@ -156,18 +156,24 @@ fn active(id: &str) -> bool {
     ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(running, _)| running == id)
 }
 
-/// The number a measurement printed: after the last `SCORE:`, or alone on the last line.
+/// Only the last explicit score counts. A broken final line must not make a
+/// warm-up result or an unrelated trailing number look like a valid score.
 fn printed_score(output: &str) -> Option<f64> {
-    let lines: Vec<&str> = output.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-    let number = |text: &str| text.split_whitespace().next()?.trim_end_matches([',', ';']).parse::<f64>().ok().filter(|value| value.is_finite());
-    lines.iter().rev().find_map(|line| crate::prompt::strip_prefix_ci(line, "SCORE:").and_then(number))
-        .or_else(|| lines.last().and_then(|line| line.parse::<f64>().ok()).filter(|value| value.is_finite()))
+    let mut lines = output.lines().rev().map(str::trim).filter(|line| !line.is_empty()).peekable();
+    let last = *lines.peek()?;
+    let number = match lines.find_map(|line| crate::prompt::strip_prefix_ci(line, "SCORE:")) {
+        Some(raw) => raw.split_whitespace().next()?.trim_end_matches([',', ';']),
+        None => last,
+    };
+    number.parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
 fn middle(mut samples: Vec<f64>) -> Option<Score> {
+    if samples.iter().any(|n| !n.is_finite()) { return None; }
     samples.sort_by(f64::total_cmp);
-    let (first, last) = (samples.first()?, samples.last()?);
-    Some(Score { value: samples[samples.len() / 2], spread: last - first })
+    let spread = samples.last()? - samples.first()?;
+    if !spread.is_finite() { return None; }
+    Some(Score { value: samples[samples.len() / 2], spread })
 }
 
 /// Whether `new` is better by more than the measurements waver. Two that do not waver at all are
@@ -363,7 +369,7 @@ impl Trial {
             Ok(_) => {}
         }
         night_copy::back_to(&self.copy, &base)?;
-        let start = self.measure(SAMPLES).await.map_err(|why| format!("The start could not be measured. {why}"))?;
+        let start = self.measure(&base, SAMPLES).await.map_err(|why| format!("The start could not be measured. {why}"))?;
         self.run.candidates.push(Candidate { number: 0, round: 0, made: Made::Start, parents: vec![], by: String::new(), idea: "The project as it is".into(), commit: base.clone(), score: Some(start), why: None });
         self.run.best = Some(0);
         self.save();
@@ -494,7 +500,7 @@ Begin with one line: IDEA: <what you change and why it should help>. Then write 
             Err(Refused::Failed { check, evidence }) => { one.why = Some(format!("`{check}` fails: {evidence}")); return Ok(()) }
             Ok(_) => {}
         }
-        match self.measure(SAMPLES).await {
+        match self.measure(&one.commit, SAMPLES).await {
             Ok(score) => one.score = Some(score),
             Err(why) if self.stop.is_cancelled() => return Err(why),
             Err(why) => one.why = Some(why),
@@ -511,14 +517,19 @@ Begin with one line: IDEA: <what you change and why it should help>. Then write 
         }
         match self.run.plan.reading {
             Reading::Time => Ok((ran.took.as_secs_f64() * 1000.0 * 10.0).round() / 10.0),
-            Reading::Score => printed_score(&ran.output).ok_or_else(|| "The measurement printed no line “SCORE: <number>”.".into()),
+            Reading::Score => printed_score(&ran.output).ok_or_else(|| "The measurement needs a finite final “SCORE: <number>” or one number alone on its last line.".into()),
         }
     }
 
-    async fn measure(&self, times: usize) -> Result<Score, String> {
+    async fn measure(&self, commit: &str, times: usize) -> Result<Score, String> {
+        // The caller has just restored the first sample. Match the final comparison
+        // on every repeat without charging the reset time to the measured program.
         let mut samples = Vec::with_capacity(times);
-        for _ in 0..times { samples.push(self.sample().await?); }
-        middle(samples).ok_or_else(|| "nothing was measured".into())
+        for at in 0..times {
+            if at > 0 { night_copy::back_to(&self.copy, commit)?; }
+            samples.push(self.sample().await?);
+        }
+        middle(samples).ok_or_else(|| "The measurements have no finite range.".into())
     }
 
     /// The files as `parent` has them, the goal, and what was tried so far.

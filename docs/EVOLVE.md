@@ -13,6 +13,13 @@ The AIs only write text: they have no tools here. What they wrote does run, with
 
 A change can touch neither `.git`, `.github`, `.githooks`, `.husky` and `.consilium` nor the scripts of a `package.json`. Tests and build files are source like any other: if you name one, or your measuring script, an AI can change what it proves. Read the patch before you merge.
 
+The form flags likely test and benchmark files, build manifests and paths named directly
+in a command. It cannot resolve indirect imports or shell expansions. Keep the scoring script
+outside the editable list. Before each repeat, Consilium restores tracked files and clears
+ordinary untracked files in the trial copy. Ignored caches and external state can still
+affect later samples. The last explicit score must be finite. A malformed final score
+discards the result even if the program printed an earlier warm-up score.
+
 A run stops when you press Stop, turn the switch off or close Consilium, or when the freeze controls end the answer it waits for. An AI over its spending limit is not asked. What it had measured stays in the list.
 
 Code: `src-tauri/src/evolve.rs`, `src-tauri/src/candidate.rs`, `src/features/evolve/`. Tests: `evolve_tests.rs`, `candidate_tests.rs`, `tests/evolve.test.mjs`.

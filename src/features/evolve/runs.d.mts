@@ -18,3 +18,4 @@ export function measured(score: Score | null, reading: Plan["reading"]): string;
 export function gain(from: number, to: number, better: Plan["better"]): string;
 export function tree(run: Pick<Run, "candidates" | "best" | "plan">): { nodes: { id: string; label: string; detail: string; tone: Tone }[]; edges: { from: string; to: string }[] };
 export function planProblem(plan: Plan): string;
+export function trialInputs(files: string[], measure: string, checks: string[]): string[];

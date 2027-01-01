@@ -1,7 +1,7 @@
 // What the panel of a trial-and-measurement run says about it.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { gain, measured, planProblem, runState, tree } from "../src/features/evolve/runs.mjs";
+import { gain, measured, planProblem, trialInputs, runState, tree } from "../src/features/evolve/runs.mjs";
 
 const plan = { goal: "Faster", files: ["a.ts"], measure: "node bench.mjs", reading: "score", better: "lower", rounds: 2, children: 2, agents: ["one"] };
 
@@ -35,4 +35,14 @@ test("the form says what is missing before the engine is asked", () => {
   assert.match(planProblem({ ...plan, measure: "a\nb" }), /one line/);
   assert.match(planProblem({ ...plan, agents: [] }), /AI/);
   assert.equal(runState({ state: "something new" }).tone, "plain", "a state that is not known is not called a success");
+});
+
+test("trial setup flags editable checks and direct command inputs, including quoted paths", () => {
+  assert.deepEqual(trialInputs(["src/sum.ts", "tests/sum.rs", "src/sum.spec.ts", "Cargo.toml"], "npm run bench", []),
+    ["tests/sum.rs", "src/sum.spec.ts", "Cargo.toml"]);
+  assert.deepEqual(trialInputs(["Tools/time code.py", "validate.mjs"], 'python ".\\tools\\time code.py"', ["node validate.mjs"]),
+    ["Tools/time code.py", "validate.mjs"]);
+  assert.deepEqual(trialInputs(["src/contest.rs", "sum.js", "src/x[1].ts"], "node checks/assum.jsx", ["tsx src/x[1].ts"]), ["src/x[1].ts"]);
+  assert.deepEqual(trialInputs(["bench/resize.mjs", "benches/resize.rs", "src/bencher.rs"], "", []), ["bench/resize.mjs", "benches/resize.rs"]);
+  assert.deepEqual(trialInputs(["src/output.rs"], "", []), []);
 });

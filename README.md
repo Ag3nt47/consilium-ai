@@ -104,6 +104,12 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.12
+
+- Spending limits show how much of the next reply estimate has a known price. Unpriced usage stays visible, and saving a money limit requires at least one price.
+- Compare a local npm audit report with a verified [evidence pack](docs/EVIDENCE_PACK.md). Add the matching lock file to check exact versions. The report and lock file stay on this computer.
+- [Trial and measurement](docs/EVOLVE.md) flags editable checks, restores the trial copy between measurements and rejects invalid final scores.
+
 ### New in 0.6.11
 
 - Hold incomplete local handoffs for review. A formatting retry cannot close unchecked work or introduce a command.

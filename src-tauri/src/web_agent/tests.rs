@@ -140,7 +140,13 @@ async fn a_browser_can_be_stopped_while_it_is_being_started() {
     for by_switch in [false, true] {
         let (engine, plan) = (bench.engine.clone(), plan_for(&site, "/", ""));
         let run = tokio::spawn(async move { carry_out(&engine, "starting", &plan, true).await });
-        while starting(|all| all.is_empty()) { tokio::time::sleep(Duration::from_millis(1)).await; }
+        // A failed launch must not hold the shared browser-test turn forever.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while starting(|all| !all.iter().any(|(name, _)| name == "starting")) {
+                assert!(!run.is_finished(), "browser launch ended before the cancellation check");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.expect("browser launch did not register for cancellation");
         if by_switch { crate::features::set(&bench.engine.data, SWITCH, false).unwrap(); } else { assert!(stop(Some("starting"))); }
         let why = run.await.unwrap().unwrap_err();
         assert!(why.contains(if by_switch { "switched off" } else { "stopped" }), "{why}");

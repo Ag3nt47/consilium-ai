@@ -4758,6 +4758,7 @@ pub fn run() {
             evidence_pack::evidence_pack_view,
             evidence_pack::evidence_pack_make,
             evidence_pack::evidence_pack_check,
+            evidence_pack::evidence_pack_npm_inventory,
             evidence_pack::evidence_pack_copy,
             evidence_pack::evidence_pack_remove,
             link::hybrid::link_hybrid_view,
