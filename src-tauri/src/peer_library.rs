@@ -7,8 +7,8 @@
 //! AI sees a passage only when the person puts it into a message.
 //!
 //! The same file is often on both computers. A passage that is the same text is shown once, with
-//! every place it stands in. Two that differ a little are two versions of it: the newer is shown,
-//! and the older is named beside it. `compare` lists where two copies of a folder differ.
+//! every place it stands in. Similar passages are shown as newer and older versions only when
+//! all their timestamps establish that order. `compare` lists where two copies of a folder differ.
 //!
 //! Requests and answers travel inside the link's authenticated channel like those of
 //! `peer_processes`. A computer that has the switch off says so; an older version says nothing,
@@ -303,6 +303,14 @@ pub struct Merged {
     pub older: Vec<Place>,
 }
 
+impl Merged {
+    /// Every copy of the displayed text must be newer than every copy of the other text.
+    fn newer_than(&self, other: &Self) -> bool {
+        let earliest = self.also.iter().fold(self.place.modified, |time, place| time.min(place.modified));
+        std::iter::once(&other.place).chain(&other.also).all(|place| place.modified != 0 && place.modified < earliest)
+    }
+}
+
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
@@ -317,7 +325,9 @@ fn alike(a: &str, b: &str) -> bool {
 /// One list from the answers of several computers, each in its own order, this one first. The
 /// same text stands in it once.
 fn merge(answers: Vec<(String, Vec<Passage>)>, most: usize) -> Vec<Merged> {
-    let mut out: Vec<Merged> = Vec::new();
+    // A later answer may supply an identical copy with a conflicting time. Collect all
+    // locations before deciding whether it is safe to hide a different passage.
+    let mut distinct: Vec<Merged> = Vec::new();
     let mut prints: HashMap<Print, usize> = HashMap::new();
     let longest = answers.iter().map(|(_, hits)| hits.len()).max().unwrap_or(0);
     for rank in 0..longest {
@@ -326,29 +336,30 @@ fn merge(answers: Vec<(String, Vec<Passage>)>, most: usize) -> Vec<Merged> {
             let place = Place { computer: computer.clone(), folder: hit.folder.clone(), path: hit.path.clone(), start: hit.start, end: hit.end, modified: hit.modified };
             let print = loose_print(&hit.text);
             if let Some(at) = prints.get(&print) {
-                out[*at].also.push(place);
+                distinct[*at].also.push(place);
                 continue;
             }
-            let version = out.iter().position(|one| one.place.computer != *computer && file_name(&one.place.path) == file_name(&hit.path) && alike(&one.text, &hit.text));
-            match version {
-                Some(at) if out[at].place.modified >= hit.modified => out[at].older.push(place),
-                Some(at) => {
-                    // The newer one is shown. What was the same as the older one is older too.
-                    let one = &mut out[at];
-                    let before = std::mem::replace(&mut one.place, place);
-                    let same = std::mem::take(&mut one.also);
-                    one.older.push(before);
-                    one.older.extend(same);
-                    (one.text, one.heading, one.how) = (hit.text.clone(), hit.heading.clone(), hit.how);
-                    // The old text no longer stands for this result.
-                    prints.retain(|_, known| *known != at);
-                    prints.insert(print, at);
-                }
-                None => {
-                    prints.insert(print, out.len());
-                    out.push(Merged { place, heading: hit.heading.clone(), text: hit.text.clone(), how: hit.how, also: vec![], older: vec![] });
-                }
+            prints.insert(print, distinct.len());
+            distinct.push(Merged { place, heading: hit.heading.clone(), text: hit.text.clone(), how: hit.how, also: vec![], older: vec![] });
+        }
+    }
+    let mut out: Vec<Merged> = Vec::new();
+    for mut candidate in distinct {
+        let version = out.iter_mut().find(|one| {
+            one.place.computer != candidate.place.computer
+                && file_name(&one.place.path) == file_name(&candidate.place.path)
+                && (one.newer_than(&candidate) || candidate.newer_than(one))
+                && alike(&one.text, &candidate.text)
+        });
+        if let Some(one) = version {
+            if candidate.place.modified > one.place.modified {
+                std::mem::swap(one, &mut candidate);
             }
+            one.older.extend(candidate.older);
+            one.older.push(candidate.place);
+            one.older.extend(candidate.also);
+        } else {
+            out.push(candidate);
         }
     }
     out.truncate(most);

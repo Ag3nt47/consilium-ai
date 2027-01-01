@@ -38,6 +38,61 @@ fn the_same_passage_on_two_computers_is_one_result_and_an_older_version_stands_b
 }
 
 #[test]
+fn similar_passages_stay_separate_when_times_are_equal_or_unknown() {
+    let first = "The cobalt installer must be signed before upload.";
+    let second = "The cobalt installer must be signed after upload.";
+    for (here, there) in [(7, 7), (0, 7), (7, 0), (0, 0)] {
+        let found = merge(vec![
+            (String::new(), vec![hit("release.md", first, here)]),
+            ("Laptop".into(), vec![hit("release.md", second, there)]),
+        ], 10);
+        assert_eq!(found.iter().map(|one| one.text.as_str()).collect::<Vec<_>>(), [first, second]);
+        assert!(found.iter().all(|one| one.older.is_empty() && one.also.is_empty()));
+    }
+}
+
+#[test]
+fn every_copy_must_support_the_order_before_a_passage_is_hidden() {
+    let first = "The cobalt installer must be signed before upload.";
+    let second = "The cobalt installer must be signed after upload.";
+    for copy_time in [0, 10, 15] {
+        let copy = ("Desk".into(), vec![hit("release.md", first, copy_time)]);
+        let other = ("Laptop".into(), vec![hit("release.md", second, 10)]);
+        for peers in [[copy.clone(), other.clone()], [other, copy]] {
+            let mut answers = vec![(String::new(), vec![hit("release.md", first, 5)])];
+            answers.extend(peers);
+            let found = merge(answers, 10);
+            assert_eq!(found.len(), 2, "{found:#?}");
+            assert_eq!(found[0].also[0].computer, "Desk");
+            assert_eq!(found[1].text, second);
+            assert!(found.iter().all(|one| one.older.is_empty()));
+        }
+    }
+}
+
+#[test]
+fn ordered_versions_keep_all_locations_before_the_result_limit_is_applied() {
+    let early = "The cobalt installer must be signed before upload.";
+    let middle = "The cobalt installer must be signed after upload.";
+    let latest = "The cobalt installer must be signed during upload.";
+    let found = merge(vec![
+        (String::new(), vec![hit("release.md", early, 1)]),
+        ("Desk".into(), vec![hit("release.md", middle, 3)]),
+        ("Laptop".into(), vec![hit("release.md", latest, 5)]),
+        ("Backup".into(), vec![hit("release.md", early, 2)]),
+        ("Tablet".into(), vec![hit("release.md", latest, 4)]),
+        ("Other".into(), vec![hit("news.md", "Different topic", 6)]),
+    ], 1);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].text, latest);
+    assert_eq!(found[0].place.computer, "Laptop");
+    assert_eq!(found[0].also.iter().map(|p| p.modified).collect::<Vec<_>>(), [4]);
+    let mut older = found[0].older.iter().map(|p| p.modified).collect::<Vec<_>>();
+    older.sort_unstable();
+    assert_eq!(older, [1, 2, 3]);
+}
+
+#[test]
 fn two_copies_of_a_folder_are_compared_file_by_file() {
     let entry = |path: &str, print: &str, modified| Entry { path: path.into(), print: print.into(), modified };
     let found = compared(

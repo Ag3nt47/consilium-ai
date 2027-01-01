@@ -57,7 +57,7 @@ A search asks every linked computer that is connected and has the same switch on
 
 - A project that you ticked stays searchable for linked computers after you go to another chat. It is listed under Folders in every chat, so you can untick it there.
 - The same passage in several places is one result that lists the places.
-- Two versions of the same passage are one result: the newest is shown and the older ones are named under it.
+- For similar passages in files with the same name on different computers, search shows the newer text and lists the older copies only when every timestamp for one text is later than every timestamp for the other. If times are missing, tied or overlap, the texts stay separate in the ranked results. The usual result limit still applies.
 - **Compare copies** counts distinct indexed paths across both folders and reports how many differences are displayed. Each list shows at most 200 paths. A match describes indexed text after collapsing runs of whitespace. Check indentation separately, especially in Python. Skipped files are outside this comparison. Different contents with equal or unavailable modification times appear separately. Computer clocks can disagree, so review the changes before choosing a copy.
 - A peer inventory with more than 6,000 files, duplicate paths, malformed fingerprints or paths that would require shortening or sanitizing is rejected. The comparison changes nothing. The comparison tests use synthetic inventories and cover ties, absent timestamps, invalid entries, the file limit and omitted results. An installed two-computer trial remains open.
 
