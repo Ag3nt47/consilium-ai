@@ -17,3 +17,18 @@ The original file stays untouched. Consilium runs no source code and sends nothi
 - Selecting a revised file with the same name can reuse the previous syntax tree. A preview leaves that tree unchanged. Selecting a new file or changing the declaration invalidates the preview.
 
 Other supported languages still have their outline view. The separate command-line editor in `scripts/symbol-edit.mjs` can write to disk.
+
+## What loads when you open a file
+
+Outlines for languages such as Python use the text parser. A JavaScript or TypeScript outline loads the bundled compiler on first use. Only type checks load the bundled declaration library. These files ship with the app and need no internet connection.
+
+After `npm run build`, run `node scripts/check-outline-worker.mjs` with Playwright and Chromium. The check serves the built assets on loopback, opens a Python and a JavaScript file, then checks a TypeScript error and its correction. It counts uncompressed JavaScript bytes requested by the worker, including the entry point.
+
+| Step | Cumulative bytes in the measured build |
+|---|---:|
+| Python outline | 23,645 |
+| JavaScript outline | 3,527,091 |
+| TypeScript diagnostics | 5,916,923 |
+| Corrected TypeScript draft | 5,916,923 |
+
+The previous worker loaded 5,916,574 bytes on its first request. Total installed size is essentially unchanged. Run `node scripts/check-deferred-panels.mjs` to exercise the search, local AI, process and update panels and confirm that they load after first use.

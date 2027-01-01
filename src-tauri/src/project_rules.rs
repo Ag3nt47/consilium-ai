@@ -24,6 +24,8 @@ const MOST_RULES: usize = 200;
 const MOST_PATTERN: usize = 600;
 /// Findings of one rule in one change. More say nothing new.
 const MOST_EACH: usize = 20;
+/// Maximum number of following added lines a contextual rule can consider.
+const MOST_FOLLOWING: usize = 8;
 /// Longer lines are packed or generated code; only their start is looked at.
 const LINE: usize = 2_000;
 
@@ -44,6 +46,16 @@ pub enum Check {
     /// names changed too.
     Added {
         pattern: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unless: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        without: Vec<String>,
+    },
+    /// A pair of matches on distinct, consecutive additions, possibly with added lines between.
+    AddedContext {
+        pattern: String,
+        then: String,
+        within: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unless: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -139,6 +151,7 @@ struct Ready {
     paths: Vec<Regex>,
     except: Vec<Regex>,
     pattern: Option<Regex>,
+    then: Option<Regex>,
     unless: Option<Regex>,
     without: Vec<Regex>,
 }
@@ -203,14 +216,29 @@ fn ready(rule: &Rule) -> Result<Ready, String> {
     if [&rule.title, &rule.why, &rule.control].iter().any(|text| text.chars().any(char::is_control)) {
         return Err(named("its texts have to be on one line".into()));
     }
+    let then = if let Check::AddedContext { then, within, .. } = &rule.check {
+        if !(1..=MOST_FOLLOWING).contains(within) {
+            return Err(named(format!("within must be between 1 and {MOST_FOLLOWING} lines")));
+        }
+        Some(regex(then).map_err(named)?)
+    } else {
+        None
+    };
     let (pattern, unless, without) = match &rule.check {
-        Check::Added { pattern, unless, without } => (Some(regex(pattern).map_err(named)?), unless.as_deref().map(regex).transpose().map_err(named)?, globs(without).map_err(named)?),
+        Check::Added { pattern, unless, without } | Check::AddedContext { pattern, unless, without, .. } => (
+            Some(regex(pattern).map_err(named)?),
+            unless.as_deref().map(regex).transpose().map_err(named)?,
+            globs(without).map_err(named)?,
+        ),
         Check::Removed { pattern } => (Some(regex(pattern).map_err(named)?), None, vec![]),
         Check::Secret | Check::Touched => (None, None, vec![]),
         Check::Size { lines, .. } if *lines == 0 => return Err(named("the number of lines cannot be 0".into())),
         Check::Size { without, .. } => (None, None, globs(without).map_err(named)?),
     };
-    Ok(Ready { rule: rule.clone(), paths: globs(&rule.paths).map_err(named)?, except: globs(&rule.except).map_err(named)?, pattern, unless, without })
+    if then.is_some() && pattern.iter().chain(&then).any(|p| p.is_match("")) {
+        return Err(named("pattern and then must not match empty text".into()));
+    }
+    Ok(Ready { rule: rule.clone(), paths: globs(&rule.paths).map_err(named)?, except: globs(&rule.except).map_err(named)?, pattern, then, unless, without })
 }
 
 /// Reads a set of rules, whole or not at all.
@@ -316,7 +344,7 @@ pub fn load(data: &Path, project: &Path) -> Rules {
 pub fn only_for_changes(rule: &Rule) -> bool {
     match &rule.check {
         Check::Size { .. } | Check::Removed { .. } => true,
-        Check::Added { without, .. } => !without.is_empty(),
+        Check::Added { without, .. } | Check::AddedContext { without, .. } => !without.is_empty(),
         Check::Touched => rule.id == "rules-changed",
         Check::Secret => false,
     }
@@ -331,6 +359,36 @@ fn excerpt(line: &str) -> String {
 
 fn start(line: &str) -> &str {
     &line[..line.floor_char_boundary(LINE)]
+}
+
+/// Walk the numbered additions once. Each opening can produce only one finding and each
+/// closing line consumes the whole window. No surrounding source is joined or retained.
+fn context_hits<'a>(
+    file: &'a File,
+    pattern: &'a Regex,
+    then: &'a Regex,
+    unless: Option<&'a Regex>,
+    within: usize,
+) -> impl Iterator<Item = (&'a str, usize, String)> + 'a {
+    let mut previous = 0usize;
+    let mut remaining = 0usize;
+    file.added.iter().filter_map(move |(at, line)| {
+        if previous.checked_add(1) != Some(*at) {
+            remaining = 0;
+        }
+        previous = *at;
+        // A truncated line could hide a guard. Do not carry a match through it.
+        if line.len() > LINE || unless.is_some_and(|guard| guard.is_match(line)) {
+            remaining = 0;
+            return None;
+        }
+        if remaining > 0 && then.is_match(line) {
+            remaining = 0;
+            return Some((file.path.as_str(), *at, excerpt(line)));
+        }
+        remaining = if pattern.is_match(line) { within } else { remaining.saturating_sub(1) };
+        None
+    })
 }
 
 impl Rules {
@@ -389,6 +447,13 @@ impl Rules {
                         ready.pattern.as_ref().is_some_and(|p| p.is_match(line)) && !ready.unless.as_ref().is_some_and(|p| p.is_match(line))
                     }).map(|(at, line)| (file.path.as_str(), *at, excerpt(line))).take(MOST_EACH));
                 },
+                Check::AddedContext { within, .. } => {
+                    if let (Some(pattern), Some(then)) = (&ready.pattern, &ready.then) {
+                        hits.extend(about.iter().flat_map(|file| {
+                            context_hits(file, pattern, then, ready.unless.as_ref(), *within)
+                        }).take(MOST_EACH));
+                    }
+                }
             }
             found.extend(hits.into_iter().take(MOST_EACH).map(|(path, line, excerpt)| Finding {
                 rule: ready.rule.id.clone(), title: ready.rule.title.clone(), severity: ready.rule.severity, control: ready.rule.control.clone(),

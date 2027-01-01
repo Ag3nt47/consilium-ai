@@ -120,6 +120,9 @@ fn no_profile_or_root_link_is_followed() {
 // Exercise the actual handshake and both CDP messages without requiring a Chrome download.
 #[tokio::test]
 async fn only_the_abandoned_launch_can_be_closed_on_its_verified_connection() {
+    // Share the browser-test turn before starting the clock. In particular, do
+    // not race an installed Chromium launch while handing over the profile lock.
+    let _turn = super::super::tests::TURN.lock().await;
     for correct in [false, true] {
         let data = temp("web-agent-orphan");
         let browser = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -140,9 +143,20 @@ async fn only_the_abandoned_launch_can_be_closed_on_its_verified_connection() {
         .unwrap();
         drop(profile); // Simulate a crash releasing the lifetime lock.
         let root = data.0.clone();
-        let recover = tokio::task::spawn_blocking(move || recover_profiles(&root));
-        let fake = async {
-            let (mut client, _) = browser.accept().await.unwrap();
+        let mut recover = tokio::task::spawn_blocking(move || recover_profiles(&root));
+        // Give the real identity probe and shutdown their separate budgets.
+        // Fail immediately if recovery returned without contacting this profile.
+        let (mut client, _) = tokio::select! {
+            result = &mut recover => {
+                result.expect("profile recovery crashed");
+                panic!("recovery skipped the abandoned profile (matching launch: {correct})");
+            }
+            result = tokio::time::timeout(VERIFY, browser.accept()) => {
+                result.expect("recovery did not connect to the test browser").unwrap()
+            }
+        };
+        let profile_path = path.clone();
+        let fake = async move {
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
                 request.push(client.read_u8().await.unwrap());
@@ -194,11 +208,13 @@ async fn only_the_abandoned_launch_can_be_closed_on_its_verified_connection() {
             fs::create_dir_all(path.join("Default")).unwrap();
             fs::write(path.join("Default/Preferences"), b"last write").unwrap();
         };
-        tokio::time::timeout(Duration::from_secs(8), fake)
-            .await
-            .unwrap();
-        recover.await.unwrap();
-        assert_eq!(path.exists(), !correct);
+        tokio::time::timeout(VERIFY + SHUTDOWN + Duration::from_secs(5), async {
+            let ((), result) = tokio::join!(fake, recover);
+            result.expect("profile recovery crashed");
+        })
+        .await
+        .expect("profile verification, shutdown or final cleanup stalled");
+        assert_eq!(profile_path.exists(), !correct);
     }
 }
 

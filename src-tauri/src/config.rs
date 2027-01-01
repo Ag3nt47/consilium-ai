@@ -119,6 +119,10 @@ pub struct Council {
     /// `handover_log`). Off unless the person turns it on.
     #[serde(default)]
     pub handover_log: bool,
+    /// Random scope for pairing replies within a single opt-in period. Older
+    /// continuously enabled profiles have no scope until the next opt-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) handover_log_session: Option<String>,
     /// Keep a line for every turn a local AI takes, to see why it did well or badly (see
     /// `local_work_log`). On by default, including for existing installs; the log stays on this
     /// computer.
@@ -162,6 +166,15 @@ pub struct Council {
 }
 
 impl Council {
+    fn stop_handover_log(&mut self) {
+        self.handover_log = false;
+        self.handover_log_session = None;
+    }
+
+    pub(crate) fn logging_enabled(&self) -> bool {
+        self.handover_log && self.handover_log_session.as_ref().is_none_or(|id| uuid::Uuid::parse_str(id).is_ok())
+    }
+
     pub fn local_ai_priority(&self) -> Vec<String> {
         let mut priority = Vec::new();
         if let Some(favorite) = &self.local_ai_favorite {
@@ -225,6 +238,7 @@ impl Default for Council {
             project_memory: true,
             local_mode: crate::local_focus::Mode::Code,
             handover_log: false,
+            handover_log_session: None,
             local_work_log: true,
             live_replies: true,
             guides_on_demand: true,
@@ -257,6 +271,9 @@ impl Config {
         Ok(crate::saved::read_json::<Council>(path)?.map(|mut c| {
             c.members.retain(|m| crate::agents::by_id(m).is_some());
             c.members.dedup();
+            if !c.logging_enabled() || !crate::handover_log::direct_settings(path) {
+                c.stop_handover_log();
+            }
             c
         }))
     }
@@ -266,6 +283,9 @@ impl Config {
     fn current(&self) -> std::sync::MutexGuard<'_, Council> {
         let mut c = self.council.lock().unwrap();
         let mut last = self.fault.lock().unwrap();
+        // Cached preferences are a fallback for display. Consent must come from
+        // a readable saved council, including when an unrelated setting is saved.
+        c.stop_handover_log();
         *last = match Self::read(&self.path) {
             Ok(saved) => {
                 if let Some(saved) = saved { *c = saved; }
@@ -463,13 +483,29 @@ impl Config {
     }
 
     fn save(&self, c: &Council) -> Result<(), String> {
-        // `c` was made from what `current` last read, which may not be what is in the file.
-        match *self.fault.lock().unwrap() {
-            Some(Fault::NotUnderstood) => crate::saved::keep_aside(&self.path)?,
-            Some(fault) => return Err(fault.of(&self.path)),
-            None => {}
+        self.save_checked(c, c)
+    }
+
+    /// All processes compare consent under the same short settings lock. Ordinary
+    /// preference saves never hold the log writer lock or change the opt-in period.
+    fn save_checked(&self, expected: &Council, next: &Council) -> Result<(), String> {
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(self.path.with_added_extension("lock")).map_err(|e| e.to_string())?;
+        lock.try_lock().map_err(|_| "Settings are busy. Try again in a moment.")?;
+        let changed = "Hand-over logging changed. Review Settings and try again.";
+        match (*self.fault.lock().unwrap(), Self::read(&self.path)) {
+            (Some(fault @ Fault::Unavailable(_)), _) => return Err(fault.of(&self.path)),
+            (Some(Fault::NotUnderstood), Err(Fault::NotUnderstood)) => crate::saved::keep_aside(&self.path)?,
+            (_, Err(fault)) => return Err(fault.of(&self.path)),
+            (Some(Fault::NotUnderstood), Ok(_)) => return Err(changed.into()),
+            (None, Ok(saved)) => {
+                let actual = saved.as_ref().map_or((false, None), |s| (s.handover_log, s.handover_log_session.as_deref()));
+                if actual != (expected.handover_log, expected.handover_log_session.as_deref()) {
+                    return Err(changed.into());
+                }
+            }
         }
-        let mut saved = c.clone();
+        let mut saved = next.clone();
         saved.super_harness_version = "";
         let data = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
         crate::store::write_atomic(&self.path, &data).map_err(|e| e.to_string())
@@ -588,10 +624,16 @@ impl Config {
     }
 
     pub fn set_handover_log(&self, on: bool) -> Result<Council, String> {
+        let data = self.path.parent().ok_or("Missing settings folder.")?;
+        std::fs::create_dir_all(data).map_err(|e| e.to_string())?;
+        let _lease = crate::handover_log::lease(data).map_err(|e| e.to_string())?;
         let mut c = self.current();
         let mut next = c.clone();
+        if next.handover_log != on {
+            next.handover_log_session = on.then(|| uuid::Uuid::new_v4().to_string());
+        }
         next.handover_log = on;
-        self.save(&next)?;
+        self.save_checked(&c, &next)?;
         *c = next.clone();
         Ok(next)
     }
@@ -755,6 +797,51 @@ mod tests {
 
     fn temp() -> PathBuf {
         std::env::temp_dir().join(format!("consilium-council-{}.json", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn an_unrelated_save_cannot_restore_consent_after_deletion_or_damage() {
+        let dir = temp();
+        let file = dir.join("council.json");
+        let config = Config::load(file.clone());
+        config.set_handover_log(true).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let saved = config.set_live_replies(false).unwrap();
+        assert!(!saved.handover_log && saved.handover_log_session.is_none());
+        assert!(!Config::load(file.clone()).get().handover_log);
+
+        config.set_handover_log(true).unwrap();
+        let incomplete = r#"{"handover_log":true}"#;
+        std::fs::write(&file, incomplete).unwrap();
+        assert!(!config.get().handover_log);
+        config.set_live_replies(true).unwrap();
+        assert!(!Config::load(file).get().handover_log);
+        assert_eq!(std::fs::read_to_string(dir.join("council.json.unreadable")).unwrap(), incomplete);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stale_save_cannot_cross_opt_in_periods_or_overwrite_a_busy_profile() {
+        let dir = temp();
+        let file = dir.join("council.json");
+        let first = Config::load(file.clone());
+        let second = Config::load(file.clone());
+        let stale = first.set_handover_log(true).unwrap();
+        second.set_handover_log(false).unwrap();
+        assert!(first.save(&stale).is_err());
+        assert!(!second.get().handover_log);
+        let current = second.set_handover_log(true).unwrap();
+        assert_ne!(current.handover_log_session, stale.handover_log_session);
+        assert!(first.save(&stale).is_err());
+        assert_eq!(second.get().handover_log_session, current.handover_log_session);
+
+        let lock = std::fs::OpenOptions::new().read(true).write(true)
+            .open(file.with_added_extension("lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert!(first.set_live_replies(false).is_err());
+        drop(lock);
+        assert_eq!(first.set_live_replies(false).unwrap().handover_log_session, current.handover_log_session);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -8,6 +8,9 @@
 - [Reviewed mentor lessons](docs/WORK_CHECKS.md) can match by meaning using messages already indexed on this computer.
 - Generate edge cases from wide tables without padding each short row. Review the copied field names before sharing results.
 - [Deployment checks](docs/DEPLOYMENT_GATES.md) now flag skipped and missing Node tests even when the test process exits successfully.
+- Turn on [Check as I type](docs/LANGUAGE_FEEDBACK.md) for local JavaScript and TypeScript drafts. [Source outlines](docs/SOURCE_OUTLINE.md) load the compiler only when needed.
+- Use [project rules](docs/CHANGE_REVIEW.md) to flag related changes across nearby lines.
+- Clearing the [hand-over log](docs/local-ai-training/README.md) or switching it off prevents future replies from being matched to earlier entries.
 
 ## 0.6.10
 
