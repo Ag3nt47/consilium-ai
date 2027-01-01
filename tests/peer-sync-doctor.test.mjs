@@ -87,6 +87,55 @@ test("an old packet is reported with its age and kind, not as stopped delivery, 
   }
 });
 
+function inspectInboxFixture(t, contents) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sync-doctor-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(path.join(dir, "link"));
+  writeFileSync(path.join(dir, "link", "link.json"), "{}");
+  const file = path.join(dir, "link", "inbox.jsonl");
+  writeFileSync(file, contents);
+  const report = inspectDurableState(dir);
+  assert.deepEqual(readFileSync(file), Buffer.from(contents));
+  assert.doesNotMatch(JSON.stringify(report), /private-marker/);
+  return report;
+}
+
+test("malformed complete inbox lines block compaction even with a separate interrupted tail", t => {
+  const report = inspectInboxFixture(t, '{"id":"one"}\r\n \t\r\n{"private-marker":\n{"id":"two"}\n{"id":');
+  assert.equal(report.inboxRecords, 2);
+  assert.equal(report.invalidInboxRecords, 2);
+  assert.equal(report.interruptedInboxTail, true);
+  assert.match(report.problems.join("\n"), /1 .*inbox.*compaction/);
+  assert.match(report.warnings.join("\n"), /interrupted inbox record/);
+});
+
+test("a final newline makes malformed JSON a persistent problem, never a tail warning", t => {
+  const report = inspectInboxFixture(t, '{"private-marker":\n');
+  assert.equal(report.invalidInboxRecords, 1);
+  assert.equal(report.interruptedInboxTail, false);
+  assert.equal(report.problems.length, 1);
+  assert.deepEqual(report.warnings, []);
+});
+
+test("even parseable JSON without a newline is outside the startup replay prefix", t => {
+  const report = inspectInboxFixture(t, '{"id":"private-marker"}');
+  assert.equal(report.inboxRecords, 0);
+  assert.equal(report.invalidInboxRecords, 1);
+  assert.equal(report.interruptedInboxTail, true);
+  assert.deepEqual(report.problems, []);
+  assert.match(report.warnings.join("\n"), /newline/);
+});
+
+test("invalid UTF-8 inside a quoted inbox field cannot silently become a replacement character", t => {
+  const report = inspectInboxFixture(t, Buffer.concat([
+    Buffer.from('{"id":"private-marker'), Buffer.from([0xff]), Buffer.from('"}\n{"id":"café"}\n'),
+  ]));
+  assert.equal(report.inboxRecords, 1);
+  assert.equal(report.invalidInboxRecords, 1);
+  assert.equal(report.problems.length, 1);
+  assert.deepEqual(report.warnings, []);
+});
+
 async function loopback(t, handler) {
   const server = net.createServer(socket => {
     socket.on("error", () => socket.destroy());
