@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { LinkPeer, LinkStatus } from "./api";
-import { deviceMatches, linkSummary, updateLinkHistory, type DeviceFilter, type LinkChange } from "./device-manager.mjs";
+import { linkSummary, type DeviceFilter } from "./device-manager.mjs";
+import { findDevices } from "./link-monitor.mjs";
 import "./device-manager.css";
 
 export type LinkView = "devices" | "lan" | "setup";
@@ -32,14 +33,15 @@ export function LinkNavigation({ status, view, onChange }: {
   );
 }
 
-export function DeviceManager({ peers, onPair, renderPeer }: {
+export function DeviceManager({ peers, scope, onPair, renderPeer }: {
+  scope: string;
   peers: LinkPeer[];
   onPair: () => void;
   renderPeer: (peer: LinkPeer) => ReactNode;
 }) {
   const [filter, setFilter] = useState<DeviceFilter>("all");
   const [search, setSearch] = useState("");
-  const visible = new Set(peers.filter((peer) => deviceMatches(peer, filter, search)));
+  const visible = new Set(findDevices(peers, search, filter));
   return (
     <section className="device-manager" aria-label="Device Manager">
       <div className="row between align-center wrap">
@@ -59,6 +61,22 @@ export function DeviceManager({ peers, onPair, renderPeer }: {
               <option value="queued">With queued packets</option>
             </select>
           </div>
+          {visible.size > 1 && (
+            <details className="device-jump small">
+              <summary>Jump to a computer</summary>
+              {Array.from(visible, (peer) => (
+                <button key={peer.node_id} type="button" className="btn small ghost"
+                  aria-label={`Manage ${peer.name} (${peer.node_id})`}
+                  onClick={() => {
+                    const card = document.getElementById(scope + "-peer-" + peer.node_id);
+                    card?.focus({ preventScroll: true });
+                    card?.scrollIntoView({ block: "start" });
+                  }}>
+                  {peer.name} · {peer.node_id.slice(0, 10)}
+                </button>
+              ))}
+            </details>
+          )}
           {!visible.size && <p className="muted small" role="status">
             No matching computers.{" "}
             <button type="button" className="link" onClick={() => { setFilter("all"); setSearch(""); }}>Clear filters</button>
@@ -70,37 +88,6 @@ export function DeviceManager({ peers, onPair, renderPeer }: {
             ))}
           </div>
         </>
-      )}
-    </section>
-  );
-}
-
-export function LanActivity({ status }: { status: LinkStatus }) {
-  const previous = useRef<LinkStatus | null>(null);
-  const [history, setHistory] = useState<LinkChange[]>([]);
-  useEffect(() => {
-    const before = previous.current;
-    previous.current = status;
-    const time = Date.now();
-    setHistory((entries) => updateLinkHistory(entries, before, status, time));
-  }, [status]);
-
-  return (
-    <section aria-label="LAN activity" className="lan-activity small">
-      <div className="row between align-center wrap">
-        <strong>Network activity</strong>
-        <button type="button" className="btn small ghost" disabled={!history.length}
-          onClick={() => setHistory([])}>Clear activity</button>
-      </div>
-      <p className="muted">Last 40 changes observed during this session. Checked every 5 seconds.</p>
-      {!history.length ? <p>No changes observed.</p> : (
-        <ol>
-          {history.map(({ time, device, message }, index) => <li key={index}>
-            <time>{new Date(time).toLocaleTimeString()}</time>
-            <span>{device}</span>
-            <span>{message}</span>
-          </li>)}
-        </ol>
       )}
     </section>
   );

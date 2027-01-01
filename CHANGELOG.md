@@ -1,12 +1,22 @@
 # Changelog
 
-## 0.6.6
+## 0.6.7
 
 - **Local AI edits** — With read access, focused local models can propose a text replacement in a project file. Consilium checks the original lines and file revision. The change uses the normal command review process.
 - **Offline diagnostics** — Check up to 16 selected JavaScript or TypeScript files together in Settings → Tools → Offline skills. Jump to an error, try a correction in memory and check again.
 - **Linked projects** — Copy a received bundle into a separate project folder with its assets and share revisions back. Copying validates the received version and leaves existing files alone.
 - **Device Manager and LAN console** — Filter paired devices, inspect delivery queues, run connection tests and send notes with a separate draft for each recipient.
 - **Audit log** — Compare loaded records with a linked computer by exchanging receipts. Differences do not trigger any action. See [audit comparison](docs/AUDIT_RECEIPTS.md).
+- **Streaming cards** — Long drafts reuse the last fourteen safe cuts, avoiding repeated scans of earlier rows.
+
+## 0.6.6
+
+- **Quick summon** — Enable a floating prompt in Settings to add a note to the current draft from another app. The note waits for review in the composer.
+- **Linked computers** — Find a paired device by name, ID or route. The LAN console shows delivery queues, recent connection changes and notes.
+- **Project search** — Project ignore rules and generated-file exclusions now apply before indexing. A changed ignore list invalidates previously cached results.
+- **Source outlines** — Reload a revised JavaScript or TypeScript file to reuse unchanged parts of the syntax tree. Replacements with identical timestamps are checked by content.
+- **Proposed updates** — The optional CI watchdog drafts a local repair plan for failing checks, then validates the revision again before approved work begins.
+- **Linux** — Updated zbus and zbus_macros to 5.19.3 for RUSTSEC-2026-0752.
 
 ## 0.6.5
 

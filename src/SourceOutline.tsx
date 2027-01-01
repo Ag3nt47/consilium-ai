@@ -8,6 +8,7 @@ const ACCEPT = [...supportedSourceExtensions, ...textOutlineExtensions].join(","
 export default function SourceOutline({ copyText }: { copyText: (text: string) => Promise<void> }) {
   const worker = useRef<Worker | null>(null);
   const inFlight = useRef(false);
+  const sent = useRef<File | null>(null);
   const [file, setFile] = useState<File>();
   const [scope, setScope] = useState("");
   const [filter, setFilter] = useState("");
@@ -33,7 +34,7 @@ export default function SourceOutline({ copyText }: { copyText: (text: string) =
     clear();
     inFlight.current = true;
     setRunning(true);
-    const firstRequest = worker.current === null;
+    const sendFile = !worker.current || sent.current !== file;
     let parser: Worker;
     try {
       parser = worker.current ?? new Worker(new URL("./source-outline.worker.ts", import.meta.url), { type: "module" });
@@ -71,9 +72,10 @@ export default function SourceOutline({ copyText }: { copyText: (text: string) =
     };
     parser.onerror = failed;
     parser.onmessageerror = failed;
-    const request: OutlineRequest = { ...(firstRequest ? { file } : {}), functionName: scope.trim(), filter: filter.trim() };
+    const request: OutlineRequest = { ...(sendFile ? { file } : {}), functionName: scope.trim(), filter: filter.trim() };
     try {
       parser.postMessage(request);
+      sent.current = file;
     } catch {
       failed();
     }
@@ -91,14 +93,16 @@ export default function SourceOutline({ copyText }: { copyText: (text: string) =
   return (
     <details className="small">
       <summary>Source outline</summary>
-      <p className="muted small">List symbols and line ranges from a file up to 1 MiB: JavaScript, TypeScript, Rust, Python, Go, Java, Kotlin, C#, Swift, C, C++, PHP, CSS, shell, PowerShell, TOML and Markdown. Copy the outline into a task or chat.</p>
+      <p className="muted small">List symbols and line ranges from a file up to 1 MiB: JavaScript, TypeScript, Rust, Python, Go, Java, Kotlin, C#, Swift, C, C++, PHP, CSS, shell, PowerShell, TOML and Markdown. Copy the outline into a task or chat. Select a revised JavaScript or TypeScript file with the same name to update its outline incrementally.</p>
       <input type="file" aria-label="Source file" accept={ACCEPT}
         disabled={running} onChange={(event) => {
-          worker.current?.terminate();
-          worker.current = null;
-          inFlight.current = false;
-          setRunning(false);
-          setFile(event.target.files?.[0]);
+          const next = event.target.files?.[0];
+          if (!next || next.name !== file?.name) {
+            worker.current?.terminate();
+            worker.current = null;
+          }
+          sent.current = null;
+          setFile(next);
           clear();
         }} />
       <div className="row wrap gap-sm">

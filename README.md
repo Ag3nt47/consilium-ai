@@ -104,6 +104,19 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.7
+
+- Local models can propose a specific text edit for review. Consilium checks that the file still matches before applying it.
+- Settings → Tools → Offline skills checks JavaScript and TypeScript drafts together. Inspect a diagnostic, edit in memory and check again.
+- Copy a linked project into a new folder, share revisions back and [compare audit receipts](docs/AUDIT_RECEIPTS.md) between computers.
+
+### New in 0.6.6
+
+- [Quick summon](docs/QUICK_PROMPT.md) can open a floating editor. Enter adds a note to your draft for review.
+- The [device manager and LAN console](docs/LINK_MONITOR.md) show which peer is connected, the route in use and which messages are waiting.
+- [Project search](docs/PROJECT_LIBRARY.md) respects `.consilium/ignore`. Source outline can reuse the unchanged parts of a revised JavaScript or TypeScript file.
+- With [Proposed updates](docs/UPDATE_PROPOSALS.md) enabled, failed GitHub checks create a local repair plan for review before a model starts work.
+
 ### New in 0.6.0
 
 Most of these have a switch, off until you turn it on. The **Control Room**, opened from the sidebar, shows every one with its state. A switch that lets the AIs see or do more asks a second time. The full list is in [CHANGELOG.md](CHANGELOG.md).

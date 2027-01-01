@@ -9,6 +9,7 @@ import { skillResult } from "./skill-result.mjs";
 import { SkillResultCard } from "./SkillResultCard";
 import McpCallBox, { isMcpCall } from "./McpCallBox";
 import { CommandEditDialog } from "./CommandEditDialog";
+import { receiveQuickPrompt } from "./quick-prompt.mjs";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { manualKeys, pollCommandKeys, runTracked, type ManualRun } from "./command-runs.mjs";
@@ -238,13 +239,13 @@ const backdropModes = { rain: "Matrix code rain", static: "Static glass", stealt
 const defaultBackdrop: BackdropPrefs = { enabled: false, mode: "rain", filter: "all", opacity: 22, speed: 100, fps: 30 };
 const nextBackdrop = (mode: BackdropMode): BackdropMode => mode === "rain" ? "static" : mode === "static" ? "stealth" : "rain";
 
-type Prefs = { theme: string; effects: boolean; autoUpdate: boolean; autoApplyUi: boolean; showComposerTools: boolean; bingWallpaper: boolean; dailyTokenWarning: number; backdrop: BackdropPrefs };
+type Prefs = { theme: string; effects: boolean; autoUpdate: boolean; autoApplyUi: boolean; showComposerTools: boolean; bingWallpaper: boolean; dailyTokenWarning: number; backdrop: BackdropPrefs; floatingPrompt: boolean };
 const PREFS_KEY = "consilium.prefs";
 const REQUEST_FLOOR_KEY = "consilium.request-floor.v2";
 
 function loadPrefs(): Prefs {
   // New installs start in Netrunner; anyone who has already picked a theme keeps it.
-  const defaults: Prefs = { theme: "netrunner", effects: true, autoUpdate: true, autoApplyUi: true, showComposerTools: false, bingWallpaper: true, dailyTokenWarning: 0, backdrop: defaultBackdrop };
+  const defaults: Prefs = { theme: "netrunner", effects: true, autoUpdate: true, autoApplyUi: true, showComposerTools: false, bingWallpaper: true, dailyTokenWarning: 0, backdrop: defaultBackdrop, floatingPrompt: false };
   // Demo mode (README screenshots) uses Netrunner unless ?theme= says otherwise.
   if (!IN_APP) return { ...defaults, theme: knownTheme(demoTheme) ? demoTheme! : "netrunner", autoUpdate: false };
   try {
@@ -2816,7 +2817,8 @@ const DraftBox = memo(
             // Enter that finishes typing an accented or non-Latin character isn't a send.
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              onSend();
+              // Holding Enter while adding a quick prompt must not send it on focus transfer.
+              if (!e.repeat) onSend();
             }
           }}
           rows={3}
@@ -4957,7 +4959,11 @@ export default function App() {
     api.quickSummonAvailable().then((available) => {
       if (!disposed) setQuickSummonAvailable(available);
     }).catch(() => undefined);
-    onQuickSummon(() => draftBox.current?.focus()).then((remove) => {
+    onQuickSummon((note) => {
+      if (disposed) return;
+      const id = receiveQuickPrompt(draftBox.current, note);
+      if (id) void api.quickPromptReceived(id).catch(() => undefined);
+    }).then((remove) => {
       if (disposed) remove();
       else unlisten = remove;
     }).catch(() => undefined);
@@ -4966,6 +4972,13 @@ export default function App() {
       unlisten?.();
     };
   }, []);
+
+  useEffect(() => {
+    if (!IN_APP || !quickSummonAvailable) return;
+    api.setFloatingPrompt(prefs.floatingPrompt === true).catch(() => {
+      setError("Couldn't change the quick-summon shortcut.");
+    });
+  }, [quickSummonAvailable, prefs.floatingPrompt]);
 
   const attachPastedRef = useRef(attachPasted);
   attachPastedRef.current = attachPasted;
@@ -8087,9 +8100,19 @@ export default function App() {
                 <div className="section-label">Keyboard shortcut</div>
             <p className="muted small">
               {quickSummonAvailable
-                ? `Press ${OS === "mac" ? "Command+Option" : "Ctrl+Alt"}+Space to bring Consilium forward and focus the current draft.`
+                ? `Press ${OS === "mac" ? "Command+Option" : "Ctrl+Alt"}+Space to ${prefs.floatingPrompt ? "open a floating prompt. Enter adds text to the current draft for review without sending." : "bring Consilium forward and focus the current draft."}`
                 : "The global quick-summon shortcut is unavailable on this computer."}
             </p>
+            {quickSummonAvailable && (
+              <label className="toggle">
+                <input type="checkbox" checked={prefs.floatingPrompt === true}
+                  onChange={(event) => {
+                    const floatingPrompt = event.target.checked;
+                    setPrefs((p) => ({ ...p, floatingPrompt }));
+                  }} />
+                Use a floating prompt for quick summon
+              </label>
+            )}
             <div className="section-label">Demo</div>
             <p className="muted small">
               Watch Consilium build a 3D T. rex for a video game, or make a short anime film, start to finish. The conversation is scripted; every card, button and file in it is the app itself. Nothing you have here is touched, and the AIs' own work carries on.

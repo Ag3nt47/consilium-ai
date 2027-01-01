@@ -30,7 +30,7 @@ async function demoView(): Promise<ProposalsView> {
   demo = {
     running: null, project: "/projects/image-service", problem: null, ready: ids, checks: ["npm test"],
     subjects: [
-      { title: "GitHub's checks fail: test (windows-latest)", detail: "", source: "checks" },
+      { title: "Fix failed checks at @9a2f1b0 (tests, Windows)", detail: "Reduce the failing assertion to a minimal case. Preserve expectations and timeouts. Compare the affected runners for differences in paths, case and line endings. Reproduce the failure before editing. Rerun the failing check and the full project checks after the fix.", source: "checks" },
       { title: "Say how large an image may be before it is refused", detail: "The limit is in the code and nowhere else.", source: "list" },
     ],
     proposals: [{

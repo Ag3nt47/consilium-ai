@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import "./diagnostic-cases.mjs";
 
 const script = fileURLToPath(new URL("./local-preflight.mjs", import.meta.url));
 

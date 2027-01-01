@@ -76,6 +76,7 @@ pub struct LeftOut {
 /// One folder as it was last read.
 pub struct Folder {
     pub root: PathBuf,
+    patterns: Vec<String>,
     pub files: BTreeMap<String, Arc<Filed>>,
     words: HashMap<String, u32>,
     pub left_out: LeftOut,
@@ -336,11 +337,15 @@ fn list(root: &Path, left_out: &mut LeftOut) -> Vec<String> {
         let here = root.join(&folder);
         // In a Git project, what the project itself ignores is left out too.
         if here.join(".git").exists() {
-            if let Ok(listed) = crate::restore::git(&here, &["-c", "core.fsmonitor=false", "-c", "core.quotepath=off", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]) {
+            // A failed Git listing must not turn into a walk of ignored files.
+            if let Ok(listed) = crate::restore::index_paths(&here) {
                 let before = slashed(&folder);
-                out.extend(listed.split('\0').filter(|name| !name.is_empty() && !name.split('/').any(skipped)).map(|name| format!("{before}{name}")));
-                continue;
+                out.extend(listed.split(|byte| *byte == 0).filter_map(|bytes| std::str::from_utf8(bytes).ok())
+                    .filter(|name| !name.is_empty() && !name.split('/').any(skipped)).map(|name| format!("{before}{name}")));
+            } else {
+                left_out.beyond += 1;
             }
+            continue;
         }
         let Ok(read) = std::fs::read_dir(&here) else { continue };
         for entry in read.flatten() {
@@ -371,6 +376,12 @@ fn skipped(name: &str) -> bool {
 }
 
 impl Folder {
+    /// A local edit to the exclusion list invalidates even a warm chat cache.
+    pub fn rules_current(&self) -> bool {
+        self.patterns == crate::project_ignore::patterns(&self.root)
+    }
+
+
     /// Reads `root`, taking over from `before` every file that has not changed since. None when
     /// nothing has, or when the folder is not there.
     pub fn read(root: &Path, before: Option<&Folder>) -> Option<Folder> {
@@ -378,14 +389,26 @@ impl Folder {
             return None;
         }
         let mut left_out = LeftOut::default();
+        let patterns = crate::project_ignore::patterns(root);
+        let before = before.filter(|old| old.patterns == patterns);
         let mut folder = Folder {
-            root: root.to_path_buf(), files: BTreeMap::new(), words: before.map(|old| old.words.clone()).unwrap_or_default(), left_out,
+            patterns, root: root.to_path_buf(), files: BTreeMap::new(), words: before.map(|old| old.words.clone()).unwrap_or_default(), left_out,
+        };
+        // Compile once per scan. Never keep an older, more permissive index if
+        // a large set of patterns exceeds the regular expression compiler limit.
+        let Ok(excluded) = crate::project_ignore::index_filter(&folder.patterns) else {
+            folder.left_out.beyond = 1;
+            return Some(folder);
         };
         let (mut all, mut changed) = (0, before.is_none());
         for path in list(root, &mut left_out) {
             let name = path.rsplit('/').next().unwrap_or(&path);
             if private_name(name) {
                 left_out.private += 1;
+                continue;
+            }
+            if excluded.is_match(&path) {
+                left_out.large += 1;
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(root.join(&path)) else { continue };
@@ -667,6 +690,35 @@ mod tests {
         crate::restore::git(&data.0.join("app"), &["init", "-q"]).unwrap();
         let folder = Folder::read(&data.0, None).unwrap();
         assert_eq!(best(&folder, "tulip"), [("app/néw file.md".to_string(), 1)]);
+    }
+
+    #[test]
+    fn project_rules_apply_before_indexing_with_and_without_git() {
+        for git in [false, true] {
+            let data = temp(if git { "library-rules-git" } else { "library-rules" });
+            if git {
+                crate::restore::git(&data.0, &["init", "-q"]).unwrap();
+                write(&data.0, ".gitattributes", "made.md linguist-generated\n");
+                write(&data.0, "made.md", "exclude");
+                crate::restore::git(&data.0, &["add", "made.md"]).unwrap();
+            }
+            write(&data.0, ".consilium/ignore", "/data/\n*.dump\nsrc/**/skip?.rs\ncache/\n");
+            for path in ["data/one.md", "notes/two.dump", "src/skip1.rs", "src/lib/skip2.rs", "a/cache/out.md", "go.sum"] {
+                write(&data.0, path, "exclude");
+            }
+            for path in ["a/data/one.md", "src/skip11.rs", "cache.md"] {
+                write(&data.0, path, "cobalt");
+            }
+            let first = Folder::read(&data.0, None).unwrap();
+            assert!(best(&first, "exclude").is_empty(), "{:?}", first.files.keys());
+            assert_eq!(best(&first, "cobalt").len(), 3);
+            assert!(first.rules_current());
+            write(&data.0, ".consilium/ignore", "*.md\n*.rs\n*.dump\n!go.sum\n");
+            assert!(!first.rules_current());
+            let next = Folder::read(&data.0, Some(&first)).unwrap();
+            assert!(best(&next, "cobalt").is_empty());
+            assert_eq!(next.files.keys().collect::<Vec<_>>(), ["go.sum"]);
+        }
     }
 
     #[test]

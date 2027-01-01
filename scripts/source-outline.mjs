@@ -4,7 +4,10 @@ export const SOURCE_LIMIT = 1024 * 1024;
 export const supportedSourceExtensions = new Set([".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]);
 
 export function parseSourceText(ts, file, text) {
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  return checked(ts, ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true));
+}
+
+function checked(ts, source) {
   const diagnostic = source.parseDiagnostics[0];
   if (diagnostic) {
     const { line, character } = source.getLineAndCharacterOfPosition(diagnostic.start ?? 0);
@@ -96,18 +99,43 @@ export function outlineSourceText(ts, file, text, functionName, filter) {
   return outlineSource(ts, parseSourceText(ts, file, text), functionName, filter);
 }
 
+// TypeScript measures positions in UTF-16 code units. Keep a single changed range
+// even for disjoint edits. Never infer equality from the filename, size or timestamp.
+function refreshSource(ts, previous, name, content) {
+  if (!previous || previous.fileName !== name) return parseSourceText(ts, name, content);
+  const old = previous.text;
+  if (old === content) return previous;
+  const common = Math.min(old.length, content.length);
+  let start = 0, tail = 0;
+  while (start < common && old[start] === content[start]) start++;
+  while (tail < common - start && old[old.length - tail - 1] === content[content.length - tail - 1]) tail++;
+  // Whole replacements leave no nodes to salvage. Some versions of the
+  // incremental parser also reject overlapping old node boundaries.
+  if (!start && !tail) return parseSourceText(ts, name, content);
+  // updateSourceFile consumes the old tree. Only retain the checked replacement.
+  const change = { span: { start, length: old.length - start - tail }, newLength: content.length - start - tail };
+  let updated;
+  try {
+    updated = ts.updateSourceFile(previous, content, change);
+  } catch {
+    return parseSourceText(ts, name, content);
+  }
+  return checked(ts, updated);
+}
+
 // One selected file per worker. Filter-only requests reuse its parsed source.
 export function createOutlineSession(ts) {
   let source, text;
   return async ({ file, functionName, filter }) => {
     if (file) {
+      const previous = source;
       source = text = undefined;
       const extension = /\.[^.]+$/.exec(file.name)?.[0]?.toLowerCase() ?? "";
       const other = textLanguage(file.name);
       if (!supportedSourceExtensions.has(extension) && !other) throw new Error("Choose a JavaScript or TypeScript file, or one in another language that is listed here.");
       if (file.size > SOURCE_LIMIT) throw new Error("Choose a source file up to 1 MiB.");
       if (other) text = { name: file.name, content: await file.text() };
-      else source = parseSourceText(ts, file.name, await file.text());
+      else source = refreshSource(ts, previous, file.name, await file.text());
     }
     if (text) return outlineText(text.name, text.content, functionName || undefined, filter || undefined);
     if (!source) throw new Error("Choose a source file before building an outline.");

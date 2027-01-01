@@ -69,7 +69,7 @@ export function LanNotes({ peers, active, recipient, setRecipient }: {
         <select value={recipient} disabled={sending || eligible.length === 0} onChange={(event) => setRecipient(event.target.value)}>
           <option value="">Choose a computer</option>
           {recipient && !selected && <option value={recipient} disabled>Previous computer is unavailable</option>}
-          {eligible.map(({ node_id, name }) => <option key={node_id} value={node_id}>{name} · {node_id.slice(0, 8)}</option>)}
+          {eligible.map(({ node_id, name }) => <option key={node_id} value={node_id}>{name} · {node_id.slice(0, 10)}</option>)}
         </select>
       </label>
       {eligible.length === 0 && <p className="muted small">Connect a computer with LAN notes support to send.</p>}

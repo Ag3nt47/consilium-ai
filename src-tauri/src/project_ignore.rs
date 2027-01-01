@@ -20,7 +20,8 @@ const MOST: usize = 60;
 /// The patterns of the project's own list, and the usual names it wants to see after all.
 fn listed(project: &Path) -> (Vec<String>, Vec<String>) {
     let file = project.join(FILE);
-    let small = std::fs::symlink_metadata(&file).is_ok_and(|about| about.is_file() && about.len() <= LARGEST);
+    let small = file.parent().is_some_and(|dir| std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()))
+        && std::fs::symlink_metadata(&file).is_ok_and(|about| about.is_file() && about.len() <= LARGEST);
     let text = if small { std::fs::read_to_string(&file).unwrap_or_default() } else { String::new() };
     let (mut out, mut back) = (Vec::new(), Vec::new());
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
@@ -41,11 +42,45 @@ fn plain(pattern: &str) -> bool {
         && !pattern.split('/').any(|part| part == "..")
 }
 
+/// The same ordered, bounded list drives both the Git diff and the search index.
+pub(crate) fn patterns(project: &Path) -> Vec<String> {
+    let (own, back) = listed(project);
+    USUAL.into_iter().filter(|name| !back.iter().any(|back| back == name)).map(str::to_owned).chain(own).collect()
+}
+
+/// Notes folders need not have Git. Paths are relative to the chosen folder and
+/// use / even on Windows. A plain name also matches a directory of that name.
+pub(crate) fn index_filter(patterns: &[String]) -> Result<regex::RegexSet, regex::Error> {
+    regex::RegexSet::new(patterns.iter().map(|pattern| {
+        let name = pattern.trim_matches('/');
+        let mut expression = if name.contains('/') || pattern.starts_with('/') { String::from("^") } else { String::from("(?:^|/)") };
+        let mut rest = name;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("**/") {
+                expression.push_str("(?:[^/]+/)*");
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("**") {
+                expression.push_str("(?s:.*)");
+                rest = after;
+            } else {
+                let ch = rest.chars().next().unwrap();
+                match ch {
+                    '*' => expression.push_str("[^/]*"),
+                    '?' => expression.push_str("[^/]"),
+                    _ => expression.push_str(&regex::escape(&ch.to_string())),
+                }
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        expression.push_str(if pattern.ends_with('/') { "/" } else { "(?:/|$)" });
+        expression
+    }))
+}
+
 /// Arguments for Git, after `-- .`, that leave these files out of what it prints.
 pub fn pathspecs(project: &Path) -> Vec<String> {
-    let (own, back) = listed(project);
     let mut out = vec![":(exclude,attr:linguist-generated)".to_owned()];
-    for pattern in USUAL.into_iter().filter(|name| !back.iter().any(|back| back == name)).map(str::to_owned).chain(own) {
+    for pattern in patterns(project) {
         let folder = pattern.ends_with('/');
         let name = pattern.trim_matches('/');
         // "a/b" is meant from the top of the project, "b" anywhere.

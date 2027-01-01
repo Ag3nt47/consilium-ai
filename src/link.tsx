@@ -1,11 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, IN_APP, buildCompare, buildLabel, type BackupWifiOption, type BackupWifiProfile, type Build, type LinkPeer, type LinkStatus, type PeerTestReport, type ProbeSource, type StressReport } from "./api";
 import { later } from "./later";
 import { LinkTransferTrial } from "./LinkTransferTrial";
 import { LanNotes } from "./LanNotes";
-import { DeviceManager, LanActivity, LinkNavigation, type LinkView } from "./DeviceManager";
+import { LanActivity } from "./LinkMonitor";
+import { syncDelayed } from "./link-monitor.mjs";
+import { DeviceManager, LinkNavigation, type LinkView } from "./DeviceManager";
 import { NativeBluetooth } from "./NativeBluetooth";
 import { NativeBluetoothPairing } from "./NativeBluetoothPairing";
 import { OS } from "./platform";
@@ -78,7 +80,7 @@ export function LinkIndicator({ onConnectedCount, onStatus }: { onConnectedCount
   const enabled = status.enabled;
   const peers = status.peers || [];
   const connectedPeers = peers.filter((p) => p.connected);
-  const syncDelayed = (status.sync_pending ?? 0) > 0 && (status.sync_oldest_ms ?? 0) > 10_000;
+  const delayed = syncDelayed(status);
   const knownEndpoints = new Set(peers.flatMap((peer) => peer.addrs ?? []));
   const candidate = enabled && discoveryAlerts
     ? candidates.find((address) => !knownEndpoints.has(address) && !dismissed.includes(address))
@@ -96,7 +98,7 @@ export function LinkIndicator({ onConnectedCount, onStatus }: { onConnectedCount
     state = "idle";
     label = "Not paired";
     mark = "◌";
-  } else if (syncDelayed) {
+  } else if (delayed) {
     state = "idle";
     label = `Recovering chat sync · ${status.sync_pending}`;
     mark = "●";
@@ -112,7 +114,7 @@ export function LinkIndicator({ onConnectedCount, onStatus }: { onConnectedCount
     mark = "●";
   }
 
-  const tip = syncDelayed
+  const tip = delayed
     ? `${status.sync_pending} received chat packet(s) are waiting for the local conversation worker. Consilium will recover them automatically and restart safely if the worker remains stuck.`
     : !enabled
     ? "Multi-computer sync is turned off. Click to configure."
@@ -249,9 +251,19 @@ function LinkFirewallPermission() {
 /** Full multi-computer sync management: pairing codes, network addresses, connected peers, and failover status. */
 export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "" }: { status?: LinkStatus | null; onRefresh?: () => void; pairAddress?: string }) {
   const [status, setStatus] = useState<LinkStatus | null>(initialStatus ?? null);
+  const scope = useId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [view, setView] = useState<LinkView>(initialStatus?.enabled && initialStatus.peers.length && !pairAddress ? "devices" : "setup");
+  const [selectedView, setView] = useState<LinkView | null>(pairAddress ? "setup" : null);
+  const view = selectedView ?? (status?.enabled && status.peers.length ? "devices" : "setup");
+  const openPairing = () => {
+    setView("setup");
+    requestAnimationFrame(() => {
+      const heading = document.getElementById(scope + "-pair");
+      heading?.focus({ preventScroll: true });
+      heading?.scrollIntoView({ block: "start" });
+    });
+  };
   const [recipient, setRecipient] = useState("");
   const [mode, setMode] = useState<"host" | "join">(pairAddress ? "join" : "host");
   // The communication stress test: running, and its last results (also posted in the chat).
@@ -452,7 +464,7 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
   };
 
   const unpair = async (nodeId: string, name: string) => {
-    if (!confirm(`Unpair from ${name}? This removes the shared encryption key.`)) return;
+    if (!confirm(`Unpair from ${name} (${nodeId})? This removes the shared encryption key.`)) return;
     setBusy(true);
     setError(null);
     try {
@@ -554,7 +566,7 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
 
             <LinkNavigation status={status} view={view} onChange={setView} />
             <section className="lan-console" hidden={view !== "lan"} aria-label="LAN Console">
-              <LanNotes peers={peers} active={view === "lan"} recipient={recipient} setRecipient={setRecipient} />
+              <LanNotes key={status.node_id} peers={peers} active={view === "lan"} recipient={recipient} setRecipient={setRecipient} />
               <LanActivity status={status} />
               <strong>Route diagnostics</strong>
               <p className="small muted">The stress test switches the live connection between routes and posts results in chat.</p>
@@ -709,7 +721,7 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
       {OS === "windows" && <BackupWifiSettings />}
       {status.enabled && (
         <>
-          <div className="section-label" style={{ marginTop: "16px" }}>
+          <div id={scope + "-pair"} tabIndex={-1} className="section-label" style={{ marginTop: "16px" }}>
             Pair Another Computer
           </div>
 
@@ -868,8 +880,8 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
       </div>
       {status.enabled && (
         <div hidden={view !== "devices"}>
-          <DeviceManager peers={peers} onPair={() => setView("setup")} renderPeer={(peer) => (
-            <PeerCard peer={peer} mine={status.build} onUnpair={() => unpair(peer.node_id, peer.name)}
+          <DeviceManager peers={peers} scope={scope} onPair={openPairing} renderPeer={(peer) => (
+            <PeerCard id={scope + "-peer-" + peer.node_id} peer={peer} mine={status.build} onUnpair={() => unpair(peer.node_id, peer.name)}
               onMessage={() => { setRecipient(peer.node_id); setView("lan"); }} />
           )} />
           {peers.length > 0 && <LocalModelFit />}
@@ -939,7 +951,7 @@ function BackupWifiSettings() {
   );
 }
 
-function PeerCard({ peer, mine, onUnpair, onMessage }: { peer: LinkPeer; mine?: Build; onUnpair: () => void; onMessage: () => void }) {
+function PeerCard({ id, peer, mine, onUnpair, onMessage }: { id: string; peer: LinkPeer; mine?: Build; onUnpair: () => void; onMessage: () => void }) {
   const [testing, setTesting] = useState(false);
   const [testReport, setTestReport] = useState<PeerTestReport | null>(null);
   const [probeSources, setProbeSources] = useState<ProbeSource[]>([]);
@@ -1050,7 +1062,7 @@ function PeerCard({ peer, mine, onUnpair, onMessage }: { peer: LinkPeer; mine?: 
   };
 
   return (
-    <div className={`peer-card ${statusClass}`}>
+    <div id={id} tabIndex={-1} role="group" aria-label={peer.name} className={`peer-card ${statusClass}`}>
       <div className="row between align-center">
         <div className="row align-center gap-sm">
           <span className={`peer-led ${statusClass}`} title={statusText} />
@@ -1061,7 +1073,7 @@ function PeerCard({ peer, mine, onUnpair, onMessage }: { peer: LinkPeer; mine?: 
                 {routeCount} configured {routeCount === 1 ? "endpoint" : "endpoints"}
               </span>
             </div>
-            <code className="peer-node-id">{peer.node_id.slice(0, 10)}…</code>
+            <code className="peer-node-id" title={peer.node_id}>{peer.node_id.slice(0, 10)}…</code>
           </div>
         </div>
         <div className="row align-center gap-sm">

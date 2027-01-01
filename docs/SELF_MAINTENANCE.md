@@ -22,6 +22,8 @@ Lock files, minified files and whatever Git marks as `linguist-generated` are na
 
 The check of changed files also asks `bash -n`, `gofmt`, `php -l` and `ruby -c`, for files of those kinds, when the program is installed. None of them runs the file. On macOS a script with newer syntax than its bash 3.2 knows is not asked about, and on Windows the bash that only starts Linux is not used.
 
+In Settings → Tools → Offline skills → Source outline, choose an updated JavaScript or TypeScript file and build again. A same-name selection compares the entire text. The worker reuses unchanged syntax where possible, reads a fresh tree for a complete replacement and clears invalid input. Nothing is sent to a provider.
+
 On the command line:
 
 ```
