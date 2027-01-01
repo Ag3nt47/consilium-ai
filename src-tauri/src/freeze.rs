@@ -3,7 +3,7 @@
 //! - Interrupt ends the answer in progress. The AI stays in the conversation.
 //! - Kill also switches the AI off in the conversation until it is started again, and makes sure
 //!   that every program it started is gone, also one that had left its process group.
-//! - Restart ends the answer, waits until it is really gone and asks the AI again.
+//! - Restart ends matching answers and background runs in the chat, then asks the interrupted AIs again.
 //!
 //! They need no switch: they only end things, except for Restart, which is the person's own click.
 
@@ -116,7 +116,7 @@ fn merge_processes(mut first: Vec<Process>, later: Vec<Process>) -> Vec<Process>
 fn chosen(data: &std::path::Path, conversation: Option<&str>, agent: Option<&str>, run: Option<u64>) -> Vec<Arc<Run>> {
     live_runs::all().into_iter().filter(|live| live.data == data && !live.ended())
         .filter(|live| conversation.is_none_or(|id| live.conversation == id))
-        .filter(|live| run.is_none_or(|id| live.id == id) && agent.is_none_or(|id| live.agent == id && live.what == What::Turn))
+        .filter(|live| run.is_none_or(|id| live.id == id) && agent.is_none_or(|id| live.agent == id))
         .collect()
 }
 
@@ -133,10 +133,15 @@ async fn gone(runs: &[Arc<Run>], within: Duration) -> bool {
 pub async fn act(engine: &Arc<Engine>, conversation: Option<&str>, agent: Option<&str>, run: Option<u64>, action: Action) -> Result<Done, String> {
     if action == Action::Restart && run.is_some() { return Err("A command box runs once. Ask the AI for a new one.".into()); }
     let mut runs = chosen(&engine.data, conversation, agent, run);
+    // A single AI's Interrupt and Kill still apply only to its answer. Restart may
+    // also end its current background work in this chat, never a command box or a loose job.
+    runs.retain(|live| match action {
+        Action::Restart => live.what == What::Turn
+            || (live.what == What::Beside && conversation.is_some() && !live.conversation.is_empty()),
+        Action::Interrupt | Action::Kill => agent.is_none() || live.what == What::Turn,
+    });
     // Only its own panel can tell a worker's job from the try it is at: ended here, it would be tried again.
     if run.is_some() && runs.iter().any(|run| run.what == What::Beside) { return Err("This is background work. End it in its own panel, or end everything here.".into()); }
-    // A box cannot be started again, so a restart of the AIs leaves it at work.
-    if action == Action::Restart { runs.retain(|run| run.what == What::Turn); }
     let mut done = Done { ended: runs.len(), ..Done::default() };
     let family = if action == Action::Kill {
         let runs = runs.clone();
@@ -192,7 +197,13 @@ pub async fn act(engine: &Arc<Engine>, conversation: Option<&str>, agent: Option
     }
     if action != Action::Restart { return Ok(done); }
     if !ended { return Err("It has not ended yet, so it was not asked again. Use Kill, then Start.".into()); }
-    if let (Some(conversation), Some(agent), true) = (conversation, agent, again.is_empty()) { again.push((conversation.into(), vec![agent.into()])); }
+    // The panel also uses Restart for "Start again" after Kill. An idle AI or a
+    // background run alone is not an interrupted turn.
+    if let (Some(conversation), Some(agent), true) = (conversation, agent, runs.is_empty()) {
+        if crate::switched::is_chat_off(engine.store.dir(), conversation, agent) {
+            again.push((conversation.into(), vec![agent.into()]));
+        }
+    }
     for (conversation, agents) in again {
         let names = agents.iter().map(|id| crate::prompt::label(id)).collect::<Vec<_>>().join(", ");
         for agent in &agents { if crate::switched::is_chat_off(engine.store.dir(), &conversation, agent) { engine.set_ai_on(&conversation, agent, true)?; } }
