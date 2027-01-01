@@ -14,6 +14,9 @@ use std::io::{Read, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
+#[path = "project_memory_editor.rs"]
+pub(crate) mod notes;
+const NOTE_LIMIT: u64 = 512 * 1024;
 const TEXT_LIMIT: u64 = 2 * 1024 * 1024;
 const HTML_PREVIEW_LIMIT: u64 = 32 * 1024 * 1024;
 const ASSET_LIMIT: u64 = 12 * 1024 * 1024;
@@ -1377,6 +1380,21 @@ fn bounded_read(file: File, limit: u64) -> Result<Vec<u8>, String> {
     read_within_limit(file, limit)
         .map_err(|error| format!("Couldn't read the project file: {error}"))?
         .ok_or_else(|| "The project file is too large for the workspace preview.".to_string())
+}
+
+/// A fixed project note. Reuse preview's validated handle, including the size
+/// check while reading. A directory or a redirect is never a memory file.
+pub(crate) fn memory_note(workspace: &Path, name: &str) -> Option<String> {
+    if !crate::memory_bank::is_note(name) { return None; }
+    let root = workspace.canonicalize().ok()?;
+    let path = root.join(crate::memory_bank::DIR).join(name);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > NOTE_LIMIT {
+        return None;
+    }
+    let checked = confined_file(&root, &path).ok()?;
+    if checked.path != path { return None; }
+    String::from_utf8(read_within_limit(checked.file, NOTE_LIMIT).ok()??).ok()
 }
 
 fn preview_from_bytes(

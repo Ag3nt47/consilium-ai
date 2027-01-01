@@ -14,7 +14,15 @@ Each skill keeps its last ten versions, and you can go back to one. A text that 
 
 The AIs are told the names in the vault and are given the one skill that fits the request. A retired skill is given to nobody.
 
-`skill-vault/INDEX.md` and `index.json` in the data folder list names, summaries, versions, licences and SHA-256 checksums, without the texts. They are made to be shared, but nothing sends them anywhere.
+`skill-vault/INDEX.md` and `index.json` in the data folder list names, summaries, versions, licences and SHA-256 checksums, without the texts. These indexes stay local.
+
+### Public skill index
+
+Open **Settings → Tools → Offline skills → Public skill index**. Search the bundled catalog by name, task or keyword without a connection. Choose a runbook to read its summary and checksum. GitHub links open the current public version, which may differ from this build.
+
+The [published directory](local-skills/README.md) and [JSON catalog](local-skills/index.json) cover only the starter Markdown files listed in `src-tauri/src/skills.rs`. The generator never scans personal runbooks or the vault. Checksums cover the original files with LF line endings, before local tool paths are filled in.
+
+After reviewing a change to a bundled runbook, run `node scripts/public-skills.mjs --write` and review both generated files alongside the change. Run `node scripts/public-skills.mjs --check` to check for drift. The Node test suite runs this check too.
 
 ### Choose automatic skills for each AI
 
@@ -30,9 +38,19 @@ Under **Hand over** you choose skills from the vault, the tool notes that come w
 
 ## Tool wrappers
 
-A wrapper is a small script (`.sh` and `.ps1`) that starts one tool and passes on only the options and commands you ticked. Anything else ends it before the tool starts. If you chose commands, the command has to be the first word. If the tool has commands and you chose none, the wrapper passes on options only. Removing a wrapper retires its skill. The `.sh` script is tested by running it. The `.ps1` script has not been run yet, only its text is tested.
+A wrapper is a small script (`.sh` and `.ps1`) that starts one tool and passes on only the options and commands you ticked. Anything else ends it before the tool starts. Put the selected command first. If the tool has commands and you chose none, the wrapper passes on options only. Removing a wrapper retires its skill.
+
+For Git, you can also select `-C` and a command such as `status`. That allows one directory before the command, as in `-C "my project" status`. The directory must be nonempty and cannot start with a dash. Re-save an older wrapper to pick up this change. Tests run the generated scripts against a temporary Git repository with the available shells. Both `sh` and PowerShell 7.7 passed on Linux.
 
 - **A program on this computer.** Its help is read by running it with `--help` and `--version` in an empty folder, at most ten seconds each. A card asks first and names the exact file and its checksum. Shells, interpreters and the like are not wrapped, because they run anything they are given.
 - **A tool of a project you took apart** with `/deconstruct`. Its options are read from its source (commander, yargs, argparse, click, Go's flag, clap). Nothing of it is run. Only JavaScript and Python tools can be started from their source; build others first and wrap them by name.
 
 Limits: help texts differ, so an option its author left out is missing here too, and the options that belong to one subcommand only are not looked up. A value can still name any file. The wrapper holds back mistakes and is no sandbox, and every run still waits for your approval like any command. Write short options one by one.
+
+### Drafting from pasted help
+
+1. Turn on **Tool wrappers** and open **Draft a wrapper from pasted help**. Paste one program’s plain `--help` output, including its `Usage:` line and an indented commands or options table. Choose **Draft choices**. The draft stays in the open panel. This step runs no program, asks no AI and writes no files.
+2. To preview scripts, use a program you trust that has already been inspected. **Ask to read its help** is a separate action. It runs the program only after you approve its exact file in chat. Once inspected, paste the help again if you closed the panel.
+3. On the matching program, choose **Preview matching choices**. This requires an unsaved wrapper with all boxes clear. Check the selected aliases, edit the choices if needed and review both shell scripts and the skill before choosing **Save this wrapper**.
+
+The draft recognizes `help`, `version`, `status`, `list` and `info`, and a few flags such as `-h, --help` and `--no-color`. The program name and option aliases must match the inspection exactly. Flags that take a value, including Git’s `-C`, still require a manual choice. The draft discards pasted descriptions. A familiar command name doesn't guarantee what the program will do.

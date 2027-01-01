@@ -8,6 +8,7 @@ Keywords: mcp, tool, tools, server, filesystem, lsp, language server, diagnostic
 - Give a tool the smallest reach that does the job: one project folder, not the disk.
 - File and Git tools never offer `rm -rf`, `git push --force`, `git reset --hard` or `git clean` without the human's say.
 - After every edit, read the compiler's or the language server's diagnostics for that file before moving on.
+- In a Consilium checkout, `node scripts/language-feedback.mjs --json FILE` checks JavaScript or TypeScript. Name related files together. IDE hints are separate from errors.
 - For UI work, look at the result: render the page, check the element is there with the right role and name.
 - Before using a library call, check the documentation of the version that is installed, not the newest one.
 - In Consilium a local AI has no MCP servers: use the toolbox (`repo-status`, `project-check`, `ci-status`, `tool-check`, `docs-search`, `page-check`, `edit-file`, `cheat-check`, `hooks-setup`, `sandbox-run`) and command boxes.
@@ -24,6 +25,7 @@ Keywords: mcp, tool, tools, server, filesystem, lsp, language server, diagnostic
 
 ### Compiler and language-server feedback
 
+- **Do:** for the offline TypeScript check, include local imports in your selection. Only selected files and standard library types are available. Verify unresolved imports with the project's own type check.
 - **Do:** after an edit, ask for diagnostics (`cargo check`, `tsc --noEmit`, `pyright`, or the LSP server) and fix what they report in the lines you touched.
 - **Do:** use go-to-definition or `grep -n` to read a function's signature before calling it.
 - **Don't:** run the full build when a type check answers the question.

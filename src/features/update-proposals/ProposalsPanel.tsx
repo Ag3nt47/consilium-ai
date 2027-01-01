@@ -29,7 +29,9 @@ function One({ one, nameOf, ctx, onClose, onChanged }: { one: Proposal; nameOf: 
         {one.after && <li><span className="kit-note">Checks after</span><span className="evolve-why">{one.after}</span></li>}
         {one.commit && <li><span className="kit-note">Review</span><span className="evolve-why">{one.review && one.reviewer ? `${nameOf(one.reviewer)}: ${one.review}` : "No second AI gave a verdict. Read the changes with care."}</span></li>}
       </ul>
-      {one.commit && <Changes read={() => proposalPatch({ id: one.id })} />}
+      {one.commit && <Changes key={`${one.id}:${one.commit}:${one.state}`} title={one.subject.title} commit={one.commit}
+          read={() => proposalPatch({ id: one.id })} askMerge={one.state === "ready" ? () => askProposalMerge({ id: one.id }) : undefined}
+          onRequested={() => { ctx.toast("The card is in the chat."); onClose(); }} />}
       {one.state === "ready" && <div className="kit-row"><button type="button" className="btn primary" onClick={() => void act(askProposalMerge({ id: one.id }), () => { ctx.toast("The card is in the chat."); onClose(); })}>Ask to merge it</button>
         <span className="kit-note">A card with the exact commits comes to the chat.</span></div>}
       {one.outcome.length > 0 && <ul className="evolve-steps" aria-label="How far it is">{one.outcome.map((step) => <li key={step.name}><Badge tone={STEPS[step.state].tone} title={STEPS[step.state].text}>{step.name}</Badge><span>{step.detail}</span></li>)}</ul>}

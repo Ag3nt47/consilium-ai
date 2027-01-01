@@ -1,6 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useState } from "react";
 import rawSkills from "../docs/offline-skills.json?raw";
+import publicSkills from "../docs/local-skills/index.json";
+import { IN_SHELL } from "./demo-guard.mjs";
 import SourceOutline from "./SourceOutline";
 import SourceDiagnostics from "./SourceDiagnostics";
 
@@ -11,6 +14,46 @@ interface Skill {
 }
 
 const skills: Record<string, Skill> = JSON.parse(rawSkills);
+
+function PublicSkills() {
+  const [query, setQuery] = useState("");
+  const [error, setError] = useState("");
+  const words = query.toLowerCase().trim().split(/\s+/);
+  const matches = publicSkills.filter(({ id, title, summary, keywords }) => {
+    const search = [id, title, summary, ...keywords].join(" ").toLowerCase();
+    return words.every((word) => search.includes(word));
+  });
+
+  function browse(file?: string) {
+    const repo = "https://github.com/Ag3nt47/consilium-ai";
+    const url = file ? `${repo}/blob/main/docs/local-skills/${file}` : `${repo}/tree/main/docs/local-skills`;
+    setError("");
+    if (IN_SHELL) void openUrl(url).catch((failure) => setError(String(failure)));
+    else window.open(url, "_blank", "noopener,noreferrer");
+  }
+
+  return (
+    <details>
+      <summary>Public skill index · {publicSkills.length} runbooks</summary>
+      <p className="muted">Search the starter runbooks included in this build. Personal runbooks and vault entries stay private.</p>
+      <div className="row wrap gap-sm">
+        <input type="search" placeholder="Task or keyword" aria-label="Search public skills"
+          value={query} onChange={(event) => setQuery(event.target.value)} />
+        <button type="button" className="link" onClick={() => browse()}>Open index on GitHub</button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {!matches.length && <p role="status">No matching runbooks.</p>}
+      {matches.map((skill) => (
+        <details key={skill.id}>
+          <summary>{skill.title}</summary>
+          <p>{skill.summary}</p>
+          <p className="muted">{skill.file} · {skill.licence} · SHA-256 <code style={{ overflowWrap: "anywhere" }}>{skill.sha256}</code></p>
+          <button type="button" className="link" onClick={() => browse(skill.file)}>Read latest version on GitHub</button>
+        </details>
+      ))}
+    </details>
+  );
+}
 
 function Runbook({ id }: { id: string }) {
   const [content, setContent] = useState<string>();
@@ -72,6 +115,7 @@ export default function OfflineSkills({ copyText }: { copyText: (text: string) =
   return (
     <details className="small">
       <summary>Offline skills</summary>
+      <PublicSkills />
       <p className="muted small">Open a skill to see its instructions. Run the examples from a Consilium source checkout.</p>
       <SourceOutline copyText={copyText} />
       <SourceDiagnostics copyText={copyText} />

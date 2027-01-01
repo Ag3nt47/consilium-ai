@@ -34,7 +34,16 @@ function Library({ ctx, onClose, vaults }: PanelProps & { vaults: boolean }) {
           {view === "search" && <Search ctx={ctx} data={data} linked={linked} vaults={vaults} toFolders={() => setView("folders")} />}
           {view === "documents" && !vaults && <DocumentSearch ctx={ctx} key={ctx.conversation} />}
           {view === "folders" && <Folders ctx={ctx} data={data} linked={linked} refresh={refresh} />}
-          {view === "copies" && linked && <Copies ctx={ctx} data={data} />}
+          {view === "copies" && linked && <>
+            <Section title="Audit history" note="Choose Compare linked audit records in the audit log to check shared requests and decisions with a linked computer.">
+              <button type="button" className="btn ghost" disabled={!ctx.conversation} onClick={() => {
+                onClose();
+                ctx.close("control-room");
+                ctx.run("audit");
+              }}>Open audit log</button>
+            </Section>
+            <Copies ctx={ctx} data={data} />
+          </>}
         </Tabs>
       )}
     </Dialog>

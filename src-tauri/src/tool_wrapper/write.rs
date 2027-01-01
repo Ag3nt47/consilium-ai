@@ -35,17 +35,31 @@ fn words(list: &[&Opt]) -> String {
     list.iter().flat_map(|known| &known.names).map(String::as_str).collect::<Vec<_>>().join(" ")
 }
 
+// Only the native Git executable has this fixed prefix grammar. Never
+// infer argument consumption from arbitrary help text or an option alias.
+fn git_directory(tool: &Tool, options: &[&Opt]) -> bool {
+    tool.before.is_empty()
+        && matches!(tool.name.to_ascii_lowercase().as_str(), "git" | "git.exe")
+        && std::path::Path::new(&tool.program).file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe"))
+        && options.iter().any(|option| option.names[0] == "-C")
+}
+
 pub fn posix(tool: &Tool, options: &[&Opt], commands: &[&Opt]) -> String {
     let start = std::iter::once(&tool.program).chain(&tool.before).map(|word| sh_quoted(word)).collect::<Vec<_>>().join(" ");
     let id = &tool.id;
-    // The command has to be the first word. After an option nobody can tell for sure whether a word
-    // is its value or the command, and a wrong guess would let another command through.
-    let gate = if commands.is_empty() { String::new() } else { format!(r#"case "${{1-}}" in
-  ''|*' '*) echo "{id}: the first word has to be one of these commands:$commands" >&2; exit 64 ;;
+    let prefix = if git_directory(tool, options) { r#"if [ "$first" = "-C" ]; then
+  case "${2-}" in ''|-*) echo "Expected a directory after -C." >&2; exit 64 ;; esac
+  first=${3-}
+fi
+"# } else { "" };
+    let gate = if commands.is_empty() { String::new() } else { format!(r#"first=${{1-}}
+{prefix}case "$first" in
+  ''|*' '*) echo "{id}: choose one command from:$commands" >&2; exit 64 ;;
 esac
 case "$commands" in
-  *" $1 "*) ;;
-  *) echo "{id}: $1 is not a command this wrapper passes on. The command comes first." >&2; exit 64 ;;
+  *" $first "*) ;;
+  *) echo "{id}: $first is not a command this wrapper passes on." >&2; exit 64 ;;
 esac
 "#) };
     let no_words = format!(r#"echo "{id}: $word could be a command, and none was chosen for this wrapper." >&2; exit 64"#);
@@ -83,10 +97,15 @@ pub fn powershell(tool: &Tool, options: &[&Opt], commands: &[&Opt]) -> String {
     let list = |all: &[&Opt]| all.iter().flat_map(|known| &known.names).map(|name| ps_quoted(name)).collect::<Vec<_>>().join(", ");
     let before = tool.before.iter().map(|word| ps_quoted(word)).collect::<Vec<_>>().join(", ");
     let id = &tool.id;
-    let gate = if commands.is_empty() { String::new() } else { r#"$first = ''
-if ($args.Count -gt 0) { $first = [string]$args[0] }
-if ($commands -cnotcontains $first) { Refuse "the first word has to be one of these commands: $commands" }
-"#.to_string() };
+    let prefix = if git_directory(tool, options) { r#"if ([string]::Equals($first, '-C', [StringComparison]::Ordinal)) {
+  if ($args.Count -lt 3 -or !([string]$args[1]) -or ([string]$args[1]).StartsWith('-')) { Refuse 'Expected a directory and command after -C.' }
+  $first = [string]$args[2]
+}
+"# } else { "" };
+    let gate = if commands.is_empty() { String::new() } else { format!(r#"$first = ''
+if ($args.Count -gt 0) {{ $first = [string]$args[0] }}
+{prefix}if ($commands -cnotcontains $first) {{ Refuse "choose one command from: $commands" }}
+"#) };
     let other = if only_options(tool, commands) { "Refuse \"$text could be a command, and none was chosen for this wrapper.\"" } else { "" };
     let end = if only_options(tool, commands) { other } else { "break" };
     format!(r#"# {id}: passes on only the options and commands that were chosen in Consilium.
@@ -133,7 +152,9 @@ pub fn skill(tool: &Tool, options: &[&Opt], commands: &[&Opt], sh: &str, ps1: &s
             list.iter().for_each(|known| out.push_str(&line(known)));
         }
     }
-    if !commands.is_empty() {
+    if !commands.is_empty() && git_directory(tool, options) {
+        out.push_str("\nThe chosen Git command can follow one `-C <directory>` pair. Use a nonempty path that starts with a letter, a dot or a path separator.\n");
+    } else if !commands.is_empty() {
         out.push_str("\nThe command is the first word, before any option.\n");
     } else if only_options(tool, commands) {
         out.push_str("\nIt passes on options only: a word that is no option is refused, because it could be a command.\n");

@@ -167,6 +167,7 @@ import { toggleWorkspace, workspaceIsOpen } from "./workspace-state.mjs";
 import { autoRunBoxPlace } from "./autorun-box.mjs";
 import { activityColorGroup } from "./activity-colors.mjs";
 import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "./agent-progress.mjs";
+import { keepWatching, preserveSettings, turnOff } from "./features/live-monitor/automation.mjs";
 import { useFeatureHub } from "./features/hub";
 import { FeatureDrawers, FeaturePanels, FeatureSettings, FeatureSettingsPanes, FeatureSlot } from "./features/Slots";
 import { SettingsNav } from "./features/SettingsNav";
@@ -2956,6 +2957,11 @@ export default function App() {
   const [showLocalAiPreferences, setShowLocalAiPreferences] = useState(false);
   const [showRuleBooks, setShowRuleBooks] = useState(!IN_APP && demoRuleBooks);
   const localAiPreferencesTrigger = useRef<HTMLButtonElement>(null);
+  const automationRevision = useRef(0);
+  function savedAutomation(key: "auto_continue" | "auto_run_commands", on: boolean) {
+    automationRevision.current += 1;
+    setCouncil((c) => c ? { ...c, [key]: on } : c);
+  }
   const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
   const [showAgentRoster, setShowAgentRoster] = useState(false);
@@ -3638,6 +3644,7 @@ export default function App() {
     if (agentRefreshRef.current) return agentRefreshRef.current;
     setAgentsRefreshing(true);
     const localAiRevision = localAiPreferencesRevision.current;
+    const automationAtStart = automationRevision.current;
     const request = Promise.all([api.agents(), api.getCouncil()])
       .then(([nextAgents, nextCouncil]) => {
         // Keep the last known usage on screen until the fresh reading arrives.
@@ -3658,10 +3665,11 @@ export default function App() {
           return keepSame(prev, next);
         });
         setCouncil((current) => {
-          if (!current || localAiPreferencesRevision.current === localAiRevision) return nextCouncil;
+          const fresh = preserveSettings(nextCouncil, current, automationAtStart, automationRevision.current);
+          if (!current || localAiPreferencesRevision.current === localAiRevision) return fresh;
           // A provider refresh can outlast a local preference save. Keep the newer preference.
           return {
-            ...nextCouncil,
+            ...fresh,
             local_ai_favorite: current.local_ai_favorite,
             local_ai_fallback_order: current.local_ai_fallback_order,
             auto_local_backup: current.auto_local_backup,
@@ -5239,6 +5247,7 @@ export default function App() {
   // Run on a command box: the engine reads the command from the stored message, runs it once and
   // sends the output to the AI that suggested it. Deny tells that AI not to run it.
   // "Auto-run this chat": on only in chats where the human accepted its warning (auto_run.rs).
+  const [grantKnown, setGrantKnown] = useState(false);
   const [chatAutoRun, setChatAutoRunState] = useState(false);
   const [chatFullCapacity, setChatFullCapacity] = useState(false);
   const autoRunProject = meta?.workspace;
@@ -5255,12 +5264,14 @@ export default function App() {
     setChatAutoRunState(false);
     setChatFullCapacity(false);
     setChatAutoRunFor(null);
+    setGrantKnown(false);
     setAutoRunAsk(null);
     if (!current) return;
     let live = true;
     api.chatAutoRun(current)
       .then(({ on, full_capacity }) => {
         if (!live) return;
+        setGrantKnown(true);
         setChatAutoRunState(on);
         setChatFullCapacity(full_capacity);
       })
@@ -5275,6 +5286,7 @@ export default function App() {
     api.setChatAutoRun(current, true, ask.fullCapacityWorkspace)
       .then(({ on, full_capacity }) => {
         if (current !== currentRef.current) return;
+        setGrantKnown(true);
         setChatAutoRunState(on);
         setChatFullCapacity(full_capacity);
         if (ask.eventId !== undefined && ask.index !== undefined) commandActions.run(ask.eventId, ask.index);
@@ -5286,6 +5298,7 @@ export default function App() {
     api.setChatAutoRun(current, false)
       .then(({ on, full_capacity }) => {
         if (current !== currentRef.current) return;
+        setGrantKnown(true);
         setChatAutoRunState(on);
         setChatFullCapacity(full_capacity);
       })
@@ -5304,7 +5317,7 @@ export default function App() {
   useMessageProgress(current, events, (sender) => senderName(sender, agents));
   const ownsChat = !!meta && meta.mirrored_at == null;
   const autoRunOn = chatAutoRun || (ownsChat && !!council?.auto_run_commands);
-  const monitorCommands = autoRunOn || runningCommands.size > 0;
+  const monitorCommands = keepWatching(autoRunOn, runningCommands.size, backendSnapshot, current);
   const backendRunning = useMemo(
     () => monitorCommands && backendSnapshot?.conversation === current && backendSnapshot
       ? backendSnapshot.keys : new Set<string>(),
@@ -5420,7 +5433,7 @@ export default function App() {
       ownsChat && !council?.auto_run_commands && agents.some((a) => a.id === sender && a.access === "unrestricted"),
     alwaysRun: (eventId: string, index: number) => {
       api.setAutoRunCommands(true)
-        .then(() => setCouncil((c) => (c ? { ...c, auto_run_commands: true } : c)))
+        .then(() => savedAutomation("auto_run_commands", true))
         .catch((err) => setError(`Couldn't turn on Always run: ${err}`));
       commandActions.run(eventId, index);
     },
@@ -5984,6 +5997,7 @@ export default function App() {
   async function toggleAutoContinue(on: boolean) {
     try {
       await api.setAutoContinue(on);
+      savedAutomation("auto_continue", on);
       refreshAgents();
     } catch (e) {
       setError(`Couldn't change the setting: ${e}`);
@@ -6137,12 +6151,28 @@ export default function App() {
       night: shiftButton(night.view)?.replace("Night shift: ", "") ?? null,
       nightRunning: night.view?.running ?? false,
       catchUp: catchUp.offer !== null,
+      chatGrant: current && current === chatAutoRunFor && grantKnown ? chatAutoRun : null,
+      chatCapacity: chatFullCapacity,
       discuss, autoRun: autoRunOn, workspaceOpen: projectWorkspaceVisible,
       linkOn: linkStatus?.enabled ?? false,
       linkConnected: linkStatus?.peers.filter((peer) => peer.connected).length ?? 0,
       linkPaired: linkStatus?.peers.length ?? 0,
       update: update?.latest ?? null,
       theme: prefs.theme,
+    },
+    stopAutomation: async (scope, conversation) => {
+      if (!IN_APP) throw new Error("Open the desktop app to change automation.");
+      await turnOff(api, scope, conversation, () => currentRef.current);
+      if (scope === "chat") {
+        if (currentRef.current !== conversation) return;
+        setAutoRunAsk(null);
+        setGrantKnown(true);
+        setChatAutoRunState(false);
+        setChatFullCapacity(false);
+      } else {
+        const key = scope === "continue" ? "auto_continue" : "auto_run_commands";
+        savedAutomation(key, false);
+      }
     },
     commands: () => paletteCommands,
     openers: {
@@ -7822,7 +7852,7 @@ export default function App() {
                 checked={council?.auto_run_commands ?? false}
                 onChange={(e) => {
                   const on = e.target.checked;
-                  api.setAutoRunCommands(on).then(() => setCouncil((c) => (c ? { ...c, auto_run_commands: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                  api.setAutoRunCommands(on).then(() => savedAutomation("auto_run_commands", on)).catch((err) => setError(`Couldn't update setting: ${err}`));
                 }}
               />
               Always run command boxes from Full-capacity AIs on this computer

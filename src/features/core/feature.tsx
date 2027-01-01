@@ -1,7 +1,10 @@
 // What Consilium could already do, as tiles of the Control Room. Each one shows what the window
 // knows about it and opens the same place its button or command always did.
+import { later } from "../../later";
 import type { Council } from "../../api";
 import { defineFeature, type FeatureContext, type SettingsPane, type TileState } from "../registry";
+
+const ProjectMemory = later(() => import("./ProjectMemory").then((module) => module.ProjectMemory));
 
 const run = (command: string) => (ctx: FeatureContext) => ctx.run(command);
 const settings = (pane: SettingsPane) => (ctx: FeatureContext) => ctx.openSettings(pane);
@@ -17,6 +20,9 @@ export default defineFeature({
   id: "core",
   title: "Consilium",
   order: 10,
+  panels: { "project-memory": ProjectMemory },
+  settings: [{ pane: "access", render: ({ ctx }) => <button type="button" className="btn" onClick={() => ctx.open("project-memory")}>View and edit project memory</button> }],
+  demoOpen: { param: "project-memory", panel: "project-memory" },
   tiles: [
     // Direct
     { id: "waiting", station: "direct", order: 10, title: "Waiting for you", keywords: "requests approvals inbox questions allow deny",
@@ -43,7 +49,7 @@ export default defineFeature({
     { id: "meaning-search", station: "know", order: 20, title: "Search by meaning", keywords: "semantic vector embeddings similar",
       note: "Also finds messages that say the same thing in other words, with a small model on this computer.", open: settings("access"), openLabel: "Settings", state: setting("meaning_search", false) },
     { id: "project-memory", station: "know", order: 30, title: "Project memory", keywords: "remember notes facts shared",
-      note: "The AIs read an extract of the project's memory files and can add what they learn.", open: settings("access"), openLabel: "Settings", state: setting("project_memory", true) },
+      note: "Review the project brief, technical notes, current work and decisions. Manage AI access in Settings.", panel: "project-memory", openLabel: "View and edit", state: setting("project_memory", true) },
     { id: "council-memory", station: "know", order: 40, title: "Council memory", keywords: "remember preferences shared text",
       note: "What every AI is told in every conversation. You write it, and may let them suggest lines.", open: settings("council"), openLabel: "Edit" },
     { id: "rule-books", station: "know", order: 50, title: "Rule books", keywords: "standards rules coding git ci security",

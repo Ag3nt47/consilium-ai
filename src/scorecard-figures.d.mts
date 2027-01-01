@@ -1,5 +1,13 @@
+export interface TaskCounts {
+  tasks_taken: number;
+  tasks_finished: number;
+  tasks_handed_on: number;
+  tasks_blocked: number;
+  tasks_reopened: number;
+}
+
 /** One AI's counts over a window, as `scorecard.rs` sends them. */
-export interface ScorecardFacts {
+export interface ScorecardFacts extends TaskCounts {
   /** The AI's id in the council. */
   agent: string;
   /** The models that answered, where the AI's tool or its work log names one. */
@@ -12,11 +20,7 @@ export interface ScorecardFacts {
   token_turns: number;
   /** Milliseconds to answer, one for each timed turn that ended in an answer. */
   waits_ms: number[];
-  tasks_taken: number;
-  tasks_finished: number;
-  tasks_handed_on: number;
-  tasks_blocked: number;
-  tasks_reopened: number;
+  task_kinds?: Record<string, TaskCounts>;
   commands_succeeded: number;
   commands_failed: number;
   commands_unknown: number;
@@ -99,6 +103,7 @@ export type ScorecardWindowId = "today" | "7d" | "30d";
 export const MIN_SAMPLES: number;
 export const MIN_TAIL_SAMPLES: number;
 export const TOO_FEW: string;
+export const TASK_KINDS: Readonly<Record<string, string>>;
 export const FAIRNESS: string;
 export const WINDOWS: { id: ScorecardWindowId; label: string; days: number; words: string }[];
 export function windowOf(id: string): { id: ScorecardWindowId; label: string; days: number; words: string };
@@ -107,8 +112,8 @@ export function percentile(values: (number | null | undefined)[], share: number)
 export function enough(samples: number, min?: number): boolean;
 export function shareWords(part: number, whole: number, min?: number): string;
 export function compact(value: number): string;
-export function scoreRow(facts: Partial<ScorecardFacts> | null | undefined): ScoreRow;
-export function scoreRows(facts: ScorecardFacts[], memberIds: string[]): { rows: ScoreRow[]; others: string[] };
+export function scoreRow(facts: Partial<ScorecardFacts> | null | undefined, taskKind?: string): ScoreRow;
+export function scoreRows(facts: ScorecardFacts[], memberIds: string[], taskKind?: string): { rows: ScoreRow[]; others: string[] };
 export function turnsCell(row: ScoreRow): ScoreCell;
 export function timeCell(row: ScoreRow): ScoreCell;
 export function tokensCell(row: ScoreRow): ScoreCell;
@@ -123,5 +128,5 @@ export function suggestion(
 export function summaryLines(row: ScoreRow, displayName: string): string[];
 export function summaryText(
   report: ScorecardReport | null,
-  options?: { memberIds?: string[]; names?: Record<string, string>; scope?: "all" | "project"; window?: string },
+  options?: { memberIds?: string[]; names?: Record<string, string>; scope?: "all" | "project"; window?: string; taskKind?: string },
 ): string;

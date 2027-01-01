@@ -123,3 +123,22 @@ fn a_moved_branch_cannot_replace_the_reviewed_job() {
     assert!(!merged_commit(&project.0, &later));
     assert_eq!(text(&project.0.join("new.txt")).as_deref(), Some("reviewed\n"));
 }
+
+#[test]
+fn a_proposal_review_never_falls_back_to_a_copy_or_reused_branch_name() {
+    let (data, project) = (data(), project());
+    for job in ["update:abcdef12", "evolve:abcdef12"] {
+        let (copy, base) = make(&data.0, &project.0, job).unwrap();
+        std::fs::write(copy.join("new.txt"), "proposal\n").unwrap();
+        let reviewed = commit(&copy, "Proposed changes").unwrap();
+        assert!(patch_at(&project.0, Some(&copy), job, &base, Some(&reviewed)).is_err());
+        deliver(&project.0, &copy, job, &reviewed).unwrap();
+        let (diff, cut) = patch_at(&project.0, None, job, &base, Some(&reviewed)).unwrap();
+        assert!(!cut && diff.contains("+proposal"));
+        // Even an identical patch from a different commit needs another review.
+        git(&copy, &["commit", "--allow-empty", "-m", "New version"]).unwrap();
+        let replacement = git(&copy, &["rev-parse", "HEAD"]).unwrap();
+        deliver(&project.0, &copy, job, &replacement).unwrap();
+        assert!(patch_at(&project.0, None, job, &base, Some(&reviewed)).is_err());
+    }
+}
