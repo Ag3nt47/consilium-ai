@@ -4,6 +4,8 @@ import {
   conditionsOf, missionStatus, proofText, tookText, undoneText, undoQuestion, type Mission, type MissionReport,
 } from "./mission.mjs";
 import { ProjectTemplates } from "./ProjectTemplates";
+import { MissionHandoff } from "./MissionHandoff";
+import { handoffDraft } from "./mission-handoff.mjs";
 import "./mission.css";
 
 function Report({ report, agents }: { report: MissionReport; agents: AgentInfo[] }) {
@@ -56,6 +58,7 @@ export function MissionPanel({ conversation, missions, failed, agents, targets, 
   onNight: () => void;
   onClose: () => void;
 }) {
+  const [resumeFrom, setResumeFrom] = useState<[string, string]>();
   const [goal, setGoal] = useState("");
   const [conditions, setConditions] = useState("");
   const [asking, setAsking] = useState<"stop" | string | null>(null);
@@ -90,7 +93,8 @@ export function MissionPanel({ conversation, missions, failed, agents, targets, 
   }
 
   const start = () => act("start", async () => {
-    await api.startMission(conversation, goal, conditionsOf(conditions), targets);
+    await api.startMission(conversation, goal, conditionsOf(conditions), targets, resumeFrom);
+    setResumeFrom(undefined);
     setGoal("");
     setConditions("");
   });
@@ -106,7 +110,21 @@ export function MissionPanel({ conversation, missions, failed, agents, targets, 
           {!running && (
             <form onSubmit={(event) => { event.preventDefault(); void start(); }}>
               <p className="muted small">Give the council one job and leave it. It plans the work, shares it out, and comes back with one report that says what is proved and what is not.</p>
-              <ProjectTemplates folder={Boolean(workspace)} onFill={(goal, done) => { setGoal(goal); setConditions(done); }} />
+              {workspace && !goal && !conditions && !working && !resumeFrom && (
+                <MissionHandoff key={workspace} workspace={workspace} conversation={conversation} onFill={(source, prior) => {
+                  const draft = handoffDraft(prior);
+                  if (!draft) return;
+                  setResumeFrom([source, prior.id]);
+                  setGoal(draft.goal);
+                  setConditions(draft.conditions);
+                }} />
+              )}
+              {resumeFrom ? <div className="mission-ask">
+                <strong>Continuation draft</strong>
+                <button type="button" className="btn small-btn" disabled={!!working} onClick={() => {
+                  setResumeFrom(undefined); setGoal(""); setConditions(""); setError("");
+                }}>Discard draft</button>
+              </div> : <ProjectTemplates folder={Boolean(workspace)} onFill={(goal, done) => { setGoal(goal); setConditions(done); }} />}
               <label>What should be done?
                 <textarea rows={3} value={goal} maxLength={4000} onChange={(event) => setGoal(event.target.value)} placeholder="Build a landing page for the bakery and get it ready to publish" />
               </label>

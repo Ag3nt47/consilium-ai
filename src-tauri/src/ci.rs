@@ -204,6 +204,39 @@ fn summarize(runs: &[&Run]) -> &'static str {
     }
 }
 
+/// The proposal watcher needs exact identity and a settled result. A short SHA from
+/// the status light, a cancelled workflow or a failed runner startup cannot authorize work.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PushResult { Waiting, Failed, Passed, Inconclusive }
+
+fn push_result(runs: &[Run], base: &str) -> PushResult {
+    if runs.len() >= 100 || runs.iter().any(|r| r.head_sha != base) {
+        return PushResult::Inconclusive;
+    }
+    if runs.is_empty() || runs.iter().any(|r| r.status != "completed") {
+        return PushResult::Waiting;
+    }
+    if runs.iter().any(|r| !matches!(r.conclusion.as_deref(), Some("success" | "failure" | "skipped" | "neutral"))) {
+        return PushResult::Inconclusive;
+    }
+    if runs.iter().any(|r| r.conclusion.as_deref() == Some("failure")) {
+        PushResult::Failed
+    } else if runs.iter().any(|r| r.conclusion.as_deref() == Some("success")) {
+        PushResult::Passed
+    } else {
+        PushResult::Inconclusive
+    }
+}
+
+pub(crate) async fn watched_push(data: &Path, slug: &str, base: &str) -> Result<PushResult, String> {
+    let answer = github_output(data, &[
+        "run", "list", "--repo", &format!("github.com/{slug}"), "--commit", base,
+        "--event", "push", "--limit", "100", "--json", "databaseId,status,conclusion,headSha,workflowName,url",
+    ]).await?;
+    let runs: Vec<Run> = serde_json::from_str(&answer).map_err(|_| "GitHub returned unreadable checks.")?;
+    Ok(push_result(&runs, base))
+}
+
 /// Picks the newest commit with checks worth reporting: its runs, newest first. A commit whose
 /// runs were all cancelled (replaced by a newer push) is skipped.
 fn newest_commit(runs: &[Run]) -> Vec<&Run> {
@@ -623,6 +656,23 @@ mod tests {
             workflow_name: "CI".into(),
             url: "u".into(),
         }
+    }
+
+    #[test]
+    fn a_watched_push_requires_an_exact_settled_failure() {
+        use PushResult::*;
+        let base = "e".repeat(40);
+        let failed = r(&base, "completed", Some("failure"));
+        let passed = r(&base, "completed", Some("success"));
+        assert_eq!(push_result(&[], &base), Waiting);
+        assert_eq!(push_result(&[passed.clone(), failed.clone()], &base), Failed);
+        assert_eq!(push_result(&[passed], &base), Passed);
+        assert_eq!(push_result(&[failed.clone(), r(&base, "queued", None)], &base), Waiting);
+        for other in ["cancelled", "timed_out", "action_required", "startup_failure", "unknown"] {
+            assert_eq!(push_result(&[failed.clone(), r(&base, "completed", Some(other))], &base), Inconclusive);
+        }
+        assert_eq!(push_result(&[failed.clone(), r(&base[..7], "completed", Some("failure"))], &base), Inconclusive);
+        assert_eq!(push_result(&vec![failed; 100], &base), Inconclusive);
     }
 
     #[test]

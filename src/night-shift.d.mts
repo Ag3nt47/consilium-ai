@@ -27,6 +27,8 @@ export interface NightJob {
   tries: number;
   conversation: string | null;
   copy: string | null;
+  base?: string | null;
+  commit?: string | null;
   review: { by: string; passed: boolean; said: string } | null;
   /** The AIs that worked on it, in the order they began. */
   who?: string[];

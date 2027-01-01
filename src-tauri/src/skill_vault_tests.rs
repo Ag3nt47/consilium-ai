@@ -1,6 +1,75 @@
 use super::*;
 use crate::test_support::{played, temp, temp_engine};
 
+#[tokio::test]
+async fn automatic_choices_filter_the_real_prompt_before_matching_and_listing() {
+    let bench = temp_engine("");
+    let engine = &bench.engine;
+    let data = &engine.data;
+    crate::features::set(data, SWITCH, true).unwrap();
+    let conv = engine.store.create("Vault choices").unwrap().id;
+    save(data, draft("run-tests", "Use the brass hammer."), "written").unwrap();
+    let wrapper = save_wrapper(data, Draft {
+        keywords: vec!["test".into()], ..draft("tool-pager", "Use the silver bell.")
+    }).unwrap();
+    let choice = Selection::from([(wrapper.id.clone(), wrapper.instance.clone())]);
+    save_selection(data, "vaultlimited", Some(choice.clone())).unwrap();
+    save_selection(data, "vaultlimitedlocal", Some(choice)).unwrap();
+    save_selection(data, "vaultnone", Some(Selection::new())).unwrap();
+    CHOICES.forget(&folder(data).join("assignments.json"));
+    engine.store.append(&conv, "human", "message", vec![], "Please run the tests").unwrap();
+    let (_, sent) = crate::engine::cloud_answer(engine, &conv, "vaultlimited", vec!["Done."]).await;
+    assert!(sent[0].1.contains("silver bell") && !sent[0].1.contains("brass hammer"));
+    let (_, sent) = crate::engine::local_answer(engine, &conv, "VaultLimitedLocal", vec!["Done."]).await;
+    let prompt = sent[0].0.clone() + &sent[0].1;
+    assert!(prompt.contains("silver bell") && !prompt.contains("brass hammer"));
+    let (_, sent) = crate::engine::cloud_answer(engine, &conv, "vaultnone", vec!["Done."]).await;
+    assert!(!sent[0].1.contains("SKILL VAULT"));
+    let (_, sent) = crate::engine::cloud_answer(engine, &conv, "vaultdefault", vec!["Done."]).await;
+    assert!(sent[0].1.contains("brass hammer"));
+
+    engine.store.append(&conv, "human", "message", vec![], "What is the forecast?").unwrap();
+    let (_, sent) = crate::engine::cloud_answer(engine, &conv, "vaultlimited", vec!["Done."]).await;
+    assert!(sent[0].1.contains("tool-pager") && !sent[0].1.contains("run-tests"));
+    remove(data, &wrapper.id).unwrap();
+    save_wrapper(data, draft(&wrapper.id, "Another tool.")).unwrap();
+    let (_, sent) = crate::engine::cloud_answer(engine, &conv, "vaultlimited", vec!["Done."]).await;
+    assert!(!sent[0].1.contains("SKILL VAULT"), "reusing a name must not grant the new instance");
+    save_selection(data, "vaultlimited", None).unwrap();
+    let (_, sent) = crate::engine::cloud_answer(engine, &conv, "vaultlimited", vec!["Done."]).await;
+    assert!(sent[0].1.contains("run-tests") && sent[0].1.contains("tool-pager"));
+}
+
+#[tokio::test]
+async fn choices_reject_stale_or_damaged_inputs_without_losing_existing_restrictions() {
+    let bench = temp_engine(r#"{"members":["claude"]}"#);
+    let engine = &bench.engine;
+    let data = &engine.data;
+    let skill = save(data, draft("run-tests", "Use the brass hammer."), "written").unwrap();
+    let choice = Selection::from([(skill.id.clone(), skill.instance.clone())]);
+    assert!(choose(engine, "claude", Some(choice.clone())).is_err());
+    crate::features::set(data, SWITCH, true).unwrap();
+    assert!(choose(engine, "gpt", Some(choice.clone())).is_err());
+    choose(engine, "claude", Some(Selection::new())).unwrap();
+    let changed = Selection::from([(skill.id.clone(), "different".into())]);
+    assert!(choose(engine, "claude", Some(changed)).is_err());
+    with(data, &skill.id, |item| { item.retired = true; Ok(()) }).unwrap();
+    assert!(choose(engine, "claude", Some(choice.clone())).is_err());
+    with(data, &skill.id, |item| { item.retired = false; Ok(()) }).unwrap();
+    std::fs::write(text_path(data, &skill.id, skill.version), "tampered").unwrap();
+    assert!(choose(engine, "claude", Some(choice)).is_err());
+    assert!(selections(data).unwrap()["claude"].is_empty());
+    let path = folder(data).join("assignments.json");
+    std::fs::write(&path, "{").unwrap();
+    assert!(selections(data).is_err());
+    assert!(choose(engine, "claude", None).is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "{");
+    let conv = engine.store.create("Broken choices").unwrap().id;
+    engine.store.append(&conv, "human", "message", vec![], "List available skills").unwrap();
+    let (_, sent) = crate::engine::cloud_answer(engine, &conv, "vaultcorrupt", vec!["Done."]).await;
+    assert!(!sent[0].1.contains("SKILL VAULT"));
+}
+
 fn draft(id: &str, text: &str) -> Draft {
     Draft { id: id.into(), title: "Run the tests".into(), keywords: vec!["Test".into(), " ci ".into()], licence: "MIT".into(), about: "a | b".into(), text: text.into() }
 }

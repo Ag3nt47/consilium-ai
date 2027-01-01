@@ -5,10 +5,11 @@ import {
   clockNow, folderText, hasChanges, jobActions, jobProof, jobStatus, minutesOf, overlapText, progress, removeQuestion, shiftText, timeText,
   type NightItem, type NightJob, type NightSettings, type NightShift,
 } from "./night-shift.mjs";
-import { SideBySide } from "./SideBySide";
+import { DiffReview } from "./ApprovalReview";
+import { jobIsCurrent } from "./approval-review.mjs";
 import "./mission.css";
 
-const ACTIONS = { merge: "Merge", retry: "Try again", remove: "Remove" } as const;
+const ACTIONS = { merge: "Review & merge", retry: "Try again", remove: "Remove" } as const;
 
 function SettingsForm({ saved, working, onSave }: { saved: NightSettings; working: boolean; onSave: (settings: NightSettings) => void }) {
   const [form, setForm] = useState(saved);
@@ -57,16 +58,11 @@ function SettingsForm({ saved, working, onSave }: { saved: NightSettings; workin
   );
 }
 
-function Job({ job, overlaps, agents, working, onAct, onOpen }: {
+function Job({ job, overlaps, agents, working, onAct, onOpen, onReview }: {
+  onReview: (job: NightJob) => void;
   job: NightJob; overlaps: { title: string; files: string[] }[]; agents: AgentInfo[]; working: string; onAct: (job: NightJob, action: keyof typeof ACTIONS) => void; onOpen: (conversation: string) => void;
 }) {
   const [asking, setAsking] = useState(false);
-  const [changes, setChanges] = useState<{ patch: string; cut: boolean } | string | null>(null);
-  const look = () => {
-    if (changes !== null) return setChanges(null);
-    setChanges("Reading…");
-    api.nightChanges(job.id).then(setChanges, (failure) => setChanges(String(failure)));
-  };
   const status = jobStatus(job);
   const proof = jobProof(job, (id) => senderName(id, agents));
   return (
@@ -86,16 +82,19 @@ function Job({ job, overlaps, agents, working, onAct, onOpen }: {
       ) : (
         <div className="mission-ask">
           {job.conversation && <button type="button" className="btn small-btn" onClick={() => onOpen(job.conversation!)}>Open its chat</button>}
-          {hasChanges(job) && <button type="button" className="btn small-btn" aria-expanded={changes !== null} onClick={look}>{changes === null ? "See the changes" : "Hide the changes"}</button>}
+          {hasChanges(job) && job.state !== "ready" && <button type="button" className="btn small-btn" onClick={() => onReview(job)}>See the changes</button>}
           {jobActions(job).map((action) => (
             <button key={action} type="button" className={`btn small-btn${action === "merge" ? " approve" : ""}`} disabled={!!working}
-              onClick={() => (action === "remove" && removeQuestion(job) ? setAsking(true) : onAct(job, action))}>
+              onClick={() => {
+                if (action === "merge") onReview(job);
+                else if (action === "remove" && removeQuestion(job)) setAsking(true);
+                else onAct(job, action);
+              }}>
               {working === `${action} ${job.id}` ? "…" : ACTIONS[action]}
             </button>
           ))}
         </div>
       )}
-      {typeof changes === "string" ? <p className="small" role="status">{changes}</p> : changes && <SideBySide patch={changes.patch} cut={changes.cut} />}
     </li>
   );
 }
@@ -110,6 +109,7 @@ export function NightShiftPanel({ conversation, workspace, view, failed, agents,
   onOpen: (conversation: string) => void;
   onClose: () => void;
 }) {
+  const [review, setReview] = useState<NightJob | null>(null);
   const [items, setItems] = useState<NightItem[]>([]);
   const [title, setTitle] = useState("");
   const [conditions, setConditions] = useState("");
@@ -204,7 +204,7 @@ export function NightShiftPanel({ conversation, workspace, view, failed, agents,
               {view.jobs.length === 0 ? <p className="muted small">None yet.</p> : (
                 <ul className="night-jobs">
                   {[...view.jobs].sort((a, b) => rank(a) - rank(b) || a.added - b.added).map((job) => (
-                    <Job key={job.id} job={job} overlaps={view.overlaps[job.id] ?? []} agents={agents} working={working} onOpen={onOpen}
+                    <Job key={job.id} job={job} onReview={setReview} overlaps={view.overlaps[job.id] ?? []} agents={agents} working={working} onOpen={onOpen}
                       onAct={(job, action) => void act(`${action} ${job.id}`, () => api.nightJob(job.id, action))} />
                   ))}
                 </ul>
@@ -220,6 +220,13 @@ export function NightShiftPanel({ conversation, workspace, view, failed, agents,
             )}
           </>}
         </div>
+        {review && <DiffReview key={review.id} job={review} current={!failed && !working && jobIsCurrent(view, review)}
+          warnings={(view?.overlaps[review.id] ?? []).map(overlapText)}
+          onClose={() => { setReview(null); void onRefresh(); }}
+          onMerge={() => {
+            setReview(null);
+            void act(`merge ${review.id}`, () => api.nightJob(review.id, "merge"));
+          }} />}
       </div>
     </div>
   );

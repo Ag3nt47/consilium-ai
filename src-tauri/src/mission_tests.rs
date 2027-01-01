@@ -211,3 +211,33 @@ fn every_conversation_hears_what_failed_until_it_works() {
     for i in 0..LOOK_BACK { bench.say("claude", &format!("Step {i}")); }
     assert_eq!(told(), "", "what failed long ago is no longer news");
 }
+
+#[test]
+fn a_checkpoint_needs_an_unfinished_original_in_the_same_project() {
+    let b = bench();
+    let second = b.engine.store.create("New work").unwrap().id;
+    let folder = b.engine.store.meta(&b.conv).unwrap().workspace.unwrap();
+    let original = b.start(&["The page exists"]);
+    let offered = || for_handoff(&b.engine, &b.conv, &second);
+    assert!(offered().is_err());
+    b.engine.store.set_workspace(&second, Some(&folder)).unwrap();
+    assert!(offered().unwrap().is_empty());
+    for state in [State::Stopped, State::Gaps, State::Finished] {
+        edit(&b.data.0, &b.conv, |all| { all[0].state = state; Ok(()) }).unwrap();
+        let candidates = offered().unwrap();
+        if state == State::Finished {
+            assert!(candidates.is_empty());
+        } else {
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].id, original.id);
+        }
+    }
+    edit(&b.data.0, &b.conv, |all| {
+        all[0].state = State::Stopped;
+        all[0].workspace = None;
+        Ok(())
+    }).unwrap();
+    assert!(offered().unwrap().is_empty());
+    b.engine.store.set_workspace(&b.conv, None).unwrap();
+    assert!(offered().is_err());
+}

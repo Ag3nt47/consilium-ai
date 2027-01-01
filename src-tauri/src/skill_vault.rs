@@ -22,7 +22,7 @@ use crate::prompt_sections::Ask;
 use crate::turn_hooks::{After, Answered};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -171,15 +171,21 @@ fn kept_texts(data: &Path, all: &[Skill]) -> HashSet<PathBuf> {
     }).collect()
 }
 
-fn change<T>(data: &Path, act: impl FnOnce(&mut Vec<Skill>) -> Result<T, String>) -> Result<T, String> {
+fn vault_lock(data: &Path) -> Result<std::fs::File, String> {
     let dir = folder(data);
-    let path = dir.join("vault.json");
     std::fs::create_dir_all(dir.join("texts")).map_err(|e| format!("The vault could not be saved: {e}"))?;
     // The desktop and CLI share the vault. Its manifest is replaced on each commit,
     // so lock a separate file from before the read through pruning and indexing.
     let lock = std::fs::File::options().read(true).write(true).create(true).truncate(false)
         .open(dir.join("vault.lock")).map_err(|e| format!("The vault could not be opened: {e}"))?;
     lock.lock().map_err(|e| format!("The vault could not be locked: {e}"))?;
+    Ok(lock)
+}
+
+fn change<T>(data: &Path, act: impl FnOnce(&mut Vec<Skill>) -> Result<T, String>) -> Result<T, String> {
+    let _lock = vault_lock(data)?;
+    let dir = folder(data);
+    let path = dir.join("vault.json");
     // Starting over at version 1 on a damaged manifest could overwrite saved texts.
     let mut all: Vec<Skill> = crate::saved::read_json(&path).map_err(|fault| fault.of(&path))?.unwrap_or_default();
     let before = kept_texts(data, &all);
@@ -351,12 +357,62 @@ fn index_text(all: &[Skill]) -> String {
 
 // ---- What the AIs are told ----
 
+/// An absent entry means the usual vault. An empty selection explicitly suppresses it.
+/// Bind each name to the instance the person selected, through edits but not recreation.
+pub(crate) type Selection = BTreeMap<String, String>;
+type Selections = BTreeMap<String, Selection>;
+static CHOICES: FileCache<Result<Arc<Selections>, String>> = FileCache::new();
+
+fn read_selections(path: &Path) -> Result<Selections, String> {
+    Ok(crate::saved::read_json(path).map_err(|fault| fault.of(path))?.unwrap_or_default())
+}
+
+pub(crate) fn selections(data: &Path) -> Result<Arc<Selections>, String> {
+    CHOICES.get(&folder(data).join("assignments.json"), |path| read_selections(path).map(Arc::new))
+}
+
+fn save_selection(data: &Path, agent: &str, selected: Option<Selection>) -> Result<(), String> {
+    let _lock = vault_lock(data)?;
+    let path = folder(data).join("assignments.json");
+    let mut all = read_selections(&path)?;
+    if let Some(selected) = selected {
+        if selected.len() > MAX_SKILLS { return Err("Too many skills were selected.".into()); }
+        let skills = list(data);
+        for (id, instance) in &selected {
+            let skill = skills.iter().find(|skill| !skill.retired && valid_id(id)
+                && skill.id == *id && skill.instance == *instance)
+                .ok_or("The vault changed. Check the selected skills again.")?;
+            text_of(data, skill)?;
+        }
+        all.insert(agent.into(), selected);
+    } else {
+        all.remove(agent);
+    }
+    let bytes = serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?;
+    crate::store::write_synced_with(&path, &bytes, crate::store::rename_into_place)
+        .map_err(|e| format!("Could not save the selected skills: {e}"))?;
+    CHOICES.forget(&path);
+    Ok(())
+}
+
+pub(crate) fn choose(engine: &Engine, agent: &str, selected: Option<Selection>) -> Result<(), String> {
+    switched_on(engine)?;
+    if !engine.config.regular().members.iter().any(|id| id == agent) || crate::agents::by_id(agent).is_none() {
+        return Err("Choose a current council member.".into());
+    }
+    save_selection(&engine.data, agent, selected)
+}
+
 const PROMPT_TEXT: usize = 1_500;
 
 /// The names in the vault, and the one skill that is about the request.
 pub fn for_prompt(ask: &Ask) -> String {
     let all = list(ask.data);
-    let used: Vec<&Skill> = all.iter().filter(|skill| !skill.retired).collect();
+    // A damaged restriction must never silently fall back to the entire vault.
+    let Ok(assignments) = selections(ask.data) else { return String::new() };
+    let selected = assignments.get(ask.agent.id);
+    let used: Vec<&Skill> = all.iter().filter(|skill| !skill.retired && valid_id(&skill.id)
+        && selected.is_none_or(|ids| ids.get(&skill.id) == Some(&skill.instance))).collect();
     let request = ask.events.iter().rev().find(|event| event.sender == "human" && event.kind == "message").map_or("", |event| event.text.as_str());
     // A handoff that was just made holds its skills already.
     let handed = ask.events.iter().rev().take_while(|event| event.sender != "human").any(|event| event.sender == crate::council::CONSILIUM && event.text.starts_with(HANDED));

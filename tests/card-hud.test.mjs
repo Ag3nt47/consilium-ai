@@ -278,3 +278,86 @@ test("an approval answered on the HUD is the person's reply to the AI, and a sta
   assert.deepEqual(stale.state.lines, []);
   assert.equal(stale.hud.status(conversation, "old").note, "An answer given on the HUD was not sent: This widget is not ready for an answer.");
 });
+
+test("a pointer crosses the link by key on the four interactive cards, never as an answer", async () => {
+  for (const [kind, data, key] of [
+    ["poll", POLL, "redis"],
+    ["form", { fields: [{ id: "city", label: "City", value: "A private entry" }] }, "city"],
+    ["diff", { changes: [{ id: "ttl", before: "60", after: "300" }] }, "ttl"],
+    ["approval", { action: "Check the build", risk: "medium" }, "approve_once"],
+  ]) {
+    const { state, hud } = bench();
+    const widget = card(envelope("target", kind, 1, data));
+    const point = (active) => hud.point(conversation, "target", 1, key, active);
+    assert.equal(point(true), false, "no implicit Show on HUD");
+    assert.ok(hud.show(conversation, widget).ok);
+    const wire = state.sent[0].storyline_id;
+    const focus = { type: "SYNC_FOCUS", storyline_id: wire, source_window: "target", focus_key: key, active: true };
+    assert.equal(point(true), true);
+    assert.equal(point(true), false, "repeated focus is quiet");
+    assert.equal(point(false), true);
+    assert.deepEqual(state.sent.slice(1), [focus, { ...focus, active: false }], "only a checked key is sent");
+    assert.equal(parseScene(JSON.stringify(focus)).ok, true);
+    let highlights = 0;
+    const stop = hud.subscribeFocus(() => { highlights++; });
+    hud.receive({ ...focus, lock: true });
+    assert.equal(hud.focused(conversation, "target", 1), key);
+    assert.equal(hud.focused("another", "target", 1), null);
+    assert.equal(hud.focused(conversation, "target", 2), null);
+    hud.receive({ ...focus, active: false, lock: false });
+    assert.equal(hud.focused(conversation, "target", 1), null);
+    assert.equal(highlights, 2);
+    stop();
+    await settle();
+    assert.equal(state.sent.length, 3, "incoming focus is never echoed");
+    assert.deepEqual(state.lines, [], "focus is never a vote, submission, change or approval");
+  }
+});
+
+test("focus is limited to the visible target and ignores malformed frames and stale leaves", () => {
+  const { state, hud } = bench();
+  hud.show(conversation, card(envelope("store", "poll", 1, POLL)));
+  const frame = { type: "SYNC_FOCUS", storyline_id: state.sent[0].storyline_id, source_window: "store", focus_key: "redis" };
+  const selected = () => hud.focused(conversation, "store", 1);
+  for (const change of [{ active: "yes" }, { lock: 1 }, { source_window: "other" }, { version: 1 }, { focus_key: "unknown" }, { payload: {} }]) {
+    assert.ok(hud.receive({ ...frame, ...change }));
+    assert.equal(selected(), null);
+  }
+  assert.equal(hud.point("another", "store", 1, "redis", true), false);
+  assert.equal(hud.point(conversation, "store", 2, "redis", true), false);
+  assert.equal(hud.point(conversation, "store", 1, "unknown", true), false);
+  hud.receive(frame);
+  hud.receive({ ...frame, focus_key: "mem" });
+  hud.receive({ ...frame, active: false });
+  assert.equal(selected(), "mem", "a late leave cannot unlight a new target");
+  assert.equal(hud.point(conversation, "store", 1, "mem", true), true);
+  assert.equal(hud.point(conversation, "store", 1, "redis", false), false);
+  hud.clearFocus();
+  assert.equal(selected(), null);
+  assert.ok(hud.status(conversation, "store").on, "a HUD presence change preserves the bus's scene");
+});
+
+test("a replacement, close, disconnect or focus in another card clears the old highlight", () => {
+  const { state, hud, sync } = bench();
+  const one = envelope("store", "poll", 1, POLL);
+  const two = envelope("other", "poll", 1, POLL);
+  for (const source of [one, two]) hud.show(conversation, card(source));
+  const point = (index) => hud.receive({ type: "SYNC_FOCUS", storyline_id: state.sent[index].storyline_id,
+    source_window: state.sent[index].windows[0].id, focus_key: "mem" });
+  point(0);
+  point(1);
+  assert.equal(hud.focused(conversation, "store", 1), null);
+  assert.equal(hud.focused(conversation, "other", 1), "mem");
+  hud.receive({ type: "WINDOW_CLOSED", storyline_id: state.sent[1].storyline_id, window_id: "other" });
+  assert.equal(hud.focused(conversation, "other", 1), null);
+  point(0);
+  state.events = [said("1", "claude", fence(one)), said("2", "claude", fence({ ...one, version: 2 }))];
+  sync();
+  assert.equal(hud.focused(conversation, "store", 2), null);
+  assert.equal(hud.point(conversation, "store", 1, "mem", true), false);
+  point(2);
+  assert.equal(hud.focused(conversation, "store", 2), "mem");
+  hud.reset();
+  assert.equal(hud.focused(conversation, "store", 2), null);
+  assert.equal(hud.point(conversation, "store", 2, "mem", true), false);
+});

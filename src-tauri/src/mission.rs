@@ -232,6 +232,28 @@ pub fn list(data: &Path, conversation: &str) -> Result<Vec<View>, String> {
     Ok(load(data, conversation)?.iter().rev().map(View::from).collect())
 }
 
+/// Reading a checkpoint must never trigger a claim review or run a check in the other chat.
+/// Match the folder saved at mission start as well as both current assignments. The caller
+/// explicitly chooses a conversation, so no scan of other transcripts or folders is needed.
+pub fn for_handoff(engine: &Engine, from: &str, to: &str) -> Result<Vec<View>, String> {
+    let local_folder = |id: &str| -> Result<String, String> {
+        let meta = engine.store.meta(id)?;
+        if meta.mirrored_at.is_some() || crate::peer_sync::is_mirror(id) {
+            return Err("Use a conversation owned by this computer.".into());
+        }
+        meta.workspace.filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| "Choose a project for both conversations.".to_string())
+    };
+    let folder = local_folder(to)?;
+    if local_folder(from)? != folder {
+        return Err("The conversations no longer have the same project.".into());
+    }
+    Ok(load(&engine.data, from)?.iter().rev().filter(|m| {
+        matches!(m.state, State::Stopped | State::Gaps) && m.undone.is_none()
+            && m.workspace.as_deref() == Some(folder.as_str())
+    }).map(View::from).collect())
+}
+
 /// The restore points before and after a mission, for reading what it changed.
 pub(crate) fn points(data: &Path, conversation: &str, id: &str) -> Option<(Vec<Point>, Vec<Point>)> {
     load(data, conversation).ok()?.into_iter().find(|mission| mission.id == id).map(|mission| (mission.before, mission.after))

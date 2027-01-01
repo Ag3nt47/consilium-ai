@@ -7,12 +7,14 @@ import { CardReveal, nestedRevealStyle } from "./CardReveal";
 import { netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { CardWriting } from "./typed";
 import { createCardHud } from "./card-hud.mjs";
+import { CardFocus, useCardFocus } from "./card-focus";
 import { cardWindow } from "./card-scene.mjs";
+import { diagramPng } from "./diagram-hud.mjs";
 import { orderConversationEvents } from "./conversation-events.mjs";
 import { clock } from "./fmt";
 import {
   CHANGE_ACTION, WIDGET_TYPES, animeSheets, chartCsv, tableCsv, createActionRouter, dashboardCells, editKey, filmCast, indexWidgets, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
-  type ActionEvent, type ApprovalData, type ChartData, type DashboardData, type DiagramData, type DiffData, type DispatchResult, type ModelData,
+  type ActionEvent, type ApprovalData, type ChartData, type DashboardData, type DiffData, type DispatchResult, type ModelData,
   type SentAction, type TableData, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetIndex,
 } from "./genui.mjs";
 import type { FilmExports } from "./WidgetFilm";
@@ -154,7 +156,11 @@ const cardHud = createCardHud({
 aureliaLink.attach({
   receive: cardHud.receive,
   // Aurelia's bus and its windows go together: once the link drops, no card is on the HUD.
-  linkChanged: () => { if (!aureliaLink.ready()) cardHud.reset(); hudChanged(); },
+  linkChanged: () => {
+    if (!aureliaLink.ready()) cardHud.reset();
+    else if (!aureliaLink.hudOpen()) cardHud.clearFocus();
+    hudChanged();
+  },
 });
 
 /** A card drawn away from its message, in the dock: the conversation it is in and what that says. */
@@ -409,6 +415,7 @@ function ChartWidget({ data, spoken, svgRef, fit = false }: { data: ChartData; s
 type Choice = "accept" | "reject";
 
 function DiffWidget({ data, answer, locked, send }: { data: DiffData; answer: SentAction | undefined; locked: boolean; send: (action: string, payload?: Record<string, unknown>) => Promise<boolean> }) {
+  const target = useContext(CardFocus);
   const [picked, setPicked] = useState<Record<string, Choice>>({});
   const sentChoice = (id: string): Choice | undefined => {
     if (!answer) return undefined;
@@ -422,7 +429,7 @@ function DiffWidget({ data, answer, locked, send }: { data: DiffData; answer: Se
     <div className="genui-diff">
       {data.subject && <div className="genui-subject">{data.subject}</div>}
       {data.changes.map((change) => (
-        <section key={change.id} className="genui-change" data-choice={choice(change.id)}>
+        <section key={change.id} {...target(change.id)} className="genui-change" data-choice={choice(change.id)}>
           <div className="genui-change-head">
             <b>{change.heading || change.id}</b>
             {change.note && <small>{change.note}</small>}
@@ -461,6 +468,7 @@ function DiffWidget({ data, answer, locked, send }: { data: DiffData; answer: Se
 const ANSWERS: Record<string, string> = { approve_once: "You approved this once", approve_session: "You approved this for the session", reject: "You rejected this" };
 
 function ApprovalWidget({ data, answer, locked, send, onHud }: { data: ApprovalData; answer: SentAction | undefined; locked: boolean; send: (action: string) => Promise<boolean>; onHud: boolean }) {
+  const target = useContext(CardFocus);
   return (
     <div className="genui-approval" data-risk={data.risk}>
       <div className="genui-ask"><span className="genui-risk">{data.risk} risk</span>{data.action}</div>
@@ -474,9 +482,9 @@ function ApprovalWidget({ data, answer, locked, send, onHud }: { data: ApprovalD
       )}
       {answer ? <div className="genui-answered" data-answer={answer.action}>{ANSWERS[answer.action] ?? "Answered"} at {clock(answer.at)}.</div> : !locked && (
         <div className="genui-actions">
-          <button type="button" className="btn small-btn genui-primary" onClick={() => void send("approve_once")}>Approve once</button>
-          <button type="button" className="btn small-btn" onClick={() => void send("approve_session")}>Approve for this session</button>
-          <button type="button" className="btn small-btn genui-danger" onClick={() => void send("reject")}>Reject</button>
+          <button type="button" className="btn small-btn genui-primary" {...target("approve_once")} onClick={() => void send("approve_once")}>Approve once</button>
+          <button type="button" className="btn small-btn" {...target("approve_session")} onClick={() => void send("approve_session")}>Approve for this session</button>
+          <button type="button" className="btn small-btn genui-danger" {...target("reject")} onClick={() => void send("reject")}>Reject</button>
         </div>
       )}
       {/* The same is true of an answer given in the card's window on the HUD: it comes back as this card's answer. */}
@@ -543,13 +551,42 @@ function TreeWidget({ data, sent, locked, send }: { data: TreeData; sent: readon
 // ---------------------------------------------------------------------------------------------
 // Diagram
 
-function DiagramWidget({ data }: { data: DiagramData }) {
+function DiagramWidget({ widget, conversation }: { widget: Extract<Widget, { type: "diagram" }>; conversation: string | null }) {
+  const [rendered, setRendered] = useState<HTMLDivElement | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [issue, setIssue] = useState("");
+  const drawing = () => rendered?.querySelector<SVGSVGElement>(":scope > svg");
+  async function snapshot() {
+    if (busy || !conversation) return;
+    const svg = drawing();
+    if (!svg) return setIssue("Wait for the diagram to render before sending a snapshot.");
+    setBusy(true);
+    setIssue("");
+    try {
+      const png = await diagramPng(svg);
+      if (!svg.isConnected || svg !== drawing() || conversation !== hubConversation
+        || (hubIndex.latest.get(widget.id)?.version ?? 0) > widget.version) return;
+      const sent = cardHud.showSnapshot(conversation, widget, png);
+      if (!sent.ok) setIssue(sent.reason);
+    } catch (error) {
+      setIssue(error instanceof Error ? error.message : "Could not prepare this snapshot.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  const { data } = widget;
+  if (!data) return null;
   return (
     <div className="genui-diagram">
       <Suspense fallback={<div className="genui-skeleton" aria-hidden="true"><i /><i /><i /></div>}>
-        <WorkspaceMermaid source={data.code} eco={false} />
+        <WorkspaceMermaid key={data.code} source={data.code} eco={false} rendered={setRendered} />
       </Suspense>
       {data.caption && <small>{data.caption}</small>}
+      {conversation && rendered && <button type="button" className="btn small-btn" disabled={busy} onClick={() => void snapshot()}
+        data-chat-hint="Send a still PNG to Aurelia. Later versions stay here until you send another snapshot.">
+        {busy ? "Preparing snapshot…" : "Send snapshot to HUD"}
+      </button>}
+      {issue && <small role="status">{issue}</small>}
     </div>
   );
 }
@@ -628,7 +665,7 @@ class DrawGuard extends Component<{ fallback: ReactNode; children: ReactNode }, 
   render() { return this.state.failed ? this.props.fallback : this.props.children; }
 }
 
-const OFF_HUD = { on: false, version: 0, note: "" };
+const OFF_HUD = { on: false, version: 0, note: "", snapshot: false };
 const BADGES: Record<Widget["state"], string> = { loading: "Loading", partial: "Still arriving", ready: "", stale: "Out of date", error: "Failed" };
 const THEME_NAMES: Record<ThemeOverride, string> = { app: "App theme", light: "Light", dark: "Dark" };
 
@@ -743,9 +780,14 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   useSyncExternalStore(subscribeHud, readHud);
   const conversation = hubConversation;
   const onHud = conversation && !replaced ? cardHud.status(conversation, widget.id) : OFF_HUD;
-  const offerHud = Boolean(conversation) && aureliaLink.ready() && !replaced && !elsewhere && !cell && !onHud.on && cardWindow(widget).ok;
+  const canSend = !away && !replaced && !elsewhere && !cell && aureliaLink.ready();
+  const offerHud = conversation && canSend && (!onHud.on || onHud.snapshot) && cardWindow(widget).ok;
   const minimized = !staged && !cell && sentBack.has(`${widget.id}@${widget.version}`);
   const closed = !staged && (elsewhere || (minimized ? !(kept || hover) : collapsed));
+  const interactive = ["poll", "form", "diff", "approval"].includes(widget.type);
+  const point = interactive && !away && !cell && !closed && onHud.on && aureliaLink.hudOpen()
+    && onHud.version === widget.version && (widget.type !== "approval" || (!answer && !locked));
+  const targets = useCardFocus(cardHud, point ? conversation : null, widget.id, widget.version);
   useEffect(() => {
     // An arriving widget takes the place beside the chat when it is free, or when it is a newer
     // version of the one already there. It never pushes out a different widget you are looking at.
@@ -773,7 +815,10 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
           <span className="genui-title"><CardWriting text={widget.title} enabled={writing} delay={start} cursor /></span>
           {(replaced || BADGES[widget.state]) && <span className="genui-badge">{replaced ? `Replaced by v${newest}` : BADGES[widget.state]}</span>}
           {elsewhere && <span className="genui-badge">Pinned beside the chat</span>}
-          {onHud.on && !elsewhere && !cell && (
+          {onHud.snapshot && !elsewhere && !cell && (
+            <span className="genui-badge" data-chat-hint="Aurelia received a still image. Send another snapshot to update it.">Snapshot sent · v{onHud.version}</span>
+          )}
+          {onHud.on && !onHud.snapshot && !elsewhere && !cell && (
             <span className="genui-badge" data-chat-hint="Aurelia is showing this card as a window. A newer version changes it there; closing it there ends that.">
               {!aureliaLink.hudOpen() ? "Sent to Aurelia" : onHud.version === widget.version ? "On the HUD" : `On the HUD: v${onHud.version}`}
             </span>
@@ -797,9 +842,11 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
             {widget.state === "loading" && <div className="genui-skeleton" role="status" aria-label="Loading"><i /><i /><i /></div>}
             {widget.state === "error" && <div className="genui-error" role="alert">{widget.message}</div>}
             {widget.data && (
+              <CardFocus.Provider value={targets}>
               <div className={visual ? "genui-canvas" : undefined}>
                 {widget.type === "chart" && <ChartWidget data={widget.data} spoken={widgetText(widget).join(". ")} svgRef={svg} fit={Boolean(cell)} />}
-                {widget.type === "diagram" && <DiagramWidget data={widget.data} />}
+                {widget.type === "diagram" && <DiagramWidget key={`${conversation}/${widget.id}/${widget.version}`}
+                  widget={widget} conversation={canSend && !locked && !(onHud.snapshot && onHud.version === widget.version) ? conversation : null} />}
                 {widget.type === "model" && (cell?.holdModel
                   ? <ModelOnHold draw={cell.drawModel} />
                   : <Suspense fallback={loading}><WidgetModel data={widget.data} remember={staged ? widget.id : undefined} exports={model} saveFile={exportBytes} /></Suspense>)}
@@ -824,6 +871,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
                 {widget.type === "dashboard" && !cell && <DashboardWidget data={widget.data} />}
                 {ExtraBody && <Suspense fallback={loading}><ExtraBody data={widget.data as unknown as Record<string, unknown>} title={widget.title} sent={sent} answer={answer} locked={locked} send={send} /></Suspense>}
               </div>
+              </CardFocus.Provider>
             )}
             {widget.data && visual && !cell && (
               <div className="genui-actions">

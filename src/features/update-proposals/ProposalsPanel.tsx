@@ -12,14 +12,14 @@ const STATES: Record<Proposal["state"], { tone: Tone; text: string }> = {
   stopped: { tone: "warn", text: "Stopped" }, merged: { tone: "good", text: "Merged" },
 };
 const STEPS: Record<Step["state"], { tone: Tone; text: string }> = { done: { tone: "good", text: "Done" }, waiting: { tone: "off", text: "Not yet" }, failed: { tone: "bad", text: "Failed" } };
-const FROM: Record<Subject["source"], string> = { checks: "failing on GitHub", list: "open in the project's list", you: "in your words" };
+const FROM: Record<Subject["source"], string> = { checks: "failing on GitHub", list: "open in the project's list", you: "in your words", watch: "one approved GitHub commit" };
 
 function One({ one, nameOf, ctx, onClose, onChanged }: { one: Proposal; nameOf: (id: string) => string; ctx: FeatureContext; onClose: () => void; onChanged: () => void }) {
   const [error, setError] = useState(""), [removing, setRemoving] = useState(false);
   const state = STATES[one.state];
   const act = (work: Promise<unknown>, then?: () => void) => work.then(() => { setError(""); then?.(); onChanged(); }, (reason) => setError(sentence(reason)));
   return (
-    <Section title={one.subject.title} actions={<Badge tone={state.tone}>{state.text}</Badge>} note={`${dateAndTime(one.started)}, ${FROM[one.subject.source]}. Written by ${one.writers.map(nameOf).join(", ")}${one.tokens ? `, ${num(one.tokens)} tokens` : ""}.`}>
+    <Section title={one.subject.title} actions={<Badge tone={state.tone}>{state.text}</Badge>} note={`${dateAndTime(one.started)}, ${FROM[one.subject.source]}. Writer · ${one.writers.map(nameOf).join(", ")}${one.tokens ? `, ${num(one.tokens)} tokens` : ""}.`}>
       {one.state === "working" && <div className="kit-row"><p role="status">{one.doing}</p><button type="button" className="btn" onClick={() => void act(stopProposal({ id: one.id }))}>Stop</button></div>}
       {one.says && <p>{one.says}</p>}
       {one.why && <p className="evolve-why">{one.why}</p>}
@@ -41,11 +41,13 @@ function One({ one, nameOf, ctx, onClose, onChanged }: { one: Proposal; nameOf: 
   );
 }
 
+const watch: Subject = { title: "Repair one failing check on the approved commit", source: "watch", detail: "" };
+
 function Ask({ view, conversation, nameOf, ctx, onClose }: { view: ProposalsView; conversation: string; nameOf: (id: string) => string; ctx: FeatureContext; onClose: () => void }) {
   const [picked, setPicked] = useState<Subject | null>(view.subjects[0] ?? null), [own, setOwn] = useState(""), [writer, setWriter] = useState(view.ready[0] ?? ""), [error, setError] = useState(""), [asking, setAsking] = useState(false);
   // A watcher refresh can insert or remove the first row while somebody is reading.
   // Never silently transfer that selection to a different proposal.
-  const selected = view.subjects.find((item) => item.source === picked?.source && item.title === picked.title && item.detail === picked.detail);
+  const selected = picked === watch ? watch : view.subjects.find((item) => item.source === picked?.source && item.title === picked.title && item.detail === picked.detail);
   const stale = picked !== null && !selected;
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -61,8 +63,11 @@ function Ask({ view, conversation, nameOf, ctx, onClose }: { view: ProposalsView
       <fieldset className="evolve-whole"><legend>What the update is for</legend>
         <div className="evolve-choice" data-stack>
           {view.subjects.map((subject, at) => <label key={at}><input type="radio" name="subject" checked={subject === selected} onChange={() => setPicked(subject)} /><span>{subject.title} <small className="kit-note">{FROM[subject.source]}</small></span></label>)}
+          <label><input type="radio" name="subject" checked={picked === watch} onChange={() => setPicked(watch)} />Watch this commit for a failing GitHub check</label>
           <label><input type="radio" name="subject" checked={!picked} onChange={() => setPicked(null)} />Something else</label>
         </div></fieldset>
+      {picked === watch && <p className="kit-note evolve-whole" role="status">Approve one hour of monitoring for the current commit. A confirmed failure must also reproduce locally before an AI drafts one repair in a separate copy. A second AI must review it. Stop the watch in Proposals. Merging requires a separate decision.
+        {(!reviewer || !view.checks.length) && " This needs two available AIs and a project check."}</p>}
       {stale && <p role="status" className="evolve-whole kit-note">The selected item changed. Choose a current item to continue.</p>}
       {selected?.source === "checks" && selected.detail && <div className="evolve-whole">
         <strong>Watchdog draft</strong>
@@ -73,7 +78,7 @@ function Ask({ view, conversation, nameOf, ctx, onClose }: { view: ProposalsView
       <label>Written by<select value={writer} onChange={(event) => setWriter(event.target.value)}>{view.ready.map((id) => <option key={id} value={id}>{nameOf(id)}</option>)}</select></label>
       <p className="kit-note evolve-whole">{reviewer ? `${nameOf(reviewer)} reviews it.` : "No second AI can answer now, so nobody would review it."} {view.checks.length ? `It has to pass ${view.checks.map((check) => `“${check}”`).join(", ")}.` : "This project has no checks that Consilium knows."}</p>
       {error && <p className="kit-error evolve-whole" role="alert">{error}</p>}
-      <div className="kit-row evolve-whole"><button type="submit" className="btn primary" disabled={asking || stale || !writer}>Ask to start</button><span className="kit-note">You approve what is sent and what runs on a card in the chat.</span></div>
+      <div className="kit-row evolve-whole"><button type="submit" className="btn primary" disabled={asking || stale || !writer || (picked === watch && (!reviewer || !view.checks.length))}>Ask to start</button><span className="kit-note">You approve what is sent and what runs on a card in the chat.</span></div>
     </form>
   );
 }

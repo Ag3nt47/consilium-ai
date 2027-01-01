@@ -1,7 +1,7 @@
 import { api } from "../../api";
 import { command } from "../backend";
 
-export interface Subject { title: string; detail: string; source: "checks" | "list" | "you" }
+export interface Subject { title: string; detail: string; source: "checks" | "list" | "you" | "watch" }
 export interface Step { name: string; state: "done" | "waiting" | "failed"; detail: string }
 export interface Proposal {
   id: string; subject: Subject; writers: string[]; reviewer: string | null; checks: string[];

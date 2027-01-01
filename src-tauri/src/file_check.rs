@@ -52,8 +52,18 @@ pub fn faults(project: &Path, base: &str, python: &str) -> Result<Vec<String>, S
 
 /// The faults in these files that they did not have in `base`; all of them without one.
 pub(crate) fn look(project: &Path, changed: BTreeSet<String>, base: Option<&str>, python: &str) -> Vec<String> {
-    let git = |args: &[&str]| crate::ci::run_with_timeout(Path::new("git"), project, args, QUICK);
     let mut said = Vec::new();
+    inspect(project, changed, base, python, |_, _, _, faults| said.extend(faults));
+    said
+}
+
+/// Keep each path with the exact texts checked. A diagnostic can contain colons or a file
+/// name of its own, so it cannot safely be parsed to decide who should receive it.
+pub(crate) fn inspect(
+    project: &Path, changed: BTreeSet<String>, base: Option<&str>, python: &str,
+    mut report: impl FnMut(&str, Option<&str>, &str, Vec<String>),
+) {
+    let git = |args: &[&str]| crate::ci::run_with_timeout(Path::new("git"), project, args, QUICK);
     let mut programs = Programs::new(python);
     for path in changed.iter().filter(|path| ours(path)).take(MOST_FILES) {
         let file = project.join(path);
@@ -64,16 +74,18 @@ pub(crate) fn look(project: &Path, changed: BTreeSet<String>, base: Option<&str>
         if found.is_empty() && !now.trim().is_empty() { continue; }
         let before = base.and_then(|base| git(&["show", &format!("{base}:./{path}")]).ok());
         if now.trim().is_empty() {
-            if is_code(path) && before.is_some_and(|before| !before.trim().is_empty()) { said.push(format!("{path}: error: this file had content and is empty now")); }
+            if is_code(path) && before.as_ref().is_some_and(|before| !before.trim().is_empty()) {
+                report(path, before.as_deref(), &now, vec![format!("{path}: error: this file had content and is empty now")]);
+            }
             continue;
         }
-        let known: BTreeSet<String> = before.map(|before| read(project, path, &before, &mut programs).into_iter().map(|fault| fault.about).collect()).unwrap_or_default();
-        said.extend(found.into_iter().filter(|fault| !known.contains(&fault.about)).map(|fault| match fault.line {
+        let known: BTreeSet<String> = before.as_deref().map(|before| read(project, path, before, &mut programs).into_iter().map(|fault| fault.about).collect()).unwrap_or_default();
+        let faults: Vec<String> = found.into_iter().filter(|fault| !known.contains(&fault.about)).map(|fault| match fault.line {
             0 => format!("{path}: error: {}", fault.about),
             line => format!("{path}:{line}: error: {}", fault.about),
-        }));
+        }).collect();
+        if !faults.is_empty() { report(path, before.as_deref(), &now, faults); }
     }
-    said
 }
 
 struct Fault { line: usize, about: String }

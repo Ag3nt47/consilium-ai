@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.8
+
+- **Mission handoff** — Continue a stopped mission or one with missing evidence from another local chat in the same project. Inspect the goals and previous evidence before starting.
+- **Review** — Read commands in a dedicated dialog and compare night-shift changes side by side. The app checks the saved commit again at merge.
+- **CI repairs** — Approve a one-hour watch for a specific commit. A reproducible failure can trigger a single repair proposal with a second AI reviewing the patch. Merging stays separate.
+- **AI onboarding** — Choose which vault instructions each council member can receive automatically.
+- **Offline checks** — Rechecking an in-memory draft reuses unchanged syntax and checks dependent files again. Multi-AI syntax feedback uses verified local edits to identify a single author when the evidence permits.
+- **Aurelia** — Share focus for polls, forms, diffs and approvals without sharing answers. Send a rendered Mermaid diagram to the HUD as a still image.
+
 ## 0.6.7
 
 - **Local AI edits** — With read access, focused local models can propose a text replacement in a project file. Consilium checks the original lines and file revision. The change uses the normal command review process.

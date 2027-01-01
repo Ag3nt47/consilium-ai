@@ -104,6 +104,12 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.8
+
+- [Continue a mission](docs/MISSIONS.md) in a new local chat for the same project. Review the previous goals and start with fresh evidence.
+- [Review commands](docs/APPROVAL_INBOX.md) and night-shift patches in dedicated dialogs. [Watch one commit](docs/UPDATE_PROPOSALS.md) for a reproducible CI failure.
+- [Choose vault skills by AI](docs/SKILL_VAULT.md), recheck offline drafts as you edit, and [send diagram snapshots to Aurelia](docs/AURELIA_SCENES.md).
+
 ### New in 0.6.7
 
 - Local models can propose a specific text edit for review. Consilium checks that the file still matches before applying it.

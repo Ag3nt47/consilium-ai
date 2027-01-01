@@ -26,6 +26,7 @@ export const MAX_MESSAGES: number;
 export const MAX_STORYLINE_ID: number;
 export const FRESH_MS: number;
 export function isSceneLanguage(language: unknown): boolean;
+export function isSceneFocus(message: unknown): message is Extract<SceneMessage, { type: "SYNC_FOCUS" }>;
 export function parseScene(source: string): ParsedScene;
 export function wireStoryline(conversation: string, storylineId: string): string;
 export function toWire<T extends SceneMessage>(message: T, conversation: string, options?: { captionsOnly?: boolean }): T;

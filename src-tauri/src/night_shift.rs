@@ -1082,7 +1082,8 @@ End with one of these lines:\nREVIEW: pass\nREVIEW: fix\nAfter `fix`, list what 
         if let Some(busy) = self.running_ids().iter().filter_map(|id| self.store.meta(id).ok()).find(|meta| meta.workspace.as_deref() == Some(&job.project)) {
             return Err(format!("The AIs are at work in the project in “{}”.", busy.title));
         }
-        night_copy::merge(Path::new(&job.project), &job.id, &job.title, only_onto)
+        let commit = job.commit.as_deref().ok_or("The finished commit is missing. Check the branch in Git.")?;
+        night_copy::merge_at(Path::new(&job.project), &job.id, &format!("Night shift: {}", job.title), only_onto, Some(commit))
     }
 
     fn night_lessons(&self, job: &Job, events: &[Event]) {
@@ -1240,7 +1241,10 @@ End with one of these lines:\nREVIEW: pass\nREVIEW: fix\nAfter `fix`, list what 
     pub fn night_changes(&self, id: &str) -> Result<Changes, String> {
         let job = load(&self.data)?.jobs.into_iter().find(|job| job.id == id).ok_or("That job is no longer on the list.")?;
         let base = job.base.as_deref().ok_or("Nothing has been changed yet.")?;
-        let (patch, cut) = night_copy::patch(Path::new(&job.project), job.copy.as_deref().map(Path::new), id, base)?;
+        let expected = if job.state == State::Ready {
+            Some(job.commit.as_deref().ok_or("The finished commit is missing. Check the branch in Git.")?)
+        } else { None };
+        let (patch, cut) = night_copy::patch_at(Path::new(&job.project), job.copy.as_deref().map(Path::new), id, base, expected)?;
         Ok(Changes { patch, cut })
     }
 

@@ -13,6 +13,21 @@ and you can change every word before you start.
 A template is only words. It switches nothing on and approves nothing, and it asks the AIs for
 original work. A game or an app needs a project folder; a film or a model does not.
 
+## Continue in another conversation
+
+Choose a local chat with the same project folder and open **Mission** with an empty draft.
+Open **Continue a stopped or unfinished mission**, select the old chat and use **Draft continuation**.
+Review or edit the goal and conditions before pressing **Start mission**. To begin again, choose **Discard draft**.
+
+The source can also be this chat. Consilium offers stopped jobs and jobs with evidence gaps.
+Running, completed, undone and mirrored jobs are left out. Both chats must still have the original
+project folder when you start. A project default alone is insufficient.
+
+The draft includes the original goal and conditions. A short summary identifies which conditions had
+evidence and how many files and failed commands were recorded. If the goal would exceed its length limit,
+the summary stays in the preview. The new job keeps the destination chat's permissions and checks
+every condition again. Command output, previous approvals and the old transcript stay in the old chat.
+
 ## What happens
 
 1. **Your files are saved first.** If the project folder is a Git repository, or holds some,

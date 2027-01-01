@@ -3,15 +3,18 @@ import { senderName, type AgentInfo } from "./api";
 import {
   inboxSummary, itemKey, kindName, waitedFor, type WaitingApprovals, type WaitingGroup, type WaitingItem,
 } from "./approval-inbox.mjs";
+import { CommandReview } from "./ApprovalReview";
+import { commandIsCurrent } from "./approval-review.mjs";
 import "./approval-inbox.css";
 
-function Row({ group, item, agents, busy, error, onDecide, onShow }: {
+function Row({ group, item, agents, busy, error, onDecide, onReview, onShow }: {
   group: WaitingGroup;
   item: WaitingItem;
   agents: AgentInfo[];
   busy: boolean;
   error?: string;
   onDecide: (approved: boolean) => void;
+  onReview: () => void;
   onShow: () => void;
 }) {
   const what = kindName(item.kind);
@@ -28,7 +31,11 @@ function Row({ group, item, agents, busy, error, onDecide, onShow }: {
       {item.risk && <p className="approval-risk">Look closely: {item.risk}.</p>}
       {error && <p className="error-text" role="alert">{error}</p>}
       <div className="request-actions">
-        {item.kind !== "control" && (
+        {item.kind === "command" ? (
+          <button type="button" className="btn small-btn" disabled={busy || item.linked} onClick={onReview}>
+            {busy ? "Working…" : "Review command"}
+          </button>
+        ) : item.kind !== "control" && (
           <>
             <button type="button" className="btn small-btn approve" disabled={busy} onClick={() => onDecide(true)}>
               {busy ? "Working…" : item.kind === "request" ? "Approve" : "Run"}
@@ -57,6 +64,7 @@ export function ApprovalInbox({ waiting, failed, agents, onDecide, onShow, onRef
 }) {
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [review, setReview] = useState<{ group: WaitingGroup; item: WaitingItem } | null>(null);
   const panel = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;
@@ -103,6 +111,7 @@ export function ApprovalInbox({ waiting, failed, agents, onDecide, onShow, onRef
                   const key = itemKey(group.conversation, item);
                   return (
                     <Row key={key} group={group} item={item} agents={agents} busy={busy.has(key)} error={errors[key]}
+                      onReview={() => setReview({ group, item })}
                       onDecide={(approved) => void decide(group, item, approved)} onShow={() => onShow(group.conversation, item.event)} />
                   );
                 })}
@@ -110,6 +119,12 @@ export function ApprovalInbox({ waiting, failed, agents, onDecide, onShow, onRef
             </section>
           ))}
         </div>
+        {review && <CommandReview conversation={review.group.conversation} title={review.group.title}
+          sender={senderName(review.item.sender, agents)} item={review.item}
+          current={!failed && !busy.has(itemKey(review.group.conversation, review.item))
+            && commandIsCurrent(waiting, review.group.conversation, review.item)}
+          onClose={() => { setReview(null); onRefresh(); }}
+          onDecide={(approved) => { setReview(null); void decide(review.group, review.item, approved); }} />}
       </div>
     </div>
   );

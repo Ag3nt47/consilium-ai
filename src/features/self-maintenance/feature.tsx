@@ -27,7 +27,7 @@ export default defineFeature({
   }, {
     id: "repair_feedback",
     title: "Hand faults straight back to the AI that made them",
-    note: "After an answer, the files it changed are read for broken syntax, marks of a merge and imports that lead nowhere. What is found goes back to the AI that answered last, twice at most, which uses your allowance.",
+    note: "Check changed files for broken syntax, merge markers and missing imports. Ask for repairs at most twice, using your allowance. When several AIs answer, only verified edits go back to their authors. You see the other faults.",
     pane: "council",
     needs: "",
     widens_ai: true,

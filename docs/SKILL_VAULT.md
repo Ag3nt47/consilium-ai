@@ -16,6 +16,14 @@ The AIs are told the names in the vault and are given the one skill that fits th
 
 `skill-vault/INDEX.md` and `index.json` in the data folder list names, summaries, versions, licences and SHA-256 checksums, without the texts. They are made to be shared, but nothing sends them anywhere.
 
+### Choose automatic skills for each AI
+
+With **Skill vault** on, open **Get to know a new AI** and choose **Vault skills and tool instructions** on a council member’s card. Check **Use only the skills I select**, choose the skills, then **Save skill choices**. An empty selection gives that AI no automatic vault instructions. Clear the checkbox and save to restore the default of all active skills, including future additions.
+
+The selection limits both the list of names and the skill that can match a request. It follows the council member across chats and model changes, even if you repeat or forget the onboarding questions. Edits to a chosen skill stay selected. A retired skill is skipped, and deleting and recreating its name requires choosing it again. The app stores choices locally in `skill-vault/assignments.json`, outside the shareable index. If the choices file cannot be read, automatic vault instructions are withheld until it is repaired.
+
+Tool wrappers appear here as instructions. Choosing them grants no file access or permission to run commands. The built-in toolbox, starter runbooks and one-time handovers have separate controls.
+
 ### Handing skills to an AI
 
 Under **Hand over** you choose skills from the vault, the tool notes that come with Consilium and your own runbooks, and one AI of the council. You see the exact text. A card in the chat names the AI, the length and the checksum. After your yes that text is sent once. If a skill changed in between, nothing is sent.

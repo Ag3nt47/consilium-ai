@@ -1,0 +1,9 @@
+/* The HUD pointer is an extra visual mark, distinct from a vote or a selected decision. */
+.genui-card [data-hud-focus="true"] {
+  outline: 2px dashed var(--accent);
+  outline-offset: 2px;
+}
+.genui-card [data-hud-focus="true"]:focus-visible {
+  outline-style: solid;
+  box-shadow: 0 0 0 5px var(--accent-soft);
+}

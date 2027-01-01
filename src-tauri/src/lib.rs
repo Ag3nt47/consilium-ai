@@ -1253,9 +1253,12 @@ async fn search_conversations(state: State<'_, AppState>, query: String) -> Resu
 
 /// This conversation's missions, newest first.
 #[tauri::command]
-async fn missions(state: State<'_, AppState>, id: String) -> Result<Vec<mission::View>, String> {
+async fn missions(state: State<'_, AppState>, id: String, handoff_to: Option<String>) -> Result<Vec<mission::View>, String> {
     let engine = state.engine.clone();
     ui_request::blocking(move || {
+        if let Some(to) = handoff_to {
+            return mission::for_handoff(&engine, &id, &to);
+        }
         // A claim that was being checked when Consilium closed is looked at now.
         if !engine.busy(&id) {
             engine.review_mission(&id);
@@ -1265,9 +1268,17 @@ async fn missions(state: State<'_, AppState>, id: String) -> Result<Vec<mission:
 }
 
 #[tauri::command]
-async fn start_mission(state: State<'_, AppState>, id: String, goal: String, done_when: Vec<String>, targets: Vec<String>) -> Result<mission::View, String> {
+async fn start_mission(state: State<'_, AppState>, id: String, goal: String, done_when: Vec<String>, targets: Vec<String>, resume_from: Option<[String; 2]>) -> Result<mission::View, String> {
     let engine = state.engine.clone();
-    ui_request::blocking(move || engine.start_mission(&id, &goal, &done_when, targets)).await
+    ui_request::blocking(move || {
+        if let Some([source, mission_id]) = resume_from {
+            let candidates = mission::for_handoff(&engine, &source, &id)?;
+            if !candidates.iter().any(|m| m.id == mission_id) {
+                return Err("That checkpoint is no longer available. Review the project again.".into());
+            }
+        }
+        engine.start_mission(&id, &goal, &done_when, targets)
+    }).await
 }
 
 #[tauri::command]
@@ -3051,6 +3062,7 @@ async fn run_claimed_block(
     let code = block.code.clone();
     // Durable receipt before anything starts: a crash mid-run can't lead to a second run.
     runcmd::mark_started(&engine.data.join("run-started"), id, &event.id, index)?;
+    let repair = repair_feedback::receipt::prepare(engine, cwd, &event, index, &block, edited);
     command_outcomes::run_and_record(
         guard,
         || async {
@@ -3065,6 +3077,7 @@ async fn run_claimed_block(
             outcome
         },
         |outcome| {
+            if let Some(repair) = repair { repair.finish(cwd, &outcome); }
             let text = if event.via.is_some() {
                 runcmd::linked_report(&event, index, outcome, &link::computer_name())
             } else {
