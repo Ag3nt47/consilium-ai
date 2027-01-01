@@ -2,174 +2,32 @@
   "2": {
     "title": "Safety",
     "gates": [
-      {
-        "gate": "The person approves one exact action, and it happens once",
-        "tests": [
-          [
-            "src-tauri/src/feature_approval_tests.rs",
-            "the_person_approves_one_exact_action_and_it_happens_once"
-          ],
-          [
-            "src-tauri/src/feature_approval_tests.rs",
-            "a_second_yes_or_a_failure_never_does_it_again"
-          ],
-          [
-            "src-tauri/src/feature_approval_tests.rs",
-            "an_answer_that_is_not_a_yes_given_here_does_nothing"
-          ],
-          [
-            "src-tauri/src/feature_approval_tests.rs",
-            "what_was_saved_must_still_be_what_the_card_says"
-          ]
-        ]
-      },
-      {
-        "gate": "Secrets are masked before anything is kept or shown",
-        "tests": [
-          [
-            "src-tauri/src/redact.rs",
-            "masks_secret_assignments_but_keeps_the_name"
-          ]
-        ]
-      },
-      {
-        "gate": "Every feature that widens what the AIs can do starts switched off",
-        "tests": [
-          [
-            "src-tauri/src/features.rs",
-            "every_switch_is_off_until_the_person_turns_it_on"
-          ]
-        ]
-      },
-      {
-        "gate": "Uncommitted work is saved before an update restarts the app",
-        "tests": [
-          [
-            "src-tauri/src/safety.rs",
-            "tracked_changes_are_snapshotted_without_touching_worktree"
-          ],
-          [
-            "src-tauri/src/safety.rs",
-            "untracked_files_are_backed_up_without_touching_worktree"
-          ]
-        ]
-      }
+      { "gate": "The person approves one exact action, and it happens once", "tests": [["src-tauri/src/feature_approval_tests.rs", "the_person_approves_one_exact_action_and_it_happens_once"], ["src-tauri/src/feature_approval_tests.rs", "a_second_yes_or_a_failure_never_does_it_again"], ["src-tauri/src/feature_approval_tests.rs", "an_answer_that_is_not_a_yes_given_here_does_nothing"], ["src-tauri/src/feature_approval_tests.rs", "what_was_saved_must_still_be_what_the_card_says"]] },
+      { "gate": "Secrets are masked before anything is kept or shown", "tests": [["src-tauri/src/redact.rs", "masks_secret_assignments_but_keeps_the_name"]] },
+      { "gate": "Every feature that widens what the AIs can do starts switched off", "tests": [["src-tauri/src/features.rs", "every_switch_is_off_until_the_person_turns_it_on"]] },
+      { "gate": "Uncommitted work is saved before an update restarts the app", "tests": [["src-tauri/src/safety.rs", "tracked_changes_are_snapshotted_without_touching_worktree"], ["src-tauri/src/safety.rs", "untracked_files_are_backed_up_without_touching_worktree"]] }
     ]
   },
   "3": {
     "title": "Skills",
     "gates": [
-      {
-        "gate": "The shipped tools run in the computer's own shell",
-        "tests": [
-          [
-            "src-tauri/src/skills.rs",
-            "the_shipped_tools_run_in_this_computers_own_shell"
-          ]
-        ]
-      },
-      {
-        "gate": "The list of skills fits a local model's instructions",
-        "tests": [
-          [
-            "src-tauri/src/skills.rs",
-            "large_skill_indexes_fit_the_local_prompt_budget"
-          ]
-        ]
-      },
-      {
-        "gate": "One declaration can be found and replaced without a language server",
-        "tests": [
-          [
-            "tests/text-outline.test.mjs",
-            "one declaration is replaced and everything around it stays as it was"
-          ],
-          [
-            "tests/text-outline.test.mjs",
-            "an edit that is stale, unclear or broken leaves the file alone"
-          ]
-        ]
-      },
-      {
-        "gate": "An installed app has run each skill on macOS, Windows and Linux",
-        "open": "No run of the skills in an installed app is recorded for all three systems."
-      }
+      { "gate": "The shipped tools run in the computer's own shell", "tests": [["src-tauri/src/skills.rs", "the_shipped_tools_run_in_this_computers_own_shell"]] },
+      { "gate": "The list of skills fits a local model's instructions", "tests": [["src-tauri/src/skills.rs", "large_skill_indexes_fit_the_local_prompt_budget"]] },
+      { "gate": "One declaration can be found and replaced without a language server", "tests": [["tests/text-outline.test.mjs", "one declaration is replaced and everything around it stays as it was"], ["tests/text-outline.test.mjs", "an edit that is stale, unclear or broken leaves the file alone"]] },
+      { "gate": "An installed app has run each skill on macOS, Windows and Linux", "open": "No run of the skills in an installed app is recorded for all three systems." }
     ]
   },
   "4": {
     "title": "Several computers as one mesh",
-    "needs": [
-      "2",
-      "3"
-    ],
+    "needs": ["2", "3"],
     "gates": [
-      {
-        "gate": "Only a computer with the code can join, and guessing burns the code",
-        "tests": [
-          [
-            "src-tauri/src/link.rs",
-            "wrong_codes_fail_and_burn_the_code_after_three"
-          ]
-        ]
-      },
-      {
-        "gate": "Changed, repeated or old messages are refused",
-        "tests": [
-          [
-            "src-tauri/src/link.rs",
-            "sealed_frames_reject_tampering_and_wrong_keys"
-          ],
-          [
-            "src-tauri/src/peer_protocol.rs",
-            "payload_tampering_and_stale_frames_are_rejected"
-          ]
-        ]
-      },
-      {
-        "gate": "Computers are reached over private networks only",
-        "tests": [
-          [
-            "src-tauri/src/link.rs",
-            "routes_are_limited_to_private_networks"
-          ]
-        ]
-      },
-      {
-        "gate": "A model worker answers only the one client it was given",
-        "tests": [
-          [
-            "tests/llama-rpc-tunnel.test.mjs",
-            "worker requires a client certificate and TLS 1.3"
-          ],
-          [
-            "tests/llama-rpc-tunnel.test.mjs",
-            "worker rejects a valid same-CA client whose certificate pin differs before opening RPC"
-          ],
-          [
-            "tests/llama-rpc-tunnel.test.mjs",
-            "plaintext and unfinished TLS handshakes cannot open RPC"
-          ]
-        ]
-      },
-      {
-        "gate": "A split model is at least as fast as the best single computer",
-        "measured": {
-          "source": "docs/LLAMA_SPLIT_BENCHMARK_2026-12-05.md",
-          "what": "tokens a second, one layer on the second computer against none",
-          "placement": "1 Mac layer",
-          "value": "5.242639",
-          "baseline": "Windows only",
-          "atLeast": "5.737860"
-        }
-      },
-      {
-        "gate": "Work goes on when the cable between the computers is pulled",
-        "open": "The physical outage steps of docs/PEERLINK_PHYSICAL_TRIAL.md have not been carried out on two computers."
-      },
-      {
-        "gate": "Three or more computers have run together",
-        "open": "Every recorded trial used two computers."
-      }
+      { "gate": "Only a computer with the code can join, and guessing burns the code", "tests": [["src-tauri/src/link.rs", "wrong_codes_fail_and_burn_the_code_after_three"]] },
+      { "gate": "Changed, repeated or old messages are refused", "tests": [["src-tauri/src/link.rs", "sealed_frames_reject_tampering_and_wrong_keys"], ["src-tauri/src/peer_protocol.rs", "payload_tampering_and_stale_frames_are_rejected"]] },
+      { "gate": "Computers are reached over private networks only", "tests": [["src-tauri/src/link.rs", "routes_are_limited_to_private_networks"]] },
+      { "gate": "A model worker answers only the one client it was given", "tests": [["tests/llama-rpc-tunnel.test.mjs", "worker requires a client certificate and TLS 1.3"], ["tests/llama-rpc-tunnel.test.mjs", "worker rejects a valid same-CA client whose certificate pin differs before opening RPC"], ["tests/llama-rpc-tunnel.test.mjs", "plaintext and unfinished TLS handshakes cannot open RPC"]] },
+      { "gate": "A split model is at least as fast as the best single computer", "measured": { "source": "docs/LLAMA_SPLIT_BENCHMARK_2026-12-05.md", "what": "tokens a second, one layer on the second computer against none", "placement": "1 Mac layer", "value": "5.242639", "baseline": "Windows only", "atLeast": "5.737860" } },
+      { "gate": "Work goes on when the cable between the computers is pulled", "open": "The physical outage steps of docs/PEERLINK_PHYSICAL_TRIAL.md have not been carried out on two computers." },
+      { "gate": "Three or more computers have run together", "open": "Every recorded trial used two computers." }
     ]
   }
 }
