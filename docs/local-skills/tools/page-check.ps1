@@ -61,7 +61,7 @@ try {
   $log = Join-Path $work "log.txt"
   $list = "--headless --disable-gpu --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-component-update --disable-sync --no-pings `"--user-data-dir=$profilePath`" --virtual-time-budget=5000 --enable-logging=stderr --v=0 --dump-dom `"$url`""
   $options = @{}
-  if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $options.WindowStyle = "Hidden" }
+  if ([PlatformID]::Win32NT -eq [Environment]::OSVersion.Platform) { $options.WindowStyle = "Hidden" }
   $run = Start-Process -FilePath $browser -ArgumentList $list -RedirectStandardOutput $dom -RedirectStandardError $log -PassThru -ErrorAction Stop @options
   if (-not $run.WaitForExit(45000)) {
     try { $run.Kill() } catch { }
