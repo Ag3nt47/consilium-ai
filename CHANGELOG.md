@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.20
+
+- Manual update checks tell you when GitHub’s version could not be verified.
+- Release the handoff log lock as soon as a write finishes, even if a starting process still has a copy of the file handle.
+- Check Aurelia appointment routing, approved content and reconnect behavior in the local test suite.
+
 ## 0.6.19
 
 - Check a queued local harness against the project, pilot and access reviewed at launch, including after a restart.

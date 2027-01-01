@@ -104,6 +104,12 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.20
+
+- Manual update checks tell you when GitHub’s version could not be verified.
+- Release the handoff log lock as soon as a write finishes, even if a starting process still has a copy of the file handle.
+- Check Aurelia appointment routing, approved content and reconnect behavior in the local test suite.
+
 ### New in 0.6.19
 
 - A local harness checks its pilot, folder and access again before starting. Changing the default project can no longer redirect a queued Chat files run.

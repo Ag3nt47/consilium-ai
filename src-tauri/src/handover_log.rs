@@ -56,7 +56,17 @@ pub fn path(data: &Path) -> PathBuf {
 
 /// An empty lock file shared by the desktop, CLI and opt-in switch. A reply
 /// cannot consume a pending hand-over while another process is resolving it.
-pub(crate) fn lease(data: &Path) -> std::io::Result<File> {
+pub(crate) struct Lease(File);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // A child starting concurrently can briefly share the file description
+        // before exec. End our lock now, even if a duplicate is still open.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lease(data: &Path) -> std::io::Result<Lease> {
     let file = std::fs::OpenOptions::new().create(true).truncate(false)
         .read(true).write(true).open(data.join("handover-log.lock"))?;
     match file.try_lock() {
@@ -65,12 +75,12 @@ pub(crate) fn lease(data: &Path) -> std::io::Result<File> {
         Err(std::fs::TryLockError::WouldBlock) => return Err(std::io::Error::new(
             std::io::ErrorKind::WouldBlock, "The hand-over log is busy. Try again in a moment.")),
     }
-    Ok(file)
+    Ok(Lease(file))
 }
 
 /// Background writers allow a brief collision with another reply. The Settings
 /// switch itself always uses the immediate, non-blocking lease above.
-fn writer(data: &Path) -> Option<File> {
+fn writer(data: &Path) -> Option<Lease> {
     for _ in 0..5 {
         match lease(data) {
             Ok(file) => return Some(file),
@@ -305,6 +315,20 @@ mod tests {
         let data = std::env::temp_dir().join(format!("consilium-log-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&data).unwrap();
         data
+    }
+
+    #[test]
+    fn a_duplicate_file_handle_cannot_extend_a_completed_log_write() {
+        let data = profile();
+        let held = lease(&data).unwrap();
+        let duplicate = held.0.try_clone().unwrap();
+        assert!(matches!(lease(&data), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        drop(held);
+        let next = lease(&data).unwrap();
+        drop(duplicate);
+        assert!(matches!(lease(&data), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        drop(next);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

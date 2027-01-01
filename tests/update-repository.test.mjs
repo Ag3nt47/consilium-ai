@@ -255,6 +255,39 @@ test("the source-branch expectation and polling interval are local to each repos
   assert.equal(u.expectedRelease(), null);
 });
 
+test("a manual check cannot report up to date when main's version is unavailable", options, async () => {
+  const { u, responses, requests } = fixture();
+  u.setUpdateRepository(alpha);
+  const current = reply(release(alpha, "v1.0.0"));
+  for (const unavailable of [
+    reply(null, null, 503),
+    reply({ version: "unknown" }),
+    { ...reply(null), json: async () => { throw new SyntaxError("Invalid JSON"); } },
+  ]) {
+    responses.push(current, unavailable);
+    await assert.rejects(u.checkForUpdate(true), /package\.json on main/);
+  }
+  responses.push(current, reply({ version: "1.0.0" }));
+  assert.equal(await u.checkForUpdate(true), null);
+  assert.equal(requests.length, 8);
+});
+
+test("a failed main check keeps fast polling and only reports the error on demand", options, async () => {
+  const { u, responses, requests } = fixture();
+  u.setUpdateRepository(alpha);
+  const current = reply(release(alpha, "v1.0.0"));
+  responses.push(current, reply({ version: "1.1.0" }));
+  assert.equal((await u.checkForUpdate(true)).unreleased, true);
+  responses.push(current, reply(null, null, 503));
+  assert.equal(await u.checkForUpdate(false, {}, true), null);
+  assert.equal(u.expectedRelease(), "1.1.0");
+  responses.push(current, reply(null, null, 503));
+  await assert.rejects(u.checkForUpdate(true), /package\.json on main/);
+  assert.equal(u.expectedRelease(), "1.1.0");
+  assert.ok(u.nextUpdateCheckDelay() <= schedule.EXPECTED_INTERVAL_MS);
+  assert.equal(requests.length, 6);
+});
+
 test("an old pending stage cannot start or silence another repository's lower version", options, async () => {
   const { u, responses, downloads, api } = fixture();
   const late = deferred();
