@@ -34,7 +34,15 @@ Read on 2026-12-30, versions 0.3.97 to 0.5.13. Middle values; the number of runs
 | Publish each platform when it is ready | Windows and Linux 28 minutes earlier | Not advised: the updater expects one release with all files, and a macOS build that fails would leave half a release |
 | Let a newer version end the older run | Up to 43 minutes when two follow each other | Not advised: the older version may be half published |
 
-The workflow itself was not changed: which machine signs and builds a release is the owner's decision, and the check on an Intel Mac cannot be done here. Verification, signing and the way back to the old version stay as they are in every approach.
+## Universal macOS installer
+
+The Release workflow builds the universal DMG on `macos-26` (Apple silicon) alongside Windows and Linux. The Apple silicon runner and a separate `macos-26-intel` runner both mount the same disk image read-only and copy the app to a temporary folder. Each checks for both `arm64` and `x86_64` slices, checks the version against the prepared commit and requires an onscreen window owned by the launched process within 30 seconds. The temporary profile has no council members and automatic updates are off.
+
+The Intel job checks out the exact source commit and downloads the producing build’s named artifact from the same workflow run. Preview builds reuse their existing artifact. For a draft release, the additional Actions artifact contains only `Consilium-macOS.dmg` and has one day of retention. Anyone with access to the run’s artifacts can download it. A retry of just the Intel check uses the original build’s artifact name. If it has expired, rerun the whole workflow to produce a fresh set of installers.
+
+The Intel job compares the downloaded DMG’s SHA-256 with the build’s digest before mounting it. Publication checks that both jobs verified the digest GitHub reports for the draft’s fixed-name macOS asset. All three platforms must pass before the release is published. A missing Intel runner, failed launch or digest mismatch keeps the release unpublished. Manual draft-only runs stay drafts. Signing and rollback are unchanged.
+
+The figures above predate the new verification job. The Apple silicon result is one observation. Measure the full workflow including Intel verification before drawing conclusions about time saved.
 
 ## Not measured yet
 
