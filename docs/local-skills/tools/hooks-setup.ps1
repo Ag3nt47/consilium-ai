@@ -20,7 +20,7 @@ if ((Test-Path -LiteralPath $hook) -and -not $ours) {
   "This project already has a pre-commit hook that Consilium did not write, so nothing was changed:"
   "  $hook"
   "To add the check for silenced checks to it, put this line in that file:"
-  "  bash `"$tools/cheat-check.sh`" || exit 1"
+  "  bash `"$tools/cheat-check.sh`" --staged || exit 1"
   exit 1
 }
 $body = @'
@@ -35,14 +35,13 @@ fi
 if command -v gitleaks >/dev/null 2>&1; then
   gitleaks protect --staged --no-banner --redact || exit 1
 fi
-if [ -f "$tools/cheat-check.sh" ]; then
-  bash "$tools/cheat-check.sh"
-  if [ $? -eq 1 ]; then
-    echo "Commit stopped: fix what cheat-check lists above, then commit again."
-    exit 1
-  fi
-fi
-exit 0
+bash "$tools/cheat-check.sh" --staged
+case $? in
+  0) exit 0 ;;
+  1) echo "Commit stopped: fix what cheat-check lists above, then commit again." ;;
+  *) echo "Commit stopped: cheat-check could not check the staged change." ;;
+esac
+exit 1
 '@
 # Git runs the hook with its own sh, which needs Unix line ends and no byte-order mark.
 $text = "#!/bin/sh`n# ${mark}: written by Consilium's hooks-setup. Take it out with: hooks-setup remove`ntools='$tools'`n" + ($body -replace "`r`n", "`n") + "`n"

@@ -3,17 +3,25 @@ import { parseArgs } from "node:util";
 
 const rpcDevice = /^RPC\d+$/;
 
-function readRunnerInventory(path) {
+function readRunnerInventory(path, checkTunnels) {
   const inventory = new Map();
   const lines = readFileSync(path, "utf8").split(/\r?\n/);
   const header = lines.findIndex((line) => line.trim() === "Available devices:");
   if (header < 0) throw new Error("Expected saved llama.cpp --list-devices output.");
   for (const line of lines.slice(header + 1)) {
-    const match = /^\s*(\S+):\s+(.+?)\s*\(\d+ MiB,\s*(\d+) MiB free\)\s*$/.exec(line);
+    if (line.trim() === "Available devices:") throw new Error("Use one saved runner inventory at a time.");
+    const match = /^\s*(\S+):\s+(.+?)\s*\((\d+) MiB,\s*(\d+) MiB free\)\s*$/.exec(line);
+    if (checkTunnels && /^\s*RPC/.test(line) && (!match || !rpcDevice.test(match[1]))) {
+      throw new Error("Expected a complete, numbered RPC device entry in the runner inventory.");
+    }
     if (!match) continue;
-    const [, name, description, free] = match;
+    const [, name, description, total, free] = match;
+    const totalMiB = Number(total), freeMiB = Number(free);
+    if (!Number.isSafeInteger(totalMiB) || !Number.isSafeInteger(freeMiB) || freeMiB > totalMiB) {
+      throw new Error("Invalid memory reading in the runner inventory.");
+    }
     if (inventory.has(name)) throw new Error(`Duplicate runner device in inventory: ${name}`);
-    inventory.set(name, { description, freeMiB: Number(free) });
+    inventory.set(name, { description, freeMiB });
   }
   if (!inventory.size) throw new Error("No free-memory readings were found in the runner inventory.");
   return inventory;
@@ -35,8 +43,14 @@ function readRpcTunnels(entries, amounts, inventory) {
     endpoints.add(endpoint);
   }
   // llama.cpp assigns RPC names in registration order, including any unused devices.
-  const observedEndpoints = [...new Set([...inventory].flatMap(([device, row]) =>
-    rpcDevice.test(device) ? [row.description] : []))];
+  const observedEndpoints = [];
+  let nextRpc = 0;
+  for (const [device, row] of inventory) {
+    if (!rpcDevice.test(device)) continue;
+    if (device !== `RPC${nextRpc++}`) throw new Error("Runner inventory must list RPC devices in order from RPC0 without gaps.");
+    // Multiple devices from a single worker form one contiguous registration.
+    if (row.description !== observedEndpoints.at(-1)) observedEndpoints.push(row.description);
+  }
   if (endpoints.size !== observedEndpoints.length ||
     [...endpoints].some((endpoint, index) => endpoint !== observedEndpoints[index])) {
     throw new Error("RPC tunnel endpoints and order must match the saved runner inventory.");
@@ -69,7 +83,7 @@ try {
       Math.abs(total / model.weights - 1) > 1e-9) {
       throw new Error("The selected model has an invalid allocation.");
     }
-    const inventory = values["runner-inventory"] ? readRunnerInventory(values["runner-inventory"]) : null;
+    const inventory = values["runner-inventory"] ? readRunnerInventory(values["runner-inventory"], values["rpc-tunnel"].length > 0) : null;
     const tunnels = readRpcTunnels(values["rpc-tunnel"], amounts, inventory);
     const assigned = new Set();
     const bindings = values.device.map((binding) => {

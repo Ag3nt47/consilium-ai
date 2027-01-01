@@ -61,6 +61,64 @@ async fn a_run_sends_what_was_shown_and_judges_the_answers() {
     assert!(bench.ui.signals().iter().any(|(topic, now)| topic == CHANGED && now["done"] == 1));
 }
 
+// A cloud AI on loopback. Each reply reports 100 tokens read and 10 written.
+async fn recall_run(id: &str, limit: u64, second: &'static str, compare: bool) -> (crate::test_support::Bench, usize) {
+    const KEY: &str = "CONSILIUM_TEST_EVAL_RECALL_KEY";
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| std::env::set_var(KEY, "test"));
+    let (base_url, sent) = crate::engine::model_server(vec!["RECALL: locker code correction", second]).await;
+    let agent = crate::customai::test_cloud_member(crate::customai::CustomAi {
+        id: id.into(), name: id.into(), base_url, model: "test-model".into(), local: false, host: None, launcher: None,
+    }, KEY);
+    let bench = temp_engine("");
+    let engine = &bench.engine;
+    std::fs::write(engine.data.join("limits.json"), serde_json::json!({ "all": limit }).to_string()).unwrap();
+    crate::features::set(&engine.data, crate::limits::SWITCH, true).unwrap();
+    crate::features::set(&engine.data, SWITCH, true).unwrap();
+    let shown = offer(engine, &[agent.id.into()], &[Skill::Recall], 1, 9, compare).unwrap();
+    start(engine, &shown.key).unwrap();
+    over(engine).await;
+    let requests = sent.lock().unwrap().len();
+    (bench, requests)
+}
+
+#[tokio::test]
+async fn reaching_the_limit_blocks_recall_without_grading_the_request_for_history() {
+    let (bench, requests) = recall_run("evalcapped", 110, "ANSWER: 1234", false).await;
+    let engine = &bench.engine;
+    assert_eq!(requests, 1);
+    let result = view(&engine.data);
+    assert!(result.newest.is_empty());
+    assert!(result.left_out.unwrap().left_out["evalcapped"].contains("limit for all is 110"));
+    let used = crate::limits::since(&engine.store, &engine.data, 0)["evalcapped"];
+    assert_eq!((used.read, used.written), (100, 10));
+    assert!(bench.ui.signals().iter().any(|(topic, now)| topic == CHANGED && now["done"] == 1));
+}
+
+#[tokio::test]
+async fn an_allowed_recall_counts_both_replies_once_and_grades_one_task() {
+    // One token remains before recall. After it, even the planned full comparison must sit out.
+    let (bench, requests) = recall_run("evalallowed", 111, "ANSWER: 1234", true).await;
+    let engine = &bench.engine;
+    assert_eq!(requests, 2);
+    let results = results(&engine.data, now_ms());
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].way, Way::Lean);
+    assert_eq!((results[0].requests, results[0].input_tokens, results[0].output_tokens), (2, Some(200), Some(20)));
+    let used = crate::limits::since(&engine.store, &engine.data, 0)["evalallowed"];
+    assert_eq!((used.read, used.written), (200, 20));
+}
+
+#[tokio::test]
+async fn a_failed_recall_still_counts_the_first_reply() {
+    let (bench, requests) = recall_run("evalfailed", 111, "", false).await;
+    let engine = &bench.engine;
+    assert_eq!(requests, 2);
+    assert!(results(&engine.data, now_ms()).is_empty());
+    let used = crate::limits::since(&engine.store, &engine.data, 0)["evalfailed"];
+    assert_eq!((used.read, used.written), (100, 10));
+}
+
 #[tokio::test]
 async fn an_ai_that_keeps_failing_is_left_out_with_the_reason() {
     // Nothing listens there.

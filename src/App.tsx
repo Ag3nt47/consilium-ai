@@ -11,7 +11,7 @@ import { appHarnessResult } from "./harness-adapters";
 import { SkillResultCard } from "./SkillResultCard";
 import McpCallBox, { isMcpCall } from "./McpCallBox";
 import { CommandEditDialog } from "./CommandEditDialog";
-import { receiveQuickPrompt } from "./quick-prompt.mjs";
+import { createQuickPromptReceiver } from "./quick-prompt.mjs";
 import { CommandReplay } from "./CommandReplay";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
@@ -2850,7 +2850,7 @@ const DraftBox = memo(
           onChange={(e) => update(e.target.value)}
           onKeyDown={(e) => {
             // Enter that finishes typing an accented or non-Latin character isn't a send.
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
               e.preventDefault();
               // Holding Enter while adding a quick prompt must not send it on focus transfer.
               if (!e.repeat) onSend();
@@ -4985,6 +4985,7 @@ export default function App() {
     api.quickSummonAvailable().then((available) => {
       if (!disposed) setQuickSummonAvailable(available);
     }).catch(() => undefined);
+    const receiveQuickPrompt = createQuickPromptReceiver();
     onQuickSummon((note) => {
       if (disposed) return;
       const id = receiveQuickPrompt(draftBox.current, note);

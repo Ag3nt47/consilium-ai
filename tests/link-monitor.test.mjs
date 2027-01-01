@@ -32,6 +32,43 @@ test("stable node IDs prevent false transitions for same-name devices, fluctuati
   assert.match(events[1].message, /Ethernet.*Wi-Fi/);
 });
 
+test("a reconnect shows both active routes, the observation gap and the current outbox", () => {
+  const online = { peers: [{ ...desk, git: "private project", activity: ["private chat"] }, laptop] };
+  const lost = { ...desk, connected: false, route: null, local_interface: null, queued: 1 };
+  const offline = { peers: [lost, laptop] };
+  const queued = { peers: [laptop, { ...lost, queued: 3 }] };
+  const wifi = { ...desk, route: "192.168.2.15:8470", local_interface: "Wi-Fi", queued: 2 };
+  let history = linkHistory([], online, offline, 1_000);
+  history = linkHistory(history, offline, queued, 6_000);
+  const recovered = { peers: [{ ...laptop, connected: true }, wifi] };
+  history = linkHistory(history, queued, recovered, 11_000);
+  assert.equal(history[0].message, "Connected · Route unavailable");
+  assert.equal(history[1].message,
+    "Reconnected · 192.168.1.15:8470 · Ethernet → 192.168.2.15:8470 · Wi-Fi · 10 s since first offline check · Outbox 2");
+  assert.equal(history[2].message, "Outbox · 3 → 2");
+  assert.doesNotMatch(JSON.stringify(history), /private|delivered|failover/i);
+  const drained = linkHistory(history, recovered, { peers: [recovered.peers[0], { ...wifi, queued: 0 }] }, 16_000);
+  assert.equal(drained[0].message, "Outbox · 2 → 0");
+});
+
+test("reconnection evidence expires on clear, eviction or re-pairing and excludes clock reversals", () => {
+  const online = { peers: [desk] };
+  const offline = { peers: [{ ...desk, connected: false }] };
+  const empty = { peers: [] };
+  const lost = linkHistory([], online, offline, 10_000);
+  const earlier = linkHistory(lost, offline, online, 5_000);
+  assert.equal(earlier[0].message, "Reconnected · 192.168.1.15:8470 · Ethernet · Outbox 0");
+  const removed = linkHistory(lost, offline, empty, 15_000);
+  const repaired = linkHistory(removed, empty, offline, 20_000);
+  let evicted = lost;
+  for (let i = 1; i <= 100; i++) {
+    evicted = linkHistory(evicted, offline, { peers: [{ ...offline.peers[0], queued: i }] }, 10_000 + i);
+  }
+  for (const history of [[], repaired, evicted]) {
+    assert.equal(linkHistory(history, offline, online, 25_000)[0].message, "Connected · 192.168.1.15:8470 · Ethernet");
+  }
+});
+
 test("queue and listener warnings track state transitions and ignore stale or absent counters", () => {
   assert.equal(syncDelayed({}), false);
   assert.equal(syncDelayed({ sync_pending: 0, sync_oldest_ms: 25_000 }), false);

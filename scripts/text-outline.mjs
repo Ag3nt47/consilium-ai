@@ -313,8 +313,16 @@ function headings(text) {
   const out = [], open = [];
   let at = 0, fence = null;
   for (const line of text.split("\n")) {
-    const mark = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (mark && (!fence || (mark[0] === fence[0] && mark.length >= fence.length))) fence = fence ? null : mark;
+    const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (mark) {
+      const run = mark[1], rest = line.slice(mark[0].length);
+      // Only an opener can carry a language label. Inside a fence it is example text.
+      if (fence) {
+        if (run[0] === fence[0] && run.length >= fence.length && /^[ \t]*\r?$/.test(rest)) fence = null;
+      } else if (run[0] === "~" || !rest.includes("`")) {
+        fence = run;
+      }
+    }
     const found = !fence && !mark && /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
     if (found) {
       while (open.length && open.at(-1).level >= found[1].length) open.pop().one.to = at;

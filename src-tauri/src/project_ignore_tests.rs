@@ -37,3 +37,24 @@ fn a_line_git_could_not_read_costs_nothing_but_itself() {
     assert!(told_to_the_ais(&place.0).contains("changed here"));
     assert_eq!(listed(&place.0).0, ["notes"]);
 }
+
+#[test]
+fn generated_attributes_keep_names_in_status_and_contents_out_of_patches_and_search() {
+    let place = project(&[
+        (".gitattributes", "*.js linguist-generated=true\nsource.js linguist-generated=false\nlegacy.js linguist-generated\n"),
+        ("source.js", "before\n"), ("bundle.js", "before\n"), ("legacy.js", "before\n"),
+    ]);
+    write(&place.0, "source.js", "source change\n");
+    for name in ["bundle.js", "legacy.js", "new.js"] {
+        write(&place.0, name, "generated change \n");
+    }
+    let snapshot = told_to_the_ais(&place.0);
+    assert!(snapshot.contains("source change"), "{snapshot}");
+    assert!(!snapshot.contains("generated change") && !snapshot.contains("trailing whitespace"), "{snapshot}");
+    let paths = String::from_utf8(crate::restore::index_paths(&place.0).unwrap()).unwrap();
+    assert!(paths.split('\0').any(|p| p == "source.js"));
+    for name in ["bundle.js", "legacy.js", "new.js"] {
+        assert!(snapshot.contains(name), "{snapshot}");
+        assert!(!paths.split('\0').any(|p| p == name), "{paths:?}");
+    }
+}

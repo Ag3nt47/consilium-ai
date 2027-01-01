@@ -51,15 +51,18 @@ function Ask({ view, conversation, nameOf, ctx, onClose }: { view: ProposalsView
   // Never silently transfer that selection to a different proposal.
   const selected = picked === watch ? watch : view.subjects.find((item) => item.source === picked?.source && item.title === picked.title && item.detail === picked.detail);
   const stale = picked !== null && !selected;
+  // A select with no matching option can display the first remaining AI.
+  const writerReady = !!writer && view.ready.includes(writer);
+  const reviewer = writerReady ? view.ready.find((id) => id !== writer) : undefined;
+  const blocked = asking || stale || !writerReady || (picked === watch && (!reviewer || !view.checks.length));
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (stale) return;
+    if (blocked) return;
     const subject: Subject = selected ?? { title: own.trim(), detail: "", source: "you" };
     if (!subject.title) { setError("Say what should be proposed."); return; }
     setAsking(true);
     askProposal({ conversation, subject, writer }).then(() => { ctx.toast("The card is in the chat. Nothing happens before you approve it."); onClose(); }, (reason) => { setError(sentence(reason)); setAsking(false); });
   };
-  const reviewer = view.ready.find((id) => id !== writer);
   return (
     <form className="evolve-form" onSubmit={submit}>
       <fieldset className="evolve-whole"><legend>What the update is for</legend>
@@ -77,10 +80,16 @@ function Ask({ view, conversation, nameOf, ctx, onClose }: { view: ProposalsView
         <p className="kit-note">Based on check names only. This draft stays local until you approve the request in chat.</p>
       </div>}
       {!picked && <label className="evolve-whole">In your words<input data-autofocus maxLength={200} value={own} onChange={(event) => setOwn(event.target.value)} /></label>}
-      <label>Written by<select value={writer} onChange={(event) => setWriter(event.target.value)}>{view.ready.map((id) => <option key={id} value={id}>{nameOf(id)}</option>)}</select></label>
-      <p className="kit-note evolve-whole">{reviewer ? `${nameOf(reviewer)} reviews it.` : "No second AI can answer now, so nobody would review it."} {view.checks.length ? `It has to pass ${view.checks.map((check) => `“${check}”`).join(", ")}.` : "This project has no checks that Consilium knows."}</p>
+      <label>Written by<select value={writerReady ? writer : ""} disabled={asking || !view.ready.length} onChange={(event) => setWriter(event.target.value)}>
+        {!writerReady && <option value="" disabled>Choose a writer</option>}
+        {view.ready.map((id) => <option key={id} value={id}>{nameOf(id)}</option>)}
+      </select></label>
+      {!writerReady && <p className="kit-note evolve-whole" role="status">
+        {!view.ready.length ? "No writer is available right now." : writer ? `${nameOf(writer)} is unavailable. Choose another writer.` : "Choose an available writer."}
+      </p>}
+      <p className="kit-note evolve-whole">{writerReady && (reviewer ? `${nameOf(reviewer)} reviews it.` : "No second AI can answer now, so nobody would review it.")} {view.checks.length ? `It has to pass ${view.checks.map((check) => `“${check}”`).join(", ")}.` : "This project has no checks that Consilium knows."}</p>
       {error && <p className="kit-error evolve-whole" role="alert">{error}</p>}
-      <div className="kit-row evolve-whole"><button type="submit" className="btn primary" disabled={asking || stale || !writer || (picked === watch && (!reviewer || !view.checks.length))}>Ask to start</button><span className="kit-note">You approve what is sent and what runs on a card in the chat.</span></div>
+      <div className="kit-row evolve-whole"><button type="submit" className="btn primary" disabled={blocked}>Ask to start</button><span className="kit-note">You approve what is sent and what runs on a card in the chat.</span></div>
     </form>
   );
 }

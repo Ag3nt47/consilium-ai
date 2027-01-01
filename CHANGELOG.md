@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.23
+
+- Retry a floating note by offer identity, preserving intentional duplicate notes, unrelated drafts and composition.
+- Track sampled PeerLink reconnect intervals and before/after routes; retain shared-chat changes during status timeouts and reject malformed outbox data.
+- Bound Windows tool version probes and release repository inspection locks explicitly after use.
+- Exclude generated source from automated preflight and validate local environment and RPC inventories.
+- Verify named deployment evidence, keep Aurelia chat scenes separate from card storylines, and recover failed HUD sockets.
+- Keep offline skill export order, protect staged local hooks and practice reports, preserve update review choices, and enforce spending limits before evaluation recalls.
+
 ## 0.6.22
 
 - Make worker resume actions use the native checkpoint guard as the only freshness decision; the UI no longer performs a race-prone reread before acting.

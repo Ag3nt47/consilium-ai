@@ -97,6 +97,36 @@ async fn a_failing_check_is_repaired_reviewed_delivered_and_followed() {
 }
 
 #[tokio::test]
+async fn a_missing_review_verdict_is_not_accepted_as_reviewed() {
+    let _turn = TURN.lock().await;
+    let (bench, project, conv) = setup(FINDS_WORLD);
+    let reviews = Arc::new(Mutex::new(0usize));
+    let seen_reviews = reviews.clone();
+    let mind = Said(move |who: &str, prompt: &str| {
+        if who == "claude" {
+            if prompt.contains("Write the edits now") {
+                return edit_text("src/greet.txt", "you", "world");
+            }
+            return "FILES: src/greet.txt\nPROPOSAL: Say world, because the check looks for it.".into();
+        }
+        let mut reviews = seen_reviews.lock().unwrap();
+        *reviews += 1;
+        if *reviews == 1 {
+            "The patch looks good.".into()
+        } else {
+            "REVIEW: pass\nThe patch is correct.".into()
+        }
+    });
+    begin(&bench.engine, &conv, &action(&project, FINDS_WORLD, Source::Checks), Arc::new(mind)).unwrap();
+    let one = ended(&bench).await;
+    assert_eq!(one.state, State::Ready, "{one:#?}");
+    assert_eq!(one.tried.len(), 2, "the first prose-only review must be retried");
+    assert!(one.tried[0].why.as_deref().is_some_and(|why| why.contains("explicit pass or fix verdict")));
+    assert_eq!(one.review.as_deref(), Some("The patch is correct."));
+    assert_eq!(*reviews.lock().unwrap(), 2);
+}
+
+#[tokio::test]
 async fn what_never_passes_leaves_no_branch_and_says_why() {
     let _turn = TURN.lock().await;
     let (bench, project, conv) = setup(FINDS_WORLD);

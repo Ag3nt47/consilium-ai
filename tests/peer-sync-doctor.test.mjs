@@ -87,6 +87,39 @@ test("an old packet is reported with its age and kind, not as stopped delivery, 
   }
 });
 
+test("a non-map outbox is a problem and cannot supply queue diagnostics", t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sync-doctor-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(path.join(dir, "link"));
+  writeFileSync(path.join(dir, "link", "link.json"), JSON.stringify({ peers: [{ node_id: "mac" }] }));
+  const file = path.join(dir, "link", "outbox.json");
+  for (const value of [null, false, 0, "private-marker", [], [[{ kind: "private-marker", timestamp_ms: 1 }]]]) {
+    const bytes = JSON.stringify(value);
+    writeFileSync(file, bytes);
+    const report = inspectDurableState(dir);
+    assert.match(report.problems.join(" "), /outbox\.json.*peer queues/);
+    assert.equal(report.queued, 0);
+    assert.deepEqual(report.queueHealth.map(queue => queue.queued), [0]);
+    assert.doesNotMatch(JSON.stringify(report), /private-marker/);
+    assert.equal(readFileSync(file, "utf8"), bytes);
+  }
+});
+
+test("a missing or empty outbox is healthy, while malformed JSON gets one error", t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sync-doctor-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(path.join(dir, "link"));
+  writeFileSync(path.join(dir, "link", "link.json"), "{}");
+  const file = path.join(dir, "link", "outbox.json");
+  assert.deepEqual(inspectDurableState(dir).problems, []);
+  writeFileSync(file, "{}");
+  assert.deepEqual(inspectDurableState(dir).problems, []);
+  writeFileSync(file, "{");
+  const report = inspectDurableState(dir);
+  assert.equal(report.problems.length, 1);
+  assert.match(report.problems[0], /outbox\.json is not valid JSON/);
+});
+
 function inspectInboxFixture(t, contents) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "sync-doctor-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

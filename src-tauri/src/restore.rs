@@ -101,10 +101,12 @@ pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
 /// Only this fixed listing needs attribute matching. All caller-supplied paths
 /// elsewhere stay literal. Keep NUL separators and leading whitespace intact.
 pub(crate) fn index_paths(repo: &Path) -> Result<Vec<u8>, String> {
-    git_with(repo, None, None, &[
+    let mut args = vec![
         "--no-literal-pathspecs", "-c", "core.fsmonitor=false", "ls-files", "-z",
-        "--cached", "--others", "--exclude-standard", "--", ".", ":(exclude,attr:linguist-generated)",
-    ])
+        "--cached", "--others", "--exclude-standard", "--", ".",
+    ];
+    args.extend(crate::project_ignore::GENERATED_EXCLUSIONS);
+    git_with(repo, None, None, &args)
 }
 
 /// An index file of our own beside the repository's, removed again when it is dropped.

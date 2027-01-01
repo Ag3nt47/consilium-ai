@@ -14,6 +14,12 @@ Use the same Consilium build on both computers. Open a dedicated shared chat and
 4. Disconnect Ethernet on one computer. Record the time and send a unique message from that computer while the session is reconnecting. Preserve the send and receive timestamps and count the matching messages on the receiving computer. Verify the send queue drains and confirm that the re-established socket uses Wi-Fi.
 5. Restore Ethernet and repeat with Wi-Fi disconnected and Ethernet available. Start this leg with an active Wi-Fi session, and send the queued message from the other computer. Restore the original interface state after the run.
 
+Keep **LAN Console → Recent changes** open for the trial. When the panel observes a disconnect and
+reconnect, it shows the active route before and after, the interval between the first offline check
+and the next online check, and the outgoing queue size at that point. The panel checks every five
+seconds and keeps 100 changes in memory. A brief outage can appear as a route change alone or go
+unobserved. Use the socket evidence and the unique message count to verify each leg independently.
+
 Before switching live routes, choose one computer under **Test target** and select addresses
 on at least two adapters under **Try local source addresses**. Run **Check handshakes in parallel**
 to start independent authenticated probes without replacing the live session. Record which

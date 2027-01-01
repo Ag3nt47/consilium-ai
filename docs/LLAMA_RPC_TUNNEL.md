@@ -120,6 +120,12 @@ assuming a GPU or RPC device name. The coordinated trial targets llama.cpp
 b12681 on both hosts; an installed binary or a device list alone does not verify
 that a remote worker can load weights or complete generation.
 
+Save one complete device list per run. Keep unused RPC devices in the file because
+they affect the numbering. With `--rpc-tunnel`, the mapper checks for consecutive
+device names starting at `RPC0` and expects each endpoint's devices together. If
+you see a numbering gap, repeated header or more free memory than total memory,
+capture a fresh inventory before planning the split.
+
 Allocate one model at a time from fresh available memory after OS, context and
 runtime reserves. Integrated GPU shared memory is part of host RAM, not extra
 capacity. A 50/50 comparison is useful only when each host can hold its share.

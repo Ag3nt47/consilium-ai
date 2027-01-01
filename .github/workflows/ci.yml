@@ -37,6 +37,8 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: node scripts/update-match.mjs
+      - name: Verify deployment gate declarations with the source parser
+        run: node --test tests/deployment-gates.test.mjs
       - run: node --test scripts/symbol-map.test.mjs scripts/local-preflight.test.mjs scripts/peer-sync-doctor.test.mjs scripts/usage-ready-effect.test.mjs tests/explainability-rows.test.mjs tests/voice-pick.test.mjs tests/voice-playback.test.mjs tests/update-match.test.mjs
       - run: npm audit --omit=dev --audit-level=high
 
@@ -98,6 +100,9 @@ jobs:
       - name: Mesh VPN diagnostics and undo
         if: runner.os == 'Windows' || runner.os == 'macOS'
         run: node --test tests/mesh-vpn-repair.test.mjs
+      - name: Windows PowerShell tool probe timeout
+        if: runner.os == 'Windows'
+        run: node --test tests/windows-tool-check.test.mjs
       - name: PeerLink private firewall rules
         if: runner.os == 'Windows'
         shell: powershell

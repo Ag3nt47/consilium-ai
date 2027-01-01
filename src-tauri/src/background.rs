@@ -116,6 +116,9 @@ async fn watch(engine: Arc<Engine>, watcher: &'static Watcher) {
                 Err(error) => eprintln!("{}: {error}", watcher.name),
             }
         } else {
+            if watcher.switch == Some(crate::file_claims::SWITCH) {
+                crate::file_claims::release(&engine.data);
+            }
             first = true;
         }
         let next = tokio::time::sleep(watcher.every);

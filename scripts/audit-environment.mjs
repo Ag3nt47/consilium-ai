@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { constants, accessSync, opendirSync, readFileSync, statSync } from "node:fs";
+import { constants, accessSync, closeSync, openSync, opendirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,8 +21,48 @@ function onPath(name) {
   }));
 }
 
-function readJson(name) {
-  return JSON.parse(readFileSync(join(root, name), "utf8"));
+// Match the desktop audit's per-file and direct-dependency limits.
+const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
+const MAX_DEPENDENCIES = 128;
+const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+// Missing files and unreadable metadata have different meanings in the report.
+function readManifest(name) {
+  const path = join(root, name);
+  try {
+    const metadata = statSync(path);
+    if (!metadata.isFile() || metadata.size > MAX_MANIFEST_BYTES) return null;
+    const file = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    try {
+      const bytes = Buffer.alloc(metadata.size + 1);
+      let length = 0;
+      while (length < bytes.length) {
+        const count = readSync(file, bytes, length, bytes.length - length, null);
+        if (count === 0) break;
+        length += count;
+      }
+      if (length !== metadata.size) return null;
+      const value = JSON.parse(bytes.toString("utf8", 0, length));
+      return isRecord(value) ? value : null;
+    } finally {
+      closeSync(file);
+    }
+  } catch (error) {
+    return error.code === "ENOENT" ? undefined : null;
+  }
+}
+
+function dependencyName(name) {
+  if (name.length > 214) return false;
+  const scoped = name.startsWith("@");
+  const parts = scoped ? name.slice(1).split("/") : [name];
+  return (!scoped || parts.length === 2)
+    && parts.every(part => part !== "." && part !== ".." && /^[a-zA-Z0-9._-]+$/.test(part));
+}
+
+function version(entry) {
+  const value = entry?.version;
+  return typeof value === "string" && /^[vV]?\d[0-9a-zA-Z.+-]{0,159}$/.test(value) ? value : null;
 }
 
 const git = spawnSync("git", ["--no-optional-locks", "status", "--porcelain=v1", "--branch", "--untracked-files=no"], {
@@ -39,23 +79,48 @@ if (git.status === 0) {
   console.log(`Repository: status unavailable (${git.error?.code || `exit ${git.status}`})`);
 }
 
-try {
-  const manifest = readJson("package.json");
-  const lock = readJson("package-lock.json");
-  const dependencies = { ...manifest.dependencies, ...manifest.devDependencies };
-  for (const [name, requested] of Object.entries(dependencies)) {
-    const declared = lock.packages?.[""]?.dependencies?.[name] ?? lock.packages?.[""]?.devDependencies?.[name];
-    const locked = lock.packages?.[`node_modules/${name}`]?.version;
-    let installed;
-    try { installed = readJson(`node_modules/${name}/package.json`).version; } catch {}
-    const status = declared !== requested || !locked ? "lockfile mismatch"
-      : installed === locked ? `installed ${installed}`
-        : installed ? `installed ${installed}, lockfile ${locked}` : `missing locally, lockfile ${locked}`;
+function auditDependencies() {
+  const manifest = readManifest("package.json");
+  if (!manifest) return console.log("Dependencies: no readable npm package manifest.");
+  const packages = readManifest("package-lock.json")?.packages;
+  const entries = new Map();
+  let truncated = false;
+  let skipped = false;
+  for (const section of ["dependencies", "devDependencies"]) {
+    const group = manifest[section];
+    if (group === undefined) continue;
+    if (!isRecord(group)) {
+      skipped = true;
+      continue;
+    }
+    for (const [name, requested] of Object.entries(group)) {
+      if (!dependencyName(name) || typeof requested !== "string") {
+        skipped = true;
+      } else if (entries.size >= MAX_DEPENDENCIES && !entries.has(name)) {
+        truncated = true;
+      } else {
+        entries.set(name, { section, requested });
+      }
+    }
+  }
+  for (const [name, { section, requested }] of entries) {
+    const local = readManifest(`node_modules/${name}/package.json`);
+    const installed = version(local);
+    let status = installed ? `installed ${installed}` : local === undefined ? "missing locally" : "installed version unavailable";
+    if (isRecord(packages)) {
+      const group = packages[""]?.[section];
+      const declared = isRecord(group) ? group[name] : undefined;
+      const locked = version(packages[`node_modules/${name}`]);
+      if (declared !== requested || !locked) status += ", lockfile mismatch";
+      else if (installed !== locked) status += `, lockfile ${locked}`;
+    }
     console.log(`Dependency ${name}: ${status}`);
   }
-} catch {
-  console.log("Dependencies: package manifest or lockfile could not be read.");
+  if (!isRecord(packages)) console.log("Dependencies: No supported npm lockfile was readable.");
+  if (skipped) console.log("Dependencies: Some invalid dependency entries were omitted.");
+  if (truncated) console.log("Dependencies: Some direct dependencies were omitted at the audit limit.");
 }
+auditDependencies();
 
 for (const name of ["git", "gh", "node", "npm", "cargo", "rustc", "python", "python3", "powershell", "pwsh", "claude", "codex", "gemini", "ollama", "llama-server"]) {
   console.log(`Tool ${name}: ${onPath(name) ? "on PATH" : "not found on PATH"}`);

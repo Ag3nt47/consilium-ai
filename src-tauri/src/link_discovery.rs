@@ -137,8 +137,22 @@ fn is_own_address(interfaces: &[if_addrs::Interface], candidate: IpAddr, scope: 
 }
 
 fn on_link(address: &if_addrs::Ifv4Addr, candidate: Ipv4Addr) -> bool {
+    // A missing or inconsistent prefix must not be treated as /0.  Some
+    // adapters expose a zero netmask while the prefix field is unavailable;
+    // accepting it would make every private address look directly connected.
+    if !(1..=32).contains(&address.prefixlen) {
+        return false;
+    }
     let local = u32::from(address.ip);
     let mask = u32::from(address.netmask);
+    let expected_mask = if address.prefixlen == 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - address.prefixlen)
+    };
+    if mask != expected_mask {
+        return false;
+    }
     let target = u32::from(candidate);
     private_lan(address.ip.into())
         && private_lan(candidate.into())
@@ -198,6 +212,38 @@ mod tests {
         for address in ["192.168.4.20", "192.168.4.0", "192.168.4.255", "192.168.5.21", "8.8.8.8", "127.0.0.1"] {
             assert!(!on_link(&interface, address.parse().unwrap()), "{address}");
         }
+    }
+
+    #[test]
+    fn ipv4_hints_reject_missing_or_inconsistent_prefix_metadata() {
+        let base = if_addrs::Ifv4Addr {
+            ip: "192.168.4.20".parse().unwrap(),
+            netmask: "255.255.255.0".parse().unwrap(),
+            broadcast: Some("192.168.4.255".parse().unwrap()),
+            prefixlen: 24,
+        };
+        assert!(on_link(&base, "192.168.4.21".parse().unwrap()));
+
+        let zero_prefix = if_addrs::Ifv4Addr { prefixlen: 0, netmask: "0.0.0.0".parse().unwrap(), ..base };
+        assert!(!on_link(&zero_prefix, "192.168.4.21".parse().unwrap()));
+        let mismatched = if_addrs::Ifv4Addr { netmask: "255.255.0.0".parse().unwrap(), ..base };
+        assert!(!on_link(&mismatched, "192.168.4.21".parse().unwrap()));
+
+        let point_to_point = if_addrs::Ifv4Addr {
+            ip: "192.168.4.20".parse().unwrap(),
+            netmask: "255.255.255.254".parse().unwrap(),
+            broadcast: None,
+            prefixlen: 31,
+        };
+        assert!(on_link(&point_to_point, "192.168.4.21".parse().unwrap()));
+
+        let host = if_addrs::Ifv4Addr {
+            ip: "192.168.4.20".parse().unwrap(),
+            netmask: "255.255.255.255".parse().unwrap(),
+            broadcast: None,
+            prefixlen: 32,
+        };
+        assert!(!on_link(&host, "192.168.4.21".parse().unwrap()));
     }
 
     #[test]

@@ -27,6 +27,84 @@ fn the_first_copy_to_change_a_file_has_it_until_it_lets_go() {
     assert!(claims.is_empty());
 }
 
+fn claims_in(repository: &str, conversation: &str) -> Claims {
+    Claims::from([(repository.into(), BTreeMap::from([("src/lib.rs".into(), Claim {
+        folder: "/worktree".into(), title: "First work".into(), conversation: conversation.into(),
+        since: 1, told: vec![], lock_issue: None,
+    })]))])
+}
+
+#[test]
+fn a_claim_holds_a_shared_advisory_lock_until_the_file_is_released() {
+    const PROBE: &str = "CONSILIUM_TEST_FILE_CLAIM_LOCK";
+    if let Some(path) = std::env::var_os(PROBE) {
+        let other = std::fs::File::options().read(true).write(true).open(path).unwrap();
+        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        println!("observed file claim");
+        return;
+    }
+    let root = temp("claim-lock");
+    let repository = root.0.join(".git").to_string_lossy().into_owned();
+    let path = lock_path(&repository, "src/lib.rs");
+    let mut claims = claims_in(&repository, "one");
+    assert!(sync_disk_locks(&root.0, &mut claims).is_empty());
+    let probe = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "file_claims::tests::a_claim_holds_a_shared_advisory_lock_until_the_file_is_released", "--nocapture"])
+        .env(PROBE, &path).output().unwrap();
+    assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
+    assert!(String::from_utf8_lossy(&probe.stdout).contains("observed file claim"));
+    assert!(sync_disk_locks(&root.0, &mut Claims::new()).is_empty());
+    WriteLease::acquire(&path, "claim still held").unwrap();
+}
+
+#[test]
+fn lock_conflicts_follow_the_profile_repository_and_conversation_until_recovery() {
+    let first = temp("first-profile");
+    let second = temp("second-profile");
+    let a = first.0.join(".git").to_string_lossy().into_owned();
+    let b = second.0.join(".git").to_string_lossy().into_owned();
+    let mut one = claims_in(&a, "owner");
+    let mut two = claims_in(&b, "unrelated");
+    two.extend(claims_in(&a, "blocked"));
+    assert!(sync_disk_locks(&first.0, &mut one).is_empty());
+    let notices = sync_disk_locks(&second.0, &mut two);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].0, "blocked");
+    assert!(notices[0].1.contains("src/lib.rs"));
+    assert_eq!(two[&b]["src/lib.rs"].lock_issue, None);
+    assert_eq!(two[&a]["src/lib.rs"].lock_issue, Some(LockIssue::Busy));
+    // Reload as the next periodic scan would.
+    two = serde_json::from_slice(&serde_json::to_vec(&two).unwrap()).unwrap();
+    assert!(sync_disk_locks(&second.0, &mut two).is_empty());
+    release(&second.0);
+    assert_eq!(sync_disk_locks(&second.0, &mut two), [], "a second profile cannot drop the first profile's lease");
+    assert_eq!(two[&a]["src/lib.rs"].lock_issue, Some(LockIssue::Busy));
+    release(&first.0);
+    assert!(sync_disk_locks(&second.0, &mut two).is_empty());
+    assert_eq!(two[&a]["src/lib.rs"].lock_issue, None);
+    release(&second.0);
+    assert!(sync_disk_locks(&first.0, &mut one).is_empty());
+    assert_eq!(sync_disk_locks(&second.0, &mut two), notices, "a new conflict is reported");
+    release(&first.0);
+    release(&second.0);
+}
+
+#[test]
+fn an_unavailable_lock_directory_is_not_reported_as_another_worker() {
+    let root = temp("unavailable-lock");
+    let repository = root.0.to_string_lossy();
+    let marker = root.0.join("consilium-file-locks");
+    std::fs::write(&marker, "leave alone").unwrap();
+    let mut claims = claims_in(&repository, "blocked");
+    let notices = sync_disk_locks(&root.0, &mut claims);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].1.contains("could not check"));
+    assert_eq!(claims[repository.as_ref()]["src/lib.rs"].lock_issue, Some(LockIssue::Unavailable));
+    assert!(sync_disk_locks(&root.0, &mut claims).is_empty());
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "leave alone");
+    release(&root.0);
+}
+
 /// With real worktrees: found, told, and shown to the AIs of the other copy.
 #[test]
 fn worktrees_of_one_project_are_told_apart_and_the_second_is_told_once() {

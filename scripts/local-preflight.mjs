@@ -51,7 +51,8 @@ function trackedFile(root, path) {
 }
 
 function changedSources(root, diffBases) {
-  const scope = [".", ":(exclude,attr:linguist-generated)"];
+  // Git distinguishes a set attribute from one with the literal value "true".
+  const scope = [".", ":(exclude,attr:linguist-generated)", ":(exclude,attr:linguist-generated=true)"];
   const tracked = diffBases.flatMap((base) => gitPaths(git([
     "-C", root, "diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv",
     "--diff-filter=ACMRT", "-z", ...base, "--", ...scope,

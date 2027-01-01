@@ -17,6 +17,18 @@ curl -sL --max-time 20 "https://cheat.sh/tar?T" | head -40
 If the fetch fails (offline, blocked, timed out) don't retry it. Write
 `BEYOND: #n - needs a web lookup of <what>` and a cloud AI will look it up.
 
+From a source checkout, check that this runbook's public addresses still have
+valid HTTPS syntax before asking a local AI to use one:
+
+```bash
+node scripts/check-skill-links.mjs --live
+```
+
+The checker makes bounded HEAD requests, falls back to a one-byte GET when a
+server rejects or does not serve HEAD, skips example addresses containing placeholders, and never
+reads or sends credentials from the runbook. It uses static validation by
+default; add `--live` only when the computer is online.
+
 Never send anything private in a web address: no file contents, names, paths, keys or tokens.
 
 ## Best for a command box (plain text or JSON)

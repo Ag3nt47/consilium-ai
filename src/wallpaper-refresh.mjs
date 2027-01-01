@@ -11,22 +11,28 @@ export function keepWallpaper(current, next) {
 export function watchWallpaper(load, show, win = window, doc = document, now = Date.now) {
   let stopped = false;
   let pending = false;
+  let reconnected = false;
   let timer;
   let day;
   let checked;
   let retry = 0;
 
   async function check(event) {
-    if (stopped || pending) return;
+    if (stopped) return;
+    // On wake the network can return before visibility or before a stale load fails.
+    if (event?.type === "online") reconnected = true;
+    if (pending) return;
     win.clearTimeout(timer);
     if (doc.visibilityState !== "visible") return;
 
+    let reconnectRetry = false;
     const started = now();
     const today = new Date(started).toDateString();
     if (day !== today || started < checked) retry = 0;
     else {
       const remaining = (retry || NORMAL) - (started - checked);
-      if (remaining > 0 && !(retry && event?.type === "online")) {
+      reconnectRetry = remaining > 0 && retry > 0 && reconnected;
+      if (remaining > 0 && !reconnectRetry) {
         // Recheck the wall clock after sleep even if the window never lost focus.
         const midnight = new Date(started).setHours(24, 0, 0, 0);
         timer = win.setTimeout(check, Math.min(MINUTE, remaining, midnight - started));
@@ -34,6 +40,7 @@ export function watchWallpaper(load, show, win = window, doc = document, now = D
       }
     }
 
+    reconnected = false;
     pending = true;
     let next = null;
     try {
@@ -42,6 +49,8 @@ export function watchWallpaper(load, show, win = window, doc = document, now = D
       // The previous image stays visible until a replacement succeeds.
     }
     pending = false;
+    // Coalesce duplicate online events during the immediate retry, even if it fails.
+    if (reconnectRetry) reconnected = false;
     if (stopped) return;
     const finished = now();
     if (new Date(finished).toDateString() !== today || finished < started) {
