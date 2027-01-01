@@ -2,7 +2,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { freemem, homedir } from "node:os";
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
-import { equalSplitMemoryGiB, gib, ggufShardError, modelFit, weightBudgets } from "../src/model-fit.mjs";
+import { equalSplitMemoryGiB, gib, ggufShardError, modelFit, splitHeadroomText, weightBudgets } from "../src/model-fit.mjs";
 
 const OLLAMA_MODEL_LAYER = "application/vnd.ollama.image.model";
 const OLLAMA_WEIGHT_LAYERS = new Set([
@@ -125,9 +125,10 @@ try {
         console.log(`${name}: ${gib(available)} usable, ${gib(capacities[index].capacity)} for weights`);
       }
       console.log(`Combined weight capacity: ${gib(capacities.reduce((sum, device) => sum + device.capacity, 0))}`);
-      for (const { name, weights, fit, equalSplitMemoryGiB: target, equalSplitShortfalls = [] } of models) {
+      for (const { name, weights, fit, splitHeadroom, equalSplitMemoryGiB: target, equalSplitShortfalls = [] } of models) {
         const equal = target === undefined ? "" : ` · Equal split target: ${gib(Math.ceil(target * 10) / 10)} usable per device`;
         console.log(`${name}: ${gib(weights)} weights — ${fit}${equal}`);
+        if (splitHeadroom) console.log(`  ${splitHeadroomText(splitHeadroom)}`);
         if (equalSplitShortfalls.length) {
           const shortfalls = equalSplitShortfalls.map(({ name, missingGiB }) =>
             `${name} needs ${gib(Math.ceil(missingGiB * 10) / 10)} more`

@@ -1,9 +1,9 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { dateAndTime } from "../../fmt";
 import { sentence, useEngine } from "../backend";
 import { useCapability } from "../capabilities";
 import { ApprovalRow, Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Meter, Section, Tabs, type Column, type Tone } from "../kit";
-import { SKILLS, amount, saved, seconds, share } from "../measuring/figures.mjs";
+import { SKILLS, amount, saved, seconds, share, tokensPerCorrect } from "../measuring/figures.mjs";
 import { nameIn } from "../measuring/names";
 import { KeepFocus } from "../measuring/KeepFocus";
 import type { PanelProps } from "../registry";
@@ -72,6 +72,8 @@ function Savings({ compared, policies, nameOf }: { compared: Compared[]; policie
     { id: "name", label: "Who answers", render: (row) => (row.agent ? `Always ${nameOf(row.agent)}` : row.name === "everyone" ? "Everyone, and one of them is right" : "Routed to whoever was best at the other tasks") },
     { id: "right", label: "Right", figure: true, sort: (row) => row.right, render: (row) => share(row.right, row.tasks) },
     { id: "tokens", label: "Tokens in all", figure: true, sort: (row) => row.tokens, render: (row) => amount(row.tokens) },
+    { id: "efficiency", label: "Tokens per correct answer", figure: true, sort: tokensPerCorrect,
+      render: (row) => row.right === 0 ? "No correct answers" : amount(tokensPerCorrect(row)) },
   ];
   return (
     <>
@@ -79,7 +81,7 @@ function Savings({ compared, policies, nameOf }: { compared: Compared[]; policie
         <DataTable caption="The same tasks with a short and a full request" columns={both} rows={compared} rowKey={(row) => row.agent}
           empty={<EmptyState title="Not measured yet.">Tick “Also send everything” in a new run.</EmptyState>} />
       </Section>
-      <Section title="Who should answer" note="Worked out from the tasks that every AI here has done.">
+      <Section title="Who should answer" note="Only scored tasks that every AI tried count. Tokens per correct answer include the tokens spent on wrong answers. For Everyone, a task counts once if any AI got it right.">
         <DataTable caption="Ways to choose who answers" columns={who} rows={policies} rowKey={(row) => row.agent ?? row.name} firstSort={{ column: "right", direction: "descending" }}
           empty={<EmptyState title="Needs two AIs.">Give the same tasks to at least two of them.</EmptyState>} />
       </Section>
@@ -115,11 +117,18 @@ function NewRun({ ctx, on, busy, started, nameOf }: { ctx: PanelProps["ctx"]; on
   const [plan, setPlan] = useState<Plan | null>(null);
   const [problem, setProblem] = useState("");
   const flip = (list: string[], id: string) => (list.includes(id) ? list.filter((one) => one !== id) : [...list, id]);
-  // A change after the plan was shown would start something else than what was read.
-  const change = <T,>(set: (value: T) => void) => (value: T) => { set(value); setPlan(null); };
+  // Discard late plans too, even if the person changed a setting and then changed it back.
+  const revision = useRef(0);
+  const change = <T,>(set: (value: T) => void) => (value: T) => { revision.current += 1; set(value); setPlan(null); setProblem(""); };
   const show = async () => {
+    const current = ++revision.current;
     setProblem("");
-    try { setPlan(await planRun({ agents, skills, each, seed, compare })); } catch (reason) { setPlan(null); setProblem(sentence(reason)); }
+    try {
+      const next = await planRun({ agents, skills, each, seed, compare });
+      if (current === revision.current) setPlan(next);
+    } catch (reason) {
+      if (current === revision.current) setProblem(sentence(reason));
+    }
   };
   if (!on) return <EmptyState title="The suite is off.">Turn it on above, then plan a run here.</EmptyState>;
   return (

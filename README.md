@@ -119,6 +119,7 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - Spending limits show how much of the next reply estimate has a known price. Unpriced usage stays visible, and saving a money limit requires at least one price.
 - Compare a local npm audit report with a verified [evidence pack](docs/EVIDENCE_PACK.md). Add the matching lock file to check exact versions. The report and lock file stay on this computer.
 - [Trial and measurement](docs/EVOLVE.md) flags editable checks, restores the trial copy between measurements and rejects invalid final scores.
+- [Long chats](docs/PAGED_CHATS.md) use less temporary memory during reconnects. Switching away stops new recovery reads, and stalled paging falls back to a single full read.
 
 ### New in 0.6.11
 

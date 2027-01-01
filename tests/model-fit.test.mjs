@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ggufShardError, modelFit } from "../src/model-fit.mjs";
+import { ggufShardError, modelFit, splitHeadroomText } from "../src/model-fit.mjs";
 
 function customFit(devices, weights) {
   return modelFit(devices, 4, 2, weights).find(({ name }) => name === "Custom model").fit;
@@ -44,6 +44,28 @@ test("a capacity-weighted split allocates by post-reserve RAM and skips full dev
   assert.match(estimate(17).fit, /Needs at least 1.0 GiB more/);
 });
 
+test("split margins show saturated peers, including ties, and exclude devices with no capacity", () => {
+  const devices = [
+    { name: "Mac", memory: 6 }, { name: "Windows", memory: 10 }, { name: "Phone", memory: 2 },
+  ];
+  const estimate = (weights) => modelFit(devices, 4, 2, weights).at(-1);
+  const model = estimate(10);
+  assert.deepEqual(model.splitHeadroom, [
+    { name: "Mac", remainingGiB: 0 }, { name: "Windows", remainingGiB: 2 },
+  ]);
+  assert.match(splitHeadroomText(model.splitHeadroom), /^No spare RAM on Mac after/);
+  assert.match(splitHeadroomText(estimate(12).splitHeadroom), /^No spare RAM on Windows, Mac after/);
+  assert.equal(splitHeadroomText(estimate(8).splitHeadroom), "");
+  assert.equal(splitHeadroomText(estimate(13).splitHeadroom), "");
+});
+
+test("a small margin and a small deficit are distinguished from a full allocation", () => {
+  const devices = [{ name: "Mac", memory: 6 }, { name: "Windows", memory: 6 }];
+  const estimate = (weights) => modelFit(devices, 4, 2, weights).at(-1);
+  assert.match(splitHeadroomText(estimate(7.99).splitHeadroom), /<0.1 GiB on Mac, Windows/);
+  assert.match(estimate(8.01).fit, /Needs <0.1 GiB more/);
+});
+
 test("the CLI exports a capacity-weighted split plan", () => {
   const result = spawnSync(process.execPath, [
     "scripts/model-fit.mjs", "--json", "--host", "14", "--device", "Mac=6", "--weights", "8", "--split", "--capacity-weighted",
@@ -51,6 +73,10 @@ test("the CLI exports a capacity-weighted split plan", () => {
   assert.equal(result.status, 0, result.stderr);
   const custom = JSON.parse(result.stdout).models.find(({ name }) => name === "Custom model");
   assert.match(custom.fit, /^Capacity-weighted split estimate/);
+  assert.deepEqual(custom.splitHeadroom, [
+    { name: "Mac", remainingGiB: 2 }, { name: "This computer", remainingGiB: 6 },
+  ]);
+  assert.match(splitHeadroomText(custom.splitHeadroom), /2\.0 GiB on Mac/);
   assert.deepEqual(custom.allocation, [{ name: "This computer", allocated: 6 }, { name: "Mac", allocated: 2 }]);
 });
 
@@ -175,6 +201,7 @@ test("the CLI reports per-device and combined weight capacity after runtime rese
   assert.match(result.stdout, /Phone: 1\.0 GiB usable, 0\.0 GiB for weights/);
   assert.match(result.stdout, /Combined weight capacity: 12\.0 GiB/);
   assert.match(result.stdout, /Custom model: 11\.0 GiB weights.*Split estimate: This computer \+ Mac/);
+  assert.match(result.stdout, /Custom model: .*\r?\n  No spare RAM on Mac after weights and runtime reserve/);
 });
 
 test("the CLI exports a numeric per-device split plan", () => {

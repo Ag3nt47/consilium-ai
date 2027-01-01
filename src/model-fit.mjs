@@ -25,6 +25,17 @@ export function weightBudgets(devices, overhead) {
   }));
 }
 
+// Smallest margin first, so a large host cannot hide a saturated peer.
+export function splitHeadroomText(headroom) {
+  if (!headroom?.length) return "";
+  const tightest = headroom[0].remainingGiB;
+  const names = headroom.filter(({ remainingGiB }) => remainingGiB === tightest)
+    .map(({ name }) => name).join(", ");
+  if (tightest === 0) return `No spare RAM on ${names} after weights and runtime reserve.`;
+  const margin = tightest < 0.1 ? "<0.1 GiB" : gib(Math.floor(tightest * 10) / 10);
+  return `Smallest margin is ${margin} on ${names} after weights and runtime reserve.`;
+}
+
 export function modelFit(devices, bits, overhead, customWeights, preferSplit = false, distribution = "balanced") {
   const hasMemory = devices.some(({ memory }) => positive(memory) > 0);
   const budgets = weightBudgets(devices, overhead).filter(({ capacity }) => capacity > 0).sort((a, b) => b.capacity - a.capacity);
@@ -44,9 +55,11 @@ export function modelFit(devices, bits, overhead, customWeights, preferSplit = f
         : `One device: ${eligible}`;
       return { name, weights, fit };
     }
-    if (combined < weights) return {
-      name, weights, fit: hasMemory ? `Needs at least ${gib(weights - combined)} more for weights` : "Enter usable memory",
-    };
+    if (combined < weights) {
+      const missing = weights - combined;
+      const amount = missing < 0.1 ? "<0.1 GiB" : `at least ${gib(missing)}`;
+      return { name, weights, fit: hasMemory ? `Needs ${amount} more for weights` : "Enter usable memory" };
+    }
     // Balanced splits cap smaller budgets first. Capacity-weighted splits use the
     // same fraction of every device's post-reserve budget.
     const weighted = distribution === "capacity";
@@ -62,7 +75,12 @@ export function modelFit(devices, bits, overhead, customWeights, preferSplit = f
       `${name} ${allocated < 0.05 ? "<0.1 GiB" : gib(allocated)}`
     ).join(", ");
     const label = weighted ? "Capacity-weighted split estimate" : "Split estimate";
-    return { name, weights, fit: `${label}: ${names} (${allocation})`, allocation: selected };
+    const splitHeadroom = selected.map(({ name, allocated }, i) => {
+      const spare = budgets[i].capacity - allocated;
+      // Rounding noise below a byte isn't usable memory.
+      return { name, remainingGiB: spare < 1 / 2 ** 30 ? 0 : spare };
+    }).sort((a, b) => a.remainingGiB - b.remainingGiB);
+    return { name, weights, fit: `${label}: ${names} (${allocation})`, allocation: selected, splitHeadroom };
   });
 }
 

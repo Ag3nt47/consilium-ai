@@ -47,3 +47,9 @@ The figures above predate the new verification job. The Apple silicon result is 
 ## Not measured yet
 
 The times on a computer (loading, installing, restarting) are recorded from the first update after the switch is turned on. No installed app has gone through one yet, so there are no figures for Windows, macOS or Linux here.
+
+## Read the installer checks
+
+The panel and CLI list the Apple silicon and Intel verification steps separately when GitHub reports them. The Apple silicon check is part of the Mac build. The Intel job waits for all three builds and includes setup, download and verification. **After builds** measures from the last platform finishing to the end of the Intel job, including the wait for a runner. Adding these columns together would count some work twice.
+
+For a retry, a missing platform timestamp or an inconsistent clock, the panel leaves the overall delay unknown. A preview can share a commit with a public release. It keeps its run ID and does not count toward published verification delays unless its own publish job succeeded. These measurements come from workflow jobs and cannot confirm an update installed on a user's computer.

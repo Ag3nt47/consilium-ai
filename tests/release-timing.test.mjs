@@ -60,3 +60,49 @@ test("times are said the way people say them", () => {
   assert.deepEqual([duration(null), duration(0), duration(59), duration(60), duration(3_599), duration(3_720)], ["Not known", "0 s", "59 s", "1 min", "1 h 0 min", "1 h 2 min"]);
   assert.deepEqual([middle([]), middle([null, 5]), middle([9, 1, 5])], [null, 5, 5]);
 });
+
+function checkedRun() {
+  const sample = run(4, 20);
+  const mac = sample.jobs[1];
+  mac.steps.push({ name: "Verify universal macOS installer on Apple silicon", began: time(30), ended: time(30.5) });
+  // Windows finishes after Apple silicon. The Intel job waits for Windows too.
+  sample.jobs[2].ended = time(33);
+  const intel = plain("verify-intel", 35, 39);
+  intel.steps.push({ name: "Verify universal macOS installer on Intel", began: time(37), ended: time(38) });
+  sample.jobs.splice(-1, 1, intel, plain("publish", 39, 40));
+  sample.ended = time(40);
+  return sample;
+}
+
+test("Intel wait starts after the last platform, with no double counting in build statistics", () => {
+  const row = releaseRun(checkedRun());
+  assert.deepEqual(row.checks, { appleCheck: 30, intelCheck: 60, intelWait: 120, intelJob: 240, afterBuilds: 360 });
+  assert.deepEqual([row.slowest, row.build, row.total, byPlatform([row]).length], ["Windows", 23 * 60, 40 * 60, 3]);
+  assert.match(findings([row]).join(" "), /Intel verification finished 6 min after the last build/);
+  assert.equal(releaseRun(run(1, 30)).checks, null);
+});
+
+test("previews never inherit a published version from another run on the same commit", () => {
+  const sample = checkedRun();
+  sample.jobs.at(-1).result = "skipped";
+  const row = releaseRun(sample, [{ version: "1.0.4", sha: sample.sha, published: time(60) }]);
+  assert.deepEqual([row.published, row.version, row.total, row.checks.intelJob], [null, null, null, 240]);
+  assert.doesNotMatch(findings([row]).join(" "), /published/);
+});
+
+test("retries, missing platforms and reversed clocks cannot establish a verification delay", () => {
+  for (const change of [
+    (sample) => { sample.attempt = 2; },
+    (sample) => { sample.jobs[3].ended = null; },
+    (sample) => { sample.jobs[4].began = time(32); },
+    (sample) => { sample.jobs[4].ended = time(34); },
+    (sample) => { sample.jobs[4].result = "skipped"; },
+  ]) {
+    const sample = checkedRun();
+    change(sample);
+    assert.equal(releaseRun(sample).checks.afterBuilds, null);
+  }
+  const sample = checkedRun();
+  sample.jobs[4].steps[0].ended = time(37);
+  assert.equal(releaseRun(sample).checks.intelCheck, null);
+});

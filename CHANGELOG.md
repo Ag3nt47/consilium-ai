@@ -2,6 +2,11 @@
 
 ## 0.6.13
 
+- Compare [tokens per correct answer](docs/EVALUATION.md) including misses. Discard an outdated evaluation plan if its settings change while it loads.
+- See which computer has the least spare memory after a proposed model split, including devices with no headroom.
+- Separate [Mac installer verification](docs/RELEASE_TIMING.md) from build time and distinguish previews from published runs.
+- Check that the chosen pilot answered the original [linked harness request](docs/LINKED_HARNESS_TRIAL.md) in a disposable trial.
+
 - Check the exact arguments before deciding on an MCP tool call in the [approval inbox](docs/APPROVAL_INBOX.md). A changed or missing call requires a fresh review.
 - Suppress command boxes from [structured local replies](docs/SHAPED_REPLY_TRIAL.md) for explicit answer-only requests.
 - Send a still image of a 3D model to [Aurelia](docs/AURELIA_SCENES.md) with one click. Models with a personal skin stay local. A changed card needs a new click.
@@ -15,6 +20,7 @@
 - Spending limits show how much of the next reply estimate has a known price. Unpriced usage stays visible, and saving a money limit requires at least one price.
 - Compare a local npm audit report with a verified [evidence pack](docs/EVIDENCE_PACK.md). Add the matching lock file to check exact versions. The report and lock file stay on this computer.
 - [Trial and measurement](docs/EVOLVE.md) flags editable checks, restores the trial copy between measurements and rejects invalid final scores.
+- [Long chats](docs/PAGED_CHATS.md) use less temporary memory during reconnects. Switching away stops new recovery reads, and stalled paging falls back to a single full read.
 
 ## 0.6.11
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { KINDS, SKILLS, amount, saved, seconds, share, typedMoney, typedNumber } from "../src/features/measuring/figures.mjs";
+import { KINDS, SKILLS, amount, saved, seconds, share, tokensPerCorrect, typedMoney, typedNumber } from "../src/features/measuring/figures.mjs";
 import { VOTERS, WHAT, selectedForDecision, voteValue } from "../src/features/routing/votes.mjs";
 
 const rust = (file) => readFileSync(new URL(`../src-tauri/src/${file}`, import.meta.url), "utf8");
@@ -13,6 +13,16 @@ test("what nobody reported is never shown as zero", () => {
   assert.equal(share(2, 6), "2 of 6 (33%)");
   assert.equal(saved(null, 5), "Not known");
   assert.equal(saved(0, 5), "Not known");
+});
+
+test("tokens per correct answer includes misses and keeps missing data distinct from zero", () => {
+  assert.equal(tokensPerCorrect({ tokens: 390400, right: 36 }), 390400 / 36);
+  assert.equal(amount(tokensPerCorrect({ tokens: 213000, right: 34 })), "6,264.706");
+  assert.equal(tokensPerCorrect({ tokens: 0, right: 2 }), 0);
+  assert.equal(tokensPerCorrect({ tokens: 100, right: 0 }), null);
+  for (const tokens of [null, undefined, -1, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(amount(tokensPerCorrect({ tokens, right: 2 })), "Not reported");
+  }
 });
 
 test("a saving and a loss are told apart", () => {

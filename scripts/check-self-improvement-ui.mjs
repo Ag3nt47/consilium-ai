@@ -16,7 +16,7 @@ if (shots) await mkdir(shots, { recursive: true });
 const server = await createServer({ cacheDir, logLevel: "error", server: { host: "127.0.0.1", port: Number(option("--port") ?? 0), strictPort: false, hmr: false } });
 await server.listen();
 const base = `http://127.0.0.1:${server.httpServer.address().port}/`;
-const browser = await chromium.launch();
+const browser = await chromium.launch({ executablePath: process.env.CONSILIUM_CHROMIUM });
 
 /** Each panel: its address, what it must show at once, and what to do in it. */
 const PANELS = [
@@ -64,7 +64,9 @@ const PANELS = [
   },
   {
     param: "releasetimes", shows: ["Updates of this computer", "1.4.1", "Not loaded"],
-    steps: [["github", async (panel) => { await panel.getByRole("button", { name: "Read them now" }).click(); await panel.getByText("macOS was built last in each of 2 whole runs").waitFor(); }]],
+    steps: [["github", async (panel) => { await panel.getByRole("button", { name: "Read them now" }).click(); await panel.getByText("macOS was built last in each of 2 whole runs").waitFor();
+      await panel.getByText("Intel verification finished 3 min after the last build").waitFor();
+      await panel.getByText("Apple silicon check", { exact: true }).first().waitFor(); }]],
   },
 ];
 

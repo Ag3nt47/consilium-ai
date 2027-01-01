@@ -65,7 +65,7 @@ test("rejects copied history, imported runs, wrong targets, attachments and stal
   for (const change of [
     { harness: false }, { via: "private-node" }, { trigger: randomUUID() }, { source_event: "external" },
     { to: ["other"] }, { to: ["private-pilot", "other"] }, { text: "@private-pilot unrelated" },
-    { text: request.text + " LH771-DRAFT" },
+    { text: request.text + " LH771-DRAFT" }, { text: request.text + "extra" },
     { attachments: ["private-file"] }, { seen: [start.id] }, { text: request.text + " LH771-OWNER" },
   ]) {
     write(run, {}, { ...request, ...change });
@@ -96,4 +96,47 @@ test("read failures and invalid input never print private data or accept a parti
     symlinkSync(path(source) + ".jsonl", file);
     assert.match(checkTrial(after).message, /direct/);
   }
+});
+
+test("the reply check needs one locally triggered message from the selected pilot", (t) => {
+  const { after, run, request, start, write } = trial(t);
+  const strict = [...after, "--require-reply"];
+  assert.equal(checkTrial(after).ok, true);
+  assert.equal(checkTrial(strict).ok, false);
+  const first = { ...request, id: randomUUID() };
+  const note = { sender: "consilium", kind: "system", text: "Working", seen: [first.id], id: randomUUID() };
+  const reply = { sender: first.to[0], text: "OK", trigger: first.id, seen: [first.id] };
+  write(run, {}, first, note, reply);
+  assert.equal(checkTrial(strict).ok, true);
+  assert.equal(checkTrial([...after, "--unexpected"]).ok, false);
+  for (const change of [
+    { sender: "other" }, { kind: "error" }, { text: "  " },
+    { trigger: undefined }, { trigger: note.id }, { trigger: start.id }, { id: first.id },
+    { via: "private-node" }, { source_event: "ev:private-node/" + start.id },
+    { signal_group: "private-group" }, { seen: [first.id, start.id] }, { seen: first.id },
+  ]) {
+    write(run, {}, first, note, { ...reply, ...change });
+    const result = checkTrial(strict);
+    assert.equal(result.ok, false);
+    assert.ok(!result.message.includes("private") && !result.message.includes(start.id));
+  }
+  write(run, {}, first, note, reply, reply);
+  assert.equal(checkTrial(strict).ok, false);
+  write(run, {}, first, { ...note, seen: [note.id] }, reply);
+  assert.equal(checkTrial(strict).ok, false);
+});
+
+test("the trial rejects draft leaks outside the message body and ambiguous event identities", (t) => {
+  const { before, source, start, write, after, run, request } = trial(t);
+  const marker = "private LH771-DRAFT";
+  write(source, { title: marker }, start);
+  assert.equal(checkTrial(before).ok, false);
+  write(source, {}, start, { sender: "other", id: start.id, text: "OK" });
+  assert.equal(checkTrial(before).ok, false);
+  write(run, { title: "LH771-OWNER" }, request);
+  assert.equal(checkTrial(after).ok, false);
+  write(run, {}, request, { sender: "other", text: "OK", attachments: [{ name: marker }] });
+  const result = checkTrial(after);
+  assert.equal(result.ok, false);
+  assert.ok(!result.message.includes(marker));
 });

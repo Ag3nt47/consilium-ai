@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type LocalModelConfig, type OllamaModel } from "./api";
 
-import { equalSplitMemoryGiB, gib, ggufShardError, modelFit, weightBudgets } from "./model-fit.mjs";
+import { equalSplitMemoryGiB, gib, ggufShardError, modelFit, splitHeadroomText, weightBudgets } from "./model-fit.mjs";
 import { compatibleModelHosts, planWholeModelPlacement, type ModelHostCapacity } from "./model-placement.mjs";
 
 type Device = {
@@ -79,8 +79,8 @@ export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, 
     .map(({ name, memory }) => ({ name: name.trim(), memory }))];
   const models = modelFit(budgets, bits, overhead, customWeights, preferSplit, distribution).map((model) =>
     customModelName && model.name === "Custom model" ? { ...model, name: customModelName } : model);
-  const splits = models.flatMap(({ name, weights, allocation }) => allocation && allocation.length >= 2
-    ? [{ name, weights, allocation }] : []);
+  const splits = models.flatMap(({ name, weights, allocation, splitHeadroom }) => allocation && allocation.length >= 2
+    ? [{ name, weights, allocation, splitHeadroom }] : []);
   const exportableSplits = splits.filter(({ allocation }) => allocation.every(({ name }) => !name.includes("=")));
   const capacities = weightBudgets(budgets, overhead);
   const totalCapacity = capacities.reduce((total, device) => total + device.capacity, 0);
@@ -199,9 +199,9 @@ export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, 
       `Combined weight capacity: ${gib(totalCapacity)}.`,
       ...budgets.map(({ name, memory }, index) => `${name || "Unnamed device"}: ${memory ? gib(Number(memory)) : "memory not entered"} usable, ${gib(capacities[index].capacity)} for weights.`),
       "",
-      ...models.map(({ name, weights, fit }) => {
+      ...models.map(({ name, weights, fit, splitHeadroom }) => {
         const target = showEqualTarget ? ` Equal split across ${budgets.length} devices: ${equalTarget(weights)}.` : "";
-        return `${name}: ${gib(weights)} weights. ${fit}.${target}`;
+        return [`${name}: ${gib(weights)} weights. ${fit}.${target}`, splitHeadroomText(splitHeadroom)].filter(Boolean).join(" ");
       }),
       "",
       "Memory estimate only. Verify runner compatibility and inference performance separately.",
@@ -487,9 +487,12 @@ export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, 
           {showEqualTarget && <th scope="col">Usable memory per device for an equal split</th>}
         </tr></thead>
         <tbody>
-          {models.map(({ name, weights, fit }) => (
+          {models.map(({ name, weights, fit, splitHeadroom }) => (
             <tr key={name}>
-              <th scope="row">{name}</th><td>{gib(weights)}</td><td>{fit}</td>
+              <th scope="row">{name}</th><td>{gib(weights)}</td><td>
+                {fit}
+                {splitHeadroom && <div className="small">{splitHeadroomText(splitHeadroom)}</div>}
+              </td>
               {showEqualTarget && <td>{equalTarget(weights)}</td>}
             </tr>
           ))}

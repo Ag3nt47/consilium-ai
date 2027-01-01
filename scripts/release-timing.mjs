@@ -25,6 +25,11 @@ if (process.argv.includes("--json")) console.log(JSON.stringify({ runs, platform
 else if (!runs.length) console.log("No release run that built installers was found.");
 else {
   console.table(runs.map((run) => ({ version: run.version ?? run.id, attempt: run.attempt, waited: duration(run.waited), building: duration(run.build), whole: duration(run.total), last: run.slowest, "others ready before": duration(run.heldUp) })));
+  const checked = runs.filter((run) => run.checks);
+  if (checked.length) console.table(checked.map(({ version, id, checks }) => ({
+    version: version ?? id, "Apple silicon check": duration(checks.appleCheck), "Intel check": duration(checks.intelCheck),
+    "until Intel started": duration(checks.intelWait), "Intel job": duration(checks.intelJob), "after builds": duration(checks.afterBuilds),
+  })));
   console.table(byPlatform(runs).map((row) => ({ platform: row.key, runs: row.count, queue: duration(row.queue), job: duration(row.took), "cache reused": `${duration(row.reused)} (${row.reusedCount})`, "cache rebuilt": `${duration(row.rebuilt)} (${row.rebuiltCount})` })));
   for (const line of findings(runs)) console.log(`- ${line}`);
 }
