@@ -106,6 +106,7 @@ Small local models wander. Consilium keeps them on the request and checks their 
 
 ### New in 0.6.11
 
+- Hold incomplete local handoffs for review. A formatting retry cannot close unchecked work or introduce a command.
 - Check the selected CLI model throughout onboarding. A model change stops the check before its result can be saved.
 - New linked computers can recover a long first AI reply in full when it has no files and fits a sync page. Both computers need the update.
 - [Reviewed mentor lessons](docs/WORK_CHECKS.md) can match by meaning using messages already indexed on this computer.

@@ -411,6 +411,7 @@ fn drift_key(drift: &Drift) -> &'static str {
         Drift::Changing(_) => "plan_mode",
         Drift::Unreproduced(_) => "debug_mode",
         Drift::Misfit(_) => "misfit",
+        Drift::TaskReport(_) => "task_report",
     }
 }
 

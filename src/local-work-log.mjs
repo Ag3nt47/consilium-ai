@@ -32,6 +32,7 @@ const CORRECTIONS = {
   plan_mode: "tried to change something in plan mode",
   debug_mode: "changed a file before reproducing the failure",
   misfit: "wrote an edit that did not fit the file",
+  task_report: "gave an unreadable task update",
   held: "had commands held after a second try",
   empty_reply: "answered with nothing to post",
   check_failed: "reported work finished that failed a check",

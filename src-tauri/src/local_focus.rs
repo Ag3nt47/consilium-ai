@@ -30,6 +30,9 @@ use crate::runcmd::{self, Shell};
 use crate::store::{self, Event};
 use std::collections::HashSet;
 
+#[path = "local_task_report.rs"]
+mod task_report;
+
 /// How much of the request the closing brief quotes; the whole of it is in the transcript above.
 const TASK_CHARS: usize = 900;
 const EARLIER_CHARS: usize = 400;
@@ -162,6 +165,8 @@ pub enum Drift {
     Unreproduced(String),
     /// Its EDIT (see `local_edit`) can't be applied to the file, for this reason.
     Misfit(String),
+    /// The report copied a board label or omitted the task action.
+    TaskReport(u32),
 }
 
 impl Drift {
@@ -176,6 +181,7 @@ impl Drift {
             Drift::Rambling(_) => "It wrote a plan instead of working; asking for the first step",
             Drift::Echo => "It repeated its last message; asking for the next step",
             Drift::Changing(_) => "It tried to change something in plan mode; asking for the plan",
+            Drift::TaskReport(_) => "Asking for a clear task report",
             Drift::Misfit(_) => "Its edit did not fit the file; asking for it again",
             Drift::Unreproduced(_) => "It changed a file before reproducing the failure; asking for that first",
         }
@@ -222,6 +228,10 @@ impl Drift {
             Drift::Changing(command) => (
                 format!("This request is in plan mode, which is read-only, and `{command}` changes, builds or runs something."),
                 "Post only commands that read. Then answer in text with the plan: the files to change, what changes in each, and the command that will show it works.".to_string(),
+            ),
+            Drift::TaskReport(id) => (
+                format!("The board could not read the report for task #{id}."),
+                "Report only what was verified or what is missing. If updating your task, give one plain TASK line with the exact number and put evidence on a separate line. No copied board labels, commands, requests, mentions or new tasks.".to_string(),
             ),
             Drift::Misfit(why) => (
                 format!("Its EDIT was not applied: {why}."),
@@ -555,7 +565,7 @@ impl Focus {
     /// changed, built or tested something since the checks last passed, and now writes a report
     /// with no pending command. A check now would test the state before the command runs.
     pub fn reports_finished(&self, reply: &str) -> bool {
-        if !self.can_act || !self.acted || self.checked_clean || self.mode == Mode::Plan || says_beyond(reply) || crate::local_edit::refused(reply) {
+        if reply == task_report::HELD || !self.can_act || !self.acted || self.checked_clean || self.mode == Mode::Plan || says_beyond(reply) || crate::local_edit::refused(reply) {
             return false;
         }
         !proposes_action(reply)
@@ -752,11 +762,25 @@ be run until something has been seen to fail.",
         s
     }
 
+    /// Never infer an assignment from a model's own claim. Questions, plans and
+    /// ambiguous assignments do not call for a board update.
+    fn broken_report(&self, reply: &str) -> Option<u32> {
+        if self.mode == Mode::Plan || self.capped().is_some() || !task_report::malformed(reply, self.acted) || self.is_question() || says_beyond(reply) {
+            return None;
+        }
+        let numbers = self.explicit_task_numbers();
+        if numbers.len() != 1 { return None; }
+        numbers.into_iter().next().filter(|id| *id != 0)
+    }
+
     /// What is wrong with this reply, if it left the request. None means post it as it is.
     pub fn review(&self, reply: &str) -> Option<Drift> {
         // Past the cap the one right reply hands the request over.
         if let Some(stuck) = self.capped().filter(|_| !says_beyond(reply)) {
             return Some(Drift::Stuck(stuck.clone()));
+        }
+        if let Some(id) = self.broken_report(reply) {
+            return Some(Drift::TaskReport(id));
         }
         let blocks = runcmd::fenced_blocks(reply);
         if let Some(block) = blocks.iter().find(|block| self.off_mode(block)) {
@@ -882,6 +906,7 @@ be run until something has been seen to fail.",
     /// The reply to post after the one second try: the second answer when there is one, else the
     /// first, with any command that still only looks around turned into text.
     pub fn settle(&self, first: AgentReply, second: Result<AgentReply, String>) -> Result<AgentReply, String> {
+        let report = self.broken_report(&first.text);
         let mut reply = match second {
             Ok(mut second) => {
                 second.usage = crate::store::usage_of_both(first.usage, second.usage);
@@ -890,6 +915,15 @@ be run until something has been seen to fail.",
             Err(error) if error == "stopped" => return Err(error),
             Err(_) => first,
         };
+        if report.is_some_and(|id| !task_report::safe_retry(&reply.text, id)) || self.broken_report(&reply.text).is_some() {
+            reply.text = task_report::HELD.to_string();
+            return Ok(reply);
+        }
+        // Fixing the format cannot supply evidence that the work passed. Leave the
+        // report for normal verification, but never close unchecked work on this retry.
+        if report.is_some() && !self.checked_clean {
+            reply.text = crate::work_check::hold_done(&reply.text);
+        }
         if let Some(held) = self.give_up(&reply.text).or_else(|| self.hold(&reply.text)) {
             // These paths retag commands as text before the final command filter sees them.
             reply.text = crate::work_check::hold_done_for_command(&held);
@@ -2230,6 +2264,34 @@ mod tests {
     }
 
     const TASK: &str = "Fix the off-by-one error in src/pager.rs so the last page is shown";
+
+    #[test]
+    fn a_broken_report_for_one_named_task_gets_one_safe_correction() {
+        let f = focus(&[ev("h", "human", "Finish task #81 for the icon project.")], "qwen", true).unwrap();
+        let bad = "Task: done [doing · Qwen] Icon project";
+        let reply = |text: &str| AgentReply { text: text.into(), usage: None, model: None };
+        assert_eq!(f.review(bad), Some(Drift::TaskReport(81)));
+        let fixed = "Tests: icons passed\nTASK: done #81";
+        let unchecked = f.settle(reply(bad), Ok(reply(fixed))).unwrap();
+        assert!(crate::tasks::task_lines(&unchecked.text).is_empty());
+        assert!(unchecked.text.contains("icons passed"));
+        let mut verified = f.clone();
+        verified.checked_clean = true;
+        assert_eq!(verified.settle(reply(bad), Ok(reply(fixed))).unwrap().text, fixed);
+        let blocked = "TASK: blocked #81 - need an asset";
+        assert_eq!(f.settle(reply(bad), Ok(reply(blocked))).unwrap().text, blocked);
+        for second in [Ok(reply(bad)), Err("offline".into()), Ok(reply("TASK: done #82")), Ok(reply("```bash\necho hi\n```"))] {
+            let posted = f.settle(reply(bad), second).unwrap();
+            assert_eq!(posted.text, task_report::HELD);
+            assert!(crate::tasks::task_lines(&posted.text).is_empty());
+            assert!(!proposes_action(&posted.text));
+        }
+        assert!(f.settle(reply(bad), Err("stopped".into())).is_err());
+        for request in ["How far is task #81?", "Work on tasks #81 #82", "Review this text"] {
+            let other = focus(&[ev("h", "human", request)], "qwen", true).unwrap();
+            assert_eq!(other.review(bad), None, "{request}");
+        }
+    }
 
     #[test]
     fn targeted_task_survives_passive_notes_and_keeps_its_receipt() {
