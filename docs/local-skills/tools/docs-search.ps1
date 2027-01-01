@@ -55,7 +55,7 @@ if ($script:roots.Count -eq 0) {
   }
   exit 2
 }
-$kinds = "*.ts", "*.mts", "*.py", "*.pyi", "*.rs", "*.go", "*.php", "*.rb"
+$kinds = "*.ts", "*.mts", "*.cts", "*.py", "*.pyi", "*.rs", "*.go", "*.php", "*.rb"
 $here = (Get-Location).Path
 function Show-Hit($hit) {
   $path = $hit.Path
