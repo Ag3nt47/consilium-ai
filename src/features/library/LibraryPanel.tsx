@@ -10,7 +10,7 @@ import {
   addVault, compareFolder, computers, foldersThere, forget, prepare, readAround, removeVault, search, searchLinked, showFile, sources, tick,
   type Answer, type Compared, type Hit, type Merged, type Place, type Source, type Sources, type Together,
 } from "./api";
-import { citation, comparison, marked, method, quoted, searched } from "./library.mjs";
+import { citation, comparison, comparisonCoverage, marked, method, quoted, searched } from "./library.mjs";
 
 type View = "search" | "folders" | "copies" | "documents";
 type Shown = Hit & { place?: Merged };
@@ -268,11 +268,11 @@ function Copies({ ctx, data }: { ctx: FeatureContext; data: Sources }) {
   const peers = useEngine(() => computers(), "library/*");
   const there = (peers.data ?? []).filter((one) => one.connected);
   const [node, setNode] = useState(""), [folder, setFolder] = useState(""), [chosen, setChosen] = useState("");
-  const source = data.sources.find((one) => one.id === chosen) ?? data.sources.find((one) => one.there), peer = there.find((one) => one.node_id === node) ?? there[0];
+  const source = data.sources.find((one) => one.id === chosen && one.there) ?? data.sources.find((one) => one.there), peer = there.find((one) => one.node_id === node) ?? there[0];
   const folders = useEngine(() => (peer ? foldersThere({ nodeId: peer.node_id }) : Promise.resolve([])), undefined, [peer?.node_id]);
   const picked = folders.data?.includes(folder) ? folder : folders.data?.find((name) => name === source?.name) ?? folders.data?.[0] ?? "";
   const [state, setState] = useState<{ of: string; found: Compared | null; error: string; busy: boolean }>({ of: "", found: null, error: "", busy: false });
-  const of = `${source?.id} ${peer?.node_id} ${picked}`;
+  const of = JSON.stringify([ctx.conversation, source?.id, source?.path, peer?.node_id, picked]);
   const run = async () => {
     if (!source || !peer) return;
     setState({ of, found: null, error: "", busy: true });
@@ -283,18 +283,19 @@ function Copies({ ctx, data }: { ctx: FeatureContext; data: Sources }) {
   const names = (title: string, list: string[], all: number) => list.length > 0 && <Section title={title}><ul className="library-names">{list.map((path) => <li key={path}>{path}</li>)}</ul>{all > list.length && <p className="kit-note">And {all - list.length} more.</p>}</Section>;
   return (
     <div className="library">
-      <p className="kit-note">Shows which files differ between two copies of a folder. It changes nothing on either computer.</p>
+      <p className="kit-note">Only indexed text files are compared. Ignored files and files skipped by size or privacy rules are outside this check. Neither copy changes.</p>
       <div className="library-ask">
         <SourceChoice data={data} value={source?.id ?? ""} onChange={setChosen} />
         <label className="library-source"><span>With</span><select value={peer.node_id} onChange={(event) => setNode(event.target.value)}>{there.map((one) => <option key={one.node_id} value={one.node_id}>{one.name}</option>)}</select></label>
         <label className="library-source"><span>Folder there</span><select value={picked} disabled={!folders.data?.length} onChange={(event) => setFolder(event.target.value)}>{(folders.data ?? []).map((name) => <option key={name}>{name}</option>)}</select></label>
-        <button type="button" className="btn primary" disabled={!picked || state.busy} onClick={() => void run()}>{state.busy ? "Comparing…" : "Compare"}</button>
+        <button type="button" className="btn primary" disabled={!source || !picked || state.busy} onClick={() => void run()}>{state.busy ? "Comparing…" : "Compare"}</button>
       </div>
       {folders.error && <p className="kit-error" role="alert">{peer.name}: {folders.error}</p>}
       {now?.error && <p className="kit-error" role="alert">{now.error}</p>}
-      {now?.found && <><p role="status"><strong>{comparison(now.found)}</strong></p>
-        {names("Different, newer here", now.found.changed.filter((one) => one.newer_here).map((one) => one.path), 0)}
-        {names(`Different, newer on ${peer.name}`, now.found.changed.filter((one) => !one.newer_here).map((one) => one.path), 0)}
+      {now?.found && <><p role="status"><strong>{comparison(now.found)}</strong> {comparisonCoverage(now.found)}</p>
+        {names("Different, later timestamp here", now.found.changed.filter((one) => one.newer_here === true).map((one) => one.path), 0)}
+        {names(`Different, later timestamp on ${peer.name}`, now.found.changed.filter((one) => one.newer_here === false).map((one) => one.path), 0)}
+        {names("Different, equal or missing timestamps", now.found.changed.filter((one) => one.newer_here == null).map((one) => one.path), 0)}
         {now.found.differ > now.found.changed.length && <p className="kit-note">{now.found.differ - now.found.changed.length} more files differ and are not listed.</p>}
         {names("Only here", now.found.here, now.found.only_here)}
         {names(`Only on ${peer.name}`, now.found.there, now.found.only_there)}

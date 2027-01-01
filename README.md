@@ -104,6 +104,17 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.17
+
+- Respect update rate limits, coordinate overlapping checks and verify the sync listener before repair.
+- Review skill exports by checksum and run offline checks against a verified Git ancestor.
+- Keep worker recovery answers with the current step and report latency from successful saved results.
+- Compare audit receipts and indexed files with clearer evidence, and prioritize failures in catch-up summaries.
+
+### New in 0.6.16
+
+- Compare saved rule books with the shipped text, review local images before project copying and keep map coordinates local until chosen.
+
 ### New in 0.6.15
 
 - Choose **Check local AI** in a council member's menu for a private readiness report. Busy or powered-off models skip the test question.

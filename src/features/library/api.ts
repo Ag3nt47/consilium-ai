@@ -12,7 +12,7 @@ export interface Place { computer: string; folder: string; path: string; start: 
 export interface Merged extends Place { heading: string; text: string; how: How; also: Place[]; older: Place[] }
 export interface Together { hits: Merged[]; computers: { name: string; found: number; problem: string | null }[] }
 export interface Computer { node_id: string; name: string; connected: boolean }
-export interface Compared { same: number; differ: number; only_here: number; only_there: number; changed: { path: string; newer_here: boolean }[]; here: string[]; there: string[] }
+export interface Compared { same: number; differ: number; only_here: number; only_there: number; changed: { path: string; newer_here: boolean | null }[]; here: string[]; there: string[] }
 type In = { conversation: string | null; source: string };
 
 // Invented files for the browser demo: a small project and a vault of notes.
@@ -78,5 +78,5 @@ export const searchLinked = command<In & { query: string }, Together>("peer_libr
 });
 export const foldersThere = command<{ nodeId: string }, string[]>("peer_library_folders", () => ["consilium-ai", "Notes"]);
 export const compareFolder = command<In & { nodeId: string; folder: string }, Compared>("peer_library_compare", () => ({
-  same: 408, differ: 2, only_here: 1, only_there: 1, changed: [{ path: "docs/release.md", newer_here: false }, { path: "scripts/sign.mjs", newer_here: true }], here: ["scripts/sign-trial.mjs"], there: ["docs/old-plan.md"],
+  same: 407, differ: 3, only_here: 1, only_there: 1, changed: [{ path: "docs/release.md", newer_here: false }, { path: "scripts/sign.mjs", newer_here: true }, { path: "docs/checklist.md", newer_here: null }], here: ["scripts/sign-trial.mjs"], there: ["docs/old-plan.md"],
 }));

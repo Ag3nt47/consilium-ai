@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { latencies } from "../src/features/workers/latency.mjs";
+import { sameCheckpoint, workerCheckpoint } from "../src/features/workers/recovery.mjs";
+
+const attempt = (at, end, warm = false) => ({ at, end, warm, first_ms: at, took_ms: at * 2 });
+function job() {
+  return {
+    id: "job", created_at: 1, since: 4, agent: "worker", folder: "project", conversation: "mine",
+    access: "edit", status: "paused", note: "Paused", beat_at: null,
+    steps: [
+      { text: "Check", result: "", tries: [attempt(10, "done")], counted: 1 },
+      { text: "Write", result: null, tries: [attempt(20, "cut_off")], counted: 1 },
+    ],
+  };
+}
+
+test("resume waits while an interrupted worker is saving, then follows its actual checkpoint", () => {
+  const snapshot = job();
+  const active = { ...snapshot, beat_at: 0 };
+  assert.equal(workerCheckpoint(active).settling, true);
+  assert.equal(sameCheckpoint(active, snapshot), false);
+  assert.deepEqual(workerCheckpoint(snapshot), { number: 2, counted: 1, mayHaveEdits: true, settling: false });
+  assert.equal(workerCheckpoint({ ...snapshot, access: "read" }).mayHaveEdits, false);
+  const late = job();
+  late.steps[1].result = "Already done";
+  assert.equal(workerCheckpoint(late).number, null);
+  assert.equal(sameCheckpoint(snapshot, late), false);
+  assert.equal(sameCheckpoint(late, structuredClone(late)), true);
+  for (const status of ["running", "stopped", "queued", "done"]) {
+    assert.equal(workerCheckpoint({ ...snapshot, status }), null);
+  }
+});
+
+test("a draft survives ordinary refreshes but cannot follow a new question, project or attempt", () => {
+  const snapshot = { ...job(), status: "needs_you", note: "Which file?" };
+  assert.equal(sameCheckpoint(snapshot, structuredClone(snapshot)), true);
+  assert.equal(sameCheckpoint(snapshot, undefined), false);
+  for (const change of [
+    { folder: "other" }, { agent: "other" }, { conversation: "other" }, { access: "read" },
+    { since: 10 }, { note: "Which day?" }, { status: "paused" }, { beat_at: 10 },
+  ]) {
+    assert.equal(sameCheckpoint(snapshot, { ...snapshot, ...change }), false);
+  }
+  for (const change of [
+    { text: "Something else" }, { tries: [attempt(21, "cut_off")] }, { counted: 0 },
+    { tries: [attempt(20, "done")] }, { tries: [] },
+  ]) {
+    const changed = structuredClone(snapshot);
+    Object.assign(changed.steps[1], change);
+    assert.equal(sameCheckpoint(snapshot, changed), false);
+  }
+});
+
+test("latency counts only the last answer that saved a result, excluding blocked replies and retries", () => {
+  const snapshot = job();
+  const blocked = snapshot.steps[1];
+  blocked.tries.push(attempt(50, "done"));
+  assert.equal(latencies([snapshot])[0].cold, 1);
+  blocked.tries.push(attempt(60, "done", true));
+  blocked.result = "Finished after clarification";
+  assert.deepEqual(latencies([snapshot]), [{
+    agent: "worker", cold: 1, warm: 1, coldFirst: 10, warmFirst: 60, coldTook: 20, warmTook: 120,
+  }]);
+});

@@ -6,6 +6,7 @@ import { Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Meter, Section,
 import type { PanelProps } from "../registry";
 import { actOnJob, startJob, workersView, type Act, type End, type Job, type Status } from "./api";
 import { latencies, type Latency } from "./latency.mjs";
+import { sameCheckpoint, workerCheckpoint } from "./recovery.mjs";
 
 const STATUS: Record<Status, [Tone, string]> = {
   queued: ["info", "Waiting to start"], running: ["busy", "Working"], paused: ["warn", "Paused"], needs_you: ["warn", "Needs you"], done: ["good", "Done"], stopped: ["off", "Stopped"],
@@ -13,24 +14,45 @@ const STATUS: Record<Status, [Tone, string]> = {
 const END: Record<End, string> = { working: "working", done: "answered", failed: "failed", stalled: "hung and was ended", cut_off: "cut off" };
 const seconds = (ms: number | null) => (ms === null ? "Not measured" : `${(ms / 1000).toFixed(1)} s`);
 
-function JobCard({ job, name, act }: { job: Job; name: string; act: (id: string, what: Act, answer?: string) => Promise<void> }) {
-  const [answer, setAnswer] = useState("");
+function JobCard({ job, name, act, refresh }: { job: Job; name: string; refresh: () => Promise<void>; act: (id: string, what: Act, answer?: string) => Promise<void> }) {
+  const checkpoint = workerCheckpoint(job);
+  const [draft, setDraft] = useState<{ job: Job; text: string } | null>(null);
+  const answer = draft && sameCheckpoint(draft.job, job) ? draft.text : "";
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState("");
   const [tone, text] = STATUS[job.status], done = job.steps.filter((step) => step.result !== null).length;
-  const waits = job.status === "paused" || job.status === "needs_you", ended = job.status === "done" || job.status === "stopped";
+  const ended = job.status === "done" || job.status === "stopped";
   async function press(what: Act) {
+    if (busy) return;
     setBusy(true); setFailed("");
-    try { await act(job.id, what, answer); setAnswer(""); } catch (reason) { setFailed(sentence(reason)); } finally { setBusy(false); }
+    try {
+      if (what === "go_on") {
+        const fresh = await workersView();
+        if (!sameCheckpoint(job, fresh.jobs.find((one) => one.id === job.id))) {
+          setDraft(null);
+          await refresh();
+          throw new Error("The job changed. Check the current step before continuing.");
+        }
+      }
+      await act(job.id, what, what === "go_on" ? answer : undefined);
+      setDraft(null);
+    } catch (reason) { setFailed(sentence(reason)); } finally { setBusy(false); }
   }
   return (
     <article className="workers-job">
       <header><h4>{job.title}</h4><Badge tone={tone} mark>{text}</Badge></header>
       <p className="kit-note">{name}, {job.access === "edit" ? "may edit files" : "reads only"}, since {dateAndTime(job.created_at)}</p>
-      <Meter label="Steps" value={done} max={job.steps.length} text={`${done} of ${job.steps.length} done`} tone={ended ? "good" : "info"} />
-      {job.note && <p role={waits ? "alert" : undefined}>{job.note}</p>}
+      <Meter label="Steps" value={done} max={job.steps.length} text={`${done} of ${job.steps.length} done`} tone={job.status === "done" ? "good" : "info"} />
+      {job.note && <p role={checkpoint ? "alert" : undefined}>{job.note}</p>}
       {job.status === "queued" && job.not_before > Date.now() && <p className="kit-note">Not before {dateAndTime(job.not_before)}.</p>}
-      {job.beat_at !== null && <p className="kit-note">{job.doing ? `${job.doing}. ` : ""}Last sign of life {Math.max(0, Math.round((Date.now() - job.beat_at) / 1000))} s ago. It is ended and tried again after {job.stall_minutes} minutes without one.</p>}
+      {job.status === "running" && job.beat_at !== null && <p className="kit-note">{job.doing ? `${job.doing}. ` : ""}Last sign of life {Math.max(0, Math.round((Date.now() - job.beat_at) / 1000))} s ago. It is ended and tried again after {job.stall_minutes} minutes without one.</p>}
+      {checkpoint && <p className="kit-note" role="status">
+        {checkpoint.settling ? "Waiting for the previous attempt to finish saving." :
+          checkpoint.number === null ? "All steps have saved results. Go on to finish the job." :
+          <>Continue from step {checkpoint.number} of {job.steps.length}. {checkpoint.counted > 0 &&
+            <>Continuing resets the attempt count for this step. </>}
+            {checkpoint.mayHaveEdits && "Check the project for partial edits before continuing."}</>}
+      </p>}
       <details>
         <summary>Steps and results</summary>
         <ol>{job.steps.map((step, index) => (
@@ -41,9 +63,11 @@ function JobCard({ job, name, act }: { job: Job; name: string; act: (id: string,
         ))}</ol>
       </details>
       <form className="workers-answer" onSubmit={(event) => { event.preventDefault(); void press("go_on"); }}>
-        {waits && <>
-          <input type="text" aria-label={`What you add for ${job.title}`} placeholder="Add something it needs, or leave this empty" value={answer} onChange={(event) => setAnswer(event.target.value)} />
-          <button type="submit" className="btn primary" disabled={busy}>Go on</button>
+        {checkpoint && <>
+          {checkpoint.number !== null && !checkpoint.settling &&
+            <input type="text" aria-label={`What you add for ${job.title}`} placeholder="Add something it needs, or leave this empty"
+              disabled={busy} value={answer} onChange={(event) => setDraft({ job, text: event.target.value })} />}
+          <button type="submit" className="btn primary" disabled={busy || checkpoint.settling}>Go on</button>
         </>}
         {(job.status === "queued" || job.status === "running") && <button type="button" className="btn" disabled={busy} onClick={() => void press("pause")}>Pause</button>}
         {!ended && <button type="button" className="btn ghost" disabled={busy} onClick={() => void press("stop")}>Stop for good</button>}
@@ -66,7 +90,7 @@ export function WorkersPanel({ ctx, onClose }: PanelProps) {
   const [starting, setStarting] = useState(false);
   const [failed, setFailed] = useState("");
   // The time since the last sign of life goes on by itself.
-  const working = data?.jobs.some((job) => job.status === "running") ?? false;
+  const working = data?.jobs.some((job) => job.status === "running" || job.beat_at !== null) ?? false;
   useEffect(() => {
     if (!working) return;
     const timer = window.setInterval(() => void refresh(), 5_000);
@@ -106,7 +130,7 @@ export function WorkersPanel({ ctx, onClose }: PanelProps) {
       <Section title="Jobs">
         {data && data.damaged > 0 && <p className="kit-error" role="alert">{data.damaged === 1 ? "One job's file is" : `${data.damaged} jobs' files are`} damaged and left as {data.damaged === 1 ? "it is" : "they are"}.</p>}
         {data && !data.jobs.length && <EmptyState title="No jobs yet.">Write the steps below. Each finished step is kept, whatever happens to the next one.</EmptyState>}
-        {data?.jobs.map((job) => <JobCard key={job.id} job={job} name={nameOf(job.agent)} act={act} />)}
+        {data?.jobs.map((job) => <JobCard key={job.id} job={job} name={nameOf(job.agent)} act={act} refresh={refresh} />)}
       </Section>
       <Section title="New job">
         <form className="workers-form" onSubmit={(event) => { event.preventDefault(); if (ready) void begin(); }}>

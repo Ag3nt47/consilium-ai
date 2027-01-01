@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.17
+
+- Share overlapping update checks and honor GitHub retry limits without blocking a previously verified installer.
+- Verify the live loopback sync listener before repairing, and avoid starting a different profile.
+- Review skill exports by checksum, and check changes since a verified Git ancestor.
+- Keep worker recovery drafts with the current step, and exclude failed attempts from successful-run latency.
+- Compare indexed files and audit receipts with stronger validation and clearer limitations.
+- Prioritize failed work in catch-up briefings, retry broken Aurelia handshakes and bind deployment evidence to named measurements.
+
 ## 0.6.16
 
 - Compare saved rule books and unsaved drafts side by side with the shipped text. Restoring checks for newer changes first.

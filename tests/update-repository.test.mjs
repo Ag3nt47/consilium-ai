@@ -44,7 +44,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function fixture(os = "windows") {
+function fixture(os = "windows", unavailable = false) {
   const exports = {}, requests = [], responses = [], downloads = [], store = new Map();
   const api = {
     getUpdateRepository: async () => exports.getUpdateRepository(),
@@ -57,7 +57,10 @@ function fixture(os = "windows") {
   };
   vm.runInNewContext(code, {
     exports, require: name => modules[name], AbortController, setTimeout, clearTimeout,
-    localStorage: { getItem: key => store.get(key), setItem: (key, value) => store.set(key, value) },
+    localStorage: { getItem: key => store.get(key), setItem: (key, value) => {
+      if (unavailable) throw new Error("Storage unavailable");
+      store.set(key, value);
+    } },
     fetch: async (url, init) => {
       requests.push({ url, ...init });
       assert.ok(responses.length, "unexpected GitHub request");
@@ -282,4 +285,177 @@ test("a failed download from a previous source cannot leak an error or reset the
   late.reject(new Error("old source"));
   await tick();
   assert.deepEqual(log, ["start", "end"]);
+});
+
+test("overlapping forced checks share metadata and cannot overwrite one another", options, async () => {
+  const { u, requests, responses, downloads } = fixture();
+  u.setUpdateRepository(alpha);
+  const late = deferred(), log = [];
+  responses.push(late.promise);
+  const hooks = { onChecking: (active) => log.push(active) };
+  const one = u.checkForUpdate(true, hooks);
+  const two = u.checkForUpdate(true, hooks);
+  await tick();
+  assert.equal(requests.length, 1);
+  late.resolve(reply(release(alpha, "v3.0.0")));
+  assert.equal((await one).latest, "v3.0.0");
+  assert.equal((await two).latest, "v3.0.0");
+  await tick();
+  assert.deepEqual(log, [true, false]);
+  assert.equal(downloads.length, 1);
+});
+
+test("manual check after automatic check waits then retains unpublished-version reporting", options, async () => {
+  const { u, requests, responses } = fixture();
+  u.setUpdateRepository(alpha);
+  const late = deferred();
+  responses.push(late.promise, reply({ version: "1.1.0" }),
+    reply(release(alpha, "v1.0.0")), reply({ version: "1.2.0" }));
+  const automatic = u.checkForUpdate(false);
+  await tick();
+  const manual = u.checkForUpdate(true), another = u.checkForUpdate(true);
+  await tick();
+  assert.equal(requests.length, 1);
+  late.resolve(reply(release(alpha, "v1.0.0")));
+  assert.equal(await automatic, null);
+  const result = await manual;
+  assert.equal(result.latest, "1.2.0");
+  assert.equal(result.unreleased, true);
+  assert.equal((await another).latest, result.latest);
+  assert.equal(u.expectedRelease(), "1.2.0");
+  assert.equal(requests.length, 4);
+});
+
+test("an automatic check behind a manual check uses the fresh result or recovers from its error", options, async () => {
+  for (const fail of [false, true]) {
+    const { u, requests, responses, downloads } = fixture();
+    u.setUpdateRepository(alpha);
+    const late = deferred();
+    responses.push(late.promise);
+    if (fail) responses.push(reply(release(alpha)));
+    const manual = u.checkForUpdate(true);
+    const result = manual.catch((error) => error);
+    await tick();
+    const automatic = u.checkForUpdate(false);
+    await tick();
+    assert.equal(requests.length, 1);
+    late.resolve(fail ? reply(null, null, 500) : reply(release(alpha)));
+    if (fail) assert.match(String(await result), /HTTP 500/);
+    else assert.equal((await result).latest, "v2.0.0");
+    assert.equal((await automatic).latest, "v2.0.0");
+    await tick();
+    assert.equal(requests.length, fail ? 2 : 1);
+    assert.ok(downloads.length >= 1);
+  }
+});
+
+test("source verification is repeated after waiting for a different check", options, async () => {
+  const { u, responses, api, requests, downloads } = fixture();
+  u.setUpdateRepository(alpha);
+  const late = deferred();
+  responses.push(late.promise, reply({ version: "1.1.0" }));
+  const automatic = u.checkForUpdate();
+  await tick();
+  const manual = u.checkForUpdate(true);
+  const rejected = assert.rejects(manual, /verify your update repository/);
+  await tick();
+  api.getUpdateRepository = async () => beta;
+  late.resolve(reply(release(alpha, "v1.0.0")));
+  await automatic;
+  await rejected;
+  assert.equal(requests.length, 2);
+  assert.equal(downloads.length, 0);
+});
+
+test("coalesced checks from a departed source cannot update the new source", options, async () => {
+  const { u, requests, responses, downloads } = fixture();
+  u.setUpdateRepository(alpha);
+  const late = deferred();
+  responses.push(late.promise);
+  const check = u.checkForUpdate(true);
+  const joined = u.checkForUpdate(true);
+  await tick();
+  assert.equal(requests.length, 1);
+  u.setUpdateRepository(beta);
+  responses.push(reply(release(beta)));
+  assert.equal((await u.checkForUpdate(true)).latest, "v2.0.0");
+  late.resolve(reply(release(alpha, "v9.0.0")));
+  assert.equal(await joined, null);
+  assert.equal(await check, null);
+  await tick();
+  assert.deepEqual(downloads, [["v2.0.0", asset(beta).browser_download_url, digest]]);
+});
+
+test("a departed check ends its indicator once without hiding a newer source's check", options, async () => {
+  const { u, responses } = fixture();
+  const old = deferred(), active = deferred(), log = [];
+  const hooks = { onChecking: (value) => log.push(value) };
+  u.setUpdateRepository(alpha);
+  responses.push(old.promise);
+  const one = u.checkForUpdate(true, hooks);
+  await tick();
+  u.setUpdateRepository(beta);
+  responses.push(active.promise);
+  const two = u.checkForUpdate(true, hooks);
+  await tick();
+  assert.deepEqual(log, [true, false, true]);
+  old.resolve(reply(release(alpha)));
+  assert.equal(await one, null);
+  assert.deepEqual(log, [true, false, true]);
+  active.resolve(reply(release(beta)));
+  assert.equal((await two).latest, "v2.0.0");
+  assert.deepEqual(log, [true, false, true, false]);
+});
+
+const limitedReply = (status, headers) => ({ ...reply(null, null, status),
+  headers: { get: (name) => headers[name] ?? null },
+});
+
+test("a release rate limit defers scheduled and forced checks without querying main", options, async () => {
+  const { u, requests, responses, store } = fixture();
+  u.setUpdateRepository(alpha);
+  responses.push(limitedReply(429, { "Retry-After": "3600" }));
+  assert.equal(await u.checkForUpdate(), null);
+  assert.equal(requests.length, 1);
+  assert.ok(u.nextUpdateCheckDelay() > schedule.NORMAL_INTERVAL_MS);
+  assert.equal(await u.checkForUpdate(false, {}, true), null);
+  await assert.rejects(u.checkForUpdate(true), /GitHub has limited update checks/);
+  assert.equal(requests.length, 1);
+  const [key, json] = [...store][0];
+  const cache = JSON.parse(json);
+  store.set(key, JSON.stringify({ ...cache, retryNotBefore: Date.now() - 1000 }));
+  u.setUpdateRepository(null);
+  u.setUpdateRepository(alpha);
+  responses.push(reply(release(alpha)));
+  assert.equal((await u.checkForUpdate(true)).latest, "v2.0.0");
+  assert.equal(requests.length, 2);
+  assert.equal(JSON.parse(store.get(key)).retryNotBefore, undefined);
+});
+
+test("a rate limit on main's package metadata keeps the previous expectation and isolates sources", options, async () => {
+  const { u, requests, responses } = fixture();
+  u.setUpdateRepository(alpha);
+  responses.push(reply(release(alpha, "v1.0.0")), reply({ version: "1.1.0" }));
+  assert.equal((await u.checkForUpdate(true)).unreleased, true);
+  responses.push(reply(release(alpha, "v1.0.0")), limitedReply(403, {
+    "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": String(Math.floor(Date.now() / 1000) + 1800),
+  }));
+  await assert.rejects(u.checkForUpdate(true), /GitHub has limited update checks/);
+  assert.equal(u.expectedRelease(), "1.1.0");
+  assert.ok(u.nextUpdateCheckDelay() > schedule.EXPECTED_INTERVAL_MS);
+  u.setUpdateRepository(beta);
+  responses.push(reply(release(beta)));
+  assert.equal((await u.checkForUpdate(true)).latest, "v2.0.0");
+  assert.equal(requests.length, 5);
+});
+
+test("backoff still applies when browser storage fails", options, async () => {
+  const { u, requests, responses, store } = fixture("windows", true);
+  u.setUpdateRepository(alpha);
+  responses.push(limitedReply(429, { "Retry-After": "3600" }));
+  assert.equal(await u.checkForUpdate(), null);
+  assert.equal(store.size, 0);
+  assert.ok(u.nextUpdateCheckDelay() > schedule.NORMAL_INTERVAL_MS);
+  await assert.rejects(u.checkForUpdate(true), /GitHub has limited update checks/);
+  assert.equal(requests.length, 1);
 });

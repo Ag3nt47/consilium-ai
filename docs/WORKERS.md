@@ -33,6 +33,12 @@ Each job is one file in `workers/`. A step is written down before it runs and af
 
 A sign of life is what the AI's program itself reports: a tool, a phase, a passage of text.
 
+### Before continuing a paused step
+
+**Workers** shows the first step without a saved result. If the previous attempt is still ending in this session, **Go on** waits for it to finish saving. A worker with edit access may already have changed files. Review the project and **Steps and results** before continuing. **Go on** resets the attempt count for this step. If the final result arrived during the pause, you can close out the job without answering again.
+
+The panel rechecks the saved job when you choose **Go on**. If it sees a different step, question, attempt or project, it clears the old draft and asks you to check the new state. This is a panel check. It cannot lock out changes made between the read and the engine action.
+
 ### Checking a worker after a crash
 
 Each job holds an operating system lock while it runs. Consilium saves a separate launch record
@@ -73,7 +79,10 @@ other jobs that could make conflicting edits to the same folder also wait.
 Claude Code (`--resume`) and Codex (`exec resume`) can go on with the session of the step before.
 Such a step starts warm and gets only what is new. All others start cold and are told what the steps
 before brought. After a failure or a hang the next try is cold. Every try is measured, to the first
-sign of life and to the end, and the panel compares the middle values.
+sign of life and to the end. The panel compares the middle values of the final attempts that saved
+a result. An answer asking for help does not count as a completed step, even when a later attempt
+succeeds. The fixtures in `tests/worker-recovery.test.mjs` cover a late result, replaced questions,
+changed attempts, partial edits and blocked replies.
 
 For this, those two programs keep the session in their own folders on this computer. All other work
 in Consilium still asks them to keep nothing.

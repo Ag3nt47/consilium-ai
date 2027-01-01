@@ -9,8 +9,11 @@ export function median(values) {
 export function latencies(jobs) {
   const rows = new Map();
   for (const job of jobs) {
-    for (const one of job.steps.flatMap((step) => step.tries)) {
-      if (one.end !== "done" || one.took_ms === null) continue;
+    for (const step of job.steps) {
+      // A BLOCKED reply also ends in "done". Only the final try that actually
+      // saved a result measures a completed step.
+      const one = step.tries[step.tries.length - 1];
+      if (step.result == null || one?.end !== "done" || one.took_ms === null) continue;
       const row = rows.get(job.agent) ?? { agent: job.agent, cold: [], warm: [], coldFirst: [], warmFirst: [] };
       rows.set(job.agent, row);
       row[one.warm ? "warm" : "cold"].push(one.took_ms);

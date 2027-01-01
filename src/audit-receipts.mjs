@@ -1,6 +1,6 @@
 // Compare a snapshot of a shared chat in memory. A pasted receipt is untrusted data.
 // It is never written to the journal, passed to an AI or used as approval evidence.
-const VERSION = 1;
+const VERSION = 2;
 const NODE = /^[A-Za-z0-9._-]{1,64}$/;
 const ID = /^[A-Za-z0-9._-]{1,128}$/;
 const HEX = /^[a-f0-9]{64}$/;
@@ -16,7 +16,7 @@ async function fingerprint(...fields) {
 }
 
 // Imported messages omit some executable directives, so use the shared text on both sides.
-// Proof notes are deliberately rewritten on import. Compare only their source and type.
+// Proof notes are deliberately rewritten on import. Compare their shared fields below.
 function recordType(event, received) {
   if (event.kind === "message") {
     const audit = (event.sender === "human" && /^(Approved|Denied):/.test(event.text.trimStart()))
@@ -52,17 +52,52 @@ function records({ events, conversation, local, peer }, received) {
   return Array.from(found.values());
 }
 
-async function snapshot(scope, received, salt) {
+// peer_sync.rs rewrites request references with the source node and adds a
+// quote for cloud reviews. Compare the same fields on both sides, in order.
+// Never interpret a pasted receipt as a local or imported approval.
+function proofFields(type, event, received, origin) {
+  const bad = () => new Error("An audit note has incomplete or inconsistent proof details.");
+  const prefix = `ev:${origin}/`;
+  const source = raw => {
+    if (typeof raw !== "string" || (received && !raw.startsWith(prefix))) throw bad();
+    const id = received ? raw.slice(prefix.length) : raw;
+    if (!ID.test(id)) throw bad();
+    return id;
+  };
+  const index = value => Number.isSafeInteger(value) && value >= 0;
+  if (type === "approval") {
+    const label = received ? "Peer auto-approval request refs: " : "Auto-approval request refs: ";
+    const line = event.text.split("\n").find(line => line.startsWith(label));
+    let refs;
+    try { refs = JSON.parse(line.slice(label.length)); } catch { throw bad(); }
+    if (!Array.isArray(refs) || !refs.length || refs.length > 1024) throw bad();
+    return refs.map(ref => {
+      if (!Array.isArray(ref) || ref.length !== 2 || !index(ref[1])) throw bad();
+      return [source(ref[0]), ref[1]];
+    });
+  }
+  const proof = JSON.parse(event.text.split("\n", 1)[0].replace(/^[^:]*: /, ""));
+  const item = proof.item;
+  if (!item || !index(item.index) || !["request", "command"].includes(item.kind)
+      || (item.kind === "command" && proof.action !== "deny")
+      || typeof item.digest !== "string" || !HEX.test(item.digest)
+      || ![item.sender, proof.reviewer, proof.invitation].every(field => typeof field === "string" && field)) throw bad();
+  return [proof.action, proof.invitation, proof.reviewer, source(item.event_id),
+    item.index, item.kind, item.sender, item.digest];
+}
+
+async function snapshot(scope, received, salt, version = VERSION) {
   const { local, peer } = scope;
   const rows = records(scope, received);
-  const pair = await fingerprint(salt, "direction", received ? peer : local, received ? local : peer);
+  const pair = await fingerprint(salt, version === 1 ? "direction" : "direction-v2", received ? peer : local, received ? local : peer);
   const result = [];
   for (let start = 0; start < rows.length; start += 32) {
     result.push(...await Promise.all(rows.slice(start, start + 32).map(async ({ id, type, event }) => ({
       key: await fingerprint(pair, "id", id),
       value: type === "anchor" ? null : type === "message"
         ? await fingerprint(pair, id, type, event.sender, event.text)
-        : await fingerprint(pair, id, type),
+        : version === 1 ? await fingerprint(pair, id, type)
+        : await fingerprint(pair, id, type, proofFields(type, event, received, received ? peer : local)),
       seq: event.seq, type,
     }))));
   }
@@ -82,7 +117,7 @@ function parseReceipt(text) {
   let data;
   try { data = JSON.parse(text); } catch { throw invalid(); }
   const digest = value => typeof value === "string" && HEX.test(value);
-  if (data?.version !== VERSION || !digest(data.salt) || !digest(data.pair) || !Array.isArray(data.rows)
+  if (![1, VERSION].includes(data?.version) || !digest(data.salt) || !digest(data.pair) || !Array.isArray(data.rows)
       || data.rows.length < 1 || data.rows.length > MAX_EVENTS || Object.keys(data).length !== 4) throw invalid();
   const rows = new Map();
   for (const row of data.rows) {
@@ -94,11 +129,11 @@ function parseReceipt(text) {
 
 export async function compareAuditReceipt(scope, text) {
   const remote = parseReceipt(text);
-  const { pair, result } = await snapshot(scope, false, remote.salt);
+  const { pair, result } = await snapshot(scope, false, remote.salt, remote.version);
   if (pair !== remote.pair) throw new Error("This receipt is for a different pair or direction.");
   // Mirror-local conversation IDs differ. Require at least one shared source identity.
   if (!result.some(row => remote.rows.has(row.key))) throw new Error("No source IDs overlap. Check the two chats and loaded history.");
-  const report = { matching: 0, proofIds: 0, changed: [], missing: [], onlyThere: 0 };
+  const report = { matching: 0, proofIds: 0, proofDetails: 0, changed: [], missing: [], onlyThere: 0 };
   for (const { key, value, seq, type } of result) {
     const other = remote.rows.get(key);
     remote.rows.delete(key);
@@ -106,7 +141,8 @@ export async function compareAuditReceipt(scope, text) {
     if (other === undefined) report.missing.push(seq);
     else if (other !== value) report.changed.push(seq);
     else if (type === "message") report.matching++;
-    else report.proofIds++;
+    else if (remote.version === 1) report.proofIds++;
+    else report.proofDetails++;
   }
   for (const value of remote.rows.values()) if (value !== null) report.onlyThere++;
   return report;

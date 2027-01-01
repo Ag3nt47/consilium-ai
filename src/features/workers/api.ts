@@ -6,7 +6,7 @@ export type Try = { at: number; warm: boolean; end: End; first_ms: number | null
 export type Job = {
   id: string; title: string; agent: string; conversation: string; folder: string; access: "read" | "edit";
   steps: { text: string; result: string | null; tries: Try[]; counted: number }[];
-  status: Status; note: string; stall_minutes: number; after_restart: boolean; created_at: number; not_before: number;
+  status: Status; note: string; stall_minutes: number; after_restart: boolean; created_at: number; since?: number; not_before: number;
   beat_at: number | null; doing: string | null;
 };
 export type Worker = { id: string; name: string; keeps_sessions: boolean; may_read: boolean; may_edit: boolean };

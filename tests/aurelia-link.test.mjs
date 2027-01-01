@@ -110,3 +110,84 @@ test("a bus that never answers is given up on, and stop ends everything", async 
   assert.equal(due.length, 0, "nothing is left to fire");
   assert.equal(link.status().state, "absent");
 });
+
+test("a stopped or replaced socket cannot greet, change presence or deliver an answer", async () => {
+  const { link, sockets, frames, changes, settle, say, due } = bench();
+  link.start();
+  await settle();
+  const old = sockets[0];
+  old.close = () => {}; // Closing is asynchronous on the desktop.
+  link.stop();
+  assert.equal(due.length, 0);
+  old.onopen();
+  assert.deepEqual(old.sent, []);
+  link.start();
+  await settle();
+  const active = sockets[1];
+  say(active, { type: "WELCOME", hud_online: true });
+  assert.equal(link.status().state, "connecting", "wait for our greeting");
+  active.onopen();
+  say(active, { type: "WELCOME", hud_online: true });
+  assert.equal(due.length, 0);
+  link.stop();
+  link.start();
+  await settle();
+  const newest = sockets[2];
+  newest.onopen();
+  say(newest, { type: "WELCOME", hud_online: true });
+  const count = changes.length;
+  for (const stale of [old, active]) {
+    say(stale, { type: "WELCOME" });
+    say(stale, { type: "PRESENCE", hud_online: false });
+    say(stale, { type: "USER_ACTION", action_id: "late" });
+    stale.onerror();
+    stale.onclose();
+  }
+  assert.equal(changes.length, count);
+  assert.equal(due.length, 0);
+  assert.equal(link.status().hud, true);
+  say(newest, { type: "USER_ACTION", action_id: "current" });
+  assert.deepEqual(frames, [{ type: "USER_ACTION", action_id: "current" }]);
+});
+
+test("a stalled greeting or socket error reconnects once without waiting for close", async () => {
+  const { link, sockets, settle, say, fire, due } = bench();
+  link.start();
+  await settle();
+  sockets[0].close = () => {};
+  sockets[0].onopen();
+  await fire(5000);
+  say(sockets[0], { type: "WELCOME", hud_online: true });
+  assert.equal(link.status().state, "absent");
+  await fire(3000);
+  sockets[1].send = () => { throw new Error("disconnected while greeting"); };
+  sockets[1].close = () => { throw new Error("already gone"); };
+  sockets[1].onopen();
+  assert.deepEqual(due.map((entry) => entry.ms), [3000]);
+  await fire(3000);
+  sockets[2].onopen();
+  say(sockets[2], { type: "WELCOME", hud_online: true });
+  sockets[2].onerror();
+  sockets[2].onclose();
+  assert.equal(link.send({}), false);
+  assert.deepEqual(due.map((entry) => entry.ms), [3000]);
+  link.stop();
+  assert.deepEqual(due, []);
+});
+
+test("a mismatched scene protocol refuses the session and keeps its slower retry", async () => {
+  const { link, sockets, settle, say, due, fire } = bench();
+  link.start();
+  await settle();
+  sockets[0].onopen();
+  say(sockets[0], { type: "WELCOME", protocol: "aurelia.scene/2", hud_online: true });
+  say(sockets[0], { type: "WELCOME", hud_online: true });
+  assert.equal(link.status().state, "refused");
+  assert.equal(link.status().hud, false);
+  assert.equal(link.send({}), false);
+  assert.deepEqual(due.map((entry) => entry.ms), [20000]);
+  await fire(20000);
+  sockets[1].onopen();
+  say(sockets[1], { type: "WELCOME", protocol: "aurelia.scene/1", hud_online: true });
+  assert.equal(link.status().state, "ready");
+});

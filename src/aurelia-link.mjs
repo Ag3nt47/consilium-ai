@@ -45,8 +45,13 @@ export function createSceneLink({ readBus, openSocket, onChange = () => {}, onMe
     if (running) timer = timers.setTimeout(look, ms);
   };
 
+  const close = (open) => {
+    try { open?.close(); } catch { /* Already detached. A failed close cannot hold up retry. */ }
+  };
+
   async function look() {
     if (!running || socket) return;
+    timers.clearTimeout(timer);
     const mine = ++generation;
     let bus = null;
     try { bus = await readBus(); } catch { bus = null; }
@@ -60,40 +65,56 @@ export function createSceneLink({ readBus, openSocket, onChange = () => {}, onMe
       return;
     }
     set({ state: "connecting", hud: false, reason: "" });
+    if (!running || mine !== generation) return;
+    let sentHello = false;
     let greeted = false;
-    let wait = RETRY_MS;
     let opened;
     try { opened = openSocket(bus.url); } catch { later(RETRY_MS); set({ state: "absent" }); return; }
     socket = opened;
-    const greeting = timers.setTimeout(() => { if (!greeted) opened.close(); }, GREETING_MS);
-    opened.onopen = () => opened.send(JSON.stringify({ type: "HELLO", protocol: SCENE_PROTOCOL, role: "provider", client_id: clientId, token: bus.token }));
+    // A close event can arrive late or never. Invalidate the old socket before closing it,
+    // including on timeout, so its frames cannot change a subsequent HUD session.
+    const current = () => running && generation === mine && socket === opened;
+    const retire = (delay = RETRY_MS, refusal = null, closed = false) => {
+      if (!current()) return;
+      socket = null;
+      later(delay);
+      set({ state: refusal === null ? "absent" : "refused", hud: false, reason: refusal ?? "" });
+      if (!closed) close(opened);
+    };
+    timer = timers.setTimeout(() => { if (!greeted) retire(); }, GREETING_MS);
+    opened.onopen = () => {
+      if (!current() || sentHello) return;
+      sentHello = true;
+      try { opened.send(JSON.stringify({ type: "HELLO", protocol: SCENE_PROTOCOL, role: "provider", client_id: clientId, token: bus.token })); }
+      catch { retire(); }
+    };
     opened.onmessage = (event) => {
+      if (!current() || !sentHello) return;
       let frame;
       try { frame = JSON.parse(typeof event.data === "string" ? event.data : ""); } catch { return; }
       if (!frame || typeof frame !== "object" || typeof frame.type !== "string") return;
       if (!greeted) {
         if (frame.type === "WELCOME") {
+          if (frame.protocol !== undefined && frame.protocol !== SCENE_PROTOCOL) {
+            retire(REFUSED_RETRY_MS, "Aurelia uses a different scene protocol.");
+            return;
+          }
           greeted = true;
+          timers.clearTimeout(timer);
           set({ state: "ready", hud: frame.hud_online === true, reason: "" });
         } else if (frame.type === "ERROR") {
           // A stale file from an Aurelia that has since restarted gives a bad token: look again
           // soon. Anything else will not get better by asking quickly.
-          wait = frame.code === "bad_token" ? RETRY_MS : REFUSED_RETRY_MS;
-          set({ state: "refused", hud: false, reason: typeof frame.message === "string" ? frame.message : "Aurelia refused the connection." });
+          retire(frame.code === "bad_token" ? RETRY_MS : REFUSED_RETRY_MS,
+            typeof frame.message === "string" ? frame.message : "Aurelia refused the connection.");
         }
         return;
       }
       if (frame.type === "PRESENCE") set({ hud: frame.hud_online === true });
       else onMessage(frame);
     };
-    opened.onclose = () => {
-      timers.clearTimeout(greeting);
-      if (socket !== opened) return;
-      socket = null;
-      if (status.state !== "refused") set({ state: "absent", hud: false, reason: "" });
-      later(wait);
-    };
-    opened.onerror = () => {};
+    opened.onclose = () => retire(RETRY_MS, null, true);
+    opened.onerror = () => retire();
   }
 
   return {
@@ -109,7 +130,7 @@ export function createSceneLink({ readBus, openSocket, onChange = () => {}, onMe
       timers.clearTimeout(timer);
       const open = socket;
       socket = null;
-      open?.close();
+      close(open);
       set({ state: "absent", hud: false, reason: "" });
     },
     /** Looks now instead of at the next interval, for a button. */

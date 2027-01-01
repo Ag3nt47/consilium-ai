@@ -45,8 +45,33 @@ fn two_copies_of_a_folder_are_compared_file_by_file() {
         vec![entry("a", "1", 7), entry("b", "2", 3), entry("c", "3", 5), entry("yours", "1", 1)],
     );
     assert_eq!((found.same, found.differ, found.only_here, found.only_there), (1, 2, 1, 1));
-    assert_eq!(found.changed, [Changed { path: "b".into(), newer_here: true }, Changed { path: "c".into(), newer_here: false }]);
+    assert_eq!(found.changed, [Changed { path: "b".into(), newer_here: Some(true) }, Changed { path: "c".into(), newer_here: Some(false) }]);
     assert_eq!((found.here, found.there), (vec!["mine".to_string()], vec!["yours".to_string()]));
+}
+
+#[test]
+fn different_files_with_equal_or_missing_times_have_no_known_order() {
+    let entry = |print: &str, modified| Entry { path: "a".into(), print: print.into(), modified };
+    for (here, there) in [(1, 1), (0, 9), (9, 0)] {
+        let found = compared(vec![entry("1", here)], vec![entry("2", there)]);
+        assert_eq!(found.differ, 1);
+        assert_eq!(found.changed[0].newer_here, None);
+    }
+}
+
+#[test]
+fn a_comparison_rejects_ambiguous_or_truncated_inventory_entries() {
+    let good = Entry { path: "docs/guide.md".into(), print: "0123456789abcdef".into(), modified: 0 };
+    assert!(valid_inventory(std::slice::from_ref(&good)));
+    assert!(!valid_inventory(&[good.clone(), good.clone()]));
+    assert!(!valid_inventory(&[Entry { print: "0123456789abcdef0".into(), ..good.clone() }]));
+    assert!(!valid_inventory(&[Entry { print: "z".repeat(16), ..good.clone() }]));
+    for path in [String::new(), "a\nb".into(), "a".repeat(401)] {
+        assert!(!valid_inventory(&[Entry { path, ..good.clone() }]));
+    }
+    let oversized = (0..=MAX_ENTRIES).map(|i| Entry { path: i.to_string(), ..good.clone() }).collect::<Vec<_>>();
+    assert!(valid_inventory(&oversized[..MAX_ENTRIES]));
+    assert!(!valid_inventory(&oversized));
 }
 
 #[tokio::test]

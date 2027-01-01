@@ -218,6 +218,17 @@ message. The AI cannot tell which surface you used.
 4. Each storyline is named for its conversation on the way out, so two conversations that both
    call theirs `story-1` stay two storylines on the HUD.
 
+A greeting has five seconds to finish. If the socket fails or the greeting times out,
+Consilium drops the connection immediately and checks the bus file again in three seconds.
+It also checks again after three seconds if the token is stale. Other refusals, including
+a different scene protocol announced by the bus, wait twenty seconds. Late greetings,
+pointer changes and answers from a retired socket cannot reach the replacement session.
+
+`node --test tests/aurelia-link.test.mjs tests/card-hud.test.mjs tests/scene.test.mjs`
+checks this behavior with simulated sockets and timers, including a missing close event,
+a failed greeting send and delayed answers after reconnection. The installed desktop
+still needs a disconnect and reconnect trial.
+
 Nothing leaves the computer, and no setting has to be turned on: if Aurelia is not running,
 none of this is active and a scene reads as text.
 

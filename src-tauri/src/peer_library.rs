@@ -117,6 +117,17 @@ fn line(text: &str, most: usize) -> String {
     text.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')).take(most).collect()
 }
 
+// Unlike a search preview, a file list cannot be shortened or have its paths
+// rewritten. Either operation can make different files appear to be the same.
+fn valid_inventory(files: &[Entry]) -> bool {
+    let mut paths = HashSet::new();
+    files.len() <= MAX_ENTRIES && files.iter().all(|entry| {
+        !entry.path.is_empty() && entry.path == line(&entry.path, 400)
+            && paths.insert(entry.path.as_str())
+            && entry.print.len() == 16 && entry.print.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
 /// What another computer sent, within the bounds of what this one would send.
 fn bounded(mut response: Response) -> Response {
     response.hits.truncate(MAX_HITS);
@@ -130,8 +141,10 @@ fn bounded(mut response: Response) -> Response {
     response.hits.retain(|hit| !hit.path.is_empty() && !hit.text.trim().is_empty());
     response.folders.truncate(MAX_FOLDERS);
     response.folders.iter_mut().for_each(|name| *name = line(name, 120));
-    response.files.truncate(MAX_ENTRIES);
-    response.files.iter_mut().for_each(|entry| (entry.path, entry.print) = (line(&entry.path, 400), line(&entry.print, 16)));
+    if !valid_inventory(&response.files) {
+        response.files.clear();
+        response.error = Some("The other computer returned an invalid or oversized file list. Try comparing again.".into());
+    }
     response.error = response.error.map(|error| line(&crate::redact::scrub(&error), 300));
     response
 }
@@ -347,7 +360,8 @@ pub struct Compared {
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Changed {
     pub path: String,
-    pub newer_here: bool,
+    /// Equal or unavailable modification times cannot establish an order.
+    pub newer_here: Option<bool>,
 }
 
 fn compared(here: Vec<Entry>, there: Vec<Entry>) -> Compared {
@@ -358,7 +372,9 @@ fn compared(here: Vec<Entry>, there: Vec<Entry>) -> Compared {
             Some(other) if other.print == own.print => out.same += 1,
             Some(other) => {
                 out.differ += 1;
-                out.changed.push(Changed { path: own.path, newer_here: own.modified >= other.modified });
+                let newer_here = (own.modified != 0 && other.modified != 0 && own.modified != other.modified)
+                    .then_some(own.modified > other.modified);
+                out.changed.push(Changed { path: own.path, newer_here });
             }
             None => {
                 out.only_here += 1;

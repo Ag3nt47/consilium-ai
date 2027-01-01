@@ -36,10 +36,17 @@ On the command line:
 node scripts/symbol-map.mjs <file> --filter <name>     declarations and their lines, in 17 languages
 node scripts/symbol-edit.mjs <file> <name>             prints one declaration and its mark
 node scripts/symbol-edit.mjs <file> <name> --mark <mark> --with <file>
-node scripts/local-preflight.mjs --changed             syntax of every changed file
+node scripts/local-preflight.mjs --changed             changed sources since HEAD
+node scripts/local-preflight.mjs --json --since <full-commit>
 ```
 
 `symbol-edit` changes the file only when the declaration is still the one that was read and the result parses.
+
+### Check an entire task in a Git worktree
+
+Record `git rev-parse HEAD` when work starts. Pass that full commit ID to `--since` from the same worktree to check the final source changes, including edits already committed by the AI and new files Git would track. A change reverted before the check drops out. The report names the base and current commits, so a reviewer can tell which history was checked. Missing or unrelated commits, unresolved merges and a change of HEAD during the check stop the report with exit code 2.
+
+The same 16-source limit and generated-file exclusions apply as for `--changed`. The check reads the current files, including unstaged edits. Pause edits while checking because the files are not locked. A passing check covers whitespace and supported syntax only. The local Git fixture in `tests/local-preflight.test.mjs` checks a committed syntax fault alongside pending edits and verifies the index stays untouched.
 
 ## How AIs hand work over
 
