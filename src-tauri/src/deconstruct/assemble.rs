@@ -5,10 +5,11 @@
 //! while every file is still the one that was mapped. What was made is read again afterwards, so
 //! that a file that is missing from it is found here and not later.
 
-use super::{parts, scan, Map};
+use super::{image_copy, parts, scan, Map};
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Stage {
@@ -43,6 +44,8 @@ pub struct Plan {
     pub missing: Vec<String>,
     /// Files they name that are there and do not go along, because they are not text or too large.
     pub beside: Vec<String>,
+    /// Opt-in, referenced raster images. The digest covers both names and contents.
+    pub images: std::collections::BTreeMap<String, image_copy::Image>,
     /// Stands for the list of files and what is in them.
     pub digest: String,
 }
@@ -56,6 +59,10 @@ fn goes_along(path: &str, folders: &BTreeSet<&str>) -> bool {
 }
 
 pub fn plan(map: &Map, chosen: &[String], goal: &str) -> Result<Plan, String> {
+    preview(map, chosen, goal, false)
+}
+
+pub fn preview(map: &Map, chosen: &[String], goal: &str, include_images: bool) -> Result<Plan, String> {
     // A part of the map, or any folder or file in it: what a person names is not always a part.
     let named = |name: &str| -> Vec<&str> {
         match map.parts.iter().find(|part| part.id == name) {
@@ -94,15 +101,27 @@ pub fn plan(map: &Map, chosen: &[String], goal: &str) -> Result<Plan, String> {
     stages.sort_by(|a, b| level(&a.part).cmp(&level(&b.part)).then(a.part.cmp(&b.part)));
     let there: BTreeSet<String> = stages.iter().map(|stage| stage.part.clone()).collect();
     stages.iter_mut().for_each(|stage| stage.uses.retain(|used| there.contains(used)));
-    let root = Path::new(&map.source.root);
-    let changed: Vec<String> = taken.iter().filter(|file| std::fs::read(root.join(&file.path)).map_or(true, |bytes| scan::hash(&bytes) != file.hash)).map(|file| file.path.clone()).collect();
+    let root = image_copy::root(Path::new(&map.source.root))?;
+    let changed: Vec<String> = taken.iter().filter(|file| {
+        image_copy::read(&root, &file.path, file.bytes.min(scan::MAX_FILE_BYTES))
+            .is_none_or(|(bytes, _)| scan::hash(&bytes) != file.hash)
+    }).map(|file| file.path.clone()).collect();
+    let images = if include_images && changed.is_empty() {
+        image_copy::collect(&root, &taken)
+    } else {
+        Default::default()
+    };
+    files.extend(images.keys().cloned());
     let (packages, unlisted) = parts::packages(taken.iter().copied(), &map.packages);
-    let list: String = taken.iter().map(|file| format!("{} {}\n", file.hash, file.path)).collect();
+    let mut list: String = taken.iter().map(|file| format!("{} {}\n", file.hash, file.path)).collect();
+    for (path, image) in &images {
+        list.push_str(&format!("image {} {path}\n", image.hash));
+    }
     Ok(Plan {
         id: map.id.clone(), name: map.name.clone(), goal: goal.chars().take(300).collect(), stages,
-        bytes: taken.iter().map(|file| file.bytes).sum(), missing: taken.iter().flat_map(|file| file.missing.iter().map(|name| format!("{} names {name}", file.path))).take(40).collect(),
-        beside: taken.iter().flat_map(|file| file.beside.iter().map(|name| format!("{} names {name}", file.path))).take(40).collect(),
-        files: files.into_iter().collect(), packages, unlisted, along, changed, digest: scan::hash(list.as_bytes()),
+        bytes: taken.iter().map(|file| file.bytes).chain(images.values().map(|image| image.bytes)).sum(), missing: taken.iter().flat_map(|file| file.missing.iter().map(|name| format!("{} names {name}", file.path))).take(40).collect(),
+        beside: taken.iter().flat_map(|file| file.beside.iter().filter(|name| !images.contains_key(*name)).map(|name| format!("{} names {name}", file.path))).take(40).collect(),
+        images, files: files.into_iter().collect(), packages, unlisted, along, changed, digest: scan::hash(list.as_bytes()),
     })
 }
 
@@ -127,8 +146,11 @@ pub fn words(plan: &Plan) -> String {
     if !plan.changed.is_empty() {
         out.push_str(&format!("Changed since it was mapped, so map it again before a copy is made: {}\n", plan.changed.iter().take(6).cloned().collect::<Vec<_>>().join(", ")));
     }
+    if !plan.images.is_empty() {
+        out.push_str(&format!("The copy includes {} referenced images, with any embedded metadata.\n", plan.images.len()));
+    }
     if !plan.beside.is_empty() {
-        out.push_str(&format!("Not text, too large or secret by name, so not in a copy. Bring them over yourself: {}{}\n", plan.beside.iter().take(8).cloned().collect::<Vec<_>>().join("; "), if plan.beside.len() > 8 { "; and more" } else { "" }));
+        out.push_str(&format!("These references are outside the copy: {}{}\n", plan.beside.iter().take(8).cloned().collect::<Vec<_>>().join("; "), if plan.beside.len() > 8 { "; and more" } else { "" }));
     }
     if !plan.missing.is_empty() {
         out.push_str(&format!("Already missing in the original: {}\n", plan.missing.iter().take(6).cloned().collect::<Vec<_>>().join("; ")));
@@ -178,27 +200,25 @@ pub fn write(map: &Map, plan: &Plan, to: &Path) -> Result<Made, String> {
 }
 
 fn copy(map: &Map, plan: &Plan, to: &Path) -> Result<Made, String> {
-    let root = Path::new(&map.source.root).canonicalize().map_err(|_| "The project that was mapped is not there any more.")?;
+    let root = image_copy::root(Path::new(&map.source.root))?;
     for path in &plan.files {
-        let rel = Path::new(path);
-        if !rel.components().all(|part| matches!(part, Component::Normal(_))) {
-            return Err(format!("{path} is not a place inside the project."));
-        }
-        // A folder on the way that became a link since would lead out of the project.
-        let from = root.join(rel).canonicalize().map_err(|_| format!("{path} is not there any more."))?;
-        if !from.starts_with(&root) {
-            return Err(format!("{path} leads out of the project."));
-        }
-        let bytes = std::fs::read(&from).map_err(|e| format!("{path} could not be read: {e}"))?;
-        if map.files.iter().find(|file| file.path == *path).is_none_or(|file| file.hash != scan::hash(&bytes)) {
-            return Err(format!("{path} changed since it was mapped. Map the project again first."));
-        }
-        let target = to.join(rel);
+        let image = plan.images.get(path);
+        let (limit, hash) = if let Some(asset) = image {
+            (asset.bytes, &asset.hash)
+        } else {
+            let source = map.files.iter().find(|file| &file.path == path).ok_or("A file is not in the approved map.")?;
+            (source.bytes.min(scan::MAX_FILE_BYTES), &source.hash)
+        };
+        let (bytes, rights) = image_copy::read(&root, path, limit)
+            .filter(|(bytes, _)| &scan::hash(bytes) == hash)
+            .ok_or_else(|| format!("{path} changed since it was mapped or reviewed. Check the project again."))?;
+        let target = to.join(path);
         std::fs::create_dir_all(target.parent().unwrap_or(to)).map_err(|e| e.to_string())?;
-        std::fs::write(&target, bytes).map_err(|e| format!("{path} could not be written: {e}"))?;
-        // A script that could be started can be started in the copy. What is read-only stays removable.
-        if let Some(rights) = std::fs::metadata(&from).ok().map(|meta| meta.permissions()).filter(|rights| !rights.readonly()) {
-            let _ = std::fs::set_permissions(&target, rights);
+        let mut output = std::fs::File::create_new(&target).map_err(|e| format!("{path} could not be created: {e}"))?;
+        output.write_all(&bytes).map_err(|e| format!("{path} could not be written: {e}"))?;
+        // Never inherit executable permissions on images.
+        if image.is_none() && !rights.readonly() {
+            let _ = output.set_permissions(rights);
         }
     }
     // Read it again, as if it were somebody else's.

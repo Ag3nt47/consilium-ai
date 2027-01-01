@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 /// A project larger than this is mapped as far as this goes, and the map says so.
 const MAX_FILES: usize = 4_000;
-const MAX_FILE_BYTES: u64 = 512 * 1024;
+pub(super) const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_ALL_BYTES: u64 = 48 * 1024 * 1024;
 const MAX_TIME: Duration = Duration::from_secs(20);
 const MAX_DEPTH: usize = 24;

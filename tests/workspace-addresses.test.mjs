@@ -131,7 +131,8 @@ test("only the web pane may run a page with its own origin, and it can never tak
     assert.ok(!sandbox.includes(refused), refused);
   }
   assert.match(pane, /referrerPolicy="no-referrer"/);
-  assert.match(pane, /\{!hidden && \(target\.kind === "web"\s*\? <WebPageView[^\n]*\n\s*: frame\)\}/, "a hidden pane's page is not kept running");
+  assert.match(pane, /\{!hidden && <WebPageView url=\{address\}[^\n]*fallback=\{frame\} \/>\}/, "hidden sites and maps stop running, both use the separate view when visible");
+  assert.match(readFileSync(new URL("../src/ProjectWorkspace.tsx", import.meta.url), "utf8"), /<WorkspaceAddressPane [^\n]*hidden=\{idle\}/, "the whole workspace can be put away too");
 });
 
 test("files reach a web pane only through its system file picker", async () => {

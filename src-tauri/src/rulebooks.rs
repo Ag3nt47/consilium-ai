@@ -429,9 +429,16 @@ pub fn save(dir: &Path, name: &str, text: &str, by: &str) -> Result<Book, String
 }
 
 /// Puts back the text a shipped rule book came with.
-pub fn restore(dir: &Path, name: &str) -> Result<Book, String> {
+/// The editor passes the saved version it reviewed. Check under the same lock
+/// as save, so a council member's edit during review is never silently lost.
+pub fn restore(dir: &Path, name: &str, expected: Option<&str>) -> Result<Book, String> {
     let text = shipped(name).ok_or_else(|| format!("{name} did not ship with Consilium, so there is nothing to restore."))?;
     let _guard = lock();
+    if let Some(expected) = expected {
+        if read(dir, name)? != expected {
+            return Err(format!("{name} changed after it was opened. Keep a copy of any draft, then reopen the rule book to review the latest version."));
+        }
+    }
     let mut state = state_to_change(dir)?;
     write(dir, name, text)?;
     state.shipped.insert(name.to_string(), digest(text));
@@ -1067,10 +1074,31 @@ mod tests {
         assert!(read(&dir, "security").unwrap().contains("Ask Dana first."));
         assert_eq!(read(&dir, "guardrails").unwrap(), shipped("guardrails").unwrap());
 
-        let restored = restore(&dir, "security").unwrap();
+        let restored = restore(&dir, "security", None).unwrap();
         assert!(!restored.edited && restored.changed_by.is_none());
         assert_eq!(read(&dir, "security").unwrap(), shipped("security").unwrap());
-        assert!(restore(&dir, "team-style").unwrap_err().contains("did not ship"));
+        assert!(restore(&dir, "team-style", None).unwrap_err().contains("did not ship"));
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn restore_checks_the_exact_saved_text_and_preserves_later_edits() {
+        let data = tmp();
+        let dir = ensure(&data);
+        save(&dir, "core", "Version one", "you").unwrap();
+        let reviewed = read(&dir, "core").unwrap();
+        save(&dir, "core", "Version two", "another AI").unwrap();
+        let newer = read(&dir, "core").unwrap();
+        let state = std::fs::read(dir.join(STATE_FILE)).unwrap();
+        assert!(restore(&dir, "core", Some(&reviewed)).unwrap_err().contains("changed"));
+        assert_eq!(read(&dir, "core").unwrap(), newer);
+        assert_eq!(std::fs::read(dir.join(STATE_FILE)).unwrap(), state);
+        let restored = restore(&dir, "core", Some(&newer)).unwrap();
+        assert!(!restored.edited && restored.changed_by.is_none());
+        assert_eq!(read(&dir, "core").unwrap(), shipped("core").unwrap());
+        std::fs::remove_file(file(&dir, "core")).unwrap();
+        assert!(restore(&dir, "core", Some(&newer)).is_err());
+        assert!(!file(&dir, "core").exists());
         let _ = std::fs::remove_dir_all(data);
     }
 

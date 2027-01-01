@@ -56,8 +56,11 @@ The limit is 128 KiB for one widget.
   You can turn and zoom it, play it, and save it as STL, OBJ, glTF, WAV or a video. An AI
   cannot make the card load a file or an address: the object is only what its parts say. See
   [The model card](#the-model-card).
-- **map**: `latitude`, `longitude`, optionally `zoom` (1 to 19) and a `label`. The map is an
-  OpenStreetMap frame whose address is built from those numbers alone.
+- **map**: `latitude`, `longitude`, optionally `zoom` (1 to 19) and a `label`. The card shows
+  the location offline. **Load live map** and **Open in browser** share the coordinates with
+  OpenStreetMap. In the desktop app, live maps and link materials open in the current conversation’s
+  Project Workspace. Close the pane to unload it. In the browser demo, **Unload map** removes
+  the embedded view. A revised card starts offline.
 - **table**: up to 12 `columns` and 300 `rows`, with an optional `caption`. Click a column to
   sort by it. Exports as CSV.
 - **kanban**: up to 8 `columns`, each with an `id`, a `title` and `cards` (`id`, `title`,

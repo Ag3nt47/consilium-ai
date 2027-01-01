@@ -36,6 +36,7 @@ export type WorkspaceTarget =
   | { kind: "web"; url: string; host: string }
   | { kind: "map"; latitude: number; longitude: number; zoom: number }
   | { kind: "file"; path: string };
+export function workspaceCardUpdate(raw: string, title: string): ((layout: WorkspaceLayout) => WorkspaceLayout) | null;
 export function workspaceAddress(raw: unknown): string | null;
 export function workspaceTarget(path: string): WorkspaceTarget;
 export function workspacePaneLabel(path: string): string;

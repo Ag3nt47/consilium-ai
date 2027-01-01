@@ -1700,10 +1700,14 @@ export const demoApi = {
     demoRuleBookAuthors.set(name, "you");
     return demoRuleBook(name, text);
   },
-  restoreRuleBook: async (name: string): Promise<RuleBook> => {
+  restoreRuleBook: async (name: string, expected?: string): Promise<RuleBook> => {
     const shipped = demoShippedRuleBooks.get(name);
     if (shipped === undefined) throw new Error(`${name} did not ship with Consilium, so there is nothing to restore.`);
-    (await demoRuleBookTexts()).set(name, shipped);
+    const books = await demoRuleBookTexts();
+    if (expected != null && books.get(name) !== expected) {
+      throw new Error(`${name} changed after it was opened. Keep a copy of any draft, then reopen the rule book to review the latest version.`);
+    }
+    books.set(name, shipped);
     demoRuleBookAuthors.delete(name);
     return demoRuleBook(name, shipped);
   },

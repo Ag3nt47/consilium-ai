@@ -25,8 +25,8 @@ export const runMap = command<{ conversation: string; target: string; goal: stri
   return { id: map.id, asked: null };
 });
 export const readCommand = command<{ text: string }, CommandMap>("deconstruct_command", () => demoCommand());
-export const planParts = command<{ id: string; parts: string[]; goal: string }, { plan: Plan; text: string }>("deconstruct_plan", ({ id, parts, goal }) => demoPlan(one(id), parts, goal));
-export const askCopy = command<{ conversation: string; id: string; parts: string[]; goal: string }, string>("deconstruct_ask_copy", () => {
+export const planParts = command<{ id: string; parts: string[]; goal: string; includeImages: boolean }, { plan: Plan; text: string }>("deconstruct_plan", ({ id, parts, goal, includeImages }) => demoPlan(one(id), parts, goal, includeImages));
+export const askCopy = command<{ conversation: string; id: string; parts: string[]; goal: string; includeImages: boolean; previewDigest: string }, string>("deconstruct_ask_copy", () => {
   throw new Error("The browser demo writes no files. In the app this puts a request in the chat, and your answer there makes the copy.");
 });
 export const forgetMap = command<{ id: string }, void>("deconstruct_forget", ({ id }) => { kept = maps().filter((map) => map.id !== id); });

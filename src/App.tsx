@@ -162,6 +162,7 @@ import { aisForWindow, computerForWindow, runningForWindow, tasksForWindow, type
 import { estimate as estimateProgress, liveProgress } from "./live-progress.mjs";
 import { demoData } from "./demo-data";
 import { DEMO_TOUR, IN_SHELL, playDemo, takeDemoReturn } from "./demo-guard.mjs";
+import { WorkspaceCardOpen } from "./WorkspaceCardOpen";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { toggleWorkspace, workspaceIsOpen } from "./workspace-state.mjs";
 import { autoRunBoxPlace } from "./autorun-box.mjs";
@@ -7117,6 +7118,7 @@ export default function App() {
             />}
           </>
         )}
+        <WorkspaceCardOpen.Provider value={projectWorkspace.openCard}>
         <section className="chat-column" aria-label="Conversation and Explainability">
         <StatusDock events={events} nameOf={(sender) => senderName(sender, agents)}
           onSay={(text) => { offerDraft(text); draftBox.current?.focus(); }} />
@@ -7514,6 +7516,7 @@ export default function App() {
           </div>
         </footer>
         </section>
+        </WorkspaceCardOpen.Provider>
         </div>
       </main>
 

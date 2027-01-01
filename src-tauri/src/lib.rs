@@ -2350,8 +2350,8 @@ fn save_rule_book(state: State<'_, AppState>, name: String, text: String) -> Res
 }
 
 #[tauri::command]
-fn restore_rule_book(state: State<'_, AppState>, name: String) -> Result<rulebooks::Book, String> {
-    rulebooks::restore(&rulebooks::library_dir(&state.engine.data), &name)
+fn restore_rule_book(state: State<'_, AppState>, name: String, expected: Option<String>) -> Result<rulebooks::Book, String> {
+    rulebooks::restore(&rulebooks::library_dir(&state.engine.data), &name, expected.as_deref())
 }
 
 #[tauri::command]

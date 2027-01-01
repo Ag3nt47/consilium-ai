@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { filesOf, type PatchFile, type PatchLine } from "./side-by-side.mjs";
+import { filesOf, type PatchFile, type PatchLine, type PatchRow } from "./side-by-side.mjs";
 import "./side-by-side.css";
 
 /** Rows drawn at once: a generated file can have many thousands. */
@@ -19,6 +19,21 @@ function Side({ line, other, mark }: { line: PatchLine | null; other: PatchLine 
   );
 }
 
+/** The caller limits the rows in view, even for very large changes. */
+export function ComparisonTable({ rows, before, after }: { rows: PatchRow[]; before: string; after: string }) {
+  return (
+    <table className="sbs">
+      <colgroup><col className="sbs-col-n" /><col /><col className="sbs-col-n" /><col /></colgroup>
+      <thead><tr><th colSpan={2} scope="colgroup">{before}</th><th colSpan={2} scope="colgroup">{after}</th></tr></thead>
+      <tbody>
+        {rows.map((row, at) => row.gap !== undefined
+          ? <tr key={at} className="sbs-gap"><td colSpan={4}>{row.gap || "⋯"}</td></tr>
+          : <tr key={at} className={row.left && row.right && row.left.text === row.right.text ? "sbs-same" : undefined}><Side line={row.left} other={row.right} mark="gone" /><Side line={row.right} other={row.left} mark="come" /></tr>)}
+      </tbody>
+    </table>
+  );
+}
+
 function File({ file, open }: { file: PatchFile; open: boolean }) {
   const [shown, setShown] = useState(ROWS);
   const [isOpen, setOpen] = useState(open);
@@ -27,15 +42,7 @@ function File({ file, open }: { file: PatchFile; open: boolean }) {
       <summary><code>{file.path}</code> <small>{file.how === "renamed" ? `renamed from ${file.from}` : file.how}, +{file.added} −{file.removed}</small></summary>
       {isOpen && (
         <div className="sbs-scroll" tabIndex={0} role="region" aria-label={`Changes in ${file.path}`}>
-          <table className="sbs">
-            <colgroup><col className="sbs-col-n" /><col /><col className="sbs-col-n" /><col /></colgroup>
-            <thead><tr><th colSpan={2} scope="colgroup">Before</th><th colSpan={2} scope="colgroup">After</th></tr></thead>
-            <tbody>
-              {file.rows.slice(0, shown).map((row, at) => row.gap !== undefined
-                ? <tr key={at} className="sbs-gap"><td colSpan={4}>{row.gap || "⋯"}</td></tr>
-                : <tr key={at} className={row.left && row.right && row.left.text === row.right.text ? "sbs-same" : undefined}><Side line={row.left} other={row.right} mark="gone" /><Side line={row.right} other={row.left} mark="come" /></tr>)}
-            </tbody>
-          </table>
+          <ComparisonTable rows={file.rows.slice(0, shown)} before="Before" after="After" />
           {file.rows.length > shown && <button type="button" className="btn small-btn" onClick={() => setShown(shown + ROWS * 5)}>Show more ({file.rows.length - shown} rows left)</button>}
         </div>
       )}

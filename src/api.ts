@@ -1497,7 +1497,7 @@ const appApi = {
   /** A rule book's text, and the text it shipped with when it has been changed. */
   readRuleBook: (name: string) => invoke<[string, string | null]>("read_rule_book", { name }),
   saveRuleBook: (name: string, text: string) => invoke<RuleBook>("save_rule_book", { name, text }),
-  restoreRuleBook: (name: string) => invoke<RuleBook>("restore_rule_book", { name }),
+  restoreRuleBook: (name: string, expected?: string) => invoke<RuleBook>("restore_rule_book", { name, expected }),
   deleteRuleBook: (name: string) => invoke<void>("delete_rule_book", { name }),
   setRuleBookOn: (name: string, on: boolean) => invoke<void>("set_rule_book_on", { name, on }),
   setRuleBooksAudience: (audience: RuleBookAudience) => invoke<void>("set_rule_books_audience", { audience }),

@@ -16,7 +16,7 @@ const cacheDir = await mkdtemp(join(tmpdir(), "consilium-workshop-"));
 const server = await createServer({ cacheDir, logLevel: "error", server: { host: "127.0.0.1", port: Number(process.env.CONSILIUM_CHECK_PORT) || 0, strictPort: false, hmr: false } });
 await server.listen();
 const base = `http://127.0.0.1:${server.httpServer.address().port}/`;
-const browser = await chromium.launch();
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
 const errors = [];
 
 async function open(theme, param, width = 1280) {
@@ -58,8 +58,18 @@ try {
       await panel.getByText("A copy leaves them out").waitFor();
       await panel.getByRole("tab", { name: "Put together" }).click();
       await panel.getByText("src/view/logo.png").waitFor();
+      const images = panel.getByRole("checkbox", { name: "Include referenced images" });
+      assert.ok(!await images.isChecked());
+      await images.check();
+      await panel.locator(".deconstruct-images").getByText("src/view/logo.png · 4 KB").waitFor();
+      assert.equal(await panel.locator(".deconstruct-caution").filter({ hasText: "logo.png" }).count(), 0);
+      await panel.getByRole("button", { name: "Refresh preview" }).click();
+      await panel.locator(".deconstruct-images").getByText("Images in the copy (1)").waitFor();
+      await shot("deconstruct-images");
       await panel.locator(".deconstruct-picks").getByRole("checkbox", { name: "src/orders", exact: true }).check();
       await panel.locator(".deconstruct-stages").getByText("Comes along").first().waitFor();
+      await panel.locator(".deconstruct-images").getByText("Images in the copy (0)").waitFor();
+      assert.equal(await panel.getByText("src/view/logo.png").count(), 0);
       const stages = await panel.locator(".deconstruct-stages li strong").allTextContents();
       assert.deepEqual(stages, ["src/lib", "src/store", "src/sync", "src/orders"], "what it needs comes along, and first");
       await panel.getByRole("button", { name: "Copy them to a new folder…" }).click();
