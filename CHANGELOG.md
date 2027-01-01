@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.22
+
+- Make worker resume actions use the native checkpoint guard as the only freshness decision; the UI no longer performs a race-prone reread before acting.
+
 ## 0.6.21
 
 - Review waiting tool calls above the message box. Signal shows how many need desktop review. Busy chats no longer crowd older requests out of the inbox.
