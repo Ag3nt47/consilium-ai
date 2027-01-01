@@ -67,3 +67,16 @@ ran directly and three used the simulated dependencies listed above.
 installed copy on Linux, macOS and Windows still needs verification. The check covers CLI
 seeding and shell behavior. Desktop interaction, model selection of runbooks, live GitHub
 checks, browser rendering and container isolation remain outside this evidence.
+
+## Repeating one release on three systems
+
+The [installed skill check](../.github/workflows/installed-skills.yml) uses a fresh
+hosted runner for each operating system. It checks the SHA-256 of each public
+installer before installing the DEB, copying the app from the DMG to the runner’s
+Applications folder or running Windows Setup. A version mismatch stops the job.
+The log records the installer and executable digests and the checks that ran.
+
+The workflow runs when the checker or its workflow changes on main. For another
+release, review and update the version and all three asset digests together.
+The workflow has read access and cannot publish or modify a release. A passing
+run covers the checks above, including the three simulated dependencies.

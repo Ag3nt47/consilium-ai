@@ -1,0 +1,96 @@
+name: Installed skill checks
+
+# Repeatable comparison of the same published version on disposable runners.
+# Update all three pins together after reviewing the release assets.
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/installed-skills.yml
+      - scripts/check-installed-skills.mjs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installed:
+    if: github.repository == 'Ag3nt47/consilium-ai' && github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            asset: Consilium-Linux-amd64.deb
+            sha256: 1696ba99c6cd543be0ca19f8a2cc67c0fb4452c90d524ecfa3002ff6cac47dac
+          - os: macos-26
+            asset: Consilium-macOS.dmg
+            sha256: 5279a5ec531393dceb8f6f2fa461fb13056a3f7e9fca7e860850c193e1cc025b
+          - os: windows-latest
+            asset: Consilium-Windows-Setup.exe
+            sha256: 4413824d80ed6ba3b3acc021aa2279fab2392ee8f487dc2cc0c85aa47949f47c
+    env:
+      VERSION: '0.6.21'
+      ASSET: ${{ matrix.asset }}
+      DIGEST: ${{ matrix.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Download and verify the pinned installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/$ASSET" -o "$ASSET"
+          node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          import assert from 'node:assert/strict';
+          const { ASSET, DIGEST, VERSION } = process.env;
+          const hash = createHash('sha256').update(readFileSync(ASSET)).digest('hex');
+          assert.equal(hash, DIGEST);
+          console.log(VERSION, ASSET, hash);
+          NODE
+      - name: Install DEB and check the packaged tools
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y "./$ASSET"
+          [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
+          node scripts/check-installed-skills.mjs /usr/bin/consilium
+      - name: Install the app from the DMG and check the packaged tools
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mount="$(mktemp -d)"
+          app="$HOME/Applications/Consilium.app"
+          [[ ! -e "$app" ]]
+          mkdir -p "$HOME/Applications"
+          hdiutil attach "$ASSET" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          ditto "$mount/Consilium.app" "$app"
+          name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          [[ -n "$name" && "$name" != */* ]]
+          binary="$app/Contents/MacOS/$name"
+          [[ "$("$binary" --version)" == "consilium $VERSION" ]]
+          node scripts/check-installed-skills.mjs "$binary"
+      - name: Install the Windows package and check the packaged tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Get-Item -LiteralPath $env:ASSET
+          $process = Start-Process -FilePath $installer.FullName -ArgumentList '/S', '/UPDATE' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installation failed ($($process.ExitCode))." }
+          $app = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe')
+          if ($app.VersionInfo.ProductVersion -ne $env:VERSION) { throw 'Installed version mismatch.' }
+          node scripts/check-installed-skills.mjs $app.FullName
