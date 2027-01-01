@@ -334,6 +334,39 @@ fn a_tool_is_listed_only_with_a_safe_name_and_a_plain_one_line_description() {
 }
 
 #[test]
+fn required_names_without_properties_count_toward_the_tool_argument_limit() {
+    let names: Vec<String> = (0..MAX_PARAMS).map(|n| format!("p{n}")).collect();
+    let mut listed = json!({ "name": "bounded", "inputSchema": { "required": names } });
+    let at_limit = tool_from(&listed).unwrap();
+    assert_eq!(at_limit.params.len(), MAX_PARAMS);
+    assert!(at_limit.params.iter().all(|param| param.required && param.kind == Kind::Any));
+
+    listed["inputSchema"]["required"].as_array_mut().unwrap().push(json!("extra"));
+    assert!(tool_from(&listed).is_none());
+
+    // Even repeated entries must be bounded before matching names against properties.
+    listed["inputSchema"]["required"] = json!(vec!["p0"; MAX_PARAMS + 1]);
+    assert!(tool_from(&listed).is_none());
+}
+
+#[test]
+fn overlapping_properties_and_required_names_count_once_and_overflow_omits_the_whole_tool() {
+    let properties: Map<String, Value> = (0..MAX_PARAMS - 1).map(|n| (format!("p{n}"), json!({ "type": "string" }))).collect();
+    let mut listed = json!({ "name": "mixed", "inputSchema": { "properties": properties, "required": ["p0", "extra"] } });
+    let at_limit = tool_from(&listed).unwrap();
+    assert_eq!(at_limit.params.len(), MAX_PARAMS);
+    assert_eq!(signature(&at_limit, 2), "p0: string, extra: any, …");
+    assert!(check_arguments(&at_limit, json!({ "p0": "ok" }).as_object().unwrap()).is_err());
+
+    listed["inputSchema"]["required"] = json!(["p0", "extra", "overflow"]);
+    let listing = Listing { tools: vec![listed, json!({ "name": "other" })], cut: false };
+    let (tools, left_out) = tools_from(&listing);
+    assert_eq!(left_out, 1);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "other");
+}
+
+#[test]
 fn arguments_are_checked_against_what_the_tools_schema_says() {
     let add = tool("add", "", json!({ "type": "object", "properties": { "a": { "type": "number" }, "b": { "type": "number" }, "note": { "type": ["string", "null"] }, "n": { "type": "integer" }, "list": { "type": "array" }, "more": { "type": "object" }, "flag": { "type": "boolean" } }, "required": ["a", "b"], "additionalProperties": false }));
     let check = |arguments: Value| check_arguments(&add, arguments.as_object().unwrap());

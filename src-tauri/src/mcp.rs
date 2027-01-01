@@ -488,10 +488,15 @@ pub(crate) fn tool_from(listed: &Value) -> Option<Tool> {
     // A backtick could close the box this line is quoted in.
     let description = one_line(&text("description").or_else(|| text("title")).unwrap_or("").replace('`', "'"), MAX_DESCRIPTION_CHARS);
     let schema = listed.get("inputSchema");
-    // Kept in the schema's order, so the same listing gives the same text every time.
-    let required: Vec<&str> = schema.and_then(|schema| schema.get("required")).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    // Bound both lists before collecting names or searching for matches between them.
+    let required = schema.and_then(|schema| schema.get("required")).and_then(Value::as_array);
     let properties = schema.and_then(|schema| schema.get("properties")).and_then(Value::as_object);
-    if properties.map_or(0, Map::len) > MAX_PARAMS || required.iter().any(|name| !param_name_ok(name)) {
+    if properties.map_or(0, Map::len) > MAX_PARAMS || required.is_some_and(|names| names.len() > MAX_PARAMS) {
+        return None;
+    }
+    // Kept in the schema's order, so the same listing gives the same text every time.
+    let required: Vec<&str> = required.into_iter().flatten().filter_map(Value::as_str).collect();
+    if required.iter().any(|name| !param_name_ok(name)) {
         return None;
     }
     let mut params: Vec<Param> = properties
@@ -507,6 +512,10 @@ pub(crate) fn tool_from(listed: &Value) -> Option<Tool> {
     // A required argument the schema gives no type for still has to be given.
     for name in &required {
         if !params.iter().any(|param| param.name == *name) {
+            // Truncating here would silently drop a required argument from validation.
+            if params.len() == MAX_PARAMS {
+                return None;
+            }
             params.push(Param { name: (*name).to_owned(), kind: Kind::Any, required: true, nullable: true });
         }
     }

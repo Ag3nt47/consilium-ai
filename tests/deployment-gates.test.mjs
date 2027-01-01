@@ -118,11 +118,11 @@ test("saved generation rates must match the placement and baseline in one unambi
   const slower = verify(table);
   assert.equal(slower.met, false);
   assert.equal(slower.invalid, undefined, "valid evidence of a slower result is different from missing evidence");
-  for (const value of ["5.73", "6.1"]) {
-    assert.equal(verify(table.replace("5.24", value), { value }).met, true);
-  }
-  const fast = table.replace("5.24", "6.1");
+  const tie = table.replace("5.24", "5.73").replace("−8.6%", "0.0%");
+  assert.equal(verify(tie, { value: "5.73" }).met, true);
+  const fast = table.replace("5.24", "6.1").replace("−8.6%", "+6.5%");
   const checkFast = (report) => verify(report, { value: "6.1" });
+  assert.equal(checkFast(fast).met, true);
   const fenced = ["```markdown", fast, "```"].join("\n");
   for (const example of [fenced, ["~~~~", "~~~", fast, "~~~~"].join("\n")]) {
     assert.equal(checkFast(example).invalid, true, "a fenced example is not evidence");
@@ -150,4 +150,30 @@ test("saved generation rates must match the placement and baseline in one unambi
     assert.equal(result.met, false);
     assert.equal(result.invalid, true);
   }
+});
+
+test("generation changes must agree with the measured baseline even when it appears last", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "consilium deltas "));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const measured = { source: "benchmark.md", placement: "Split", baseline: "Direct", value: "6.1", atLeast: "5.73" };
+  const verify = (change, other = "−8.6%", value = measured.value) => {
+    writeFileSync(join(dir, measured.source), [
+      "| Placement | Generation tok/s | Generation vs direct |",
+      "| --- | ---: | ---: |",
+      `| Split | ${value} ± 0.2 | ${change} |`,
+      `| Other | 5.24 ± 0.2 | ${other} |`,
+      "| Direct | 5.73 ± 0.3 | baseline |",
+    ].join("\n"));
+    return judge({ measured: { ...measured, value } }, dir);
+  };
+  assert.equal(verify("6.5%", "-8.6%").met, true);
+  for (const change of ["−8.6%", "−6.5%", "6.4%", "6.5", "", "unknown", "6.5% extra"]) {
+    const result = verify(change);
+    assert.equal(result.met, false, change);
+    assert.equal(result.invalid, true, change);
+  }
+  assert.equal(verify("+6.5%", "+8.6%").invalid, true, "another row contradicts the baseline");
+  const nearTie = verify("0.0%", "−8.6%", "5.7299");
+  assert.equal(nearTie.invalid, undefined);
+  assert.equal(nearTie.met, false, "a rounded zero change cannot turn a slower rate into a tie");
 });
