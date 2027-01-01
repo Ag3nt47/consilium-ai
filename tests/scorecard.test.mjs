@@ -370,3 +370,17 @@ test("no two files in src differ only by the case of their name", () => {
     assert.equal(seen.get(key), stem, `${name} clashes with ${seen.get(key)} on Windows and macOS`);
   }
 });
+
+test("copied scorecards disclose missing conversations and shortened histories", () => {
+  const report = { overall: [], here: [], project: "example", from: 1, to: 2,
+    read: { conversations: 200, conversations_left_out: 3, logs_shortened: 1 } };
+  for (const scope of ["all", "project"]) {
+    const text = summaryText(report, { scope, taskKind: "code" });
+    assert.doesNotMatch(text, /every conversation on this computer/);
+    assert.match(text, /3 conversations left out/);
+    assert.match(text, /only the newest part of 1 conversation was read/i);
+  }
+  const shortened = summaryText({ ...report, read: { logs_shortened: 2 } });
+  assert.match(shortened, /only the newest part of 2 conversations was read/i);
+  assert.doesNotMatch(shortened, /left out/);
+});
