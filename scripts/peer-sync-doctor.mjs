@@ -2,7 +2,7 @@
 
 import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -100,11 +100,23 @@ export function defaultDataDir(platform = process.platform, env = process.env, h
   return path.posix.join(env.XDG_DATA_HOME || path.posix.join(home, ".local", "share"), APP_ID);
 }
 
+// Opening a FIFO for reading can wait forever for a writer. Check the same
+// descriptor we read so a file replacement cannot bypass the regular-file check.
+function readStateFile(file) {
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("Expected a regular file");
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function jsonFile(file, fallback, required = false) {
   try {
-    return { value: JSON.parse(readFileSync(file, "utf8")), error: null };
+    return { value: JSON.parse(readStateFile(file).toString("utf8")), error: null };
   } catch (error) {
-    if (!existsSync(file)) {
+    if (error.code === "ENOENT") {
       return { value: fallback, error: required ? `missing ${path.basename(file)}` : null };
     }
     return { value: fallback, error: `${path.basename(file)} is not valid JSON or could not be read` };
@@ -186,7 +198,17 @@ export function inspectDurableState(dataDir) {
   }
 
   const inboxPath = path.join(linkDir, "inbox.jsonl");
-  const inbox = inspectInbox(existsSync(inboxPath) ? readFileSync(inboxPath) : Buffer.alloc(0), problems, warnings);
+  let inbox;
+  try {
+    inbox = inspectInbox(readStateFile(inboxPath), problems, warnings);
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      inbox = inspectInbox(Buffer.alloc(0), problems, warnings);
+    } else {
+      problems.push("inbox.jsonl could not be read. Preserve the file and check again.");
+      inbox = { inboxRecords: null, invalidInboxRecords: null, interruptedInboxTail: null };
+    }
+  }
   const map = mirrors.value?.map;
   const mirrorCount = map && typeof map === "object" && !Array.isArray(map) ? Object.keys(map).length : 0;
 
@@ -202,6 +224,7 @@ export function inspectDurableState(dataDir) {
     queued,
     queueHealth,
     ...inbox,
+    stateReadFailed: Boolean(config.error || outbox.error || mirrors.error || inbox.inboxRecords === null),
     mirrorCount,
     problems,
     warnings,
@@ -280,6 +303,9 @@ export async function startIfNeeded(report, { platform = process.platform, env =
   const state = await probeListener(port);
   if (state === "peerlink") return { attempted: false, started: true, detail: "PeerLink listener is already running" };
   if (state !== "closed") return { attempted: false, started: false, detail: probeProblem(state) };
+  if (report.stateReadFailed) {
+    return { attempted: false, started: false, detail: "Saved sync state could not be read. Check the reported files before starting Consilium." };
+  }
   if (!report.enabled || report.peerCount === 0) {
     return { attempted: false, started: false, detail: "Sync is not enabled with a saved peer, so no app was started" };
   }
