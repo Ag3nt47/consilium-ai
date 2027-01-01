@@ -71,7 +71,7 @@ foreach ($tool in $tools) {
     $unchecked += $name
     continue
   }
-  $program = Get-Command -Name $name -CommandType Application -ErrorAction SilentlyContinue
+  $program = @(Get-Command -Name $name -CommandType Application -ErrorAction SilentlyContinue)[0]
   if ($program) {
     $version = Get-ToolVersion $program.Path $tool[1]
     if ($version.Length -gt 70) { $version = $version.Substring(0, 70) }
