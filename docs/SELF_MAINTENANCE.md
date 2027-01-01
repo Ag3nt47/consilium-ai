@@ -46,7 +46,9 @@ node scripts/local-preflight.mjs --json --since <full-commit>
 
 Record `git rev-parse HEAD` when work starts. Pass that full commit ID to `--since` from the same worktree to check the final source changes, including edits already committed by the AI and new files Git would track. A change reverted before the check drops out. The report names the base and current commits, so a reviewer can tell which history was checked. Missing or unrelated commits, unresolved merges and a change of HEAD during the check stop the report with exit code 2.
 
-The same 16-source limit and generated-file exclusions apply as for `--changed`. The check reads the current files, including unstaged edits. Pause edits while checking because the files are not locked. A passing check covers whitespace and supported syntax only. The local Git fixture in `tests/local-preflight.test.mjs` checks a committed syntax fault alongside pending edits and verifies the index stays untouched.
+Both `--changed` and `--since` stop with exit code 2 while Git lists unresolved conflicts, even if the visible conflict markers are gone. Use `git status` to find the affected files. To check other work independently, pass up to 16 file names. Explicit checks stop on conflicts in those files only. For a deletion, name the tracked file itself. A deleted folder cannot stand in for its contents.
+
+Both automatic modes use the same 16-source limit and exclude generated files. The check reads the current files, including unstaged edits. Pause edits while checking because the files are not locked. A passing check covers whitespace and supported syntax only. The Git fixtures in `scripts/local-preflight.test.mjs` and `tests/local-preflight.test.mjs` check committed and pending edits, unresolved conflicts and literal file names without modifying the index during preflight.
 
 ## How AIs hand work over
 

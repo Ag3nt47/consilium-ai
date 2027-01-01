@@ -104,6 +104,14 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.21
+
+- Review waiting tool calls above the message box. Signal shows how many need desktop review. Busy chats no longer crowd older requests out of the inbox.
+- Download a separate text copy of a reviewed source edit. Consilium rechecks the original before preparing the copy.
+- Preflight catches unresolved Git conflicts even when the conflict markers are gone.
+- Local AI practice runs check the original item list, one final total, and the model’s command and check results before awarding a pass.
+- Compare free-form replies, withdrawals and mixed-case decisions in [audit receipts](docs/AUDIT_RECEIPTS.md). Both computers need the update to read new receipts.
+
 ### New in 0.6.20
 
 - Manual update checks tell you when GitHub’s version could not be verified.

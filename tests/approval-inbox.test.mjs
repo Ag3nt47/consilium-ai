@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { answerTargets, badge, inboxSummary, itemKey, kindName, waitedFor } from "../src/approval-inbox.mjs";
+import { answerTargets, badge, inboxSummary, itemKey, kindName, trayToolMatch, trayTools, waitedFor } from "../src/approval-inbox.mjs";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const item = (over = {}) => ({ kind: "command", event: "e1", index: 0, sender: "claude", ts: 0, text: "git status", label: "bash", risk: null, linked: false, ...over });
@@ -42,4 +42,36 @@ test("the inbox answers only through the commands the cards use, and never windo
   const inbox = read("src-tauri/src/approvals.rs");
   assert.ok(!/run_block|run_call\(|deny_call\(|\.append\(|send_/.test(inbox), "the back end's list only lists");
   assert.match(read("src-tauri/src/lib.rs"), /^ {12}waiting_approvals,$/m);
+});
+
+test("counts include chats cut entirely from the visible list", () => {
+  assert.match(inboxSummary({ groups: [{ items: [item()] }], total: 120, conversations: 4, unread: 0 }),
+    /^120 waiting in 4 conversations/);
+});
+
+test("tray reviews keep the exact local tool, conversation and fence position", () => {
+  const call = item({ kind: "tool", label: "files / list", text: "{}", index: 2 });
+  const group = { conversation: "a", title: "First", items: [item(), call] };
+  const other = { conversation: "b", items: [item({ ...call, linked: true })] };
+  const waiting = { groups: [group, other] };
+  const reviews = trayTools(waiting, "a");
+  assert.deepEqual([...reviews.keys()], ["e1#2"]);
+  assert.equal(reviews.get("e1#2").group, group);
+  assert.equal(reviews.get("e1#2").item, call);
+  const event = { conversation: "a", sender: call.sender, ts: call.ts, kind: "message", id: "e1" };
+  const fence = { lang: "mcp", closed: true };
+  assert.equal(trayToolMatch(reviews, event, 2, fence).item, call);
+  for (const change of [{ via: "Mac" }, { source_event: "forwarded" }, { kind: "system" },
+    { conversation: "b" }, { ts: 1 }, { sender: "other" }, { id: "another" }]) {
+    assert.equal(trayToolMatch(reviews, { ...event, ...change }, 2, fence), null);
+  }
+  assert.equal(trayToolMatch(reviews, event, 1, fence), null);
+  assert.equal(trayToolMatch(reviews, event, 2, { ...fence, closed: false }), null);
+  assert.equal(trayToolMatch(reviews, event, 2, { ...fence, lang: "bash" }), null);
+  for (const name of [null, "b", "other"]) assert.equal(trayTools(waiting, name), null);
+  assert.equal(trayTools(null, "a"), null);
+  assert.equal(trayTools({ groups: [group, group] }, "a"), null);
+  for (const items of [[call, call], [{ ...call, text: "" }], [{ ...call, label: "" }], [item()]]) {
+    assert.equal(trayTools({ groups: [{ ...group, items }] }, "a"), null);
+  }
 });

@@ -202,6 +202,14 @@ function preview(ts, source, selected, fresh) {
   return { whole, replacement };
 }
 
+// Always suggest a separate, inert text file, including for executable .js sources.
+function editedName(name) {
+  const leaf = name.split(/[\\/]/).pop();
+  const dot = leaf.lastIndexOf(".");
+  const stem = leaf.slice(0, dot).replace(/[^a-z0-9_-]+/gi, "-").replace(/^-+|-+$/g, "").slice(0, 80);
+  return `edited-${stem || "source"}${leaf.slice(dot).toLowerCase()}.txt`;
+}
+
 // One selected file per worker. Filter-only requests reuse its parsed source.
 export function createOutlineSession(parser) {
   let ts = typeof parser === "function" ? undefined : parser;
@@ -225,9 +233,12 @@ export function createOutlineSession(parser) {
         selected = draft = undefined;
         throw new Error("The selected file changed or became unreadable. Select the file again and rebuild its outline.");
       }
-      if (edit.action === "copy") {
-        if (!draft || draft.fresh !== edit.fresh) throw new Error("Preview this replacement before copying.");
-        return { copy: draft.whole };
+      if (edit.action === "copy" || edit.action === "download") {
+        if (!draft || draft.fresh !== edit.fresh) throw new Error("Preview this replacement before exporting.");
+        if (edit.action === "copy") return { copy: draft.whole };
+        // Blob would silently substitute a replacement character for an unmatched surrogate.
+        if (/[\uD800-\uDFFF]/u.test(draft.whole)) throw new Error("The edited text cannot be saved as UTF-8.");
+        return { download: draft.whole, filename: editedName(input.name) };
       }
       draft = undefined;
       const result = preview(ts, source, selected, edit.fresh);

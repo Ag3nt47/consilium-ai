@@ -5,6 +5,22 @@ import type { OutlineReply } from "./source-outline.worker";
 
 const ACCEPT = [...supportedSourceExtensions, ...textOutlineExtensions].join(",");
 
+function downloadText(filename: string, text: string) {
+  const link = document.createElement("a");
+  if (!("download" in link)) throw new Error("Downloads are unavailable.");
+  const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+  try {
+    link.download = filename;
+    link.href = url;
+    link.hidden = true;
+    document.body.append(link);
+    link.click();
+  } finally {
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
 export default function SourceOutline({ copyText }: { copyText: (text: string) => Promise<void> }) {
   const worker = useRef<Worker | null>(null);
   const inFlight = useRef(false);
@@ -83,6 +99,13 @@ export default function SourceOutline({ copyText }: { copyText: (text: string) =
         setFresh(data.original);
       } else if ("replacement" in data) {
         setPreview(data.replacement);
+      } else if ("download" in data) {
+        try {
+          downloadText(data.filename, data.download);
+          setCopyStatus(`Download requested for ${data.filename}. The original file is unchanged.`);
+        } catch {
+          setError("Could not start the download. Use Copy edited file instead.");
+        }
       } else if ("copy" in data) {
         try {
           await copyText(data.copy);
@@ -173,10 +196,14 @@ export default function SourceOutline({ copyText }: { copyText: (text: string) =
                   onClick={() => build({ action: "preview", revision: selection.revision, fresh })}>Preview replacement</button>
                 {preview && <>
                   <p>Checked replacement · {file.name}</p>
-                  <p className="muted">Copying includes the entire file, including any private text outside this declaration.</p>
+                  <p className="muted">Both actions include the whole file, including any private text outside this declaration. The download is a separate UTF-8 text file (.txt).</p>
                   <pre style={{ whiteSpace: "pre-wrap", maxHeight: 180, overflow: "auto" }}>{preview}</pre>
-                  <button type="button" className="btn small primary" disabled={running}
-                    onClick={() => build({ action: "copy", revision: selection.revision, fresh })}>Copy edited file</button>
+                  <div className="row wrap gap-sm">
+                    <button type="button" className="btn small primary" disabled={running}
+                      onClick={() => build({ action: "download", revision: selection.revision, fresh })}>Download edited copy</button>
+                    <button type="button" className="btn small" disabled={running}
+                      onClick={() => build({ action: "copy", revision: selection.revision, fresh })}>Copy edited file</button>
+                  </div>
                 </>}
               </>}
               {running && <p role="status">Checking the selected source…</p>}

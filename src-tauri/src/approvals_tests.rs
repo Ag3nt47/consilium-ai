@@ -93,6 +93,29 @@ fn a_long_list_is_cut_but_counted_and_the_longest_wait_comes_first() {
 }
 
 #[test]
+fn a_busy_chat_cannot_hide_an_older_call_and_offscreen_chats_still_count() {
+    let item = |ts: u64, kind| Item {
+        kind, ts, event: ts.to_string(), index: 0, sender: "helper".into(), text: "private".into(),
+        label: "private".into(), linked: false, risk: None,
+    };
+    let group = |id: &str, items| Group { conversation: id.into(), title: id.into(), items, auto_run: false };
+    let burst = (0..MAX_ITEMS).map(|n| item(n as u64 * 2, Kind::Command)).collect();
+    let mut list = Waiting {
+        groups: vec![
+            group("busy", burst),
+            group("between", vec![item(1, Kind::Tool)]),
+            group("latest", vec![item(500, Kind::Tool)]),
+        ],
+        ..Waiting::default()
+    };
+    finish_list(&mut list);
+    assert_eq!((list.total, list.conversations, list.tool_calls), (MAX_ITEMS + 2, 3, 2));
+    assert_eq!(list.groups.len(), 2);
+    assert_eq!(list.groups[0].items.len(), MAX_ITEMS - 1);
+    assert_eq!(list.groups[1].conversation, "between");
+}
+
+#[test]
 fn a_quiet_chat_is_read_again_as_soon_as_something_is_written_there() {
     let (dir, engine) = engine();
     let conv = engine.store.create("Chat").unwrap().id;

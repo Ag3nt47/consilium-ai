@@ -3,7 +3,8 @@
 When something waits for your answer in any conversation on this computer, a **Waiting for you**
 button with a count appears in the sidebar. It opens one list of all of it: requests, commands,
 MCP tool calls and window control, grouped by conversation, with the longest wait first. The
-command palette opens it too.
+command palette opens it too. The list shows the 100 oldest items across all conversations.
+The total and conversation count include later items. The list refreshes as you answer.
 
 - **What you see is what you approve.** The whole request, command or arguments are shown. A
   command that could do lasting damage says why.
@@ -12,6 +13,8 @@ command palette opens it too.
   specific command. If a refresh replaces the text or the warning, return to the inbox and review
   the new version. Consilium checks the waiting list again when you decide. Escape closes
   the window without answering. Running once leaves automatic approval settings unchanged.
+- For a tool call in that list, the open conversation's request tray also offers **Review tool call**.
+  **Show in chat** scrolls to the exact box, even if another box appears in the same message.
 - **Review tool call** shows the MCP server, tool, full arguments and who receives the result.
   Choose **Show in chat** to read the original message without deciding. **Run once** or
   **Deny** checks the waiting list again. A changed, missing or unreadable call needs a
@@ -32,7 +35,8 @@ command palette opens it too.
   can run itself, so the same box can't run on both.
 
 If Signal is connected, the reply to a message from your phone also says how much is waiting and in
-how many conversations. It sends numbers only. What can be answered from the phone has not changed:
+how many conversations. It separates the number of tool calls and warns about unreadable chats.
+It sends counts only. Names, arguments and answers stay on the computer. What can be answered from the phone has not changed:
 requests in the conversation your phone is connected to.
 
 `src-tauri/src/approvals.rs` makes the list. It only reads.

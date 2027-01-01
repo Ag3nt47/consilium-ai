@@ -220,6 +220,11 @@ command either.
 
 **God’s Eye View always waits for Run.** Only the `aurelia` server can answer that request.
 
+**Review in the tray.** Open **Review tool call** above the message box to check the arguments
+and recipient. **Show in chat** takes you to the original box. The tray uses the [approval inbox](APPROVAL_INBOX.md)
+and its 100-item limit. If the waiting call changes, reopen it before deciding. A Signal receipt
+can show how many tool calls need desktop review. It carries no tool names or arguments.
+
 **Auto-run.** Other tool calls follow the command boxes' own rule.
 Consilium has two settings that run command boxes without a click:
 

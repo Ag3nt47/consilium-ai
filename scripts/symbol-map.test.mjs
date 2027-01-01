@@ -228,3 +228,46 @@ test("failed compiler loading leaves no stale file and the next script can retry
   await assert.rejects(outline({ filter: "fresh" }), /Choose a source file/);
   assert.deepEqual((await outline({ file })).rows, ["1 binding fresh"]);
 });
+
+test("downloads return only a reviewed whole file and use a separate inert name", async () => {
+  const outline = createOutlineSession(sourceParser());
+  const source = "\uFEFF// 🌱\r\nconst x = 1;\r\n// unchanged\r\n";
+  const file = new File([source], "../dir\\CON\u202E.exe.JS");
+  await outline({ file });
+  const { revision } = await outline({ edit: { action: "select", name: "x" } });
+  const edit = { action: "download", fresh: "x = 2", revision };
+  await assert.rejects(outline({ edit }), /Preview/);
+  await outline({ edit: { ...edit, action: "preview" } });
+  await assert.rejects(outline({ edit: { ...edit, fresh: "x = 3" } }), /Preview/);
+  await assert.rejects(outline({ edit: { ...edit, revision: 0 } }), /Select the declaration/);
+  assert.deepEqual(await outline({ edit }), {
+    download: source.replace("x = 1", "x = 2"), filename: "edited-CON-exe.js.txt",
+  });
+  assert.deepEqual(Buffer.from(await file.arrayBuffer()), Buffer.from(source));
+  const invalid = { ...edit, fresh: 'x = "\ud800"' };
+  await outline({ edit: { ...invalid, action: "preview" } });
+  await assert.rejects(outline({ edit: invalid }), /UTF-8/);
+  await outline({ file });
+  await assert.rejects(outline({ edit }), /Select the declaration/);
+});
+
+test("downloads reread all source bytes after preview and reject external changes or lost access", async () => {
+  for (const fault of ["changed", "unreadable", "invalid"]) {
+    const outline = createOutlineSession(sourceParser());
+    const text = "const x = 1; const y = 2;";
+    let stale = false;
+    const file = { name: "test.ts", size: text.length, arrayBuffer: async () => {
+      if (stale && fault === "unreadable") throw Error("access lost");
+      if (stale && fault === "invalid") return Uint8Array.of(0xff).buffer;
+      return new TextEncoder().encode(stale ? text.replace("y = 2", "y = 3") : text).buffer;
+    } };
+    await outline({ file });
+    const { revision } = await outline({ edit: { action: "select", name: "x" } });
+    const edit = { action: "download", revision, fresh: "x = 4" };
+    await outline({ edit: { ...edit, action: "preview" } });
+    stale = true;
+    await assert.rejects(outline({ edit }), /changed or became unreadable/);
+    stale = false;
+    await assert.rejects(outline({ edit }), /Select the declaration/);
+  }
+});

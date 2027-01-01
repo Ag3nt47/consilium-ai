@@ -106,7 +106,7 @@ import { useMissions, useNightShift, useWaitingApprovals } from "./panel-hooks";
 import { CatchUpButton, CatchUpPanel, useCatchUp } from "./CatchUp";
 import { OllamaCard } from "./OllamaCard";
 import { keepTabInDialog } from "./modal-focus.mjs";
-import { answerTargets, badge, type WaitingItem } from "./approval-inbox.mjs";
+import { answerTargets, badge, trayToolMatch, trayTools, type InboxReview, type WaitingItem } from "./approval-inbox.mjs";
 import { GuidesSwitch, ShortHistorySwitch } from "./GuidesSwitch";
 import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
 import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
@@ -1331,6 +1331,7 @@ function RequestActions({ answer, pending, automatic, cloudReview, peer, onDecid
 }
 
 type PendingItem =
+  | { kind: "tool"; key: string; event: ChatEvent; review: InboxReview }
   | { kind: "request"; key: string; event: ChatEvent; text: string }
   | { kind: "command"; key: string; event: ChatEvent; index: number; fence: Fence }
   | { kind: "control"; key: string; event: ChatEvent; index: number; fence: Fence };
@@ -1406,7 +1407,7 @@ const TRAY_PEEK_MS = 180;
 const TRAY_ARM_MS = 450;
 
 /** The waiting requests and commands, one at a time, pinned above the message box. */
-function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, autoApprovalKeys, autoApproves, arrivals, reveal, writing, netrunner }: {
+function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, onToolReview, autoRun, autoApprovalKeys, autoApproves, arrivals, reveal, writing, netrunner }: {
   items: PendingItem[];
   index: number;
   agents: AgentInfo[];
@@ -1418,6 +1419,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   controls: ControlActions;
   onFocus: (index: number) => void;
   onShow: (item: PendingItem) => void;
+  onToolReview: (review: InboxReview) => void;
   /** Auto-run is on (for every chat or this one): start minimized, since boxes run by themselves. */
   autoRun: boolean;
   autoApprovalKeys: ReadonlySet<string>;
@@ -1490,7 +1492,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
           {items.length} waiting
         </span>
         <span className="request-tray-from">
-          {item.kind === "request" ? "Request" : item.kind === "control" ? "Computer control" : "Command"} {index + 1} of {items.length} · from {from}
+          {item.kind === "request" ? "Request" : item.kind === "control" ? "Computer control" : item.kind === "tool" ? "Tool call" : "Command"} {index + 1} of {items.length} · from {from}
         </span>
         <span className="spacer" />
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index - 1)} title="Previous waiting request" aria-label="Previous request">‹</button>
@@ -1523,6 +1525,14 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
             <RevealOnArrival key={item.key} arrivals={arrivals} eventId={item.event.id} surface={`tray:${item.key}`} enabled={reveal}>
               {(active) => <TrayCommand item={item} commands={commands} reveal={active} writing={writing} netrunner={netrunner} />}
             </RevealOnArrival>
+          )}
+          {item.kind === "tool" && (
+            <div className="request-tray-body command-tray">
+              <pre><code>{item.review.item.label}</code></pre>
+              <span className="request-actions">
+                <button type="button" className="btn small-btn" onClick={() => onToolReview(item.review)}>Review tool call</button>
+              </span>
+            </div>
           )}
           {item.kind === "control" && <TrayControl item={item} controls={controls} />}
         </div>
@@ -3036,7 +3046,7 @@ export default function App() {
   const budgetCheck = useRef(false);
   const [showPalette, setShowPalette] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
-  const [showInbox, setShowInbox] = useState(false);
+  const [showInbox, setShowInbox] = useState<boolean | InboxReview>(false);
   const inbox = useWaitingApprovals();
   const [showCatchUp, setShowCatchUp] = useState(false);
   const catchUp = useCatchUp();
@@ -5570,11 +5580,12 @@ export default function App() {
     });
   }, [current, chatAutoRunFor, autoApproves, autoApprovalWakeKey]);
   const [trayExpiryTick, setTrayExpiryTick] = useState(0);
+  const toolReviews = useMemo(() => inbox.failed ? null : trayTools(inbox.waiting, current), [inbox.failed, inbox.waiting, current]);
   const pendingItems = useMemo<PendingItem[]>(() => {
     const req = new Set(unanswered);
     const cmd = new Set(unansweredCmds);
     const control = new Set(unansweredControls);
-    if (!req.size && !cmd.size && !control.size) return [];
+    if (!req.size && !cmd.size && !control.size && !toolReviews) return [];
     const out: PendingItem[] = [];
     // Anything older than a day has gone stale: it stays in the chat, with its buttons, but leaves
     // the tray, so the tray holds what still matters.
@@ -5592,13 +5603,17 @@ export default function App() {
       fencedBlocks(e.text).forEach((fence, index) => {
         if (requestFloor !== null && e.seq <= requestFloor) return;
         const key = `${e.id}#${index}`;
+        const review = toolReviews && trayToolMatch(toolReviews, e, index, fence);
+        if (review) {
+          found.push([fence.start, { kind: "tool", key, event: e, review }]);
+        }
         if (control.has(key)) found.push([fence.start, { kind: "control", key, event: e, index, fence }]);
         if (cmd.has(key) && !hiddenFromTray(key, backendRunning, runningCommands)) found.push([fence.start, { kind: "command", key, event: e, index, fence }]);
       });
       found.sort((a, b) => a[0] - b[0]).forEach(([, item]) => out.push(item));
     }
     return out;
-  }, [events, unanswered, unansweredCmds, unansweredControls, requestFloor, backendRunning, runningCommands, trayExpiryTick]);
+  }, [events, unanswered, unansweredCmds, unansweredControls, toolReviews, requestFloor, backendRunning, runningCommands, trayExpiryTick]);
   const hasPendingTrayItems = pendingItems.length > 0;
   useEffect(() => {
     if (!hasPendingTrayItems) return;
@@ -7226,6 +7241,7 @@ export default function App() {
               controls={controlActions}
               onFocus={focusTray}
               onShow={showInChat}
+              onToolReview={(review) => { inbox.refresh(); setShowInbox(review); }}
               autoRun={autoRunOn}
               autoApprovalKeys={autoApprovalKeys}
               autoApproves={autoReviews}
@@ -8898,7 +8914,8 @@ export default function App() {
           onShow={event => { setReplayChat(null); openSearchResult(replayChat, event); }} onClose={() => setReplayChat(null)} />
       )}
       {showInbox && (
-        <ApprovalInbox waiting={inbox.waiting} failed={inbox.failed} agents={agents} onDecide={decideWaiting} onRefresh={inbox.refresh}
+        <ApprovalInbox initialReview={typeof showInbox === "object" ? showInbox : null}
+          waiting={inbox.waiting} failed={inbox.failed} agents={agents} onDecide={decideWaiting} onRefresh={inbox.refresh}
           onShow={(conversation, event) => { setShowInbox(false); openSearchResult(conversation, event); }} onClose={() => setShowInbox(false)} />
       )}
       {showCatchUp && (
