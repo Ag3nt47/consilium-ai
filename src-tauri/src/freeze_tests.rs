@@ -15,6 +15,24 @@ fn a_family_is_the_group_and_everything_started_by_it() {
     assert!(family(99, &rows).is_empty());
 }
 
+#[test]
+fn a_late_process_snapshot_adds_new_descendants_without_dropping_birth_guards() {
+    let initial = vec![Process { pid: 10, born: "t10".into() }];
+    let later = vec![
+        Process { pid: 10, born: "t10".into() },
+        Process { pid: 11, born: "t11".into() },
+        // A reused PID is retained as a separate guarded record, not overwritten.
+        Process { pid: 10, born: "new10".into() },
+    ];
+
+    let merged = merge_processes(initial, later);
+
+    assert_eq!(merged.len(), 3);
+    assert!(merged.contains(&Process { pid: 11, born: "t11".into() }));
+    assert!(merged.contains(&Process { pid: 10, born: "t10".into() }));
+    assert!(merged.contains(&Process { pid: 10, born: "new10".into() }));
+}
+
 /// A program that left its process group outlives an ordinary stop. A kill finds it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
