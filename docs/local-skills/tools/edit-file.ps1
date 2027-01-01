@@ -24,7 +24,20 @@ function Confirm-EditTarget {
       throw "A link replaced the project path. Nothing was changed."
     }
   }
-  if ((Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash -ne $expected) {
+  # Windows PowerShell can run without the utility module that provides Get-FileHash.
+  # Hash the raw bytes, including any BOM and original line endings, on both checks.
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [System.IO.File]::OpenRead($part)
+    try {
+      $actual = [System.BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+    } finally {
+      $stream.Dispose()
+    }
+  } finally {
+    $sha.Dispose()
+  }
+  if ($actual -ne $expected) {
     throw "Could not verify the original $file. Read it again. Nothing was changed."
   }
 }
