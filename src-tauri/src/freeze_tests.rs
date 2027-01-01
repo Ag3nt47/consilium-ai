@@ -34,8 +34,8 @@ async fn a_kill_ends_a_program_that_had_left_its_group() {
         assert!(Instant::now() < until);
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    assert_ne!(processes()[&stray].1, chosen(&bench.engine.data, Some("freeze-kill"), None, None)[0].pid().unwrap(), "it is in another group");
-    let id = chosen(&bench.engine.data, Some("freeze-kill"), None, None)[0].id;
+    assert_ne!(processes()[&stray].1, chosen(&bench.engine.data, Some("freeze-kill"), None, None, false)[0].pid().unwrap(), "it is in another group");
+    let id = chosen(&bench.engine.data, Some("freeze-kill"), None, None, false)[0].id;
     let done = act(&bench.engine, None, None, Some(id), Action::Kill).await.unwrap();
     assert_eq!(done.ended, 1);
     assert!(done.forced >= 1, "{done:?}");
@@ -61,7 +61,7 @@ async fn ended_and_asked_again() {
     let conversation = bench.engine.store.create("Freeze").unwrap().id;
     bench.engine.send(&conversation, "Go", vec!["claude".into()], 1).unwrap();
     let until = Instant::now() + Duration::from_secs(20);
-    while chosen(&bench.engine.data, Some(&conversation), Some("claude"), None).is_empty() { assert!(Instant::now() < until); tokio::time::sleep(Duration::from_millis(10)).await; }
+    while chosen(&bench.engine.data, Some(&conversation), Some("claude"), None, false).is_empty() { assert!(Instant::now() < until); tokio::time::sleep(Duration::from_millis(10)).await; }
     let done = act(&bench.engine, Some(&conversation), Some("claude"), None, Action::Restart).await.unwrap();
     assert_eq!((done.ended, done.asked_again), (1, 1));
     bench.until(|events| events.iter().any(|event| event.text == "again")).await;
@@ -73,6 +73,39 @@ async fn ended_and_asked_again() {
     act(&bench.engine, Some(&conversation), None, None, Action::Kill).await.unwrap();
     assert!(bench.engine.held(&conversation), "all of them stay stopped until the person goes on");
     assert!(act(&bench.engine, Some(&conversation), None, Some(1), Action::Restart).await.is_err(), "a box runs once");
+}
+
+/// Restart stops same-conversation background work but asks the interrupted turn again only once.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_ends_background_work_without_restarting_it() {
+    let asked = AtomicUsize::new(0);
+    let bench = played(r#"{"members":["claude"]}"#, move |_, _| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1_500));
+        "answer".into()
+    });
+    let conversation = bench.engine.store.create("Freeze background").unwrap().id;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let work = tokio::spawn({
+        let data = bench.engine.data.clone();
+        let conversation = conversation.clone();
+        let stop = stop.clone();
+        async move { live_runs::beside(&data, &conversation, "claude", &stop, stop.cancelled()).await }
+    });
+    bench.engine.send(&conversation, "Go", vec!["claude".into()], 1).unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while chosen(&bench.engine.data, Some(&conversation), Some("claude"), None, true).len() < 2 {
+        assert!(Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let done = act(&bench.engine, Some(&conversation), Some("claude"), None, Action::Restart).await.unwrap();
+    assert_eq!((done.ended, done.asked_again), (2, 1));
+    assert!(stop.is_cancelled(), "Restart must cancel the background run");
+    tokio::time::timeout(Duration::from_secs(5), work).await.unwrap().unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "only the interrupted turn is re-asked");
+    bench.until(|events| events.iter().any(|event| event.text == "answer")).await;
+    assert!(chosen(&bench.engine.data, Some(&conversation), Some("claude"), None, true).iter().all(|run| run.what != What::Beside));
 }
 
 /// A measurement or a vote asks an AI for no conversation. "Everywhere" ends it, and one
@@ -87,7 +120,7 @@ async fn work_of_no_conversation_is_ended_with_everything() {
         async move { live_runs::beside(&data, "", "gpt", &stop, stop.cancelled()).await }
     });
     let until = Instant::now() + Duration::from_secs(20);
-    while chosen(&bench.engine.data, None, None, None).is_empty() { assert!(Instant::now() < until); tokio::time::sleep(Duration::from_millis(10)).await; }
+    while chosen(&bench.engine.data, None, None, None, false).is_empty() { assert!(Instant::now() < until); tokio::time::sleep(Duration::from_millis(10)).await; }
     act(&bench.engine, Some(&conversation), None, None, Action::Interrupt).await.unwrap();
     assert!(!stop.is_cancelled());
     let done = act(&bench.engine, None, None, None, Action::Interrupt).await.unwrap();
