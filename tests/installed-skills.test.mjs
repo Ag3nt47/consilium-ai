@@ -98,3 +98,10 @@ test("a tool printing a clean baseline cannot leave a new file behind", () => {
       : `echo extra > unexpected.txt\necho "${message}"\nexit 0\n`);
   }), /Unexpected changes after repo-status: .*unexpected\.txt/);
 });
+
+
+test("Windows tool-check bounds slow version probes", () => {
+  const script = readFileSync(new URL("../docs/local-skills/tools/tool-check.ps1", import.meta.url), "utf8");
+  assert.match(script, /WaitForExit\(\$probeTimeoutMs\)/);
+  assert.match(script, /Kill\(\$true\)/);
+});

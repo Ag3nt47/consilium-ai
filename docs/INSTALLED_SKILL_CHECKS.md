@@ -20,7 +20,9 @@ node scripts/check-installed-skills.mjs "C:\Program Files\Consilium\consilium.ex
 A successful run prints JSON with the host platform, Node architecture, executable SHA-256,
 runbook count, shell, direct checks and simulated dependencies. Record it alongside the package
 version, installer checksum and installation method. An unexpected result, missing dependency or
-timeout causes a nonzero exit. Each child process has a 30-second limit.
+timeout causes a nonzero exit. Each wrapper invocation has a 30-second limit; on Windows,
+tool-check also bounds every detected program probe to two seconds and reports a timeout instead
+of hanging the whole installed check.
 
 ## What runs
 
