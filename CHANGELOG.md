@@ -3,6 +3,7 @@
 ## 0.6.22
 
 - Make worker resume actions use the native checkpoint guard as the only freshness decision; the UI no longer performs a race-prone reread before acting.
+- Let the packaged docs-search runbook find CommonJS TypeScript declarations (`.cts`) on Bash and PowerShell.
 
 ## 0.6.21
 
