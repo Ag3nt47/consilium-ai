@@ -26,14 +26,9 @@ function JobCard({ job, name, act, refresh }: { job: Job; name: string; refresh:
     if (busy) return;
     setBusy(true); setFailed("");
     try {
-      if (what === "go_on") {
-        const fresh = await workersView();
-        if (!sameCheckpoint(job, fresh.jobs.find((one) => one.id === job.id))) {
-          setDraft(null);
-          await refresh();
-          throw new Error("The job changed. Check the current step before continuing.");
-        }
-      }
+      // The native action compares this checkpoint and mutates the saved job under one
+      // write lock. Do not add a separate UI reread here: it can race with that action and
+      // cannot make the decision safer.
       await act(job, what, what === "go_on" ? answer : undefined);
       setDraft(null);
     } catch (reason) { setFailed(sentence(reason)); } finally { setBusy(false); }
