@@ -4,7 +4,7 @@ export function nextServiceSelection(previous, address, local, presetOverride = 
   return {
     url: address,
     local,
-    preset: typeof presetOverride === "number" ? presetOverride : -1,
+    preset: typeof presetOverride === "number" ? presetOverride : changed ? -1 : previous.preset,
     changed,
   };
 }
