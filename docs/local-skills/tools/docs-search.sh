@@ -52,7 +52,7 @@ if [ ${#roots[@]} -eq 0 ]; then
   fi
   exit 2
 fi
-kinds=(--include='*.ts' --include='*.mts' --include='*.py' --include='*.pyi' --include='*.rs' --include='*.go' --include='*.php' --include='*.rb')
+kinds=(--include='*.ts' --include='*.mts' --include='*.cts' --include='*.py' --include='*.pyi' --include='*.rs' --include='*.go' --include='*.php' --include='*.rb')
 defs='(^|[^A-Za-z0-9_])(fn|def|function|class|struct|enum|trait|interface|type|const|func|declare|var|let|macro_rules!)[ 	]+([(][^)]*[)][ 	]*)?'"$name"'([^A-Za-z0-9_]|$)'
 found=$(grep -rnIE "${kinds[@]}" -e "$defs" "${roots[@]}" 2>/dev/null | head -20 | cut -c1-240)
 if [ -n "$found" ]; then
