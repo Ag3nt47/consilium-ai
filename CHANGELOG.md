@@ -12,6 +12,9 @@
 - Choose [model-specific suggestions and a project goal](docs/AI_ONBOARDING.md). Search the [15 bundled runbooks](docs/local-skills/README.md) or draft a [tool wrapper](docs/SKILL_VAULT.md) from pasted help.
 - Preview [one declaration change](docs/SOURCE_OUTLINE.md) and check selected files with the [offline TypeScript helper](docs/LANGUAGE_FEEDBACK.md).
 - Open a [scorecard](docs/SCORECARD.md) from logged handovers or completion checks and filter task outcomes by estimated category.
+- Prepare a local keyword index before a question. Concurrent AI replies share a scan of the same folder.
+- A delayed wallpaper refresh rechecks the local date. An offline cache can fill a blank display without replacing a working picture.
+- Preflight checks the active Git worktree even when launched with another checkout’s Git variables.
 - Project maps apply ignore rules before building links. Git wrappers allow one selected `-C` directory before an approved command.
 
 ## 0.6.8

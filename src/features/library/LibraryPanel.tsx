@@ -7,7 +7,7 @@ import { useCapability } from "../capabilities";
 import { ApprovalRow, Badge, CapabilitySwitch, Dialog, EmptyState, Section, Switch, Tabs } from "../kit";
 import type { FeatureContext, PanelProps } from "../registry";
 import {
-  addVault, compareFolder, computers, foldersThere, forget, readAround, removeVault, search, searchLinked, showFile, sources, tick,
+  addVault, compareFolder, computers, foldersThere, forget, prepare, readAround, removeVault, search, searchLinked, showFile, sources, tick,
   type Answer, type Compared, type Hit, type Merged, type Place, type Source, type Sources, type Together,
 } from "./api";
 import { citation, comparison, marked, method, quoted, searched } from "./library.mjs";
@@ -62,6 +62,32 @@ function SourceChoice({ data, value, onChange }: { data: Sources; value: string;
 
 const first = (data: Sources, vaults: boolean) => (vaults ? data.sources.find((source) => source.kind === "vault" && source.there) : undefined) ?? data.sources.find((source) => source.there);
 
+function PrepareFolder({ conversation, source }: { conversation: string | null; source: Source }) {
+  const [pending, setPending] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const build = async () => {
+    if (pending) return;
+    setPending(true);
+    setError("");
+    setMessage("");
+    try {
+      const { files, passages, left_out } = await prepare({ conversation, source: source.id, expected: source.path });
+      const skipped = left_out.large + left_out.private + left_out.beyond;
+      setMessage(`Prepared ${files.toLocaleString()} files and ${passages.toLocaleString()} passages locally. ${skipped.toLocaleString()} skipped by size, privacy or scan limits.`);
+    } catch (reason) { setError(sentence(reason)); }
+    finally { setPending(false); }
+  };
+  return <div className="kit-row">
+    <button type="button" className="btn ghost" disabled={pending} onClick={() => void build()}
+      title="Build the local word index before asking a question. This leaves sharing and model settings unchanged.">
+      {pending ? "Preparing local index…" : "Prepare local index"}
+    </button>
+    {error ? <small role="alert" className="kit-error">{error}</small> :
+      <small role="status" className="kit-note">{message || "Ready the selected folder before your first question. Files stay here."}</small>}
+  </div>;
+}
+
 function Search({ ctx, data, linked, vaults, toFolders }: { ctx: FeatureContext; data: Sources; linked: boolean; vaults: boolean; toFolders: () => void }) {
   const [chosen, setChosen] = useState("");
   const source = data.sources.find((one) => one.id === chosen && one.there) ?? first(data, vaults);
@@ -75,7 +101,7 @@ function Search({ ctx, data, linked, vaults, toFolders }: { ctx: FeatureContext;
   const id = source?.id ?? "", ask = linked && everywhere;
 
   // Another folder or another conversation: the old results say nothing about it.
-  useEffect(() => { newest.current += 1; setState({ answer: null, together: null, error: "", busy: false }); setAsked(""); }, [id, ask, ctx.conversation]);
+  useEffect(() => { newest.current += 1; setState({ answer: null, together: null, error: "", busy: false }); setAsked(""); }, [id, source?.path, ask, ctx.conversation]);
 
   const run = async () => {
     const query = words.trim(), mine = ++newest.current;
@@ -111,6 +137,7 @@ function Search({ ctx, data, linked, vaults, toFolders }: { ctx: FeatureContext;
         <SourceChoice data={data} value={id} onChange={setChosen} />
         <button type="submit" className="btn primary" disabled={!words.trim() || state.busy}>{state.busy ? "Searching…" : "Search"}</button>
       </form>
+      <PrepareFolder key={JSON.stringify([ctx.conversation, source.id, source.path])} conversation={ctx.conversation} source={source} />
       {linked && <Switch label="Ask linked computers too" on={everywhere} onChange={setEverywhere} />}
       <div className="library-said" role="status">
         {state.error ? <p className="kit-error">{state.error}</p>

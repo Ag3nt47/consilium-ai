@@ -10,8 +10,17 @@ const script = (path) => supportedSourceExtensions.has(extname(path).toLowerCase
 /** Every other language that can be checked here. Prose has no syntax to get wrong. */
 const other = (path) => { const language = textLanguage(path); return Boolean(language) && language.name !== "Markdown"; };
 
-function run(program, args) {
-  return spawnSync(program, args, { encoding: "utf8", timeout: 10_000, maxBuffer: 64 * 1024 });
+// Launchers (including Git hooks) can export a different checkout and index.
+// Let Git discover this worktree's own .git file from the working directory.
+// Keep user configuration, discovery ceilings and the caller's environment intact.
+const checkoutVars = new Set([
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX",
+  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
+]);
+const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !checkoutVars.has(key.toUpperCase())));
+
+function git(args) {
+  return spawnSync("git", args, { env: gitEnv, encoding: "utf8", timeout: 10_000, maxBuffer: 64 * 1024 });
 }
 
 function stop(message) {
@@ -26,11 +35,11 @@ function gitPaths(result) {
 
 function changedSources(root, diffBases) {
   const scope = [".", ":(exclude,attr:linguist-generated)"];
-  const tracked = diffBases.flatMap((base) => gitPaths(run("git", [
+  const tracked = diffBases.flatMap((base) => gitPaths(git([
     "-C", root, "diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv",
     "--diff-filter=ACMRT", "-z", ...base, "--", ...scope,
   ])));
-  const untracked = gitPaths(run("git", [
+  const untracked = gitPaths(git([
     "-C", root, "ls-files", "--others", "--exclude-standard", "-z", "--", ...scope,
   ]));
   return [...new Set([...tracked, ...untracked])]
@@ -48,11 +57,13 @@ if (!selection.length || (auto && selection.length !== 1) || explicitFiles.lengt
   stop("Usage: node scripts/local-preflight.mjs [--json] (--changed | <file> [up to 16 files])");
 }
 
-const rootResult = run("git", ["rev-parse", "--show-toplevel"]);
+const rootResult = git(["rev-parse", "--show-toplevel"]);
 if (rootResult.status !== 0) stop("Run preflight from a Git worktree.");
 
-const root = realpathSync(rootResult.stdout.trim());
-const head = run("git", ["-C", root, "rev-parse", "--verify", "--quiet", "HEAD"]);
+const root = realpathSync(rootResult.stdout.replace(/\r?\n$/, ""));
+const outside = (path) => path === ".." || /^\.\.[\\/]/.test(path) || isAbsolute(path);
+if (outside(relative(root, realpathSync(process.cwd())))) stop("Git selected a worktree outside the current folder.");
+const head = git(["-C", root, "rev-parse", "--verify", "--quiet", "HEAD"]);
 if (head.status !== 0 && head.status !== 1) stop("Git could not inspect HEAD.");
 const diffBases = head.status === 0 ? [["HEAD"]] : [["--cached"], []];
 const files = auto ? changedSources(root, diffBases) : explicitFiles;
@@ -62,11 +73,11 @@ if (files.length > MAX_FILES) {
 const paths = files.map((file) => {
   const absolute = resolve(file);
   const path = relative(root, existsSync(absolute) ? realpathSync(absolute) : absolute);
-  if (!path || path === ".." || /^\.\.[\\/]/.test(path) || isAbsolute(path)) {
+  if (!path || outside(path)) {
     stop("Every file must be inside the current Git worktree.");
   }
   if (existsSync(absolute) ? !statSync(absolute).isFile() :
-    run("git", ["-C", root, "cat-file", "-e", "HEAD:" + path.split("\\").join("/")]).status !== 0) {
+    git(["-C", root, "cat-file", "-e", "HEAD:" + path.split("\\").join("/")]).status !== 0) {
     stop(`Expected a worktree file or a tracked deletion: ${JSON.stringify(file)}`);
   }
   return { absolute, path };
@@ -80,16 +91,16 @@ function recordPatchFailure(result) {
 }
 if (scope.length) {
   for (const base of diffBases) {
-    const diff = run("git", [
+    const diff = git([
       "--literal-pathspecs", "-C", root, "-c", "core.whitespace=cr-at-eol", "diff",
       "--no-ext-diff", "--no-textconv", "--check", ...base, "--", ...scope,
     ]);
     if (diff.status !== 0) recordPatchFailure(diff);
   }
-  const untracked = run("git", ["--literal-pathspecs", "-C", root, "ls-files", "--others", "-z", "--", ...scope]);
+  const untracked = git(["--literal-pathspecs", "-C", root, "ls-files", "--others", "-z", "--", ...scope]);
   if (untracked.status !== 0) recordPatchFailure(untracked);
   for (const path of (untracked.stdout ?? "").split("\0").filter(Boolean)) {
-    const result = run("git", [
+    const result = git([
       "-C", root, "-c", "core.whitespace=cr-at-eol", "diff", "--no-index",
       "--no-ext-diff", "--no-textconv", "--check", "--", "/dev/null", `./${path}`,
     ]);

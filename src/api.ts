@@ -1584,6 +1584,8 @@ export interface DailyWallpaper {
   date: string;
   /** Days before today (0 = today). */
   index?: number;
+  /** The archive check failed and the backend returned its latest cached picture. */
+  fallback?: boolean;
 }
 
 export interface StagedUpdate {
