@@ -104,4 +104,7 @@ remains partly verified. Codex reproduced both choices carrying over to a differ
 `node scripts/check-worker-start-ui.mjs` with Playwright and Chromium to repeat the check.
 The Linux Chromium trial used simulated workers. It covered switching workers and projects,
 changed permissions, a refresh, a refused start and the options sent for two successive jobs.
+A temporary-profile restart/checkpoint trial is documented in
+[WORKER_RESTART_TRIAL.md](WORKER_RESTART_TRIAL.md); it covers the save boundary, exact
+unfinished step and refusal after a project or checkpoint change.
 A restart in an installed app and cold and warm timings with real providers still need a trial.

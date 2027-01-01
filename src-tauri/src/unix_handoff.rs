@@ -540,6 +540,29 @@ fn wait_for_exit_with_generation(
     }
 }
 
+// A stalled desktop can exit while its profile lock is still observable. Only
+// wait after confirming the original process has gone. The launch path checks
+// ownership again and the new GUI must still acquire its own lifetime lock.
+fn wait_for_stalled_profile(
+    limit: Duration,
+    mut profile_free: impl FnMut() -> Result<bool, String>,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if is_cancelled() {
+            return Err("the stalled restart was cancelled before launch".into());
+        }
+        if profile_free()? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("the profile is still busy after the stalled desktop exited".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 struct SpawnedWorker {
     child: Option<Child>,
     dir: PathBuf,
@@ -775,6 +798,13 @@ fn enter_with_limits<T>(
             e
         }
     })?;
+    if request.stalled && kind == "restart" {
+        wait_for_stalled_profile(
+            Duration::from_secs(2),
+            || crate::startup_receipt::profile_is_free(&canonical),
+            || cancelled(&cancel, nonce),
+        )?;
+    }
     if cancelled(&cancel, nonce) {
         return Err("the detached handoff was cancelled before execution".into());
     }
@@ -874,6 +904,45 @@ mod tests {
 
     fn nonce() -> String {
         uuid::Uuid::new_v4().simple().to_string()
+    }
+
+    #[test]
+    fn stalled_restart_observes_release_without_taking_a_live_profile() {
+        use crate::profile_instance::{Acquisition, ProfileInstance};
+        let scratch = Scratch::new();
+        let Acquisition::Acquired(owner) = ProfileInstance::acquire(&scratch.0).unwrap() else {
+            panic!("the disposable profile must be free");
+        };
+        let probe = || crate::startup_receipt::profile_is_free(&scratch.0);
+        assert!(wait_for_stalled_profile(Duration::ZERO, probe, || false).is_err());
+        assert!(!probe().unwrap(), "a timeout must leave the owner in place");
+
+        let mut holder = Some(owner);
+        let mut probes = 0;
+        wait_for_stalled_profile(
+            Duration::from_secs(2),
+            || {
+                probes += 1;
+                let free = probe()?;
+                if probes == 1 {
+                    assert!(!free);
+                    drop(holder.take());
+                }
+                Ok(free)
+            },
+            || false,
+        )
+        .unwrap();
+        assert_eq!(probes, 2);
+        assert!(probe().unwrap());
+    }
+
+    #[test]
+    fn stalled_restart_stops_on_cancellation_or_an_unknown_owner() {
+        let result = wait_for_stalled_profile(Duration::ZERO, || panic!("cancelled"), || true);
+        assert!(result.unwrap_err().contains("cancelled"));
+        let result = wait_for_stalled_profile(Duration::ZERO, || Err("unknown".into()), || false);
+        assert_eq!(result.unwrap_err(), "unknown");
     }
 
     #[test]

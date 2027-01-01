@@ -255,6 +255,25 @@ test("an answer on the HUD goes through the card's own router and leaves as the 
   }
 });
 
+test("a HUD action from another conversation cannot answer this card", async () => {
+  const first = envelope("store", "poll", 1, POLL);
+  const { state, hud, from } = bench([said("e1", "claude", fence(first))]);
+  hud.show(conversation, card(first));
+
+  const foreign = {
+    ...from("store", "vote", 1, { options: ["redis"] }),
+    storyline_id: wireStoryline("conversation-2", cardStoryline("store")),
+  };
+  assert.equal(hud.receive(foreign), false);
+  await settle();
+  assert.deepEqual(state.lines, []);
+  assert.deepEqual(hud.status(conversation, "store"), { on: true, version: 1, note: "" });
+
+  assert.equal(hud.receive(from("store", "vote", 1, { options: ["redis"] })), true);
+  await settle();
+  assert.deepEqual(state.lines, ['WIDGET-ACTION: {"action":"vote","payload":{"options":["redis"]},"version":1,"widget_id":"store"}']);
+});
+
 test("an approval answered on the HUD is the person's reply to the AI, and a stale card takes no answer", async () => {
   const ask = envelope("gate", "approval", 1, { action: "Push the build to staging", risk: "medium", command: "deploy --env staging" });
   const { state, hud, from } = bench([said("e1", "claude", fence(ask))]);

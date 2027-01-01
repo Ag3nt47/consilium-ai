@@ -48,6 +48,8 @@ impl Program {
 struct Running {
     child: tokio::process::Child,
     id: &'static str,
+    /// The listener this tunnel reaches, including while the program is still starting.
+    port: u16,
     /// Empty until the program has named it.
     address: String,
     since: u64,
@@ -71,8 +73,20 @@ pub(super) fn open_now() -> Option<(&'static str, String, u64)> {
 
 /// Ends the tunnel. Quick, for it also runs as the app quits.
 pub(super) fn close() {
-    if let Some(mut tunnel) = running().take() {
-        let _ = tunnel.child.start_kill();
+    close_if(|_| true);
+}
+
+/// Ends only the tunnel for the listener that is closing.
+pub(super) fn close_for_port(port: u16) {
+    close_if(|tunnel| tunnel.port == port);
+}
+
+fn close_if(wanted: impl FnOnce(&Running) -> bool) {
+    let mut running = running();
+    if running.as_ref().is_some_and(wanted) {
+        if let Some(mut tunnel) = running.take() {
+            let _ = tunnel.child.start_kill();
+        }
     }
 }
 
@@ -106,7 +120,7 @@ pub(super) async fn open(program: &'static Program, path: &Path, port: u16) -> R
     let since = crate::store::now_ms();
     let process = child.id();
     close();
-    *running() = Some(Running { child, id: program.id, address: String::new(), since });
+    *running() = Some(Running { child, id: program.id, port, address: String::new(), since });
     let mut last = String::new();
     let found = tokio::time::timeout(START_TIME, async {
         while let Some(line) = lines.recv().await {
