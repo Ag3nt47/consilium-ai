@@ -4,6 +4,7 @@ import type { McpView } from "../../mcp.mjs";
 import { Badge, DataTable, Drawer, EmptyState, Lamp, Section } from "../kit";
 import type { PanelProps } from "../registry";
 import { hearPeers, rate, summary, time } from "./measure.mjs";
+import { LiveControls } from "./LiveControls";
 import { measured, since } from "./store";
 
 const WIDTH = "consilium.live-monitor.width", LEAST = 360, MOST = 900;
@@ -52,12 +53,13 @@ export function MonitorDrawer({ ctx, onClose }: PanelProps) {
   const state = measured(), working = Object.values(state.working), name = (agent: string) => senderName(agent, [...ctx.agents]);
   const servers = tools?.servers ?? [];
   return (
-    <Drawer title="Live monitor" note={`Measured in this window since ${new Date(since).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. Nothing is saved.`} className="monitor" onClose={onClose}>
+    <Drawer title="Live monitor" note={`Measured in this window since ${new Date(since).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. Measurements stay in memory.`} className="monitor" onClose={onClose}>
       <div ref={edge} className="monitor-edge" role="separator" aria-orientation="vertical" aria-label="Width of the monitor" aria-valuenow={width} aria-valuemin={LEAST} aria-valuemax={MOST} tabIndex={0}
         onPointerDown={(event) => { held.current = event.clientX + width; event.currentTarget.setPointerCapture(event.pointerId); }}
         onPointerMove={(event) => { if (held.current !== null) resize(held.current - event.clientX); }}
         onPointerUp={() => { held.current = null; }} onPointerCancel={() => { held.current = null; }}
         onKeyDown={(event) => { const step = event.key === "ArrowLeft" ? 20 : event.key === "ArrowRight" ? -20 : 0; if (step) { event.preventDefault(); resize(width + step); } }} />
+      <LiveControls key={ctx.conversation} ctx={ctx} />
       <Section title="Writing now">
         {working.length ? <ul className="monitor-now">{working.map((one) => {
           const speed = rate(one, now);

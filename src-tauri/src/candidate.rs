@@ -513,7 +513,8 @@ pub fn merge(engine: &Engine, approved: &crate::feature_approval::Approved) -> R
     if git(&repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).as_deref() != Ok(text("into")) {
         return Err("Another branch is checked out now.".into());
     }
-    night_copy::merge(project, text("job"), text("title"), Some(text("onto")))
+    // Recheck immediately before merging and pass Git the approved object ID.
+    night_copy::merge_at(project, text("job"), text("title"), Some(text("onto")), Some(text("commit")))
 }
 
 /// Takes a run's branch away with it, unless somebody has gone on working on that branch.

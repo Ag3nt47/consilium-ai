@@ -5,20 +5,29 @@ or month: how often it answered, how long it took, the tokens its provider count
 took and finished, and how its command boxes ended. Under the table it says, in plain words, what
 those counts support about who has finished the tasks it took.
 
+Open **Usage → Scorecard** to compare the council in the open conversation. To inspect a
+particular choice, open **Control Room → Route each message by results → Decisions** and choose
+**Scorecard** beside a routed message, completion check or local hand-over. The comparison
+starts from that decision's conversation and marks its selected AI, including a former member.
+If the conversation no longer has a project, the window says it is counting all conversations.
+The figures reflect the time window you choose today.
+
 You can also let Consilium use the project’s task history to break a tie when it chooses one AI
 to check a finished board. This is off by default.
 
-Open it from **usage** beside the Council heading, then **Scorecard**.
+Recording a completion check in **Decisions** requires **Route each message by results**. Hand-over entries
+also require **Keep a log of hand-overs for fine-tuning**. These switches keep their own
+settings. Opening a scorecard does not turn either one on.
 
 ## What Consilium does, and what it never does
 
 - It **counts only what is already written down** on this computer: the conversations, the task
   board's notes in them, the local work log, and one new log of how long cloud AIs took (below).
-  Nothing is estimated.
+  Task kinds are estimates based on current board titles.
 - The counts and the suggestion stay on this computer. They never enter a prompt, go to a linked
   computer or appear in an export.
-- Your messages still go to the AIs you choose. The optional tie-break applies only to a completion
-  check that Consilium was already going to start.
+- The optional tie-break applies only to a completion check that Consilium was already going to
+  start. It never reroutes a user message or changes the choice of a hand-over target.
 - It **shows no cost**. Consilium holds no price for any AI and no provider's cost figure is
   kept, so there is nothing to multiply the tokens by. No price is invented.
 - It **does not rank**. Different AIs are given different work, so a share of finished tasks is
@@ -53,11 +62,21 @@ today and the six days before it. **Counted from** is the open conversation's pr
 conversation with the same project folder) or every conversation on this computer. The project
 is the default when the conversation has one.
 
+**Task kind** filters the task column and completion comparison, including in Copy summary.
+Times, tokens, command boxes and other turn measurements still cover the whole selected window
+and project. Each kind needs its own five tasks per AI before a share is shown.
+
+Kinds are estimates from the current board. Consilium matches task numbers from the existing
+counts to current titles and uses its English keyword rules for Code, Data, Reasoning or Writing.
+Other includes unrecognized titles. Unavailable covers removed tasks, an unreadable board and
+tasks beyond the read limit. Changes to titles or numbers can affect earlier comparisons.
+This lookup reads at most an 8 MiB board and checks the first 256 characters of up to 200
+matching titles, highest numbers first. It adds no log, sends only grouped counts to the
+window and does not affect routing.
+
 ### What is not measured
 
 - **Cost.** No price is stored, so none is shown.
-- **The kind of task.** Consilium does not record whether a task was a code change, a review or a
-  question, so like is compared with like by project only.
 - **Whether finished work was right.** A task counts as finished when it is marked done. The only
   signs of work that did not hold are a task reopened after done, a command that ended in an
   error and, for a local AI, a failed check.
@@ -86,13 +105,13 @@ Under the table, **What the figures support** is built from the same rows:
   five, the whole suggestion is that one sentence.
 - When two or more AIs have a typical time to answer, those are listed, fastest first.
 
-The suggestion describes the records in the selected window. Changing the window or scope has
+The suggestion describes the records in the selected window. Changing the window, scope or task kind has
 no effect on automatic checks.
 
 ## Tied completion checks
 
 Turn on **Use the scorecard for tied completion checks** under **Usage → Scorecard** or in
-the Control Room. The setting is independent of the switch for timing cloud turns.
+the Control Room. This setting is independent of routing and timing cloud turns.
 
 When the task board reaches 100%, the usual rules decide which AIs are eligible to check it.
 Consilium still favours a cloud AI and the most remaining plan allowance. A local favourite or
@@ -106,7 +125,7 @@ range. Otherwise the usual council order decides. The check starts no additional
 marked finished may still contain mistakes, and different AIs may have been given different work.
 
 The comparison uses only local task board notes, including reopenings, in chats assigned to the
-same project. Chats with no explicit folder use the configured default folder. It does not read
+same project. It includes all task kinds and never consults current board titles. Chats with no explicit folder use the configured default folder. It does not read
 the timing log or the local work log. Without a project, readable history or a complete scan
 within 32 recent project chats, 8 MiB per chat and 16 MiB in total, Consilium keeps its usual
 choice.
@@ -114,6 +133,10 @@ choice.
 Refresh the scorecard to see the last selection and its reason in this chat while the setting
 was enabled. These explanations stay in memory for up to 64 chats until the app exits. The
 normal completion request names the chosen AI without disclosing the comparison.
+
+If routing is also on, **Decisions** records the target and whether the scorecard broke the tie.
+The counts and detailed explanation stay out of that log. When inspecting an older decision,
+the latest check shown under the switch may refer to a later event.
 
 ## The timing log
 

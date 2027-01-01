@@ -182,6 +182,7 @@ pub fn deliver(project: &Path, copy: &Path, job: &str, commit: &str) -> Result<(
 
 /// Merges a delivered branch into what the person has checked out. With `only_onto`, only while
 /// that is still the commit the work was checked on. A conflict is backed out.
+#[cfg(test)]
 pub fn merge(project: &Path, job: &str, title: &str, only_onto: Option<&str>) -> Result<(), String> {
     let message = if named(job).0 == FOLDER { format!("Night shift: {title}") } else { title.to_owned() };
     merge_as(project, job, &message, only_onto)

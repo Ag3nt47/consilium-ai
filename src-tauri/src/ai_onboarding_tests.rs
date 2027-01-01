@@ -128,3 +128,35 @@ async fn nothing_is_asked_while_it_is_off_or_twice_at_once() {
     drop(first);
     assert!(Asking::start("onboard-twice").is_some());
 }
+
+#[tokio::test]
+async fn preferred_skills_reach_only_the_checked_member_and_tools_need_project_access() {
+    let bench = temp_engine(r#"{"members":["claude","gpt"]}"#);
+    let engine = &bench.engine;
+    let settings = engine.config.regular();
+    let mut checked = profile("claude", LONG, &["instructions", "commands", "long"]);
+    checked.model = settings.models.get("claude").cloned().unwrap_or_default();
+    checked.preferred = vec!["kit-debug.md".into(), "repo-status".into()];
+    keep(engine, checked.clone()).unwrap();
+    let ask = Ask {
+        data: &engine.data, conversation: "test", agent: agents::by_id("claude").unwrap(),
+        local: true, reviewing: false, workspace: Some("project"), access: Access::Read,
+        settings: &settings, events: &[], topic: None,
+    };
+    let prompt = crate::prompt_sections::system;
+    assert!(!prompt(&ask).contains("kit-debug.md"), "switch starts off");
+    crate::features::set(&engine.data, SWITCH, true).unwrap();
+    let text = prompt(&ask);
+    assert!(text.contains("kit-debug.md") && text.contains("repo-status") && text.chars().count() <= 600);
+    for other in [Ask { access: Access::Chat, ..ask }, Ask { workspace: None, ..ask }] {
+        let text = prompt(&other);
+        assert!(text.contains("kit-debug.md") && !text.contains("repo-status"));
+    }
+    assert!(!prompt(&Ask { agent: agents::by_id("gpt").unwrap(), ..ask }).contains("kit-debug.md"));
+    assert!(!prompt(&Ask { reviewing: true, ..ask }).contains("kit-debug.md"));
+    checked.preferred.clear();
+    assert_eq!(keep(engine, checked.clone()).unwrap().preferred.len(), 2);
+    checked.model.push_str("-new-model");
+    assert!(keep(engine, checked).unwrap().preferred.is_empty());
+    assert!(!prompt(&ask).contains("kit-debug.md"));
+}

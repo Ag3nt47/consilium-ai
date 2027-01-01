@@ -23,6 +23,10 @@ const MAX_ENTRIES: usize = 4;
 const MAX_ENTRY_CHARS: usize = 400;
 /// Entries Consilium keeps in `activeContext.md`: it says what is current, not what once was.
 const ACTIVE_KEPT: usize = 20;
+
+pub(crate) fn is_note(name: &str) -> bool {
+    matches!(name, BRIEF | TECH | ACTIVE | DECISIONS)
+}
 /// Characters of the memory bank given to a cloud AI.
 const CLOUD_CHARS: usize = 3_000;
 
@@ -79,8 +83,8 @@ fn folder(workspace: &Path) -> Result<PathBuf, String> {
     let dir = root.join(DIR);
     std::fs::create_dir_all(&dir).map_err(|e| format!("the memory folder could not be made: {e}"))?;
     let real = std::fs::canonicalize(&dir).map_err(|e| e.to_string())?;
-    if !real.starts_with(&root) {
-        return Err("the memory folder leads outside the project folder".to_string());
+    if real != dir {
+        return Err("the memory folder must be a direct project folder".to_string());
     }
     Ok(real)
 }
@@ -89,8 +93,8 @@ fn folder(workspace: &Path) -> Result<PathBuf, String> {
 fn file(dir: &Path, name: &str) -> Result<PathBuf, String> {
     let path = dir.join(name);
     if let Ok(real) = std::fs::canonicalize(&path) {
-        if !real.starts_with(dir) {
-            return Err(format!("{DIR}/{name} leads outside the project folder"));
+        if real != path {
+            return Err(format!("{DIR}/{name} must be a direct project file"));
         }
     }
     Ok(path)
@@ -185,18 +189,30 @@ pub fn record(workspace: &Path, entries: &[Entry], by: &str, date: &str) -> Vec<
 }
 
 /// After a reply: records its `MEMORY:` lines. None when it had none.
-pub fn after_reply(workspace: &Path, reply: &str, by: &str, date: &str) -> Option<String> {
-    let notes = record(workspace, &entries(reply), by, date);
+pub fn after_reply(profile: &Path, workspace: &Path, reply: &str, by: &str, date: &str) -> Option<String> {
+    let pending = entries(reply);
+    if pending.is_empty() {
+        return None;
+    }
+    // Cooperate with manual edits, including an editor in another process.
+    let _lease = match crate::project_workspace::lock_edits(profile) {
+        Ok(lease) => lease,
+        Err(error) => return Some(format!("Project memory was not updated: {error}")),
+    };
+    let notes = record(workspace, &pending, by, date);
     (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
 fn read(workspace: &Path, name: &str) -> String {
-    let path = workspace.join(DIR).join(name);
-    // A memory file is a note, not a log: one that grew huge is read only at its edges.
-    match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() <= 512 * 1024 => std::fs::read_to_string(&path).unwrap_or_default(),
-        _ => String::new(),
-    }
+    crate::project_workspace::memory_note(workspace, name).unwrap_or_default()
+}
+
+/// Fits even the smallest model's ordinary project brief allocation.
+pub(crate) fn first_goal(workspace: &Path) -> Option<String> {
+    let brief = read(workspace, BRIEF);
+    let line = *content(&brief).first()?;
+    (line.chars().count() < 150 && !crate::memory::looks_secret(line) && crate::redact::scrub(line) == line)
+        .then(|| line.to_owned())
 }
 
 /// The lines of a memory file worth a prompt's room: no title, no blank lines.
@@ -341,7 +357,7 @@ MEMORY: now parser handles empty input; next is the CLI flag";
     fn entries_are_appended_with_who_and_when_and_repeats_are_skipped() {
         let dir = project();
         let reply = "MEMORY: now login form validates\nMEMORY: decision sessions live in SQLite, not files: one writer";
-        let note = after_reply(dir.path(), reply, "Qwen", "2026-12-20").unwrap();
+        let note = after_reply(dir.path(), dir.path(), reply, "Qwen", "2026-12-20").unwrap();
         assert!(note.contains("`memory/activeContext.md`") && note.contains("`memory/decisionLog.md`"), "{note}");
         let active = std::fs::read_to_string(dir.path().join("memory/activeContext.md")).unwrap();
         assert!(active.starts_with("# Active context\n"), "{active}");
@@ -350,9 +366,9 @@ MEMORY: now parser handles empty input; next is the CLI flag";
         assert!(log.ends_with("- 2026-12-20 (Qwen): sessions live in SQLite, not files: one writer\n"), "{log}");
 
         // Said again, nothing is written and nothing is announced.
-        assert_eq!(after_reply(dir.path(), reply, "Qwen", "2026-12-21"), None);
+        assert_eq!(after_reply(dir.path(), dir.path(), reply, "Qwen", "2026-12-21"), None);
         assert_eq!(std::fs::read_to_string(dir.path().join("memory/decisionLog.md")).unwrap(), log);
-        assert_eq!(after_reply(dir.path(), "No memory lines here.", "Qwen", "2026-12-21"), None);
+        assert_eq!(after_reply(dir.path(), dir.path(), "No memory lines here.", "Qwen", "2026-12-21"), None);
     }
 
     #[test]

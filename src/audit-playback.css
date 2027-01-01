@@ -1,0 +1,18 @@
+.audit-review-start {
+  padding: 0 12px 8px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.audit-review { min-height: 0; overflow: auto; padding: 0 12px 12px; }
+.audit-review input[type="range"] { width: 100%; accent-color: var(--accent); margin: 8px 0; }
+.audit-review article {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  overflow-wrap: anywhere;
+}
+.audit-review article p { margin-bottom: 0; white-space: pre-wrap; }

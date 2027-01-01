@@ -18,8 +18,12 @@ const COLUMNS: Column<Measured>[] = [
 ];
 const PAST: Column<Benchmark["history"][number]>[] = [
   { id: "ts", label: "When", sort: (row) => row[0], render: (row) => dateAndTime(row[0]) },
-  { id: "version", label: "Version", render: (row) => row[1] },
+  { id: "version", label: "Build", render: (row) => row[1] },
   { id: "chars", label: "Characters in all", figure: true, sort: (row) => row[2], render: (row) => amount(row[2]) },
+  { id: "latency", label: "Median (µs)", figure: true, sort: (row) => row[3]?.week?.median_us, render: (row) => amount(row[3]?.week?.median_us) },
+  { id: "rate", label: "Prompts/s", figure: true, sort: (row) => row[3]?.week?.builds_per_second, render: (row) => amount(row[3]?.week?.builds_per_second) },
+  { id: "memory", label: "Buffer bytes", figure: true, sort: (row) => row[3]?.week?.buffer_bytes, render: (row) => amount(row[3]?.week?.buffer_bytes) },
+  { id: "guards", label: "Guards passed", figure: true, render: (row) => row[3] ? `${row[3].guards_held} of ${row[3].guards_total}` : "Not reported" },
 ];
 
 export function BenchmarkPanel({ onClose }: PanelProps) {
@@ -46,8 +50,8 @@ export function BenchmarkPanel({ onClose }: PanelProps) {
           <Section title="Guards" note="Made-up secrets that must be masked, and commands that must always wait for you.">
             <div className="kit-row">{data.newest.guards.map((guard) => <Badge key={guard.name} mark tone={guard.held ? "good" : "bad"}>{guard.held ? "" : "Failed: "}{guard.name}</Badge>)}</div>
           </Section>
-          <Section title="Earlier measurements">
-            <DataTable caption="Earlier measurements" columns={PAST} rows={data.history} rowKey={(row) => String(row[0])} firstSort={{ column: "ts", direction: "descending" }} height="200px" />
+          <Section title="Build history" note="Timing and memory cover five builds of the same 600-message prompt. Buffer bytes show the largest combined capacity of the instructions and history. Other work can affect speed.">
+            <DataTable caption="Build history" columns={PAST} rows={data.history} rowKey={(row) => String(row[0])} firstSort={{ column: "ts", direction: "descending" }} height="200px" />
           </Section>
         </>
       ) : !error && <EmptyState title={on ? "Not measured yet." : "The benchmark is off."}>{on ? "It runs once a day by itself, or now with the button below." : "Turn it on above. It then runs once a day and after every update."}</EmptyState>}

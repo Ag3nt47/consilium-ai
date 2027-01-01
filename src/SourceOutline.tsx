@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { supportedSourceExtensions } from "../scripts/source-outline.mjs";
+import { supportedSourceExtensions, type Declaration, type EditRequest, type OutlineRequest } from "../scripts/source-outline.mjs";
 import { textOutlineExtensions } from "../scripts/text-outline.mjs";
-import type { OutlineReply, OutlineRequest } from "./source-outline.worker";
+import type { OutlineReply } from "./source-outline.worker";
 
 const ACCEPT = [...supportedSourceExtensions, ...textOutlineExtensions].join(",");
 
@@ -16,6 +16,11 @@ export default function SourceOutline({ copyText }: { copyText: (text: string) =
   const [outline, setOutline] = useState("");
   const [error, setError] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
+  const [name, setName] = useState("");
+  const [selection, setSelection] = useState<Declaration>();
+  const [fresh, setFresh] = useState("");
+  const [preview, setPreview] = useState("");
+  const canEdit = file && !scope.trim() && supportedSourceExtensions.has(/\.[^.]+$/.exec(file.name)?.[0]?.toLowerCase() ?? "");
 
   useEffect(() => () => {
     worker.current?.terminate();
@@ -23,15 +28,29 @@ export default function SourceOutline({ copyText }: { copyText: (text: string) =
     inFlight.current = false;
   }, []);
 
-  function clear() {
-    setOutline("");
+  function resetSelection() {
+    setSelection(undefined);
+    setFresh("");
+    setPreview("");
     setError("");
     setCopyStatus("");
   }
 
-  function build() {
+  function clear() {
+    resetSelection();
+    setName("");
+    setOutline("");
+  }
+
+  function build(edit?: EditRequest) {
     if (!file || inFlight.current) return;
-    clear();
+    if (!edit) clear();
+    else if (edit.action === "select") resetSelection();
+    else {
+      setCopyStatus("");
+      setError("");
+      if (edit.action === "preview") setPreview("");
+    }
     inFlight.current = true;
     setRunning(true);
     const sendFile = !worker.current || sent.current !== file;
@@ -54,25 +73,39 @@ export default function SourceOutline({ copyText }: { copyText: (text: string) =
       inFlight.current = false;
       setRunning(false);
     };
-    parser.onmessage = ({ data }: MessageEvent<OutlineReply>) => {
+    parser.onmessage = async ({ data }: MessageEvent<OutlineReply>) => {
       if (worker.current !== parser) return;
       if ("error" in data) {
         setError(data.error);
+        setPreview("");
+      } else if ("original" in data) {
+        setSelection(data);
+        setFresh(data.original);
+      } else if ("replacement" in data) {
+        setPreview(data.replacement);
+      } else if ("copy" in data) {
+        try {
+          await copyText(data.copy);
+          setCopyStatus("Edited file copied. The original file is unchanged.");
+        } catch {
+          setCopyStatus("Could not copy the edited file.");
+        }
       } else {
         const summary = [`${JSON.stringify(file.name)} — ${data.rows.length} rows`, ...data.rows];
         if (data.omitted) summary.push(`${data.omitted} additional rows omitted.`);
         setOutline(summary.join("\n"));
       }
-      finish("error" in data);
+      finish(!edit && "error" in data);
     };
     const failed = () => {
       if (worker.current !== parser) return;
+      clear();
       setError("The local source parser stopped unexpectedly.");
       finish(true);
     };
     parser.onerror = failed;
     parser.onmessageerror = failed;
-    const request: OutlineRequest = { ...(sendFile ? { file } : {}), functionName: scope.trim(), filter: filter.trim() };
+    const request: OutlineRequest = edit ? { edit } : { ...(sendFile ? { file } : {}), functionName: scope.trim(), filter: filter.trim() };
     try {
       parser.postMessage(request);
       sent.current = file;
@@ -111,16 +144,47 @@ export default function SourceOutline({ copyText }: { copyText: (text: string) =
         <input aria-label="Symbol filter" placeholder="Symbol filter (optional)" value={filter}
           disabled={running} onChange={(event) => { setFilter(event.target.value); clear(); }} />
       </div>
-      <button type="button" className="btn small" disabled={!file || running} onClick={build}>
-        {running ? "Building outline…" : "Build outline"}
+      <button type="button" className="btn small" disabled={!file || running} onClick={() => build()}>
+        {running && !outline ? "Building outline…" : "Build outline"}
       </button>
-      {error && <p role="alert">{error}</p>}
       {outline && (
         <>
           <pre style={{ whiteSpace: "pre-wrap", maxHeight: 240, overflow: "auto" }}>{outline}</pre>
-          <button type="button" className="btn small ghost" onClick={copy}>Copy outline</button>
+          <button type="button" className="btn small ghost" disabled={running} onClick={copy}>Copy outline</button>
+          {canEdit && (
+            <details>
+              <summary>Preview one declaration replacement</summary>
+              <p className="muted">Use an exact name such as greet or Widget.draw. The worker checks syntax and boundaries locally. Only Copy edited file places the full source on your clipboard.</p>
+              <div className="row wrap gap-sm">
+                <input aria-label="Declaration name" placeholder="Exact declaration name" value={name} disabled={running}
+                  onChange={(event) => { setName(event.target.value); resetSelection(); }} />
+                <button type="button" className="btn small" disabled={running || !name.trim()}
+                  onClick={() => build({ action: "select", name: name.trim() })}>Read declaration</button>
+              </div>
+              {selection && <>
+                <p>Original {selection.kind} · {selection.start === selection.end ? `line ${selection.start}` : `lines ${selection.start}–${selection.end}`}</p>
+                <pre style={{ whiteSpace: "pre-wrap", maxHeight: 180, overflow: "auto" }}>{selection.original}</pre>
+                <label>Replacement (up to 64 KiB)
+                  <textarea value={fresh} rows={6} spellCheck={false} disabled={running}
+                    style={{ width: "100%", fontFamily: "var(--mono)" }}
+                    onChange={(event) => { setFresh(event.target.value); setPreview(""); setError(""); setCopyStatus(""); }} />
+                </label>
+                <button type="button" className="btn small" disabled={running || !fresh.trim() || fresh === selection.original}
+                  onClick={() => build({ action: "preview", revision: selection.revision, fresh })}>Preview replacement</button>
+                {preview && <>
+                  <p>Checked replacement · {file.name}</p>
+                  <p className="muted">Copying includes the entire file, including any private text outside this declaration.</p>
+                  <pre style={{ whiteSpace: "pre-wrap", maxHeight: 180, overflow: "auto" }}>{preview}</pre>
+                  <button type="button" className="btn small primary" disabled={running}
+                    onClick={() => build({ action: "copy", revision: selection.revision, fresh })}>Copy edited file</button>
+                </>}
+              </>}
+              {running && <p role="status">Checking the selected source…</p>}
+            </details>
+          )}
         </>
       )}
+      {error && <p role="alert">{error}</p>}
       {copyStatus && <p role="status">{copyStatus}</p>}
     </details>
   );

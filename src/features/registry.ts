@@ -21,6 +21,9 @@ export interface WindowFacts {
   discuss: boolean;
   /** Commands run without asking, in the open conversation or everywhere. */
   autoRun: boolean;
+  /** Unknown until a chat grant was read successfully. */
+  chatGrant: boolean | null;
+  chatCapacity: boolean;
   linkOn: boolean;
   /** Linked computers that answer now, and all that are paired. */
   linkConnected: number;
@@ -61,6 +64,8 @@ export interface FeatureContext {
   send(text: string, to?: string[]): Promise<void>;
   /** Shows what went wrong in the window's error strip. */
   fail(message: string): void;
+  /** Explicit user confirmation only. This action cannot grant any permissions. */
+  stopAutomation(scope: import("./live-monitor/automation.mjs").AutomationScope, conversation: string): Promise<void>;
   toast(message: string): void;
 }
 

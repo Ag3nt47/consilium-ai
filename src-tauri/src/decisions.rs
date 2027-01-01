@@ -15,7 +15,7 @@ const SHOWN: usize = 200;
 pub struct Decision {
     pub ts: u64,
     pub conversation: String,
-    /// "routing", "limit", "preset", "check" or "mentor".
+    /// "routing", "limit", "preset", "check", "mentor", "completion" or "handover".
     pub what: String,
     /// The AIs it chose or held back.
     pub agents: Vec<String>,
@@ -36,6 +36,26 @@ pub(crate) fn add(data: &Path, ui: &dyn crate::engine::Ui, what: &str, conversat
         eprintln!("consilium: a decision was not kept: {error}");
     }
     ui.signal("decisions/added", &serde_json::json!(decision));
+}
+
+/// These picks follow their own policies. Observe them only after a target was
+/// selected, with no user text, model output or task information in the trace.
+pub(crate) enum Pick {
+    Completion,
+    MeasuredCompletion,
+    Handover,
+}
+
+pub(crate) fn picked(data: &Path, ui: &dyn crate::engine::Ui, conversation: &str, target: &str, pick: Pick) {
+    if !crate::features::is_on(data, crate::ballot::SWITCH) {
+        return;
+    }
+    let (what, why) = match pick {
+        Pick::Completion => ("completion", "The completion check prefers a flagship AI, then more remaining usage. Council order breaks ties."),
+        Pick::MeasuredCompletion => ("completion", "The project scorecard broke a tie after provider priority and remaining usage were considered."),
+        Pick::Handover => ("handover", "The local model needed help. The first eligible cloud member available now is preferred, otherwise the first eligible one can pick up later."),
+    };
+    add(data, ui, what, conversation, &[target.to_owned()], why, None);
 }
 
 pub(crate) fn all(data: &Path) -> Vec<Decision> {
@@ -63,6 +83,27 @@ pub async fn decisions_clear(state: tauri::State<'_, crate::AppState>) -> Result
 mod tests {
     use super::*;
     use crate::test_support::temp_engine;
+
+    #[test]
+    fn automatic_choices_only_appear_in_the_opted_in_trace() {
+        let bench = temp_engine("");
+        let data = &bench.engine.data;
+        let record = |pick| picked(data, bench.ui.as_ref(), "one", "claude", pick);
+        record(Pick::Completion);
+        record(Pick::MeasuredCompletion);
+        assert!(all(data).is_empty());
+        crate::features::set(data, crate::ballot::SWITCH, true).unwrap();
+        record(Pick::Completion);
+        record(Pick::MeasuredCompletion);
+        record(Pick::Handover);
+        crate::features::set(data, crate::ballot::SWITCH, false).unwrap();
+        record(Pick::Handover);
+        let rows = newest(data, Some("one"));
+        assert_eq!(rows.iter().map(|d| d.what.as_str()).collect::<Vec<_>>(), ["handover", "completion", "completion"]);
+        assert!(rows[1].why.contains("scorecard broke a tie"));
+        assert!(!rows[2].why.contains("scorecard"));
+        assert!(rows.iter().all(|d| d.agents == ["claude"] && d.ballot.is_none()));
+    }
 
     #[test]
     fn the_newest_decision_comes_first_and_the_window_hears_of_it() {

@@ -814,6 +814,10 @@ function demoScorecard(id: string | null, from: number): ScorecardReport {
   const facts = (agent: string, models: string[], over: Partial<ScorecardFacts>): ScorecardFacts => ({
     agent, models, answered: 0, could_not_answer: 0, input_tokens: 0, output_tokens: 0, token_turns: 0, waits_ms: [],
     tasks_taken: 0, tasks_finished: 0, tasks_handed_on: 0, tasks_blocked: 0, tasks_reopened: 0,
+    task_kinds: { [agent === "gemini" ? "data" : "code"]: {
+      tasks_taken: over.tasks_taken ?? 0, tasks_finished: over.tasks_finished ?? 0, tasks_handed_on: over.tasks_handed_on ?? 0,
+      tasks_blocked: over.tasks_blocked ?? 0, tasks_reopened: over.tasks_reopened ?? 0,
+    } },
     commands_succeeded: 0, commands_failed: 0, commands_unknown: 0, commands_denied: 0,
     local_turns: 0, local_corrected: 0, local_handed_over: 0, local_checks_failed: 0, speeds: [], ...over,
   });

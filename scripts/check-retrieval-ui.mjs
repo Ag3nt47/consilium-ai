@@ -14,7 +14,7 @@ const cacheDir = await mkdtemp(join(tmpdir(), "consilium-retrieval-"));
 const server = await createServer({ cacheDir, logLevel: "error", server: { host: "127.0.0.1", port: Number(process.env.PORT ?? 0), strictPort: false, hmr: false } });
 await server.listen();
 const base = `http://127.0.0.1:${server.httpServer.address().port}/`;
-const browser = await chromium.launch();
+const browser = await chromium.launch({ executablePath: process.env.CONSILIUM_CHROMIUM });
 const errors = [];
 
 async function open(theme, query, size = { width: 1440, height: 900 }) {
@@ -38,6 +38,8 @@ const checks = {
   async library(theme) {
     const page = await open(theme, "library=1");
     await turnOn(page, "library");
+    await page.getByRole("button", { name: "Prepare local index" }).click();
+    await page.getByText(/Prepared 412 files/).waitFor();
     const field = page.getByRole("searchbox", { name: "What to look for" });
     await field.fill("signing the installer");
     await page.keyboard.press("Enter");
@@ -59,6 +61,9 @@ const checks = {
     await page.keyboard.press("Enter");
     await page.getByText("Nothing in this folder fits.").waitFor();
     await page.getByRole("combobox", { name: "In" }).selectOption({ label: "Second brain (vault)" });
+    await page.getByText(/Prepared 412 files/).waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "Prepare local index" }).click();
+    await page.getByText(/Prepared 118 files/).waitFor();
     await field.fill("tag:project");
     await page.keyboard.press("Enter");
     await page.getByRole("button", { name: "Open in Obsidian" }).waitFor();

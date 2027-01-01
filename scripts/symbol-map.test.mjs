@@ -137,3 +137,64 @@ test("successive edits reuse the syntax tree and match a fresh parse, including 
   await check(initial, "other.tsx");
   assert.equal(parses, 7);
 });
+
+test("a declaration preview preserves the original tree, BOM, Unicode and CRLF around a qualified member", async () => {
+  const outline = createOutlineSession(sourceParser());
+  const content = "\uFEFF// 🌊\r\nnamespace Outer {\r\n  export class Entry {\r\n    read() { return 1; }\r\n  }\r\n}\r\n";
+  const file = new File([content], "example.ts");
+  const first = await outline({ file });
+  const select = { action: "select", name: "Outer.Entry.read" };
+  const selected = await outline({ edit: select });
+  assert.deepEqual([selected.original, selected.start, selected.end], ["read() { return 1; }", 4, 4]);
+  const edit = { revision: selected.revision, action: "preview", fresh: "read() {\n      return 2;\n    }" };
+  await assert.rejects(outline({ edit: { ...edit, action: "copy" } }), /Preview/);
+  const expected = edit.fresh.replaceAll("\n", "\r\n");
+  assert.deepEqual(await outline({ edit }), { replacement: expected });
+  assert.deepEqual(await outline({ edit: { ...edit, action: "copy" } }), { copy: content.replace(selected.original, expected) });
+  assert.deepEqual(await outline({}), first);
+  assert.equal((await outline({ edit: select })).original, selected.original);
+  await assert.rejects(outline({ edit }), /Select the declaration again/);
+});
+
+test("preview refuses invalid syntax, renamed declarations, ambiguous names, extra statements and oversized input", async () => {
+  const outline = createOutlineSession(sourceParser());
+  const text = "function dup() {} function dup() {} function job() { return 1; } const x = 1;";
+  const original = await outline({ file: new File([text], "test.js") });
+  await assert.rejects(outline({ edit: { action: "select", name: "dup" } }), /More than one/);
+  const { revision } = await outline({ edit: { action: "select", name: "job" } });
+  const preview = (fresh) => outline({ edit: { action: "preview", revision, fresh } });
+  await assert.rejects(preview("function job( {"), /Parse error/);
+  await assert.rejects(preview("function job(x: string) {}"), /Invalid JavaScript/);
+  await assert.rejects(preview("function other() {}"), /exact declaration/);
+  await assert.rejects(preview("function job(){} const extra = 1;"), /exactly/);
+  await assert.rejects(preview("function job(){} run();"), /exactly/);
+  await assert.rejects(preview("function job(){ function nested() {} }"), /exactly/);
+  await assert.rejects(preview("function job() {} // hide rest"), /exactly/);
+  await assert.rejects(preview("function job() {" + " ".repeat(65536) + "}"), /64 KiB/);
+  assert.deepEqual(await preview("function job() { return 2; }"), { replacement: "function job() { return 2; }" });
+  await assert.rejects(outline({ edit: { action: "copy", revision, fresh: "unreviewed" } }), /Preview/);
+  assert.deepEqual(await outline({}), original);
+});
+
+test("a changed file, stale selection or failed reread prevents preview and clipboard export", async () => {
+  const outline = createOutlineSession(sourceParser());
+  let text = "const x = 1; const y = 2;", unreadable = false;
+  const file = { name: "example.ts", size: text.length, text: async () => {
+    if (unreadable) throw new Error("file access lost");
+    return text;
+  } };
+  const select = async () => {
+    await outline({ file });
+    const { revision } = await outline({ edit: { action: "select", name: "x" } });
+    return { action: "preview", revision, fresh: "x = 9" };
+  };
+  const old = await select();
+  text = text.replace("y = 2", "y = 3");
+  await assert.rejects(outline({ edit: old }), /changed or became unreadable/);
+  const next = await select();
+  await assert.rejects(outline({ edit: old }), /Select the declaration again/);
+  await assert.rejects(outline({ edit: { ...next, fresh: "x = 1, another = 2" } }), /exactly/);
+  await outline({ edit: next });
+  unreadable = true;
+  await assert.rejects(outline({ edit: { ...next, action: "copy" } }), /changed or became unreadable/);
+});

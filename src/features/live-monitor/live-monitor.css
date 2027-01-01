@@ -8,3 +8,9 @@
 .monitor-trace { flex: 1 0 100%; height: 24px; }
 .monitor-trace path { fill: none; stroke: var(--k-info); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 .monitor-failed { color: var(--k-bad); }
+
+.monitor-controls { padding: var(--k-2); font-size: var(--k-type-2); border: 1px solid var(--k-edge); border-radius: 8px; }
+.monitor-controls summary { font-weight: 600; cursor: pointer; }
+.monitor-controls > div { display: flex; flex-wrap: wrap; gap: var(--k-1) var(--k-2); padding: var(--k-2) 0; border-top: 1px solid var(--k-edge); }
+.monitor-controls strong { flex: 1; }
+.monitor-controls small { flex: 1 0 100%; color: var(--muted); line-height: 1.5; }

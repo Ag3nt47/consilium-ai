@@ -5,6 +5,7 @@
 //! - the conversations kept here: an AI's answers, the tokens its provider counted, the error
 //!   when it could not answer, the result of each command box it wrote (`runcmd::report`) and
 //!   the note Consilium posts for each change to the task board (`tasks::noted_changes`);
+//! - current board titles for an estimate of the kind of task behind each number;
 //! - `logs/cloud-turns.jsonl`: how long each cloud AI took (`cloud_turn_log`);
 //! - `logs/local-work.jsonl`: how long and how fast each local AI was, and what Consilium
 //!   corrected (`local_work_log`).
@@ -246,6 +247,41 @@ struct Tally {
     speeds: Vec<f64>,
 }
 
+type TaskKinds = HashMap<u32, &'static str>;
+
+/// Look up only the current board's titles. Skip older formats instead of migrating them,
+/// and leave removed tasks and anything beyond the local read limit unclassified.
+fn task_kinds(conversations: &Path, overall: &Scope) -> TaskKinds {
+    if overall.tallies.values().all(|tally| tally.tasks.is_empty()) {
+        return TaskKinds::new();
+    }
+    let path = crate::tasks::path(conversations, "");
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_LOG_BYTES) {
+        return TaskKinds::new();
+    }
+    let Ok(board) = crate::tasks::read_canonical_board(conversations) else {
+        return TaskKinds::new();
+    };
+    board.tasks.iter().rev()
+        .filter(|task| overall.tallies.values().any(|tally| tally.tasks.contains_key(&task.id)))
+        .take(200)
+        .map(|task| {
+            let title = task.title.chars().take(256).collect::<String>();
+            (task.id, crate::request_kind::read(&title).0.name())
+        })
+        .collect()
+}
+
+/// Only aggregates go to the window. No titles or task numbers are retained.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TaskCounts {
+    pub tasks_taken: u32,
+    pub tasks_finished: u32,
+    pub tasks_handed_on: u32,
+    pub tasks_blocked: u32,
+    pub tasks_reopened: u32,
+}
+
 /// One AI's counts, as the scorecard window is given them. Every figure is a count or a list of
 /// measurements; the window works out medians and rates, and says when there are too few.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -273,6 +309,7 @@ pub struct AgentFacts {
     pub tasks_blocked: u32,
     /// The ones reopened after it had reported them finished.
     pub tasks_reopened: u32,
+    pub task_kinds: BTreeMap<&'static str, TaskCounts>,
     /// Command boxes it wrote that were run, by how they ended, and the ones denied.
     pub commands_succeeded: u32,
     pub commands_failed: u32,
@@ -295,7 +332,17 @@ fn newest<T: Clone>(samples: &[T]) -> Vec<T> {
 }
 
 impl Tally {
-    fn facts(&self, agent: &str) -> AgentFacts {
+    fn facts(&self, agent: &str, kinds: &TaskKinds) -> AgentFacts {
+        let mut task_kinds = BTreeMap::<_, TaskCounts>::new();
+        for (id, state) in &self.tasks {
+            let kind = kinds.get(id).copied().unwrap_or("unknown");
+            let counts = task_kinds.entry(kind).or_default();
+            counts.tasks_taken += 1;
+            counts.tasks_finished += u32::from(*state == Held::Finished);
+            counts.tasks_handed_on += u32::from(*state == Held::HandedOn);
+            counts.tasks_blocked += u32::from(*state == Held::Blocked);
+            counts.tasks_reopened += u32::from(self.reopened.contains(id));
+        }
         let held = |state: Held| self.tasks.values().filter(|held| **held == state).count() as u32;
         AgentFacts {
             agent: agent.to_string(),
@@ -311,6 +358,7 @@ impl Tally {
             tasks_handed_on: held(Held::HandedOn),
             tasks_blocked: held(Held::Blocked),
             tasks_reopened: self.reopened.len() as u32,
+            task_kinds,
             commands_succeeded: self.commands_succeeded,
             commands_failed: self.commands_failed,
             commands_unknown: self.commands_unknown,
@@ -402,8 +450,8 @@ impl Scope {
         }
     }
 
-    fn rows(&self) -> Vec<AgentFacts> {
-        self.tallies.iter().map(|(agent, tally)| tally.facts(agent)).collect()
+    fn rows(&self, kinds: &TaskKinds) -> Vec<AgentFacts> {
+        self.tallies.iter().map(|(agent, tally)| tally.facts(agent, kinds)).collect()
     }
 }
 
@@ -542,15 +590,16 @@ fn build_within(
         }
     }
 
+    let kinds = task_kinds(store.dir(), &overall);
     read.took_ms = started.elapsed().as_millis() as u64;
     Report {
         from,
         to: crate::store::now_ms(),
         cloud_turn_log: settings.cloud_turn_log,
         local_work_log: settings.local_work_log,
-        overall: overall.rows(),
+        overall: overall.rows(&kinds),
         project: here_project.as_deref().map(|folder| folder.rsplit(['/', '\\']).next().unwrap_or(folder).to_string()),
-        here: if here_project.is_some() { here.rows() } else { Vec::new() },
+        here: if here_project.is_some() { here.rows(&kinds) } else { Vec::new() },
         read,
         audit: conversation.and_then(|id| audit::last(store, id)),
     }
@@ -662,7 +711,7 @@ mod tests {
             let note = crate::tasks::apply(store.dir(), &conv, who, ops).unwrap().unwrap();
             store.append_note_about(&conv, CONSILIUM, &note, vec![]).unwrap();
         };
-        board("claude", &[Op::Take { task: "Fix the pager".into() }, Op::Take { task: "Write the test".into() }, Op::Take { task: "Update the notes".into() }]);
+        board("claude", &[Op::Take { task: "Fix the pager bug".into() }, Op::Take { task: "Write the test".into() }, Op::Take { task: "Update the notes".into() }]);
         board("claude", &[Op::Done { task: "#1".into() }, Op::Done { task: "#2".into() }, Op::Block { task: "#3".into(), note: Some("needs the key".into()) }]);
         board("gpt", &[Op::Take { task: "Tidy the imports".into() }]);
         board("gpt", &[Op::Hand { task: "#4".into(), to: "@gemini".into() }]);
@@ -701,6 +750,9 @@ mod tests {
         assert_eq!((claude.commands_succeeded, claude.commands_failed, claude.commands_unknown, claude.commands_denied), (3, 3, 1, 1));
         // #1 finished; #2 finished, then reopened by the person; #3 blocked.
         assert_eq!((claude.tasks_taken, claude.tasks_finished, claude.tasks_blocked, claude.tasks_handed_on, claude.tasks_reopened), (3, 1, 1, 0, 1));
+        let code = &claude.task_kinds["code"];
+        assert_eq!((code.tasks_taken, code.tasks_finished, code.tasks_reopened), (2, 1, 1));
+        assert_eq!(claude.task_kinds["general"].tasks_blocked, 1);
         // Only the turn that answered and was not a review has a time.
         assert_eq!((claude.waits_ms.len(), claude.models.as_slice()), (1, &["answering-model".to_string()][..]));
         assert_eq!(claude.local_turns, 0);
@@ -829,6 +881,10 @@ mod tests {
         // #1 finished; #2 finished, reopened, taken again and finished again; #3 handed on.
         assert_eq!((claude.tasks_taken, claude.tasks_finished, claude.tasks_handed_on, claude.tasks_blocked, claude.tasks_reopened), (3, 2, 1, 0, 1));
         let gpt = row(&report.overall, "gpt");
+        // Missing board: never guess from the conversation, even when a note names the task.
+        assert_eq!(claude.task_kinds.len(), 1);
+        assert_eq!(claude.task_kinds["unknown"].tasks_handed_on, 1);
+        assert!(!crate::tasks::path(store.dir(), "").exists());
         // #3 given to it, #4 taken, #5 finished without taking it, #6 blocked and then taken up again.
         assert_eq!((gpt.tasks_taken, gpt.tasks_finished, gpt.tasks_handed_on, gpt.tasks_blocked, gpt.tasks_reopened), (4, 1, 0, 0, 0));
         // Handing a task to itself hands nothing on.

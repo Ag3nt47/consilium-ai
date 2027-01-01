@@ -1,12 +1,15 @@
 import ledger from "../docs/UPGRADE_STATUS.md?raw";
 import selfMaintenancePlan from "../docs/SELF_MAINTENANCE_PLAN.md?raw";
 import { UpgradeQueue } from "./UpgradeQueue";
-import { parseUpgradeFollowUps, parseUpgradeProgress, upgradeTotals } from "./upgrade-progress.mjs";
+import { parseUpgradeFollowUps, parseUpgradeProgress, parseUpgradeReviews, upgradeTotals } from "./upgrade-progress.mjs";
 
 const documents = parseUpgradeProgress(ledger);
 const remaining = documents.reduce((count, doc) => count + doc.remaining.length, 0);
 const followUps = parseUpgradeFollowUps(ledger);
 
+const reviews = parseUpgradeReviews(ledger);
+const reviewTotals = upgradeTotals(reviews);
+const openFollowUps = followUps.filter((row) => row.status !== "Verified" && row.status !== "Excluded");
 const totals = upgradeTotals(documents);
 
 export default function UpgradeProgress({ conversation }: { conversation: string | null }) {
@@ -37,20 +40,29 @@ export default function UpgradeProgress({ conversation }: { conversation: string
         <summary>Remaining upgrade tasks ({remaining})</summary>
         <p className="muted">Open a document or use Settings search to find a task. Some tasks only need verification on a device.</p>
         {documents.filter((doc) => doc.remaining.length).map((doc) => (
-          <UpgradeQueue key={doc.number} doc={doc} conversation={conversation} />
+          <UpgradeQueue key={JSON.stringify([conversation, doc.number])} doc={doc} conversation={conversation} />
         ))}
       </details>
       {followUps.length > 0 && (
         <details className="small upgrade-plan">
           <summary>Follow-up tasks ({followUps.length})</summary>
           <div className="upgrade-plan-document">
-            <p className="muted">These tasks are tracked separately from the documents above.</p>
+            <p className="muted">{openFollowUps.length} remaining. These tasks are tracked separately from the documents above.</p>
             <ul>
               {followUps.map(({ title, status }, index) => (
                 <li key={index}><h4>{title} · {status}</h4></li>
               ))}
             </ul>
           </div>
+        </details>
+      )}
+      {reviews.length > 0 && (
+        <details className="small upgrade-plan">
+          <summary>Local AI and maintenance checks ({reviewTotals.total - reviewTotals.verified} remaining)</summary>
+          <p className="muted">{reviewTotals.verified} of {reviewTotals.total} checks complete. Older reviews can overlap the upgrade plans. They do not change the document totals.</p>
+          {reviews.filter((doc) => doc.remaining.length).map((doc) => (
+            <UpgradeQueue key={JSON.stringify([conversation, doc.number])} doc={doc} conversation={conversation} />
+          ))}
         </details>
       )}
       <details className="small upgrade-plan">

@@ -45,6 +45,7 @@ You can narrow a search: `"exact words"`, `path:docs`, and in a vault `tag:proje
 - Put project-specific patterns in `.consilium/ignore` at the root of the selected folder. For example, `/drafts/` excludes that folder at the root, `*.dump` applies anywhere and `src/**/temp?.rs` matches one character after `temp` at any depth under `src`. The same simple patterns apply to notes outside Git. A changed list invalidates cached results. The separate file-type and secret filters still apply.
 - Files named like ones that hold passwords or keys (`.env`, `*.pem`, `id_rsa` and more). Secrets in other files are masked before anything is shown, indexed or sent.
 - The panel says how many files were left out, and why.
+- The 3D code map also skips `linguist-generated` files and `.consilium/ignore` matches before reading source or tracing imports. These rules leave Git history, explicit file previews and safety checks unchanged.
 
 ## What an AI is told
 
@@ -69,7 +70,13 @@ On the computer where you want to work, select the project folder and choose **C
 
 - PDF and Word search requires choosing the files in **Documents**. Folder indexing, embeddings and cross-computer search exclude their contents.
 - The first answers after a start can come without passages: an answer waits at most 0.15 seconds for the files to be read.
-- [Manual audit receipts](AUDIT_RECEIPTS.md) cover loaded records in shared chats. Full audit logs do not sync.
+- Full audit logs do not sync. In **Compare copies**, choose **Open audit log → Compare linked audit records** to check loaded requests and decisions in a shared chat. Transfer the [audit receipt](AUDIT_RECEIPTS.md) privately. The comparison leaves both histories unchanged.
 - The search across computers was tested with two engines and invented packets, not on two physical machines.
 
 Code: `library.rs`, `library_files.rs`, `meaning_files.rs`, `peer_library.rs`, `src/features/library/`. Browser demo: `?library=1`.
+
+## Prepare a folder before the first question
+
+Turn on **Search project files and notes**, select a local folder and choose **Prepare local index**. Wait for the file and passage counts before asking a question about a large project. The scan uses the usual file limits and exclusions. It builds the local word index without contacting an embedding provider or linked computer. It leaves all AI access and sharing choices unchanged.
+
+Concurrent replies share a background scan of the same folder. A reply still has a short time budget and can omit passages when the index is cold, the folder changed or another folder is being read. Preparing the word index does not build semantic vectors.

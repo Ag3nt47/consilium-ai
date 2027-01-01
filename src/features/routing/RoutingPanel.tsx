@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { ScorecardButton } from "../../ScorecardButton";
 import { dateAndTime } from "../../fmt";
 import { sentence, useEngine } from "../backend";
 import { Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Section, Tabs, type Column } from "../kit";
@@ -7,7 +8,7 @@ import { nameIn } from "../measuring/names";
 import { KeepFocus } from "../measuring/KeepFocus";
 import type { PanelProps } from "../registry";
 import { clearDecisions, decisions, elections, tryMessage, type Candidate, type Election } from "./api";
-import { VOTERS, WHAT, voteValue } from "./votes.mjs";
+import { VOTERS, WHAT, selectedForDecision, voteValue } from "./votes.mjs";
 
 const VIEWS = [{ id: "kinds", label: "Who would answer" }, { id: "try", label: "Try a message" }, { id: "log", label: "Decisions" }] as const;
 
@@ -25,7 +26,7 @@ export function RoutingPanel({ ctx, onClose }: PanelProps) {
       <Tabs label="Routing" tabs={VIEWS} value={view} onChange={setView}>
         {view === "kinds" && <Kinds targets={targets} nameOf={nameOf} measure={() => ctx.open("evaluation")} />}
         {view === "try" && <Try targets={targets} nameOf={nameOf} />}
-        {view === "log" && <Log nameOf={nameOf} />}
+        {view === "log" && <Log nameOf={nameOf} ctx={ctx} />}
       </Tabs>
     </Dialog>
   );
@@ -81,7 +82,7 @@ function Try({ targets, nameOf }: { targets: string[]; nameOf: (id: string) => s
   );
 }
 
-function Log({ nameOf }: { nameOf: (id: string) => string }) {
+function Log({ nameOf, ctx }: { nameOf: (id: string) => string; ctx: PanelProps["ctx"] }) {
   const { data, error, refresh } = useEngine(() => decisions({ conversation: null }), "decisions/added");
   const [problem, setProblem] = useState("");
   if (error) return <p className="kit-error" role="alert">{error}</p>;
@@ -92,12 +93,14 @@ function Log({ nameOf }: { nameOf: (id: string) => string }) {
       actions={<button type="button" className="btn small-btn" onClick={() => void clearDecisions({}).then(refresh, (reason) => setProblem(sentence(reason)))}>Delete the list</button>}>
       {problem && <p className="kit-error" role="alert">{problem}</p>}
       <ul className="measure-list">
-        {data.map((one, at) => (
-          <li key={`${one.ts} ${at}`}>
+        {data.map((one, at) => {
+          const selected = selectedForDecision(one);
+          return <li key={`${one.ts} ${data.length - at}`}>
             <div className="measure-line"><Badge>{WHAT[one.what] ?? one.what}</Badge><strong>{one.agents.map(nameOf).join(", ")}</strong><time dateTime={new Date(one.ts).toISOString()}>{dateAndTime(one.ts)}</time></div>
+            {selected.length > 0 && <ScorecardButton conversation={one.conversation} members={ctx.members} agents={ctx.agents} selected={selected} />}
             {one.ballot ? <details><summary>{one.why}</summary><Result election={one.ballot} nameOf={nameOf} /></details> : <p>{one.why}</p>}
-          </li>
-        ))}
+          </li>;
+        })}
       </ul>
     </Section>
   );

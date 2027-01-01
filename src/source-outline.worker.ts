@@ -1,9 +1,8 @@
 import ts from "typescript-ast";
-import { createOutlineSession } from "../scripts/source-outline.mjs";
+import { createOutlineSession, type OutlineRequest, type OutlineResult } from "../scripts/source-outline.mjs";
 import { createDiagnosticSession, type DraftFile, type SourceReport } from "../scripts/source-diagnostics.mjs";
 
-export type OutlineRequest = { file?: File; functionName: string; filter: string };
-export type OutlineReply = { rows: string[]; omitted: number } | { error: string };
+export type OutlineReply = OutlineResult | { error: string };
 export type CheckRequest = { drafts: DraftFile[] };
 export type CheckReply = SourceReport | { error: string };
 

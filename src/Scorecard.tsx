@@ -3,7 +3,7 @@ import { api, type AgentInfo } from "./api";
 import { useCapability } from "./features/capabilities";
 import { wrappedFocusIndex } from "./feature-request.mjs";
 import {
-  FAIRNESS, MIN_SAMPLES, MIN_TAIL_SAMPLES, TOO_FEW, WINDOWS, commandsCell, localCell, scoreRows, suggestion, summaryText, tasksCell,
+  FAIRNESS, MIN_SAMPLES, MIN_TAIL_SAMPLES, TASK_KINDS, TOO_FEW, WINDOWS, commandsCell, localCell, scoreRows, suggestion, summaryText, tasksCell,
   timeCell, tokensCell, turnsCell, windowStart, type ScoreCell, type ScorecardReport, type ScorecardWindowId,
 } from "./scorecard-figures.mjs";
 import "./scorecard-panel.css";
@@ -25,16 +25,18 @@ function Cell({ cell }: { cell: ScoreCell }) {
  * from records Consilium already keeps, and what those counts support saying about who has
  * finished the tasks it took. Its optional tie-break affects only automatic completion checks.
  */
-export function Scorecard({ conversation, members, agents, onClose }: {
+export function Scorecard({ conversation, members, agents, selected = [], onClose }: {
   conversation: string | null;
-  members: AgentInfo[];
-  agents: AgentInfo[];
+  members: readonly AgentInfo[];
+  agents: readonly AgentInfo[];
+  selected?: readonly string[];
   onClose: () => void;
 }) {
   const title = useId();
   const audit = useCapability("measured_completion");
   const dialog = useRef<HTMLDivElement>(null);
   const [window, setWindow] = useState<ScorecardWindowId>("7d");
+  const [taskKind, setTaskKind] = useState("all");
   const [scope, setScope] = useState<Scope>("project");
   const [report, setReport] = useState<ScorecardReport | null>(null);
   const [loading, setLoading] = useState(true);
@@ -60,18 +62,19 @@ export function Scorecard({ conversation, members, agents, onClose }: {
   useEffect(() => { void load(); }, [load]);
 
   const names = Object.fromEntries(agents.map((agent) => [agent.id, agent.name]));
-  const memberIds = members.map((agent) => agent.id);
+  // A historical decision may name an AI that has since left this council.
+  const memberIds = [...new Set([...members.map((agent) => agent.id), ...selected])];
   const project = report?.project ?? null;
   // Like with like: the open conversation's project when it has one, unless everything is asked for.
   const shownScope: Scope = project && scope === "project" ? "project" : "all";
-  const { rows, others } = scoreRows(report ? (shownScope === "project" ? report.here : report.overall) : [], memberIds);
+  const { rows, others } = scoreRows(report ? (shownScope === "project" ? report.here : report.overall) : [], memberIds, taskKind);
   const said = suggestion(rows, { names, project: shownScope === "project" ? project : null, window });
   const read = report?.read;
 
   async function copy() {
     setError("");
     try {
-      await navigator.clipboard.writeText(summaryText(report, { memberIds, names, scope: shownScope, window }));
+      await navigator.clipboard.writeText(summaryText(report, { memberIds, names, scope: shownScope, window, taskKind }));
       setNote("Summary copied.");
     } catch (cause) {
       setError(`Couldn't copy the summary: ${cause}`);
@@ -136,6 +139,8 @@ export function Scorecard({ conversation, members, agents, onClose }: {
         }}
       >
         <h2 id={title}>Scorecard</h2>
+        {selected.length > 0 && <p className="small">Comparing the current council with the AI{selected.length === 1 ? "" : "s"} selected for that decision
+          {" "}<strong>{selected.map((id) => names[id] ?? id).join(", ")}</strong>. The table uses your current filters. The decision log shows which rule applied at the time.</p>}
         <p className="muted small">
           What each AI in this council did on this computer, counted from records Consilium already keeps. Each figure says what it
           counts and how many it rests on; a share or a typical time that rests on fewer than {MIN_SAMPLES} reads "{TOO_FEW}".
@@ -156,8 +161,18 @@ export function Scorecard({ conversation, members, agents, onClose }: {
               </select>
             </label>
           )}
+          <label className="small">
+            Task kind{" "}
+            <select value={taskKind} onChange={(event) => setTaskKind(event.target.value)}>
+              {Object.entries(TASK_KINDS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+          </label>
           {report && !project && <span className="muted small">This conversation has no project folder, so every conversation is counted.</span>}
         </div>
+        {taskKind !== "all" && <p className="muted small">
+          Only task counts and completion comparisons are filtered. Kind is estimated from current board titles.
+          Unmatched titles count as Other. Unavailable means the task could not be matched to the current board.
+        </p>}
         {report && (
           <div className="scorecard-table" role="table" aria-label="Figures for each AI in this council">
             <div className="scorecard-row scorecard-head" role="row">
@@ -174,10 +189,11 @@ export function Scorecard({ conversation, members, agents, onClose }: {
                 <div key={row.agent} className={`scorecard-row${row.empty ? " scorecard-empty" : ""}`} role="row">
                   <span role="rowheader">
                     {names[row.agent] ?? row.agent}
+                    {selected.includes(row.agent) && <small>Selected for this decision</small>}
                     {row.models.length > 0 && <small>{row.models.join(", ")}</small>}
                   </span>
                   {row.empty ? (
-                    <span role="cell" className="scorecard-nothing">Nothing recorded in this window.</span>
+                    <span role="cell" className="scorecard-nothing">{taskKind === "all" ? "Nothing recorded in this window." : "Nothing recorded for this selection."}</span>
                   ) : (
                     <>
                       <Cell cell={turnsCell(row)} />
@@ -208,7 +224,7 @@ export function Scorecard({ conversation, members, agents, onClose }: {
             <strong>What the figures support</strong>
             {said.lines.map((line) => <p key={line}>{line}</p>)}
             <p className="muted small">
-              {FAIRNESS} Consilium does not record what kind of task each one was. No AI receives these figures.
+              {FAIRNESS} Task kinds are estimates. No AI receives these figures.
             </p>
           </div>
         )}
@@ -221,11 +237,11 @@ export function Scorecard({ conversation, members, agents, onClose }: {
             <p className="muted small">
               Only when the task board reaches 100%. Among eligible AIs tied on provider priority and remaining allowance,
               each must have at least {MIN_SAMPLES} tasks in this project over the past 30 days. One AI’s 90% range for
-              tasks finished must be above all the others. Otherwise council order wins. The filters above do not change this rule.
+              tasks finished must be above all the others. Otherwise council order wins. This rule counts all task kinds regardless of the filters above.
             </p>
             {audit.on && report?.audit && (
               <p className="small">
-                Last check with this setting in this chat ({new Date(report.audit.at).toLocaleString()}).
+                Latest check with this setting in this conversation ({new Date(report.audit.at).toLocaleString()}).
                 {" "}<strong>{names[report.audit.agent] ?? report.audit.agent}</strong> was selected. {report.audit.reason}
               </p>
             )}

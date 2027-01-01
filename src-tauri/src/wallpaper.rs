@@ -34,6 +34,9 @@ pub struct DailyWallpaper {
     /// Days before today (0 = today's image).
     #[serde(default)]
     pub index: u8,
+    /// The archive request failed. The cached day might not be today's.
+    #[serde(default)]
+    pub fallback: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,6 +208,7 @@ async fn fetch_from(
             copyright: info.copyright.clone(),
             date: start_date,
             index: idx,
+            fallback: false,
         });
     }
 
@@ -221,6 +225,7 @@ async fn fetch_from(
         copyright: info.copyright.clone(),
         date: start_date,
         index: idx,
+        fallback: false,
     })
 }
 
@@ -252,6 +257,7 @@ pub fn get_fallback_wallpaper(dir: &Path) -> Option<DailyWallpaper> {
         copyright: None,
         date,
         index: 0,
+        fallback: true,
     })
 }
 
@@ -279,6 +285,7 @@ mod tests {
 
         let fallback = get_fallback_wallpaper(&tmp).expect("should find fallback");
         assert_eq!(fallback.date, "20261114");
+        assert!(fallback.fallback);
         assert_eq!(
             fallback.data_url,
             format!("data:image/jpeg;base64,{}", to_base64(b"newer"))
@@ -315,6 +322,17 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("bing_20261212.jpg"), b"newest").unwrap();
         tmp
+    }
+
+    #[tokio::test]
+    async fn an_archive_confirmed_cache_hit_is_a_successful_refresh() {
+        let tmp = cache_with_newest_day();
+        let meta = r#"{"images":[{"startdate":"20261212","title":"Current"}]}"#;
+        let base = serve(vec![reply("200 OK", meta)]);
+        let image = fetch_from(&reqwest::Client::new(), &tmp, 0, &base).await.unwrap();
+        assert!(!image.fallback);
+        assert_eq!(image.title.as_deref(), Some("Current"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

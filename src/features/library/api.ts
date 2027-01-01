@@ -42,6 +42,9 @@ const matching = (hits: Hit[], query: string) => {
 const corpus = (source: string) => (source === "project" ? PROJECT : source === "demo-shared" ? [] : NOTES);
 
 export const sources = command<{ conversation: string | null }, Sources>("library_sources", () => ({ sources: [project, ...vaults, ...elsewhere], found, model: MODEL }));
+export const prepare = command<In & { expected: string }, Pick<Answer, "files" | "passages" | "left_out">>("library_prepare", ({ source }) => ({
+  files: source === "project" ? 412 : 118, passages: source === "project" ? 1640 : 272, left_out: { large: 9, private: 2, beyond: 0 },
+}));
 export const search = command<In & { query: string }, Answer>("library_search", ({ source, query }) => ({
   hits: matching(corpus(source), query), model: MODEL, problem: null, ...(source === "project" ? { files: 412, passages: 1_640, left_out: { large: 9, private: 2, beyond: 0 } } : { files: 118, passages: 272, left_out: { large: 0, private: 0, beyond: 0 } }),
 }));

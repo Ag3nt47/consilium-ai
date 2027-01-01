@@ -11,6 +11,7 @@ import { SkillResultCard } from "./SkillResultCard";
 import McpCallBox, { isMcpCall } from "./McpCallBox";
 import { CommandEditDialog } from "./CommandEditDialog";
 import { receiveQuickPrompt } from "./quick-prompt.mjs";
+import { CommandReplay } from "./CommandReplay";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { manualKeys, pollCommandKeys, runTracked, type ManualRun } from "./command-runs.mjs";
@@ -25,6 +26,7 @@ import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConv
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
 import { resetAnnouncement, resetsAvailableLabel } from "./reset-forecast.mjs";
 import { BING_MAX_INDEX, formatBingDate, stepWallpaperIndex, wallpaperDayLabel } from "./wallpaper-nav.mjs";
+import { keepWallpaper, watchWallpaper } from "./wallpaper-refresh.mjs";
 import { wifiColor, wifiDetail, wifiLabel } from "./wifi-strength.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { expireReconnectStatus, shouldAnnounceReconnect } from "./reconnect-status";
@@ -166,6 +168,7 @@ import { toggleWorkspace, workspaceIsOpen } from "./workspace-state.mjs";
 import { autoRunBoxPlace } from "./autorun-box.mjs";
 import { activityColorGroup } from "./activity-colors.mjs";
 import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "./agent-progress.mjs";
+import { keepWatching, preserveSettings, turnOff } from "./features/live-monitor/automation.mjs";
 import { useFeatureHub } from "./features/hub";
 import { FeatureDrawers, FeaturePanels, FeatureSettings, FeatureSettingsPanes, FeatureSlot } from "./features/Slots";
 import { SettingsNav } from "./features/SettingsNav";
@@ -2955,6 +2958,11 @@ export default function App() {
   const [showLocalAiPreferences, setShowLocalAiPreferences] = useState(false);
   const [showRuleBooks, setShowRuleBooks] = useState(!IN_APP && demoRuleBooks);
   const localAiPreferencesTrigger = useRef<HTMLButtonElement>(null);
+  const automationRevision = useRef(0);
+  function savedAutomation(key: "auto_continue" | "auto_run_commands", on: boolean) {
+    automationRevision.current += 1;
+    setCouncil((c) => c ? { ...c, [key]: on } : c);
+  }
   const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
   const [showAgentRoster, setShowAgentRoster] = useState(false);
@@ -2994,6 +3002,8 @@ export default function App() {
     addTrigger.current?.focus();
   }
   const [showUsage, setShowUsage] = useState(false);
+  const [replayChat, setReplayChat] = useState<string | null>(null);
+  useEffect(() => { setReplayChat(null); }, [current]);
   const usageVisible = useRef(false);
   const usageRequest = useRef(0);
   const [budgetWarning, setBudgetWarning] = useState<{ id: string; text: string; message: string } | null>(null);
@@ -3557,40 +3567,14 @@ export default function App() {
   useEffect(() => {
     if (!prefs.bingWallpaper) {
       setWallpaper(null);
+      setWallpaperPeek(null);
       return;
     }
-    let disposed = false;
-    let pending = false;
-    let lastAttempt = -Infinity;
-    let lastDay = "";
-    const refresh = () => {
-      if (pending || document.visibilityState !== "visible") return;
-      const now = new Date();
-      const day = now.toDateString();
-      const elapsed = now.getTime() - lastAttempt;
-      if (day === lastDay && elapsed >= 0 && elapsed < 30 * 60_000) return;
-      lastDay = day;
-      lastAttempt = now.getTime();
-      pending = true;
-      const index = wallpaperIndex;
-      const settle = (status: "ready" | "failed") =>
-        setWallpaperPeek((peek) => (peek && peek.index === index ? { ...peek, status } : peek));
-      api.getDailyWallpaper(index).then((next) => {
-        if (disposed) return;
-        if (next) setWallpaper(next);
-        settle(next ? "ready" : "failed");
-      }).catch(() => { if (!disposed) settle("failed"); }).finally(() => { pending = false; });
-    };
-    refresh();
-    const timer = window.setInterval(refresh, 60_000);
-    window.addEventListener("focus", refresh);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-      window.removeEventListener("focus", refresh);
-      document.removeEventListener("visibilitychange", refresh);
-    };
+    return watchWallpaper(() => api.getDailyWallpaper(wallpaperIndex), (next) => {
+      setWallpaper((current) => keepWallpaper(current, next));
+      setWallpaperPeek((peek) => peek && peek.index === wallpaperIndex
+        ? { ...peek, status: next && !next.fallback ? "ready" : "failed" } : peek);
+    });
   }, [prefs.bingWallpaper, wallpaperRefresh, wallpaperIndex]);
 
   /** Previous/Next in Settings: load the neighbouring archive day and show it in the side card. */
@@ -3635,6 +3619,7 @@ export default function App() {
     if (agentRefreshRef.current) return agentRefreshRef.current;
     setAgentsRefreshing(true);
     const localAiRevision = localAiPreferencesRevision.current;
+    const automationAtStart = automationRevision.current;
     const request = Promise.all([api.agents(), api.getCouncil()])
       .then(([nextAgents, nextCouncil]) => {
         // Keep the last known usage on screen until the fresh reading arrives.
@@ -3655,10 +3640,11 @@ export default function App() {
           return keepSame(prev, next);
         });
         setCouncil((current) => {
-          if (!current || localAiPreferencesRevision.current === localAiRevision) return nextCouncil;
+          const fresh = preserveSettings(nextCouncil, current, automationAtStart, automationRevision.current);
+          if (!current || localAiPreferencesRevision.current === localAiRevision) return fresh;
           // A provider refresh can outlast a local preference save. Keep the newer preference.
           return {
-            ...nextCouncil,
+            ...fresh,
             local_ai_favorite: current.local_ai_favorite,
             local_ai_fallback_order: current.local_ai_fallback_order,
             auto_local_backup: current.auto_local_backup,
@@ -5236,6 +5222,7 @@ export default function App() {
   // Run on a command box: the engine reads the command from the stored message, runs it once and
   // sends the output to the AI that suggested it. Deny tells that AI not to run it.
   // "Auto-run this chat": on only in chats where the human accepted its warning (auto_run.rs).
+  const [grantKnown, setGrantKnown] = useState(false);
   const [chatAutoRun, setChatAutoRunState] = useState(false);
   const [chatFullCapacity, setChatFullCapacity] = useState(false);
   const autoRunProject = meta?.workspace;
@@ -5252,12 +5239,14 @@ export default function App() {
     setChatAutoRunState(false);
     setChatFullCapacity(false);
     setChatAutoRunFor(null);
+    setGrantKnown(false);
     setAutoRunAsk(null);
     if (!current) return;
     let live = true;
     api.chatAutoRun(current)
       .then(({ on, full_capacity }) => {
         if (!live) return;
+        setGrantKnown(true);
         setChatAutoRunState(on);
         setChatFullCapacity(full_capacity);
       })
@@ -5272,6 +5261,7 @@ export default function App() {
     api.setChatAutoRun(current, true, ask.fullCapacityWorkspace)
       .then(({ on, full_capacity }) => {
         if (current !== currentRef.current) return;
+        setGrantKnown(true);
         setChatAutoRunState(on);
         setChatFullCapacity(full_capacity);
         if (ask.eventId !== undefined && ask.index !== undefined) commandActions.run(ask.eventId, ask.index);
@@ -5283,6 +5273,7 @@ export default function App() {
     api.setChatAutoRun(current, false)
       .then(({ on, full_capacity }) => {
         if (current !== currentRef.current) return;
+        setGrantKnown(true);
         setChatAutoRunState(on);
         setChatFullCapacity(full_capacity);
       })
@@ -5301,7 +5292,7 @@ export default function App() {
   useMessageProgress(current, events, (sender) => senderName(sender, agents));
   const ownsChat = !!meta && meta.mirrored_at == null;
   const autoRunOn = chatAutoRun || (ownsChat && !!council?.auto_run_commands);
-  const monitorCommands = autoRunOn || runningCommands.size > 0;
+  const monitorCommands = keepWatching(autoRunOn, runningCommands.size, backendSnapshot, current);
   const backendRunning = useMemo(
     () => monitorCommands && backendSnapshot?.conversation === current && backendSnapshot
       ? backendSnapshot.keys : new Set<string>(),
@@ -5417,7 +5408,7 @@ export default function App() {
       ownsChat && !council?.auto_run_commands && agents.some((a) => a.id === sender && a.access === "unrestricted"),
     alwaysRun: (eventId: string, index: number) => {
       api.setAutoRunCommands(true)
-        .then(() => setCouncil((c) => (c ? { ...c, auto_run_commands: true } : c)))
+        .then(() => savedAutomation("auto_run_commands", true))
         .catch((err) => setError(`Couldn't turn on Always run: ${err}`));
       commandActions.run(eventId, index);
     },
@@ -5981,6 +5972,7 @@ export default function App() {
   async function toggleAutoContinue(on: boolean) {
     try {
       await api.setAutoContinue(on);
+      savedAutomation("auto_continue", on);
       refreshAgents();
     } catch (e) {
       setError(`Couldn't change the setting: ${e}`);
@@ -6134,12 +6126,28 @@ export default function App() {
       night: shiftButton(night.view)?.replace("Night shift: ", "") ?? null,
       nightRunning: night.view?.running ?? false,
       catchUp: catchUp.offer !== null,
+      chatGrant: current && current === chatAutoRunFor && grantKnown ? chatAutoRun : null,
+      chatCapacity: chatFullCapacity,
       discuss, autoRun: autoRunOn, workspaceOpen: projectWorkspaceVisible,
       linkOn: linkStatus?.enabled ?? false,
       linkConnected: linkStatus?.peers.filter((peer) => peer.connected).length ?? 0,
       linkPaired: linkStatus?.peers.length ?? 0,
       update: update?.latest ?? null,
       theme: prefs.theme,
+    },
+    stopAutomation: async (scope, conversation) => {
+      if (!IN_APP) throw new Error("Open the desktop app to change automation.");
+      await turnOff(api, scope, conversation, () => currentRef.current);
+      if (scope === "chat") {
+        if (currentRef.current !== conversation) return;
+        setAutoRunAsk(null);
+        setGrantKnown(true);
+        setChatAutoRunState(false);
+        setChatFullCapacity(false);
+      } else {
+        const key = scope === "continue" ? "auto_continue" : "auto_run_commands";
+        savedAutomation(key, false);
+      }
     },
     commands: () => paletteCommands,
     openers: {
@@ -6169,6 +6177,7 @@ export default function App() {
     { id: "repo", name: "Inspect a GitHub repo", hint: "Sandboxed clone and report: languages, licence, build files, risks", run: () => setRepoOpen(true) },
     { id: "audit", name: "Open Audit Log", hint: "Approvals, requests, updates and errors, newest first", run: () => setAuditOpen(true) },
     { id: "usage", name: "Show Token Usage", hint: "Conversation & daily totals", run: () => openUsage() },
+    ...(current && ownsChat ? [{ id: "command-replay", name: "Replay Command Results", hint: "Read saved local command history without running anything", run: () => setReplayChat(current) }] : []),
     { id: "self-check", name: "Run Self-Check", hint: "Probe all active council models", run: () => runSelfCheck() },
     { id: "manage-ais", name: "Add / Remove AIs", hint: "Council membership", run: () => setAddPanel("ai") },
     { id: "modules", name: "Open Modules", hint: "Run installed optional workflows through the council", run: () => setShowModules(true) },
@@ -6187,7 +6196,7 @@ export default function App() {
     { id: "theme-retro84", name: "Theme: Retro '84", hint: "Synthwave CRT, neon frames and terminal readouts", run: () => setPrefs((p) => ({ ...p, theme: "retro84" })) },
     { id: "theme-netrunner", name: "Theme: Netrunner", hint: "Tactical cyberdeck HUD and dense telemetry", run: () => setPrefs((p) => ({ ...p, theme: "netrunner" })) },
   // Every value the commands above read when they run, or they act on an old one.
-  ], [council, current, discuss, inbox.refresh, inbox.waiting, members, openUsage, pressure, requestingStatus, turn]);
+  ], [council, current, discuss, inbox.refresh, inbox.waiting, members, openUsage, ownsChat, pressure, requestingStatus, turn]);
 
   // Spoken commands: "Consilium, open settings", "Computer, open Safari", "Consilium, stop".
   // Returns false for ordinary speech, which goes to the AIs as a message.
@@ -7711,6 +7720,7 @@ export default function App() {
                   className="btn small-btn"
                   title="Download and apply today's wallpaper from Bing automatically"
                   onClick={() => {
+                    setWallpaperPeek(null);
                     setWallpaperIndex(0);
                     setWallpaperRefresh((request) => request + 1);
                   }}
@@ -7818,7 +7828,7 @@ export default function App() {
                 checked={council?.auto_run_commands ?? false}
                 onChange={(e) => {
                   const on = e.target.checked;
-                  api.setAutoRunCommands(on).then(() => setCouncil((c) => (c ? { ...c, auto_run_commands: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                  api.setAutoRunCommands(on).then(() => savedAutomation("auto_run_commands", on)).catch((err) => setError(`Couldn't update setting: ${err}`));
                 }}
               />
               Always run command boxes from Full-capacity AIs on this computer
@@ -8816,8 +8826,12 @@ export default function App() {
                 )}
               </div>
             ) : null}
-            <div className="row end">
+            <div className="row end command-replay-launch">
               <FeatureSlot name="usage-actions" />
+              {current && ownsChat && <button type="button" className="btn ghost" onClick={() => {
+                setShowUsage(false);
+                setReplayChat(current);
+              }}>Replay command results</button>}
               <ScorecardButton conversation={current} members={members} agents={agents} />
               <button title="Close the Usage panel" className="btn primary" onClick={() => setShowUsage(false)}>
                 Done
@@ -8825,6 +8839,10 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+      {replayChat && replayChat === current && ownsChat && (
+        <CommandReplay key={replayChat} conversation={replayChat} title={meta?.title ?? "Current chat"} events={events}
+          onShow={event => { setReplayChat(null); openSearchResult(replayChat, event); }} onClose={() => setReplayChat(null)} />
       )}
       {showInbox && (
         <ApprovalInbox waiting={inbox.waiting} failed={inbox.failed} agents={agents} onDecide={decideWaiting} onRefresh={inbox.refresh}

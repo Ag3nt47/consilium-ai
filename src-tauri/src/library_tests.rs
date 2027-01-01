@@ -263,3 +263,27 @@ async fn the_cost_on_a_real_project() {
         for hit in search_in(&root, question, 5, None).await.unwrap().hits { println!("  {}:{}-{} {}", hit.path, hit.start, hit.end, hit.heading); }
     }
 }
+
+#[tokio::test]
+async fn prepare_requires_the_current_folder_and_does_not_enable_passages_or_sharing() {
+    let bench = temp_engine("");
+    let project = temp("prepare-library");
+    let conversation = project_of(&bench, &project.0);
+    let engine = &bench.engine;
+    let selected = engine.store.meta(&conversation).unwrap().workspace.unwrap();
+    let prepare_here = |expected: &str| prepare(engine, Some(&conversation), "project", expected);
+    assert!(prepare_here(&selected).is_err(), "search is off");
+    crate::features::set(&engine.data, SEARCH, true).unwrap();
+    assert!(prepare_here("another-folder").is_err());
+    let ready = prepare_here(&selected).unwrap();
+    assert_eq!(ready.files, 2);
+    assert!(ready.passages > 0);
+    assert!(at_hand(Path::new(&selected), Duration::ZERO).is_some());
+    assert!(!crate::features::is_on(&engine.data, PASSAGES));
+    assert!(shared(&engine.data).is_empty());
+    write(&project.0, ".consilium/ignore", "docs/");
+    assert_eq!(prepare_here(&selected).unwrap().files, 1);
+    let other = temp("prepare-library-next");
+    engine.store.set_workspace(&conversation, Some(other.0.to_str().unwrap())).unwrap();
+    assert!(prepare_here(&selected).is_err());
+}

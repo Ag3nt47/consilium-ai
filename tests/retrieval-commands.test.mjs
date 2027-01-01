@@ -24,5 +24,6 @@ test("the window calls each command with exactly the arguments the engine takes"
     }
     for (const [, name] of rust.matchAll(/#\[tauri::command\]\s*pub async fn (\w+)/g)) assert.match(window, new RegExp(`"${name}"`), `${name} is used`);
   }
-  assert.equal(checked, 25);
+  assert.equal(checked, 26);
+  assert.deepEqual(wanted(read("src-tauri/src/library.rs"), "library_prepare"), ["conversation", "expected", "source"]);
 });

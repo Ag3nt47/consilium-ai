@@ -4,6 +4,11 @@
     "command": "node scripts/local-preflight.mjs <file>",
     "guidance": "Run from the Git worktree with up to 16 files. In an isolated worktree, use --changed to discover changed source files automatically. This checks patch whitespace and syntax: JavaScript and TypeScript with a parser, Go, PHP, Ruby, Python and shell with their own program when it is installed, other languages by their brackets and quotes. Include the short failure diagnostic in your handoff."
   },
+  "typescript-feedback": {
+    "summary": "Find JavaScript and TypeScript errors separately from IDE hints.",
+    "command": "node scripts/language-feedback.mjs --json <file>",
+    "guidance": "Name up to 16 files under the current folder, including local imports you want checked together. Each file may be up to 1 MiB, with a 2 MiB total. The offline TypeScript language service uses strict settings and bundled standard types. It does not load project configuration, plugins or unselected dependencies. Missing imports can reflect the selection. Exit 1 means errors, 2 means the check could not finish. Hints alone pass."
+  },
   "typescript-symbols": {
     "summary": "Find declarations in a JavaScript or TypeScript file.",
     "command": "node scripts/symbol-map.mjs src/App.tsx App send",

@@ -1,3 +1,6 @@
 # Scripts that ship inside the app for bash keep Unix line ends on every system that builds it.
 docs/local-skills/tools/*.sh text eol=lf
 docs/rulebooks/*.md text eol=lf
+# The public catalog hashes the exact Markdown bytes on GitHub.
+docs/local-skills/*.md text eol=lf
+docs/local-skills/index.json text eol=lf

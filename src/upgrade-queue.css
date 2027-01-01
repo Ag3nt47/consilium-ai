@@ -4,3 +4,5 @@
 .upgrade-queue input { width: auto; flex: none; accent-color: var(--accent); }
 .upgrade-queue small { display: block; color: var(--muted); font-weight: normal; }
 .upgrade-queue > summary { cursor: pointer; }
+.upgrade-queue .upgrade-queue-filter { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+.upgrade-queue .upgrade-queue-filter select { max-width: 100%; width: auto; }

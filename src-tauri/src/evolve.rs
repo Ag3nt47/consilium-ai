@@ -669,7 +669,8 @@ pub async fn evolve_patch(state: tauri::State<'_, crate::AppState>, id: String) 
     let engine = state.engine.clone();
     crate::ui_request::blocking(move || {
         let run = find(&engine, &id)?;
-        let (patch, cut) = night_copy::patch(Path::new(&run.project), None, &run.job(), &run.base)?;
+        let commit = run.commit.as_deref().ok_or("There is no commit to review.")?;
+        let (patch, cut) = night_copy::patch_at(Path::new(&run.project), None, &run.job(), &run.base, Some(commit))?;
         Ok(crate::night_shift::Changes { patch, cut })
     }).await
 }

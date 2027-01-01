@@ -19,6 +19,8 @@ const election = (kind: string, weight: Election["weight"], decided = true): Ele
 export const elections = command<{ targets: string[] }, Record<string, Election>>("ballot_view", () => ({ code: election("code", "normal"), data: election("data", "normal"), reason: election("reason", "normal"), writing: election("writing", "normal", false), general: election("general", "normal") }));
 export const tryMessage = command<{ text: string; targets: string[] }, Election>("ballot_preview", ({ text }) => election(/code|bug|test/i.test(text) ? "code" : "general", text.length > 200 ? "normal" : "light"));
 let demoDecisions: Decision[] = [
+  { ts: Date.now() - 30_000, conversation: "demo", what: "completion", agents: ["gpt"], why: "The completion check prefers a flagship AI, then more remaining usage. Council order breaks ties." },
+  { ts: Date.now() - 60_000, conversation: "demo", what: "handover", agents: ["claude"], why: "The local model needed help. Claude was the first eligible cloud member available." },
   { ts: Date.now() - 120_000, conversation: "demo", what: "routing", agents: ["claude"], why: election("code", "normal").why, ballot: election("code", "normal") },
   { ts: Date.now() - 900_000, conversation: "demo", what: "limit", agents: ["gpt"], why: "ChatGPT has used 1,204,000 tokens in 24 hours, and its limit is 1,200,000." },
   { ts: Date.now() - 3_900_000, conversation: "demo", what: "check", agents: ["claude"], why: "`npm test --silent` failed after Claude's work, so it went back, try 1." },

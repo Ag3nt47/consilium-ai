@@ -13,6 +13,13 @@ let tools: Tool[] = [{
     commands: [opt("build", "", "Compile the pack"), opt("check", "", "Look without writing"), opt("publish", "", "Send the pack to the registry")],
     options: [opt("-o --output", "FILE", "Where to write the result"), opt("--color", "WHEN", "Colours: auto, always, never"), opt("--force", "", "Overwrite what is there"), opt("-v --verbose", "", "Say more")],
   },
+}, {
+  id: "tool-scout", name: "scout", program: "/usr/bin/scout", before: [], version: "scout 1.0", read_from: "its --help", allowed: [], at: Date.now(),
+  described: {
+    usage: "scout [OPTIONS] COMMAND",
+    commands: [opt("status", "", "Show the current state"), opt("publish", "", "Upload the report")],
+    options: [opt("-h --help", "", "Show help"), opt("--force", "", "Overwrite a report")],
+  },
 }];
 const all = (allowed: string[], list: Opt[]) => list.filter((item) => allowed.includes(item.names[0]));
 

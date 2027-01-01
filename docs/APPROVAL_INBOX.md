@@ -5,16 +5,13 @@ button with a count appears in the sidebar. It opens one list of all of it: requ
 MCP tool calls and window control, grouped by conversation, with the longest wait first. The
 command palette opens it too.
 
-For a command, open its review dialog to inspect the whole text, sender, shell and warnings.
-An item that changed or disappeared while you were reading it needs a fresh review. Running a
-command once leaves the automatic approval settings unchanged.
-
-Night shift also provides a side-by-side review of a finished job. The dialog requires a complete
-text patch before it offers a merge. A binary or truncated patch needs inspection in Git. A moved
-branch stops the merge even if it changed after you opened the dialog.
-
 - **What you see is what you approve.** The whole request, command or arguments are shown. A
   command that could do lasting damage says why.
+- **Review command** opens the full command in a separate window with the sender, conversation,
+  shell, message, command number and any risk warning. **Run once** and **Deny** act on that
+  specific command. If a refresh replaces the text or the warning, return to the inbox and review
+  the new version. Consilium checks the waiting list again when you decide. Escape closes
+  the window without answering. Running once leaves automatic approval settings unchanged.
 - **Approve, Run and Deny do what the item's own card does.** The rules for what needs approval
   are unchanged. Consilium reads the stored message again and refuses anything that was already
   answered or started.
@@ -34,3 +31,21 @@ how many conversations. It sends numbers only. What can be answered from the pho
 requests in the conversation your phone is connected to.
 
 `src-tauri/src/approvals.rs` makes the list. It only reads.
+
+## Review a Night shift job
+
+Open **Review changes** to compare a finished job side by side. **Show Git patch** switches
+to the unified diff. **Merge reviewed changes** is available only for a ready job with a
+complete text patch. Consilium checks the job details, patch and saved commit again. Inspect
+binary or truncated changes directly in Git. A moved branch stops the merge.
+
+## Review a proposal or trial
+
+In **Control Room → Proposed updates** or **Trial and measurement**, select **Review diff** on
+a finished branch. Compare the before and after columns, or select **Unified diff** to see the
+Git patch. The window shows which commit you are reviewing.
+
+On a branch ready to merge, **Ask to merge it** reads the patch again. A changed, unreadable,
+incomplete or binary patch cannot be submitted from this window. Review the branch directly if
+the preview cannot show it all. The request goes to chat for approval of the exact commits.
+Consilium checks the approved branch tip again and merges that exact commit. Closing the review sends no decision.

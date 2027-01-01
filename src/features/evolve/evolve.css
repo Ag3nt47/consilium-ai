@@ -22,3 +22,4 @@
 .evolve-steps li { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: var(--k-3); align-items: baseline; }
 .evolve-steps li > :first-child { justify-self: start; }
 @media (max-width: 640px) { .evolve-form { grid-template-columns: minmax(0, 1fr); } }
+.evolve-diff-raw { white-space: pre; overflow: auto; tab-size: 4; padding: var(--k-3); background: var(--k-well); font: var(--k-type-2)/1.5 var(--k-figures); }

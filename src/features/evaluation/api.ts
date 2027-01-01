@@ -19,9 +19,11 @@ export interface Progress { run: string; done: number; total: number; agent: str
 export interface View { running: Progress | null; rows: Row[]; compared: Compared[]; policies: Policy[]; newest: Outcome[]; left_out: { left_out: Record<string, string> } | null }
 export interface Plan { key: string; seed: number; agents: string[]; ways: Way[]; tasks: Record<string, number>; requests: number; most_requests: number; about_tokens: number }
 export interface Measured { name: string; messages: number; system_chars: number; transcript_chars: number; full_chars: number; build_us: number }
+interface PromptPerformance { median_us: number; builds_per_second: number | null; buffer_bytes: number }
+interface BenchmarkSummary { week: PromptPerformance | null; guards_held: number; guards_total: number }
 export interface Benchmark {
   newest: { ts: number; version: string; measured: Measured[]; guards: { name: string; held: boolean }[] } | null;
-  worse: string[]; history: [number, string, number][];
+  worse: string[]; history: [number, string, number, BenchmarkSummary?][];
 }
 export interface Made {
   format: "json" | "csv"; fields: { name: string; kind: string; optional: boolean }[];
@@ -68,7 +70,10 @@ const demoBenchmark: Benchmark = {
     ],
     guards: [{ name: "masks an API key", held: true }, { name: "masks a private key", held: true }, { name: "holds deleting a folder", held: true }, { name: "holds a downloaded script", held: true }],
   },
-  worse: [], history: [[Date.now() - 90_000_000, "demo", 74_900], [Date.now() - 3_600_000, "demo", 72_231]],
+  worse: [], history: [
+    [Date.now() - 90_000_000, "demo", 74_900, { week: null, guards_held: 4, guards_total: 4 }],
+    [Date.now() - 3_600_000, "demo", 72_231, { week: { median_us: 6400, builds_per_second: 155.7, buffer_bytes: 49152 }, guards_held: 4, guards_total: 4 }],
+  ],
 };
 export const benchmark = command<object, Benchmark>("prompt_bench_view", () => demoBenchmark);
 export const runBenchmark = command<object, Benchmark>("prompt_bench_run", () => demoBenchmark);

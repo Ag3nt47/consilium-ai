@@ -101,11 +101,17 @@ fn python(path: &str, text: &str, known: &Known) -> Vec<usize> {
     found
 }
 
-/// The files of the project and which uses which. Git names them, so what it ignores is left out.
+/// Build the dependency graph only from eligible source files. Apply project and
+/// generated-file exclusions before choosing the files to read or resolving imports.
 pub fn code(folder: &Path) -> Result<Code, String> {
-    let listed = crate::restore::git(folder, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+    let listed = crate::restore::index_paths(folder)
         .map_err(|_| "The map is made from the files Git knows, and this project is not a Git project.".to_string())?;
-    let mut paths: Vec<&str> = listed.split('\0').filter(|path| matches!(ending(path), "rs" | "py") || SCRIPTS.contains(&ending(path)))
+    let excluded = crate::project_ignore::index_filter(&crate::project_ignore::patterns(folder))
+        .map_err(|_| "The map could not apply the project's file exclusions.".to_string())?;
+    let mut paths: Vec<&str> = listed.split(|byte| *byte == 0)
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .filter(|path| !excluded.is_match(path))
+        .filter(|path| matches!(ending(path), "rs" | "py") || SCRIPTS.contains(&ending(path)))
         .filter(|path| !path.contains("node_modules/") && !path.contains(".min.") && !path.ends_with(".d.ts")).collect::<BTreeSet<_>>().into_iter().collect();
     let all = paths.len();
     // The files nearest the top are the ones a person knows.
@@ -206,6 +212,27 @@ mod tests {
         assert!(!code.files.iter().any(|file| file.path.contains("hidden")));
         assert_eq!(code.files.iter().find(|file| file.path == "src/main.tsx").unwrap().lines, 5);
         assert!(super::code(&crate::test_support::temp("no-git").0).unwrap_err().contains("not a Git project"));
+    }
+
+    #[test]
+    fn project_and_generated_exclusions_apply_to_files_and_edges_on_each_scan() {
+        let dir = project(&[
+            (".gitattributes", "src/generated.ts linguist-generated\n"),
+            (".consilium/ignore", "src/**/draft?.ts\n/private/\n"),
+            ("src/main.ts", "import './generated'; import './deep/draft1'; import '../private/x'; import './kept';"),
+            ("src/generated.ts", "import './kept';"),
+            ("src/deep/draft1.ts", "import '../kept';"),
+            ("private/x.ts", "import '../src/main';"),
+            ("src/kept.ts", ""),
+        ]);
+        crate::restore::git(&dir.0, &["add", "src/generated.ts", "private/x.ts"]).unwrap();
+        let first = code(&dir.0).unwrap();
+        assert_eq!(first.files.len(), 2);
+        assert_eq!(pairs(&first), ["src/main.ts src/kept.ts"]);
+        std::fs::write(dir.0.join(".consilium/ignore"), "kept.ts\n").unwrap();
+        let next = code(&dir.0).unwrap();
+        assert_eq!(next.files.len(), 3);
+        assert_eq!(pairs(&next), ["private/x.ts src/main.ts", "src/main.ts private/x.ts", "src/main.ts src/deep/draft1.ts"]);
     }
 
     #[test]

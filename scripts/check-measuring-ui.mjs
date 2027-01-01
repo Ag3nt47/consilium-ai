@@ -15,7 +15,7 @@ const cacheDir = await mkdtemp(join(tmpdir(), "consilium-measuring-"));
 const server = await createServer({ cacheDir, logLevel: "error", server: { host: "127.0.0.1", port: Number(process.env.PORT ?? 0), strictPort: false, hmr: false } });
 await server.listen();
 const base = `http://127.0.0.1:${server.httpServer.address().port}/`;
-const browser = await chromium.launch();
+const browser = await chromium.launch({ executablePath: process.env.CONSILIUM_CHROMIUM });
 const errors = [];
 
 async function open(theme, query, size = { width: 1280, height: 860 }) {
@@ -103,7 +103,13 @@ const TOURS = {
     await dialog.getByText("Answers", { exact: true }).waitFor();
     await look("votes");
     await tab(dialog, "Decisions");
-    assert.equal(await dialog.locator(".measure-list > li").count(), 3);
+    const decisions = dialog.locator(".measure-list > li");
+    assert.equal(await decisions.count(), 5);
+    for (const reason of ["The completion check", "The local model needed help"]) {
+      const decision = decisions.filter({ hasText: reason });
+      assert.equal(await decision.getByRole("button", { name: "Scorecard" }).count(), 1);
+    }
+    assert.equal(await decisions.filter({ hasText: "tokens in 24 hours" }).getByRole("button", { name: "Scorecard" }).count(), 0);
     await look("decisions");
   },
   limits: async ({ dialog, look }) => {

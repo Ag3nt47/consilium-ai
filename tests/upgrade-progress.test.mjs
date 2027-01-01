@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { parseUpgradeFollowUps, parseUpgradeProgress, upgradeTaskTitle, upgradeQueue, upgradeTotals } from "../src/upgrade-progress.mjs";
+import { parseUpgradeFollowUps, parseUpgradeProgress, parseUpgradeReviews, upgradeTaskTitle, upgradeQueue, upgradeTotals } from "../src/upgrade-progress.mjs";
 
 function documentSection(number, status = "✅") {
   return `## Document ${number}: Blueprint ${number}\n\n| Item | Status | Notes |\n|---|---|---|\n| Example | ${status} | |\n`;
@@ -99,4 +99,33 @@ test("board links respect the document, preserve previously claimed tasks and ne
   assert.equal(upgradeQueue(docs[1], [{ title: "example", owner: "test" }])[0].task.owner, "test");
   assert.equal(upgradeTotals(docs).verified, 0);
   assert.equal(upgradeTotals(docs).building, 7);
+});
+
+test("older review checks stay separate, retain stable names and never forward private notes", () => {
+  const review = "## Rule books for local AIs\n| Item | State | Note |\n|---|---|---|\n| Ask before sending | 🟡 | private memo |\n| Removed | Retired | |\n| Done | ✅ | |\n";
+  const ledger = requiredNumbers.map((n) => documentSection(n)).join("\n") + review +
+    "## Other\n| Ignored | 🟡 | |\n## Next steps found while building\n| Follow-up | 🟡 | |\n";
+  const sections = parseUpgradeReviews(ledger);
+  assert.equal(sections.length, 1);
+  assert.equal(sections[0].total, 2);
+  assert.equal(sections[0].excluded, 1);
+  assert.equal(sections[0].done, 1);
+  assert.deepEqual(sections[0].remaining, [{ title: "Ask before sending", status: "Partly verified" }]);
+  const key = "Consilium · Rule books · Ask before sending";
+  assert.equal(upgradeQueue(sections[0], [{ title: key, id: 42 }])[0].task.id, 42);
+  assert.equal(upgradeTotals(parseUpgradeProgress(ledger)).total, 7);
+  assert.equal(parseUpgradeFollowUps(ledger).length, 1);
+  assert.throws(() => parseUpgradeReviews(review + review), /Repeated document/);
+});
+
+test("all open review entries are stageable without colliding with document entries", () => {
+  const ledger = readFileSync(new URL("../docs/UPGRADE_STATUS.md", import.meta.url), "utf8");
+  const reviews = parseUpgradeReviews(ledger);
+  assert.equal(reviews.length, 7);
+  const all = [...parseUpgradeProgress(ledger), ...reviews];
+  const ids = all.flatMap((doc) => upgradeQueue(doc, []).map(({ key }) => key?.toLowerCase()));
+  assert.ok(ids.every((key) => key && [...key].length <= 140));
+  assert.equal(new Set(ids).size, ids.length);
+  const signal = all.find((doc) => doc.number === "2").remaining.find((item) => item.title.startsWith("Signal phone bridge"));
+  assert.equal(signal?.status, "Partly verified", "phone approval still needs a real round trip");
 });

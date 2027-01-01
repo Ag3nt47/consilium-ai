@@ -19,6 +19,10 @@ const TOO_FEW_SENTENCE = "Too few to say";
 export const FAIRNESS =
   "Different AIs are given different work, so these figures are not a fair ranking: compare them within one project, and read a share together with the number of tasks behind it.";
 
+export const TASK_KINDS = Object.freeze({
+  all: "All tasks", code: "Code", data: "Data", reason: "Reasoning", writing: "Writing", general: "Other", unknown: "Unavailable",
+});
+
 /** The windows the person can choose, shortest first. `words` reads on from "… finished 3 tasks". */
 export const WINDOWS = [
   { id: "today", label: "Today", days: 1, words: "today" },
@@ -80,12 +84,15 @@ export function compact(value) {
  * than the minimum of samples; the counts beside it are always given, so the window can say how
  * many there were.
  */
-export function scoreRow(facts) {
+export function scoreRow(facts, taskKind = "all") {
   const f = facts && typeof facts === "object" ? facts : {};
   const waits = numbers(f.waits_ms);
   const speeds = numbers(f.speeds).filter((speed) => speed > 0);
-  const taken = count(f.tasks_taken);
-  const finished = Math.min(taken, count(f.tasks_finished));
+  // Only board notes can be matched to task numbers. Other measurements cover the entire window.
+  const filtered = taskKind !== "all" && Object.hasOwn(TASK_KINDS, taskKind);
+  const tasks = filtered ? f.task_kinds?.[taskKind] ?? (taskKind === "unknown" && !f.task_kinds ? f : {}) : f;
+  const taken = count(tasks.tasks_taken);
+  const finished = Math.min(taken, count(tasks.tasks_finished));
   const [succeeded, failed, unknown] = [count(f.commands_succeeded), count(f.commands_failed), count(f.commands_unknown)];
   // A share of failures is taken over the boxes whose ending is known.
   const judged = succeeded + failed;
@@ -103,9 +110,9 @@ export function scoreRow(facts) {
     tokenTurns: count(f.token_turns),
     tasksTaken: taken,
     tasksFinished: finished,
-    tasksHandedOn: count(f.tasks_handed_on),
-    tasksBlocked: count(f.tasks_blocked),
-    tasksReopened: count(f.tasks_reopened),
+    tasksHandedOn: count(tasks.tasks_handed_on),
+    tasksBlocked: count(tasks.tasks_blocked),
+    tasksReopened: count(tasks.tasks_reopened),
     finishedShare: enough(taken) ? finished / taken : null,
     commandsRun: judged + unknown,
     commandsJudged: judged,
@@ -128,11 +135,11 @@ export function scoreRow(facts) {
  * A row for each member of the council, in the council's order, whether or not anything is
  * recorded for it, and the ids of AIs that have records but are not in this council.
  */
-export function scoreRows(facts, memberIds) {
+export function scoreRows(facts, memberIds, taskKind = "all") {
   const all = (Array.isArray(facts) ? facts : []).filter((item) => item && typeof item === "object");
   const members = Array.isArray(memberIds) ? memberIds.map(String) : [];
   return {
-    rows: members.map((id) => scoreRow(all.find((item) => item.agent === id) ?? { agent: id })),
+    rows: members.map((id) => scoreRow(all.find((item) => item.agent === id) ?? { agent: id }, taskKind)),
     others: all.map((item) => String(item.agent)).filter((id) => !members.includes(id)).sort(),
   };
 }
@@ -282,14 +289,16 @@ export function summaryLines(row, displayName) {
  * each AI of the council, the suggestion and what the figures do and do not mean. It holds
  * counts only: no message, no request and no folder path.
  */
-export function summaryText(report, { memberIds = [], names = {}, scope = "all", window = "7d" } = {}) {
+export function summaryText(report, { memberIds = [], names = {}, scope = "all", window = "7d", taskKind = "all" } = {}) {
   if (!report || typeof report !== "object") return "Consilium scorecard: nothing was read.";
   const project = scope === "project" && report.project ? report.project : null;
-  const { rows, others } = scoreRows(project ? report.here : report.overall, memberIds);
+  const { rows, others } = scoreRows(project ? report.here : report.overall, memberIds, taskKind);
   const what = project ? `conversations in the project ${project}` : "every conversation on this computer";
   const read = report.read ?? {};
   const lines = [
     `Consilium scorecard: ${what}, ${stamp(report.from)} to ${stamp(report.to)}.`,
+    ...(taskKind !== "all" && Object.hasOwn(TASK_KINDS, taskKind)
+      ? [`Only task counts and completion comparisons are filtered to “${TASK_KINDS[taskKind]}”, estimated from current board titles.`] : []),
     `Built on this computer from ${plural(count(read.conversations), "conversation")}, ${plural(count(read.cloud_turns), "timed cloud turn")} and ${plural(count(read.local_turns), "logged local turn")}.`,
     `A share or a typical time is given for ${MIN_SAMPLES} samples or more (${MIN_TAIL_SAMPLES} for the slow end); below that it reads "${TOO_FEW}".`,
     "No cost is shown: Consilium holds no price for any AI.",

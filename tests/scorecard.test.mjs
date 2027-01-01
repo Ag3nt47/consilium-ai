@@ -19,6 +19,34 @@ const facts = (agent, over = {}) => ({
 const seconds = (...values) => values.map((value) => value * 1000);
 const names = { claude: "Claude", gemini: "Gemini", gpt: "ChatGPT", qwen: "Qwen Coder", grok: "Grok" };
 
+test("task kind narrows task counts and comparisons, keeping other measurements and sample limits intact", () => {
+  const overall = [facts("gpt", { tasks_taken: 10, tasks_finished: 8, tasks_blocked: 1, tasks_handed_on: 1, tasks_reopened: 1,
+    answered: 11, commands_succeeded: 12, output_tokens: 920, waits_ms: seconds(1, 2, 3, 4, 5),
+    task_kinds: {
+      code: { tasks_taken: 6, tasks_finished: 5, tasks_handed_on: 1 },
+      data: { tasks_taken: 4, tasks_finished: 3, tasks_blocked: 1, tasks_reopened: 1 },
+    } })];
+  const memberIds = ["gpt"];
+  const [code] = scoreRows(overall, memberIds, "code").rows;
+  assert.deepEqual([code.tasksTaken, code.tasksFinished, code.tasksHandedOn, code.tasksBlocked, code.tasksReopened], [6, 5, 1, 0, 0]);
+  assert.deepEqual([code.answered, code.commandsRun, code.outputTokens, code.typicalWait], [11, 12, 920, 3000]);
+  assert.equal(code.finishedShare, 5 / 6);
+  const data = scoreRow(overall[0], "data");
+  assert.deepEqual([data.finishedShare, data.tasksBlocked, data.tasksReopened, data.tasksHandedOn], [null, 1, 1, 0]);
+  assert.equal(scoreRow(overall[0], "writing").tasksTaken, 0);
+  assert.equal(scoreRow(overall[0]).tasksTaken, 10);
+  const older = facts("gpt", { tasks_taken: 7 });
+  assert.equal(scoreRow(older, "unknown").tasksTaken, 7);
+  assert.equal(scoreRow(older, "code").tasksTaken, 0);
+  const report = { overall, here: [older], project: "guide", from: 1, to: 2 };
+  const copied = summaryText(report, { names, memberIds, taskKind: "code" });
+  assert.match(copied, /filtered to “Code”/);
+  assert.match(copied, /ChatGPT finished 5 of the 6 tasks/);
+  assert.doesNotMatch(copied, /8 of 10/);
+  assert.doesNotMatch(summaryText(report, { names, memberIds, scope: "project", taskKind: "code" }), /ChatGPT finished/);
+  assert.equal(summaryText(report, { names, memberIds, taskKind: "__proto__" }), summaryText(report, { names, memberIds }));
+});
+
 test("a window is whole days of this computer's time, and an unknown one is the week", () => {
   assert.deepEqual(WINDOWS.map((window) => [window.id, window.label, window.days]), [["today", "Today", 1], ["7d", "7 days", 7], ["30d", "30 days", 30]]);
   const now = new Date(2026, 11, 25, 15, 30, 12).getTime();

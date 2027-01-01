@@ -26,6 +26,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+#[path = "ai_onboarding_choices.rs"]
+mod choices;
+#[path = "ai_onboarding_project.rs"]
+pub(crate) mod project;
+
 pub const SWITCH: &str = "ai_onboarding";
 const CHANGED: &str = "ai_onboarding/changed";
 pub const EVERY: Duration = Duration::from_secs(15);
@@ -58,6 +63,12 @@ pub struct Profile {
     pub holds: usize,
     /// Whether it is given the briefing.
     pub briefing: bool,
+    /// Bundled skill and read-only helper IDs chosen for this model.
+    #[serde(default)]
+    pub preferred: Vec<String>,
+    /// Digest only. Rechecking, including the same model, requires fresh consent.
+    #[serde(default)]
+    pub project_mark: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -240,6 +251,7 @@ async fn onboard(engine: &Arc<Engine>, id: &str) -> Result<Profile, String> {
     let agent = agents::by_id(id).ok_or("There is no such AI.")?;
     if let Some(why) = hindered(engine, agent) { return Err(why); }
     let _one = Asking::start(id).ok_or_else(|| format!("{} is being asked already.", agent.name))?;
+    let model = engine.config.model(id).unwrap_or_default();
     engine.ui.signal(CHANGED, &json!({ "asking": id }));
     // A local model's window is known to the program that runs it; half of it is left for the rest.
     let window = match agents::provider_of(agent) { Some(provider) => crate::apiagent::routed_local_window(agent.id, provider).await, None => None };
@@ -263,12 +275,17 @@ async fn onboard(engine: &Arc<Engine>, id: &str) -> Result<Profile, String> {
         }
     }).await;
     if !crate::features::is_on(&engine.data, SWITCH) { return Err("Onboarding was switched off, so nothing was kept.".into()); }
-    let profile = Profile { agent: id.into(), at: crate::store::now_ms(), model: engine.config.model(id).unwrap_or_default(), checks, stopped, holds, briefing: true };
+    if engine.config.model(id).unwrap_or_default() != model { return Err("The selected model changed during the check. Ask it again.".into()); }
+    let profile = Profile { agent: id.into(), at: crate::store::now_ms(), model, checks, stopped, holds, briefing: true, preferred: Vec::new(), project_mark: None };
     keep(engine, profile)
 }
 
-fn keep(engine: &Engine, profile: Profile) -> Result<Profile, String> {
+fn keep(engine: &Engine, mut profile: Profile) -> Result<Profile, String> {
     let kept = change(&engine.data, |all| {
+        if let Some(previous) = all.profiles.get(&profile.agent).filter(|p| p.model == profile.model) {
+            profile.preferred.clone_from(&previous.preferred);
+            profile.briefing = previous.briefing;
+        }
         // One that could not be asked to the end goes on waiting.
         if profile.stopped.is_none() { all.waiting.retain(|id| *id != profile.agent); }
         all.profiles.insert(profile.agent.clone(), profile.clone());
@@ -295,10 +312,15 @@ pub fn coaching(ask: &Ask) -> String {
     let Some(profile) = all.profiles.get(ask.agent.id) else { return String::new() };
     if another_model(ask, profile) { return String::new() }
     let mut lines = Vec::new();
-    if failed(profile, "instructions") { lines.push("Read the instructions to their end before you answer. When a form is asked for, give exactly that and nothing round it."); }
+    if failed(profile, "instructions") { lines.push("Read all instructions. Give exactly the requested format and nothing else."); }
     if failed(profile, "commands") { lines.push("A command only counts in one closed fence that starts with ```bash or ```powershell. One fence for one step."); }
     if failed(profile, "long") { lines.push("Long texts slip from you. Go by the newest messages, and ask for a file again before you quote it."); }
-    if lines.is_empty() { String::new() } else { format!("\n\nWHAT YOU HAVE TO MIND\nConsilium saw this when it checked you:\n- {}", lines.join("\n- ")) }
+    let mut out = if lines.is_empty() { String::new() } else { format!("\n\nWHAT YOU HAVE TO MIND\nConsilium saw this when it checked you:\n- {}", lines.join("\n- ")) };
+    if !profile.preferred.is_empty() && !ask.reviewing && !crate::peer_sync::is_mirror(ask.conversation) {
+        let tools = ask.workspace.is_some() && agents::prompt_access(ask.agent.kind, ask.access) != Access::Chat;
+        out.push_str(&choices::prompt(profile, tools));
+    }
+    out
 }
 
 /// How much of the briefing an AI is given: a tenth of what it was seen to hold.
@@ -392,14 +414,22 @@ pub async fn ai_onboarding_start(state: tauri::State<'_, crate::AppState>, agent
 #[tauri::command]
 pub async fn ai_onboarding_change(
     state: tauri::State<'_, crate::AppState>, agent: String, act: String, on: Option<bool>,
-    skills: Option<crate::skill_vault::Selection>,
+    skills: Option<crate::skill_vault::Selection>, choice: Option<String>, at: Option<u64>,
 ) -> Result<(), String> {
     let engine = state.engine.clone();
     crate::ui_request::blocking(move || {
+        if act == "prefer" && (!crate::features::is_on(&engine.data, SWITCH) || !engine.config.regular().members.contains(&agent)) {
+            return Err("Enable onboarding and choose a current member.".into());
+        }
         match act.as_str() {
             "skills" => crate::skill_vault::choose(&engine, &agent, Some(skills.ok_or("Choose the skills to save.")?))?,
             "reset-skills" => crate::skill_vault::choose(&engine, &agent, None)?,
             _ => change(&engine.data, |all| match act.as_str() {
+                "prefer" => {
+                    let profile = all.profiles.get_mut(&agent).ok_or("It was not asked yet.")?;
+                    let model = engine.config.model(&agent).unwrap_or_default();
+                    choices::set(profile, at.ok_or("Choose a checked model.")?, &model, choice.as_deref().ok_or("Choose a skill or tool.")?, on.ok_or("Choose on or off.")?)
+                }
                 "briefing" => all.profiles.get_mut(&agent).map(|profile| profile.briefing = on.unwrap_or(true)).ok_or("It was not asked yet."),
                 "skip" => { all.waiting.retain(|id| *id != agent); Ok(()) }
                 "forget" => { all.profiles.remove(&agent); Ok(()) }
