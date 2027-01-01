@@ -96,6 +96,8 @@ mod tests {
             eprintln!("left out: set CONSILIUM_TEST_CREDENTIAL_STORE=1 to try {} for real", system::NAME);
             return;
         }
+        #[cfg(target_os = "macos")]
+        let _keychain = system::disposable::create();
         let id = format!("test-{}", uuid::Uuid::new_v4());
         let service = "Consilium test";
         assert!(system::load(service, &id).unwrap().is_none());
@@ -106,5 +108,6 @@ mod tests {
         system::remove(service, &id).unwrap();
         assert!(system::load(service, &id).unwrap().is_none());
         system::remove(service, &id).unwrap();
+        println!("Verified native credential store: {}", system::NAME);
     }
 }

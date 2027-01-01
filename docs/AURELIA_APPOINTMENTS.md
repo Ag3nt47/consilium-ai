@@ -19,3 +19,9 @@ The accepted appointment descriptor is `window-entities` with an approved `READ_
 Run `node scripts/check-aurelia-provider.mjs path/to/consilium` against a local build. The check starts two fresh children with synthetic fixtures. It tests denied and expired decisions, incompatible descriptors, changed content, three cards, repeat delivery, clean shutdown and a new session.
 
 On Linux the isolated provider passed 19 Rust tests and Clippy. Four additional child processes exercised simultaneous sessions, one-second expiry, a refused deadline extension and a new decision after reconnecting. These runs used the provider code in a standalone executable. An installed HUD, a live Council handoff and a matched Windows and macOS trial remain open. The separate [scene interface](AURELIA_SCENES.md) handles AI-written presentations.
+
+The same checker also passed against the [installed Linux 0.6.22 executable](INSTALLED_MODEL_TRIAL.md).
+Two real provider processes handled synthetic grants, refused expired and changed
+records, returned the three expected cards and closed on EOF. The second process
+rejected the first instance's grant. This exercises the packaged Consilium endpoint.
+Choosing that provider and handling its loss in the installed Aurelia app remain open.

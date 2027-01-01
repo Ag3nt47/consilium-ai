@@ -110,6 +110,16 @@ jobs:
       - name: Tests
         working-directory: src-tauri
         run: cargo test --locked
+      - name: Verify native credential storage with a disposable test item
+        if: runner.os == 'macOS' || runner.os == 'Windows'
+        working-directory: src-tauri
+        shell: bash
+        env:
+          CONSILIUM_TEST_CREDENTIAL_STORE: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib vault::os::tests::the_real_store_keeps_changes_and_forgets_a_key -- --exact --nocapture | tee credential-store-check.log
+          grep -F 'Verified native credential store:' credential-store-check.log
       - name: Verify Windows material exports reject actual file symbolic links
         if: runner.os == 'Windows'
         working-directory: src-tauri

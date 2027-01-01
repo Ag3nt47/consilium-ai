@@ -104,6 +104,12 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.24
+
+- [Installed semantic search and retrieval](docs/INSTALLED_MODEL_TRIAL.md), [scoped Git prompt](docs/SCOPED_DIFF_TRIAL.md) and [mentor handoff](docs/MENTOR_DESKTOP_TRIAL.md) evidence.
+- Correct duplicate Windows tool paths and vault lock release, retain screenshot redactions and discard stale custom-model scans.
+- Show incomplete meaning search, shared token forecasts, complete release timing comparisons and stageable Settings follow-ups.
+
 ### New in 0.6.23
 
 - Improve quick-summon draft receipts, PeerLink reconnect evidence and Aurelia socket recovery.
@@ -509,16 +515,16 @@ Changing from one connection to another when a cable is pulled has only been tes
 - **Tidy.** Split the 958 kB main bundle further and the 3.5 MB outline worker into lazy chunks, and cache the runbook index.
 
 <!-- upgrade-progress:start -->
-The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **35 of 123 items verified**. The 88 remaining include 69 partly verified, 18 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
+The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **39 of 123 items verified**. The 84 remaining include 65 partly verified, 18 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
 
 | Plan | Verified | Remaining | Excluded |
 |---|---:|---:|---:|
-| 1. Consilium Upgrade Overhaul | 31% (19/61) | 42 | 2 |
+| 1. Consilium Upgrade Overhaul | 34% (21/61) | 40 | 2 |
 | 2. 2nd consilium update | 39% (7/18) | 11 | 0 |
 | 3. 3rd update | 43% (6/14) | 8 | 0 |
-| 4. Consilium app improvements | 0% (0/9) | 9 | 0 |
+| 4. Consilium app improvements | 11% (1/9) | 8 | 0 |
 | 5. Off-line AI development | 0% (0/6) | 6 | 0 |
-| 6. Fourth consilium update (1) | 0% (0/5) | 5 | 0 |
+| 6. Fourth consilium update (1) | 20% (1/5) | 4 | 0 |
 | 7. Aurelia | 30% (3/10) | 7 | 0 |
 <!-- upgrade-progress:end -->
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { costAt, nextEstimate, parseLimits, showCost } from "../src/features/spend-limits/cost.mjs";
+import { costAt, nextEstimate, parseLimits, sharedTokenWarning, showCost } from "../src/features/spend-limits/cost.mjs";
 
 const parse = (fields) => parseLimits({ all: "", money: "", each: {}, read: {}, written: {}, ...fields }, (id) => id.toUpperCase());
 const reply = (money, others) => ({ money, local: false, over: null, read: 200, written: 350, from_answers: 4, ...others });
@@ -18,6 +18,30 @@ test("estimates exclude local models and only exclude over-limit AIs while limit
   assert.equal(nextEstimate([held, local], true), "");
   assert.match(nextEstimate([held, local, reply(0.5)], true), /one cloud AI at saved prices is 0.50/);
   assert.match(nextEstimate([held, local, reply(0.5)], false), /2 of 2 cloud AIs at saved prices is 2.50/);
+});
+
+test("one answer per cloud AI can reach the shared cap even if each answer fits alone", () => {
+  const rows = [reply(null), reply(null)];
+  assert.equal(sharedTokenWarning(rows, true, 899, 2000), "");
+  assert.equal(sharedTokenWarning(rows, true, 900, 2000),
+    "The next replies could reach the shared 24-hour limit. Estimated use is 1,100 tokens with 1,100 left.");
+  assert.match(sharedTokenWarning(rows, true, 1000, 2000), /1,100 tokens with 1,000 left/);
+});
+
+test("only eligible cloud AIs count and missing token history stays visible", () => {
+  const excluded = [reply(1, { local: true }), reply(2, { over: "Limit reached" })];
+  const unknown = [reply(1, { from_answers: 0 }), reply(1, { read: null }), reply(1, { written: null })];
+  const rows = [...excluded, ...unknown, reply(null, { read: 0 })];
+  assert.equal(sharedTokenWarning(rows, true, 649, 1000), "");
+  assert.equal(sharedTokenWarning(rows, true, 650, 1000),
+    "The next replies could reach the shared 24-hour limit. Estimated use is 350 tokens with 350 left. Estimates cover 1 of 4 eligible cloud AIs.");
+  assert.equal(sharedTokenWarning([...excluded, ...unknown], true, 999, 1000), "");
+});
+
+test("no forecast warning when limits are off, unset or already reached", () => {
+  const rows = [reply(1)];
+  assert.equal(sharedTokenWarning(rows, false, 800, 1000), "");
+  for (const limit of [null, 800, 799]) assert.equal(sharedTokenWarning(rows, true, 800, limit), "");
 });
 
 test("read and written prices are per million, zero stays visible and small positive costs never display as free", () => {

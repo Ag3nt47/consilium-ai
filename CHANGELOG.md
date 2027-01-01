@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.24
+
+- Verify installed Linux semantic conversation search and project retrieval with a real embedding model, and scoped prompts and mentor handoff with a real local model.
+- Correct Windows tool lookup when multiple executables are on PATH; release saved-skill vault locks explicitly even when a child retains a handle.
+- Report incomplete meaning-search coverage, preserve screenshot redactions across screens and ignore stale model probes after endpoint changes.
+- Warn about estimated combined token usage, compare release timing only for complete builds and stage unfinished Settings follow-ups.
+- Reject Bluetooth bond success before confirmation and require a disposable native macOS credential-store round-trip check.
+
 ## 0.6.23
 
 - Retry a floating note by offer identity, preserving intentional duplicate notes, unrelated drafts and composition.

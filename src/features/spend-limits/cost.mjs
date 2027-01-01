@@ -1,4 +1,4 @@
-import { typedMoney, typedNumber } from "../measuring/figures.mjs";
+import { amount, typedMoney, typedNumber } from "../measuring/figures.mjs";
 
 function tokens(text, label) {
   const value = typedNumber(text);
@@ -45,9 +45,25 @@ export function costAt(usage, price) {
   return (usage.read * price.read + usage.written * price.written) / 1_000_000;
 }
 
+function eligibleCloud(rows, enabled) {
+  return rows.filter((row) => !row.local && !(enabled && row.over));
+}
+
+/** Compare the panel's one-reply-per-AI forecast with the saved shared cap, even without prices. */
+export function sharedTokenWarning(rows, enabled, used, limit) {
+  if (!enabled || limit === null || used >= limit) return "";
+  const eligible = eligibleCloud(rows, enabled);
+  const known = eligible.filter((row) => row.from_answers > 0 && Number.isFinite(row.read) && Number.isFinite(row.written));
+  const tokens = known.reduce((sum, row) => sum + row.read + row.written, 0);
+  const left = limit - used;
+  if (tokens < left) return "";
+  const coverage = known.length === eligible.length ? "" : ` Estimates cover ${known.length} of ${eligible.length} eligible cloud AIs.`;
+  return `The next replies could reach the shared 24-hour limit. Estimated use is ${amount(tokens)} tokens with ${amount(left)} left.${coverage}`;
+}
+
 /** Keep the engine's estimates. A missing price or history is not a zero-cost reply. */
 export function nextEstimate(rows, enabled) {
-  const eligible = rows.filter((row) => !row.local && !(enabled && row.over));
+  const eligible = eligibleCloud(rows, enabled);
   const known = eligible.filter((row) => row.from_answers > 0 && Number.isFinite(row.money) && row.money >= 0);
   if (!eligible.length) return "";
   if (!known.length) return "No cost estimate yet. Each estimate needs saved prices and a previous answer with token counts.";

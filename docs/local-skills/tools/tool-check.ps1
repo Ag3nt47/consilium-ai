@@ -18,50 +18,56 @@ function Get-ToolVersion([string]$Path, [string]$Flag) {
   # Leave time for startup and cleanup inside the installed check's 30-second limit.
   $budget = [Math]::Min(2000, 20000 - [int]$clock.ElapsedMilliseconds)
   if ($budget -le 0) { return "<not checked: time limit>" }
-  $base = Join-Path ([IO.Path]::GetTempPath()) ("consilium-tool-" + [Guid]::NewGuid().ToString("N"))
-  $stdoutPath = "$base.out"
-  $stderrPath = "$base.err"
-  $file = $Path
-  $arguments = $Flag
-  $process = $null
+  $process = [Diagnostics.Process]::new()
   try {
-    # Start-Process with redirected files is available in Windows PowerShell 5.1 and avoids
-    # both ArgumentList (PowerShell 7 only) and pipe back-pressure from noisy tools.
+    $info = $process.StartInfo
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    # Windows PowerShell 5.1 uses .NET Framework. Arguments is a single fixed
+    # flag from the table above. A batch launcher (such as npm.cmd) needs cmd.
+    $info.FileName = $Path
+    $info.Arguments = $Flag
     if ([IO.Path]::GetExtension($Path) -in @(".cmd", ".bat")) {
-      $file = [IO.Path]::Combine([Environment]::SystemDirectory, "cmd.exe")
-      $arguments = '/d /v:off /s /c ""' + $Path + '" ' + $Flag + '"'
+      $info.FileName = [IO.Path]::Combine([Environment]::SystemDirectory, "cmd.exe")
+      $info.EnvironmentVariables["CONSILIUM_TOOL_PATH"] = $Path
+      $info.Arguments = '/d /v:off /s /c ""%CONSILIUM_TOOL_PATH%" ' + $Flag + '"'
     }
-    $process = Start-Process -FilePath $file -ArgumentList $arguments -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -WindowStyle Hidden -PassThru
+    if (-not $process.Start()) { return "<failed to start>" }
+    $process.StandardInput.Close()
+    # Either pipe can fill before exit. A lingering helper may also inherit a
+    # pipe, so never wait indefinitely for its end after the parent has exited.
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
     if (-not $process.WaitForExit($budget)) {
-      if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
-        & taskkill.exe /PID $process.Id /T /F 2>$null | Out-Null
-      } else {
-        try { $process.Kill() } catch { }
-      }
+      try { $process.Kill() } catch { }
       [void]$process.WaitForExit(250)
       return "<timed out>"
     }
-    $output = ""
-    if (Test-Path -LiteralPath $stdoutPath) { $output += [IO.File]::ReadAllText($stdoutPath) }
-    if (Test-Path -LiteralPath $stderrPath) { $output += [Environment]::NewLine + [IO.File]::ReadAllText($stderrPath) }
-    foreach ($line in ($output -split "\r?\n")) {
+    if (-not $stdout.Wait(250) -or -not $stderr.Wait(250)) { return "<output timed out>" }
+    foreach ($line in (($stdout.Result + "`n" + $stderr.Result) -split "\r?\n")) {
       if ($line -and $line -notmatch "^Picked up") { return $line }
     }
     return "<no version reported>"
   } catch {
     return "<failed to read version>"
   } finally {
-    if ($process) { $process.Dispose() }
-    Remove-Item -LiteralPath @($stdoutPath, $stderrPath) -Force -ErrorAction SilentlyContinue
+    $process.Dispose()
   }
 }
+
 foreach ($tool in $tools) {
   $name = $tool[0]
   if ($clock.ElapsedMilliseconds -ge 20000) {
     $unchecked += $name
     continue
   }
-  $program = Get-Command -Name $name -CommandType Application -ErrorAction SilentlyContinue
+  # An explicit Application lookup can return every matching executable on PATH.
+  # Select the first one, as a normal invocation does, rather than passing an
+  # array of paths to ProcessStartInfo.FileName.
+  $program = Get-Command -Name $name -CommandType Application -ErrorAction SilentlyContinue -TotalCount 1
   if ($program) {
     $version = Get-ToolVersion $program.Path $tool[1]
     if ($version.Length -gt 70) { $version = $version.Substring(0, 70) }

@@ -171,15 +171,14 @@ fn kept_texts(data: &Path, all: &[Skill]) -> HashSet<PathBuf> {
     }).collect()
 }
 
-fn vault_lock(data: &Path) -> Result<std::fs::File, String> {
+fn vault_lock(data: &Path) -> Result<crate::saved::WriteLease, String> {
     let dir = folder(data);
     std::fs::create_dir_all(dir.join("texts")).map_err(|e| format!("The vault could not be saved: {e}"))?;
     // The desktop and CLI share the vault. Its manifest is replaced on each commit,
     // so lock a separate file from before the read through pruning and indexing.
     let lock = std::fs::File::options().read(true).write(true).create(true).truncate(false)
         .open(dir.join("vault.lock")).map_err(|e| format!("The vault could not be opened: {e}"))?;
-    lock.lock().map_err(|e| format!("The vault could not be locked: {e}"))?;
-    Ok(lock)
+    crate::saved::WriteLease::lock(lock).map_err(|e| format!("The vault could not be locked: {e}"))
 }
 
 fn change<T>(data: &Path, act: impl FnOnce(&mut Vec<Skill>) -> Result<T, String>) -> Result<T, String> {

@@ -129,3 +129,29 @@ test("all open review entries are stageable without colliding with document entr
   const signal = all.find((doc) => doc.number === "2").remaining.find((item) => item.title.startsWith("Signal phone bridge"));
   assert.equal(signal?.status, "Partly verified", "phone approval still needs a real round trip");
 });
+
+test("Settings makes open follow-ups stageable with the same stable board keys as document tasks", () => {
+  const ledger = requiredNumbers.map((n) => documentSection(n)).join("\n") + [
+    "## Next steps found while building (2026-12-31)",
+    "| Item | Status | Notes |", "|---|---|---|",
+    "| HUD retry | 🟡 | needs a desktop trial |",
+    "| Provider contract | ✅ | verified in tests |",
+    "| Tool Center | ⏭ | signed release evidence remains |",
+  ].join("\n");
+  const followUps = parseUpgradeFollowUps(ledger);
+  const open = followUps.filter(({ status }) => status !== "Verified" && status !== "Excluded");
+  const plan = { number: "follow-ups", title: "Follow-up tasks", remaining: open };
+  const rows = upgradeQueue(plan, []);
+  assert.deepEqual(rows.map(({ title, status }) => ({ title, status })), [
+    { title: "HUD retry", status: "Partly verified" },
+    { title: "Tool Center", status: "Next" },
+  ]);
+  assert.deepEqual(rows.map(({ key }) => key), [
+    "Consilium · follow-ups · HUD retry",
+    "Consilium · follow-ups · Tool Center",
+  ]);
+  const ui = readFileSync(new URL("../src/UpgradeProgress.tsx", import.meta.url), "utf8");
+  assert.match(ui, /const followUpDocument =/);
+  assert.match(ui, /<UpgradeQueue doc={followUpDocument} conversation={conversation} \/>/);
+  assert.doesNotMatch(ui, /followUps\.map\(/);
+});

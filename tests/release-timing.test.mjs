@@ -28,6 +28,7 @@ test("a release says how long it waited, what was built last, and how long the o
 
 test("a second attempt claims no time it cannot know", () => {
   const found = releaseRun(run(2, 30, { attempt: 2, runner: "macos-26" }));
+  assert.equal(found.slowest, null);
   assert.deepEqual([found.waited, found.build, found.total, found.heldUp], [null, null, null, null]);
   assert.equal(found.builds.length, 3, "its builds still count as builds");
   const carried = { ...run(3, 30), jobs: [build("windows-latest", "windows-latest", 5, 20, { asked: 90 })] };
@@ -105,4 +106,33 @@ test("retries, missing platforms and reversed clocks cannot establish a verifica
   const sample = checkedRun();
   sample.jobs[4].steps[0].ended = time(37);
   assert.equal(releaseRun(sample).checks.intelCheck, null);
+});
+
+test("partial build records cannot establish the last installer or how long others waited", () => {
+  for (const change of [
+    (sample) => { sample.jobs[2].ended = null; }, // The actual last finisher is unknown.
+    (sample) => { sample.jobs[1].ended = "unreadable"; },
+    (sample) => { sample.jobs[3].began = time(21); }, // Ends at minute 20.
+    (sample) => { sample.jobs[3].result = "skipped"; },
+    (sample) => { sample.jobs[3] = { ...sample.jobs[2] }; }, // Two Windows rows, no Linux.
+    (sample) => { sample.jobs.splice(1, 0, { ...sample.jobs[1] }); },
+  ]) {
+    const sample = checkedRun();
+    change(sample);
+    const row = releaseRun(sample);
+    assert.deepEqual([row.build, row.slowest, row.heldUp], [null, null, null]);
+    assert.deepEqual([row.checks.intelWait, row.checks.afterBuilds], [null, null]);
+    assert.deepEqual([row.total, row.checks.intelCheck, row.checks.intelJob], [2400, 60, 240]);
+    assert.ok(row.builds.some((job) => job.took !== null));
+    assert.doesNotMatch(findings([row]).join(" "), /built last|other installers|after the last build/);
+  }
+});
+
+test("an incomplete publication does not skew the comparison of whole releases", () => {
+  const partial = checkedRun();
+  partial.jobs[2].ended = null;
+  const measured = releaseRun(checkedRun());
+  const said = findings([releaseRun(partial), measured]).join(" ");
+  assert.match(said, /Windows was built last in the one whole run/);
+  assert.match(said, /other installers stood ready 2 min before it/);
 });

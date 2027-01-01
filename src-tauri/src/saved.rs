@@ -17,12 +17,19 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::de::DeserializeOwned;
 
-/// Nonblocking ownership of a short write, shared by the app and CLI.
+/// Ownership of a short write, shared by the app and CLI.
 /// Only a successful acquisition creates a guard. A failed contender must
 /// never issue an unlock against the current owner's lock.
 pub(crate) struct WriteLease(std::fs::File);
 
 impl WriteLease {
+    /// Wait for an exclusive lock when writers must serialize their changes.
+    pub(crate) fn lock(file: std::fs::File) -> std::io::Result<Self> {
+        file.lock()?;
+        Ok(Self(file))
+    }
+
+    /// Try once and report a busy writer without waiting.
     pub(crate) fn acquire(path: &Path, busy: &'static str) -> std::io::Result<Self> {
         let file = std::fs::OpenOptions::new().create(true).truncate(false)
             .read(true).write(true).open(path)?;

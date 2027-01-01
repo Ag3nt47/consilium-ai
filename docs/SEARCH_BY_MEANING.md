@@ -62,6 +62,9 @@ the file holds. New messages are picked up within about a minute.
 - What people and AIs wrote is indexed, as for word search, not Consilium's own notes and errors.
 - A message is cut into pieces of up to 1,000 characters. Of a very long one, the first 32 pieces are
   indexed (at least 24,000 characters).
+- If the model skips a piece of text, Settings and search results show how many messages are
+  affected. Those messages count toward indexing progress even if the model skipped all their
+  text. Other pieces can still match. Try a word search for text the model missed.
 - The file may take 64 MiB: about 81,000 pieces from a model that gives 768 numbers. Past that the
   oldest messages are left out, and the search and Settings say so.
 - The nearest messages are shown even when none is about your question; there is always a nearest
@@ -107,6 +110,9 @@ nothing sent with the switch off; wrong sizes, unusable replies and errors midwa
 cut file; deleted, changed and very long messages; the cap; giving way to a local AI; Pause,
 Delete and a restart. The window was checked in a browser with sample data.
 
-**Not checked: any real embedding model**, so how good the results are is not known, nor whether
-the opening words some models expect (`search_query:` and the like, taken from what their makers
-publish) help. Not run in the installed app, nor by hand on Windows or macOS.
+The [installed Linux trial](INSTALLED_MODEL_TRIAL.md) used BGE small English v1.5
+to index four synthetic messages. Both paraphrases ranked the intended message first
+and Enter opened its conversation. The [mentor retrieval trial](MENTOR_EMBEDDING_TRIAL.md)
+also compared BGE with MiniLM and found limitations around negation. These checks do
+not measure the benefit of model-specific opening words or performance on other
+languages. Windows and macOS desktop results remain unmeasured.

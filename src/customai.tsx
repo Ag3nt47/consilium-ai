@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type OllamaModel } from "./api";
 import { later } from "./later";
+import { nextServiceSelection, scanIsCurrent } from "./custom-ai-form.mjs";
 
 const LocalModelFit = later(() => import("./LocalModelFit").then((module) => module.LocalModelFit));
 
@@ -31,28 +32,40 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
   const [probingOllama, setProbingOllama] = useState(false);
   const [strataModels, setStrataModels] = useState<string[]>([]);
   const [probingStrata, setProbingStrata] = useState(false);
+  const ollamaScan = useRef(0);
   const strataScan = useRef(0);
   const [placementRevision, setPlacementRevision] = useState(0);
+
+  function invalidateOllamaScan() {
+    ollamaScan.current += 1;
+    setProbingOllama(false);
+  }
 
   function invalidateStrataScan() {
     strataScan.current += 1;
     setProbingStrata(false);
   }
 
-  // A typed key belongs only to the destination the person entered it for.
-  function changeService(address: string, isLocal: boolean) {
+  // A typed key and discovered models belong only to the destination the person entered them for.
+  function changeService(address: string, isLocal: boolean, presetOverride?: number) {
+    const next = nextServiceSelection({ url, local, preset }, address, isLocal, presetOverride);
+    invalidateOllamaScan();
     invalidateStrataScan();
-    if (address !== url || isLocal !== local) setKey("");
-    setUrl(address);
-    setLocal(isLocal);
+    if (next.changed) {
+      setKey("");
+      setOllamaModels([]);
+      setStrataModels([]);
+    }
+    setPreset(next.preset);
+    setUrl(next.url);
+    setLocal(next.local);
   }
 
   function pick(i: number) {
-    setPreset(i);
     const p = PRESETS[i];
     if (!p) return;
     setName(p.name);
-    changeService(p.url, p.local);
+    changeService(p.url, p.local, i);
     setModel(p.model ?? "");
     setOllamaModels([]);
     setStrataModels([]);
@@ -69,34 +82,36 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
     try {
       const target = customUrl ?? (url.trim() ? url.trim() : undefined);
       const models = await api.probeStrata(target);
-      if (scan !== strataScan.current) return;
+      if (!scanIsCurrent(scan, strataScan.current)) return;
       setStrataModels(models.map(({ id }) => id));
       if (models.length === 1) setModel(models[0].id);
       if (models.length === 0 && !customUrl) {
         onError("Strata connected, but no running model was reported. Launch one in Strata, then scan again.");
       }
     } catch (e) {
-      if (scan === strataScan.current && !customUrl) onError(String(e));
+      if (scanIsCurrent(scan, strataScan.current) && !customUrl) onError(String(e));
     } finally {
-      if (scan === strataScan.current) setProbingStrata(false);
+      if (scanIsCurrent(scan, strataScan.current)) setProbingStrata(false);
     }
   }
 
   async function scanOllama(customUrl?: string) {
+    const scan = ++ollamaScan.current;
     setProbingOllama(true);
     try {
       const target = customUrl ?? (url.trim() ? url.trim() : undefined);
       const models = await api.probeOllama(target);
+      if (!scanIsCurrent(scan, ollamaScan.current)) return;
       setOllamaModels(models);
       if (models.length === 0 && !customUrl) {
         onError("Ollama connected, but no models found. Run `ollama pull llama3.2`.");
       }
     } catch (e) {
-      if (!customUrl) {
+      if (scanIsCurrent(scan, ollamaScan.current) && !customUrl) {
         onError(String(e));
       }
     } finally {
-      setProbingOllama(false);
+      if (scanIsCurrent(scan, ollamaScan.current)) setProbingOllama(false);
     }
   }
 

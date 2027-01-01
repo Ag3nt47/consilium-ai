@@ -46,5 +46,9 @@ value that the command changed first (encoded, reversed). Approve only a command
 - The file format, the passphrase, moving keys in and out, masking and the whole path from an AI's
   box to the masked result: `src-tauri/src/vault/` and `vault_tests.rs`, on every system in CI.
 - GNOME Keyring for real, on Linux: `CONSILIUM_TEST_CREDENTIAL_STORE=1 cargo test vault::os`.
-- Credential Manager: the same test runs by itself on Windows in CI. The Keychain adapter is
-  checked by the compiler; run the command above on a Mac to try it.
+- On Windows and macOS the CI step **Verify native credential storage with a disposable test item**
+  checks that a unique test item is absent, writes and reads a binary value, replaces it, then
+  deletes it and verifies that a second deletion is harmless. Windows uses Credential Manager.
+  On macOS the test creates a temporary Keychain, passes its handle to every operation and
+  deletes it on exit. The login Keychain stays untouched. The Linux command also runs this
+  check locally on a Mac.
