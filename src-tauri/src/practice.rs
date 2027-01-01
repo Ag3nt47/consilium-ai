@@ -134,7 +134,11 @@ fn safe_practice_folder(data: &Path, folder: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        // Keep the existing report behavior for a practice folder removed by
+        // cleanup; the lexical scope check still prevents an escape.
+        return Some(path.to_path_buf());
+    };
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return None;
     }
