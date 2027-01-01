@@ -179,6 +179,31 @@ async fn jobs_are_done_apart_checked_reviewed_and_kept_as_branches() {
 }
 
 #[tokio::test]
+async fn resetting_a_branch_to_its_base_does_not_mark_the_job_merged() {
+    let bench = bench(good);
+    let id = bench.add("Make a page");
+    bench.begin();
+    bench.to_the_end().await;
+    let job = bench.jobs().remove(0);
+    assert_eq!(job.state, State::Ready);
+    let commit = job.commit.unwrap();
+    let project = &bench.project.0;
+    let branch = night_copy::branch(&id);
+    git(project, &["branch", "-f", &branch, "HEAD"]).unwrap();
+    assert_eq!(bench.engine.night_view(None).unwrap().jobs[0].state, State::Ready);
+    assert_eq!(bench.jobs()[0].state, State::Ready);
+    assert!(bench.engine.night_changes(&id).unwrap_err().contains("has changed"));
+
+    git(project, &["merge", "--quiet", "--ff-only", &commit]).unwrap();
+    git(project, &["branch", "-D", &branch]).unwrap();
+    edit_job(&bench.data.0, &id, |job| job.commit = None).unwrap();
+    assert_eq!(bench.engine.night_view(None).unwrap().jobs[0].state, State::Ready);
+    edit_job(&bench.data.0, &id, |job| job.commit = Some(commit)).unwrap();
+    assert_eq!(bench.engine.night_view(None).unwrap().jobs[0].state, State::Merged);
+    assert_eq!(bench.jobs()[0].state, State::Merged);
+}
+
+#[tokio::test]
 async fn what_the_review_finds_is_fixed_before_it_counts() {
     let bench = bench(|who, events, folder| {
         let text = |events: &[Event]| std::fs::read_to_string(folder.join("page.html")).unwrap_or_default() + &events.iter().map(|event| event.text.as_str()).collect::<String>();

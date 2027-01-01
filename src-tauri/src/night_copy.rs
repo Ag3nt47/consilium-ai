@@ -216,6 +216,12 @@ pub fn merged(project: &Path, job: &str) -> bool {
     repo_of(project).is_ok_and(|repo| git(&repo, &["merge-base", "--is-ancestor", &branch(job), "HEAD"]).is_ok())
 }
 
+/// A finished job's branch can be moved or deleted. Only the saved object ID proves inclusion.
+pub fn merged_commit(project: &Path, commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && repo_of(project).is_ok_and(|repo| git(&repo, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok())
+}
+
 /// Removes the copy, and with `branch_too` the job's branch in the project.
 pub fn remove(data: &Path, project: &Path, job: &str, branch_too: bool) -> Result<(), String> {
     remove_folder(&root(data, job))?;

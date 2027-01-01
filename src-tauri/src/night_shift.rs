@@ -1159,11 +1159,21 @@ End with one of these lines:\nREVIEW: pass\nREVIEW: fix\nAfter `fix`, list what 
             all.clock = clock;
         }
         let running = all.running();
-        // Merged by the person in some other way.
-        let taken: Vec<String> = all.jobs.iter().filter(|job| job.state == State::Ready && night_copy::merged(Path::new(&job.project), &job.id)).map(|job| job.id.clone()).collect();
+        // A merge outside Consilium counts only if HEAD contains the reviewed commit.
+        let taken: Vec<_> = all.jobs.iter().filter(|job| job.state == State::Ready
+            && job.commit.as_deref().is_some_and(|commit| night_copy::merged_commit(Path::new(&job.project), commit)))
+            .map(|job| (job.id.clone(), job.commit.clone())).collect();
         if !taken.is_empty() {
-            edit(&self.data, |all| { for job in all.jobs.iter_mut().filter(|job| taken.contains(&job.id)) { job.state = State::Merged; } Ok(()) })?;
-            for job in all.jobs.iter_mut().filter(|job| taken.contains(&job.id)) { job.state = State::Merged; }
+            // The job may have changed while Git was running outside the file lock.
+            let mark = |jobs: &mut [Job]| {
+                for job in jobs {
+                    if job.state == State::Ready && taken.iter().any(|(id, commit)| *id == job.id && *commit == job.commit) {
+                        job.state = State::Merged;
+                    }
+                }
+            };
+            edit(&self.data, |all| { mark(&mut all.jobs); Ok(()) })?;
+            mark(&mut all.jobs);
         }
         let overlaps = all.jobs.iter().map(|job| (job.id.clone(), overlaps(job, &all.jobs))).filter(|(_, with)| !with.is_empty()).collect();
         let mut lessons = lessons(&self.data);

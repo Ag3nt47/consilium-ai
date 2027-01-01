@@ -97,6 +97,8 @@ fn a_project_saved_in_full_form_can_be_copied_and_delivered() {
 #[test]
 fn a_moved_branch_cannot_replace_the_reviewed_job() {
     let (data, project) = (data(), project());
+    // The fixture starts dirty. Let the merge reach the reviewed-tip check.
+    git(&project.0, &["commit", "--quiet", "-am", "Prepare the project"]).unwrap();
     let job = "3333";
     let (copy, base) = make(&data.0, &project.0, job).unwrap();
     std::fs::write(copy.join("new.txt"), "reviewed\n").unwrap();
@@ -104,6 +106,9 @@ fn a_moved_branch_cannot_replace_the_reviewed_job() {
     deliver(&project.0, &copy, job, &reviewed).unwrap();
     let (patch, cut) = patch_at(&project.0, None, job, &base, Some(&reviewed)).unwrap();
     assert!(!cut && patch.contains("+reviewed"));
+    assert!(!merged_commit(&project.0, "HEAD"));
+    assert!(!merged_commit(&project.0, &base[..8]));
+    assert!(!merged_commit(&project.0, &reviewed));
 
     std::fs::write(copy.join("new.txt"), "replacement\n").unwrap();
     let later = commit(&copy, "Other work").unwrap();
@@ -114,5 +119,7 @@ fn a_moved_branch_cannot_replace_the_reviewed_job() {
     assert!(!project.0.join("new.txt").exists());
     deliver(&project.0, &copy, job, &reviewed).unwrap();
     merge_at(&project.0, job, "Ready", None, Some(&reviewed)).unwrap();
+    assert!(merged_commit(&project.0, &reviewed));
+    assert!(!merged_commit(&project.0, &later));
     assert_eq!(text(&project.0.join("new.txt")).as_deref(), Some("reviewed\n"));
 }
