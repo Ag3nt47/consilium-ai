@@ -129,7 +129,8 @@ test("every correction the engine writes has words, and the window knows each en
     ...[...recorder.matchAll(/self\.corrected\("([a-z_]+)"\)/g)].map((match) => match[1]),
     ...[...engine.matchAll(/work_log\.held\("([a-z_]+)"/g)].map((match) => match[1]),
   ]);
-  assert.equal(names.size, 21, [...names].join(" "));
+  assert.equal(names.size, 22, [...names].join(" "));
+  assert.equal(correctionLabel("answer_only"), "suggested a command when asked for an answer without commands");
   assert.equal(correctionLabel("task_report"), "gave an unreadable task update");
   assert.equal(correctionLabel("missing_checkout"), "tried to pull updates outside a Git checkout");
   for (const name of names) assert.notEqual(correctionLabel(name), name.replace(/_/g, " "), `${name} has no wording`);

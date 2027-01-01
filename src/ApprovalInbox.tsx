@@ -3,8 +3,8 @@ import { senderName, type AgentInfo } from "./api";
 import {
   inboxSummary, itemKey, kindName, waitedFor, type WaitingApprovals, type WaitingGroup, type WaitingItem,
 } from "./approval-inbox.mjs";
-import { CommandReview } from "./ApprovalReview";
-import { commandIsCurrent } from "./approval-review.mjs";
+import { CommandReview, ToolReview } from "./ApprovalReview";
+import { commandIsCurrent, toolIsCurrent } from "./approval-review.mjs";
 import "./approval-inbox.css";
 
 function Row({ group, item, agents, busy, error, onDecide, onReview, onShow }: {
@@ -31,14 +31,14 @@ function Row({ group, item, agents, busy, error, onDecide, onReview, onShow }: {
       {item.risk && <p className="approval-risk">Look closely: {item.risk}.</p>}
       {error && <p className="error-text" role="alert">{error}</p>}
       <div className="request-actions">
-        {item.kind === "command" ? (
+        {item.kind === "command" || item.kind === "tool" ? (
           <button type="button" className="btn small-btn" disabled={busy || item.linked} onClick={onReview}>
-            {busy ? "Working…" : "Review command"}
+            {busy ? "Working…" : item.kind === "tool" ? "Review tool call" : "Review command"}
           </button>
-        ) : item.kind !== "control" && (
+        ) : item.kind === "request" && (
           <>
             <button type="button" className="btn small-btn approve" disabled={busy} onClick={() => onDecide(true)}>
-              {busy ? "Working…" : item.kind === "request" ? "Approve" : "Run"}
+              {busy ? "Working…" : "Approve"}
             </button>
             <button type="button" className="btn small-btn deny" disabled={busy} onClick={() => onDecide(false)}>Deny</button>
           </>
@@ -92,6 +92,8 @@ export function ApprovalInbox({ waiting, failed, agents, onDecide, onShow, onRef
     }
   }
 
+  const Review = review?.item.kind === "tool" ? ToolReview : CommandReview;
+  const isCurrent = review?.item.kind === "tool" ? toolIsCurrent : commandIsCurrent;
   return (
     <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <div ref={panel} className="modal approval-inbox" role="dialog" aria-modal="true" aria-label="Waiting for you" tabIndex={-1}
@@ -101,7 +103,8 @@ export function ApprovalInbox({ waiting, failed, agents, onDecide, onShow, onRef
           <button type="button" className="btn small-btn" onClick={onClose}>Close</button>
         </div>
         <p className="muted small" aria-live="polite">{inboxSummary(waiting)}</p>
-        {failed && <p className="error-text" role="alert">Couldn't read what is waiting: {failed}</p>}
+        {failed && <p className="error-text" role="alert">Couldn't read what is waiting: {failed}{" "}
+          <button type="button" className="btn small-btn" onClick={onRefresh}>Retry</button></p>}
         <div className="approval-inbox-list">
           {waiting?.groups.map((group) => (
             <section key={group.conversation} aria-label={group.title}>
@@ -119,10 +122,11 @@ export function ApprovalInbox({ waiting, failed, agents, onDecide, onShow, onRef
             </section>
           ))}
         </div>
-        {review && <CommandReview conversation={review.group.conversation} title={review.group.title}
+        {review && <Review conversation={review.group.conversation} title={review.group.title}
           sender={senderName(review.item.sender, agents)} item={review.item}
           current={!failed && !busy.has(itemKey(review.group.conversation, review.item))
-            && commandIsCurrent(waiting, review.group.conversation, review.item)}
+            && isCurrent(waiting, review.group.conversation, review.item)}
+          onShow={() => { setReview(null); onShow(review.group.conversation, review.item.event); }}
           onClose={() => { setReview(null); onRefresh(); }}
           onDecide={(approved) => { setReview(null); void decide(review.group, review.item, approved); }} />}
       </div>

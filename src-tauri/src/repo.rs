@@ -95,21 +95,58 @@ fn run_git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
     }
 }
 
+/// Build the inspection copy beside the current one. A failed network request must
+/// leave the last working copy available to /deconstruct, even on the first retry.
+fn refresh(root: &Path, key: &str, fetch: impl FnOnce(&Path) -> Result<(), String>) -> Result<PathBuf, String> {
+    use std::fs;
+    let dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    if !dir(root) { return Err("The repository cache must be a regular folder.".into()); }
+    let lease = fs::File::options().read(true).write(true).create(true).truncate(false)
+        .open(root.join(format!(".{key}.lock"))).map_err(|e| e.to_string())?;
+    lease.try_lock().map_err(|_| "Could not lock this copy. Another fetch may still be running.")?;
+    let dest = root.join(key);
+    let existing = match fs::symlink_metadata(&dest) {
+        Ok(m) if m.is_dir() && dir(&dest.join(".git")) => true,
+        Ok(_) => return Err("The target is not a repository cache. It was left alone.".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.to_string()),
+    };
+    let serial = uuid::Uuid::new_v4();
+    let staging = root.join(format!(".fetch-{serial}"));
+    let saved = root.join(format!(".previous-{serial}"));
+    fs::create_dir(&staging).map_err(|e| e.to_string())?;
+    let result = (|| {
+        fetch(&staging)?;
+        if !dir(&staging) || !dir(&staging.join(".git")) {
+            return Err("The fetch did not return a repository.".into());
+        }
+        if existing { fs::rename(&dest, &saved).map_err(|e| e.to_string())?; }
+        if let Err(e) = fs::rename(&staging, &dest) {
+            if existing && fs::rename(&saved, &dest).is_err() {
+                return Err(format!("The replacement failed. The previous copy is still in {}.", saved.display()));
+            }
+            return Err(e.to_string());
+        }
+        if existing { let _ = fs::remove_dir_all(&saved); }
+        Ok(dest)
+    })();
+    if result.is_err() { let _ = fs::remove_dir_all(staging); }
+    result
+}
+
 /// Clones (or refreshes) the repo into the data folder and inspects it.
 pub fn ingest(url: &str) -> Result<RepoReport, String> {
     let (owner, name) = parse_github(url)?;
-    let dest = repos_dir()?.join(format!("{owner}__{name}"));
-    if dest.join(".git").is_dir() {
-        // A fresh copy each time: simpler and safer than merging into a tree we don't trust.
-        std::fs::remove_dir_all(&dest).map_err(|e| e.to_string())?;
-    }
-    std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
     let remote = format!("https://github.com/{owner}/{name}.git");
-    let dest_s = dest.to_string_lossy().to_string();
-    run_git(
-        &["clone", "--depth", "1", "--single-branch", "--no-recurse-submodules", "--", &remote, &dest_s],
-        None,
-    )?;
+    let dest = refresh(&repos_dir()?, &format!("{owner}__{name}"), |staging| {
+        let path = staging.to_str().ok_or("The repository cache path is not valid UTF-8.")?;
+        run_git(
+            &["clone", "--depth", "1", "--single-branch", "--no-recurse-submodules", "--", &remote, path],
+            None,
+        )?;
+        Ok(())
+    })?;
     let mut report = inspect(&dest);
     report.slug = format!("{owner}/{name}");
     report.commit = run_git(&["rev-parse", "--short", "HEAD"], Some(&dest)).ok();
@@ -271,6 +308,42 @@ fn risky_npm_scripts(path: &Path, rel: &str, risks: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_or_concurrent_fetch_preserves_the_working_inspection_copy() {
+        let root = std::env::temp_dir().join(format!("inspection-{}", uuid::Uuid::new_v4()));
+        let key = "example__book";
+        let old = root.join(key);
+        std::fs::create_dir_all(old.join(".git")).unwrap();
+        std::fs::write(old.join("chapter"), "before").unwrap();
+        let failed = refresh(&root, key, |stage| {
+            assert!(refresh(&root, key, |_| panic!("must not start a second fetch")).is_err());
+            std::fs::write(stage.join("partial"), "unfinished").unwrap();
+            Err("connection lost".into())
+        });
+        assert_eq!(failed.unwrap_err(), "connection lost");
+        assert!(refresh(&root, key, |_| Ok(())).is_err());
+        assert_eq!(std::fs::read_to_string(old.join("chapter")).unwrap(), "before");
+        let path = refresh(&root, key, |stage| {
+            std::fs::create_dir(stage.join(".git")).unwrap();
+            std::fs::write(stage.join("chapter"), "after").unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(path, old);
+        assert_eq!(std::fs::read_to_string(path.join("chapter")).unwrap(), "after");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2); // copy and its lock
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refresh_leaves_an_unrelated_folder_alone() {
+        let root = std::env::temp_dir().join(format!("inspection-{}", uuid::Uuid::new_v4()));
+        let path = root.join("example__book");
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(refresh(&root, "example__book", |_| panic!("must not fetch")).is_err());
+        assert!(path.is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn parses_only_github_https_links() {

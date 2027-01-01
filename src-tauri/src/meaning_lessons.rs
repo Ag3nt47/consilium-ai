@@ -190,4 +190,58 @@ mod tests {
         e.text = "x".repeat(64 * 1024 + 1);
         assert!(Anchor::of(&e).is_none());
     }
+
+    /// The optional CPU fixture is generated from fixed synthetic messages only.
+    /// Measure model-dependent decisions. Assert the controls independently of recall.
+    #[test]
+    #[ignore = "requires a local model fixture from scripts/check-mentor-embeddings.mjs"]
+    fn local_embedding_trial() {
+        #[derive(Deserialize)]
+        struct Fixture {
+            name: String,
+            texts: std::collections::HashMap<String, String>,
+            vectors: std::collections::HashMap<String, Vec<f32>>,
+        }
+        let path = std::env::var_os("CONSILIUM_MENTOR_TRIAL").expect("set CONSILIUM_MENTOR_TRIAL to the generated file");
+        let fixture: Fixture = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut index = Index::new([1; 16], &fixture.vectors["password"]);
+        let mut anchors = std::collections::HashMap::new();
+        for (id, text) in &fixture.texts {
+            let v = &fixture.vectors[id];
+            assert!(v.len() == 384 && v.iter().all(|x| x.is_finite()));
+            anchors.insert(id.as_str(), add(&mut index, id, text, v.clone()));
+        }
+        let lesson = |request: &str, failure: &str| Context {
+            request: Some(anchors[request]), failure: Some(anchors[failure]),
+        };
+        let query = |id: &str| Context { request: Some(anchors[id]), failure: None };
+        let kept = [lesson("password", "passwordFailure"), lesson("route", "routeFailure"), lesson("invoice", "invoiceFailure")];
+        let similarity = |left: &str, right: &str| cosine(&anchors[left].vector(&index).unwrap(), &anchors[right].vector(&index).unwrap());
+        println!("model {}", fixture.name);
+        for (id, original, expected) in [
+            ("passwordAgain", "password", 0), ("routeAgain", "route", 1), ("invoiceAgain", "invoice", 2),
+        ] {
+            let choice = rank(&index, query(id), &kept);
+            println!("{id} similarity {:.4}, selected {choice:?}", similarity(id, original));
+            assert!(choice.is_none() || choice == Some(expected), "selected a different topic");
+        }
+        // A negated instruction should not be counted as a successful paraphrase.
+        println!("opposite similarity {:.4}, selected {:?}", similarity("opposite", "password"), rank(&index, query("opposite"), &kept));
+        let retry = Context { request: None, failure: Some(anchors["failureAgain"]) };
+        let chosen = rank(&index, retry, &kept);
+        println!("retry similarity {:.4}, selected {chosen:?}", similarity("failureAgain", "passwordFailure"));
+        assert!(chosen.is_none() || chosen == Some(0));
+        let near = lesson("passwordNear", "passwordFailure");
+        let ambiguous = rank(&index, query("passwordAgain"), &[kept[0], near]);
+        println!("near alternatives {:.4} and {:.4}, selected {ambiguous:?}", similarity("passwordAgain", "password"),
+            similarity("passwordAgain", "passwordNear"));
+        assert_eq!(ambiguous, None, "nearly tied lessons");
+        assert_eq!(rank(&index, query("password"), &kept), Some(0));
+        assert_eq!(rank(&index, query("unrelated"), &kept), None);
+        assert_eq!(rank(&index, query("password"), &[kept[0], kept[0]]), None, "tie");
+        assert_eq!(rank(&index, query("password"), &kept[1..]), None, "lesson removed");
+        index.retain(|key, _| key != &anchors["passwordFailure"].message);
+        assert_eq!(rank(&index, query("password"), &kept), None, "source failure deleted");
+        assert_eq!(rank(&index, retry, &kept), None, "deleted failure cannot win via a retry");
+    }
 }

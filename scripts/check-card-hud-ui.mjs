@@ -37,8 +37,17 @@ const server = await createServer({
           const diagram = card("flow", "diagram", { code: "graph TD; A[Pack bag]-->|done|B[Leave home]; B --> C[Board train];" }, version);
           return <><WidgetCard source={form} at={10} by="AI"/><WidgetCard source={diagram} at={10} by="AI"/></>;
         }
+        function ModelFixture({ version }) {
+          const model = card("globe", "model", { note: "private geometry", parts: [
+            { name: "private part", shape: "sphere", radius: 1, pattern: "stripes", color: "#e04966" },
+          ] }, version);
+          const fence = String.fromCharCode(96).repeat(3);
+          useWidgetHub([{ ...events[0], text: [fence + "widget", model, fence].join("\\n") }], payload => window.actions.push(payload));
+          return <WidgetCard source={model} at={10} by="AI"/>;
+        }
         const root = createRoot(document.getElementById("root"));
         window.showVersion = version => root.render(<Fixture version={version}/>);
+        window.showModel = version => root.render(<ModelFixture version={version}/>);
         window.showVersion(1);
       `;
     },
@@ -74,16 +83,17 @@ try {
   const [first] = await pictures();
   assert.ok(!JSON.stringify(first).includes("Pack bag"));
   assert.ok(first.windows[0].payload.image.startsWith("data:image/png;base64,"));
-  assert.ok(await page.evaluate(async () => {
+  const nonBlank = (id) => page.evaluate(async (id) => {
     const image = new Image();
-    image.src = sent.find(frame => frame.windows?.[0].id === "flow").windows[0].payload.image;
+    image.src = sent.find(frame => frame.windows?.[0].id === id).windows[0].payload.image;
     await image.decode();
     const canvas = document.createElement("canvas");
     const context = canvas.getContext("2d");
     context.drawImage(image, 0, 0, 100, 100);
     const { data } = context.getImageData(0, 0, 100, 100);
     return image.width > 0 && image.height > 0 && new Set(new Uint32Array(data.buffer)).size > 10;
-  }), "a non-blank PNG decodes in the browser");
+  }, id);
+  assert.ok(await nonBlank("flow"), "a non-blank PNG decodes in the browser");
   await page.evaluate(() => showVersion(2));
   await snapshot.waitFor();
   assert.equal((await pictures()).length, 1, "no auto-send for newer versions");
@@ -94,6 +104,26 @@ try {
   assert.equal(second.windows[0].version, 2);
   await page.evaluate(storyline_id => port.receive({ type: "WINDOW_CLOSED", storyline_id, window_id: "flow" }), second.storyline_id);
   await snapshot.waitFor();
+  await page.evaluate(() => showModel(1));
+  const model = page.locator('[data-genui-type="model"]');
+  const modelButton = model.getByText("Send snapshot to HUD");
+  await modelButton.waitFor({ timeout: 100_000 });
+  await model.locator('input[type="file"]').setInputFiles({
+    name: "personal.png", mimeType: "image/png", buffer: Buffer.from(first.windows[0].payload.image.split(",")[1], "base64"),
+  });
+  await model.getByText("Remove the skin image to send a HUD snapshot.").waitFor();
+  assert.equal(await modelButton.count(), 0);
+  assert.equal((await pictures()).length, 2, "rendering or applying a skin sends nothing");
+  await model.getByText("Remove skin image").click();
+  await modelButton.click();
+  await model.getByText("Snapshot sent · v1").waitFor();
+  const [, , still] = await pictures();
+  assert.equal(still.windows[0].payload.caption, "Model snapshot · v1");
+  assert.doesNotMatch(JSON.stringify(still), /private part|private geometry|personal.png/);
+  assert.ok(await nonBlank("globe"), "the WebGL model rendered into the PNG");
+  await page.evaluate(() => showModel(2));
+  await modelButton.waitFor();
+  assert.equal((await pictures()).length, 3, "a new model version requires a new click");
   assert.deepEqual(await page.evaluate(() => actions), []);
   assert.deepEqual(errors, []);
   console.log("Card HUD focus and snapshot checks passed.");

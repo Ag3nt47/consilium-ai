@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.13
+
+- Check the exact arguments before deciding on an MCP tool call in the [approval inbox](docs/APPROVAL_INBOX.md). A changed or missing call requires a fresh review.
+- Suppress command boxes from [structured local replies](docs/SHAPED_REPLY_TRIAL.md) for explicit answer-only requests.
+- Send a still image of a 3D model to [Aurelia](docs/AURELIA_SCENES.md) with one click. Models with a personal skin stay local. A changed card needs a new click.
+- Keep the last working [repository copy](docs/DECONSTRUCT.md) available while a replacement downloads. A failed fetch leaves the previous copy in place.
+- Withhold [mentor suggestions](docs/MENTOR_EMBEDDING_TRIAL.md) when a direct English instruction rules out an action. Both local models tested had mistaken the same topic for the same intent.
+- Review drafts after a pause in typing with the optional local check. Five panels now load when opened.
+- Compare the [planning trial](docs/TEMPLATE_TRIAL.md) and [structured reply trial](docs/SHAPED_REPLY_TRIAL.md) with the saved prompts and token counts.
+
 ## 0.6.12
 
 - Spending limits show how much of the next reply estimate has a known price. Unpriced usage stays visible, and saving a money limit requires at least one price.
@@ -14,6 +24,9 @@
 - [Reviewed mentor lessons](docs/WORK_CHECKS.md) can match by meaning using messages already indexed on this computer.
 - Generate edge cases from wide tables without padding each short row. Review the copied field names before sharing results.
 - [Deployment checks](docs/DEPLOYMENT_GATES.md) now flag skipped and missing Node tests even when the test process exits successfully.
+- Turn on [Check as I type](docs/LANGUAGE_FEEDBACK.md) for local JavaScript and TypeScript drafts. [Source outlines](docs/SOURCE_OUTLINE.md) load the compiler only when needed.
+- Use [project rules](docs/CHANGE_REVIEW.md) to flag related changes across nearby lines.
+- Clearing the [hand-over log](docs/local-ai-training/README.md) or switching it off prevents future replies from being matched to earlier entries.
 
 ## 0.6.10
 

@@ -23,6 +23,12 @@ Reading stops at 4,000 files, 48 MB or 20 seconds, and the map then says that it
 
 The AIs of that conversation are told the map in at most 1,700 characters, also those that cannot open the files.
 
+## Refresh a GitHub copy
+
+When a new download is requested, Consilium keeps the last inspection copy available while Git fetches a shallow copy into a separate directory. A second download for the same destination waits for a new request. If Git fails or the result has no Git directory, the temporary copy is removed. If the replacement cannot be renamed into place, Consilium tries to restore the old directory and reports its backup path if that fails.
+
+An isolated Linux test used the application’s repository and process code with a temporary data directory. It fetched [octocat/Hello-World](https://github.com/octocat/Hello-World) twice at commit `7fd1a60`. Making the trust store unavailable caused the next fetch to fail. The previous README remained byte-for-byte identical and the partial folder was gone. Four offline tests also checked the parser, inspection, interrupted fetches, concurrent attempts and unrelated folders. This trial did not run a desktop conversation or install the downloaded project.
+
 ## The copy
 
 `/reassemble` adds whatever the chosen parts lead to. The card names the new folder, the number of files, the size and a checksum of the list. The copy goes only into a folder that is not there yet. A file that changed since the map stops it. Afterwards the copy is read again and links that lead nowhere are named. `REASSEMBLY.md` in it says where the files come from, their licence, what they need and in which order to read them. Only text files up to 512 KB are in a map, so pictures, fonts and other binary files are not copied; those that the copied files name are listed before you approve and in the note. Hidden files are left out too. Nothing is installed or run, so whether it builds is for you to try.

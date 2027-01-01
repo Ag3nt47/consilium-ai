@@ -75,6 +75,13 @@ fn request_line(event: &Event, index: usize) -> Option<(usize, &str)> {
 }
 
 pub(crate) fn items(engine: &Engine, conversation: &str, events: &[Event], now: u64) -> Vec<Item> {
+    scan(engine, conversation, events, now).0
+}
+
+// A server coming online can make a call ready without adding a message. Remember whether
+// we saw a local MCP box using the very same parsed fences that identify its type and index.
+fn scan(engine: &Engine, conversation: &str, events: &[Event], now: u64) -> (Vec<Item>, bool) {
+    let mut has_tool = false;
     let fresh_after = now.saturating_sub(FRESH_MS);
     let mut found: Vec<(usize, usize, Item)> = Vec::new();
     let place = |id: &str| events.iter().position(|event| event.id == id);
@@ -131,6 +138,7 @@ pub(crate) fn items(engine: &Engine, conversation: &str, events: &[Event], now: 
             }
             for (index, block) in runcmd::fenced_blocks(&event.text).iter().enumerate() {
                 let (kind, text, label) = if mcp::is_call(block) {
+                    has_tool = true;
                     match mcp::call_state_in(engine, conversation, events, &event.id, index) {
                         Ok(call) if call.status == "waiting" => (Kind::Tool, call.arguments, format!("{} / {}", call.server, call.tool)),
                         _ => continue,
@@ -147,11 +155,11 @@ pub(crate) fn items(engine: &Engine, conversation: &str, events: &[Event], now: 
         }
     }
     found.sort_by_key(|(at, place, _)| (*at, *place));
-    found.into_iter().map(|(_, _, item)| item).collect()
+    (found.into_iter().map(|(_, _, item)| item).collect(), has_tool)
 }
 
-/// Conversations where the last look found nothing, with the length their log had then. Something
-/// can only start to wait there through a new message, so until the log grows they are not read
+/// Conversations where the last look found nothing and no MCP box could start to wait without
+/// a new message, with the length their log had then. Until the log grows they are not read
 /// again: reading every long chat after each message would cost more than the rest of the window.
 type Quiet = HashMap<PathBuf, u64>;
 static QUIET: Mutex<Option<Quiet>> = Mutex::new(None);
@@ -174,10 +182,8 @@ pub fn waiting(engine: &Engine, now: u64) -> Waiting {
             out.unread += 1;
             continue;
         };
-        let items = items(engine, &meta.id, &events, now);
-        // A tool call can also start to wait when its server is switched on, with no new message.
-        let may_wait = events.iter().any(|event| event.ts >= now.saturating_sub(FRESH_MS) && event.text.contains("```mcp"));
-        if let (true, false, Some(length)) = (items.is_empty(), may_wait, length) {
+        let (items, has_tool) = scan(engine, &meta.id, &events, now);
+        if let (true, false, Some(length)) = (items.is_empty(), has_tool, length) {
             QUIET.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(log, length);
         }
         if !items.is_empty() {

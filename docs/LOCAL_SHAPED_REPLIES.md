@@ -23,6 +23,11 @@ nothing and approves nothing.
 
 ## When a command is left out
 
+- A human asked for an answer without commands. In an ordinary focused turn with the shape
+  enabled, explicit instructions such as “No commands.” and “Just the number.” remove closed
+  shell boxes from the final reply. The local work log records the correction if enabled.
+  This is a narrow English-language check. It leaves task changes and other permissions alone.
+  “Show the command. Do not run it.” still allows a suggestion.
 - The reply was cut off. What the model said is shown, with a note; no command and no task change
   is taken from it.
 - The model began to write other people's messages. Everything from there on is dropped, and so
@@ -47,6 +52,8 @@ Checked with tests: the conversion, including a reply cut at every character; th
 through the engine with a scripted server; and that llama.cpp's converter turns the schema into a
 grammar.
 
-**Not checked: any real model.** Whether replies get better, worse or slower is not known, which
-is why this is off. The work log (Local AIs, then **Show the work log**) counts how often each
-model was corrected, so you can compare.
+In a [CPU trial with Qwen2.5-Coder-0.5B](SHAPED_REPLY_TRIAL.md), all four replies fit the schema.
+One included an unwanted command for an arithmetic question. The answer-only check removed it
+on replay. This experiment used a local grammar and the Rust renderer. Ollama and LM Studio
+remain unverified. Leave this off until you have compared your own model's corrections in
+Local AIs under **Show the work log**.

@@ -198,3 +198,33 @@ test("a changed file, stale selection or failed reread prevents preview and clip
   unreadable = true;
   await assert.rejects(outline({ edit: { ...next, action: "copy" } }), /changed or became unreadable/);
 });
+
+test("text files, filters and invalid input leave the compiler unloaded; script edits reuse it", async () => {
+  let loads = 0;
+  const outline = createOutlineSession(async () => { loads++; return sourceParser(); });
+  const file = new File(["def greet():\n    return 1"], "demo.py");
+  assert.match((await outline({ file })).rows.join(" "), /greet/);
+  assert.deepEqual((await outline({ filter: "unknown" })).rows, []);
+  await assert.rejects(outline({ file: new File(["oops"], "demo.invalid") }));
+  await assert.rejects(outline({ file: { name: "big.js", size: SOURCE_LIMIT + 1 } }));
+  assert.equal(loads, 0);
+  for (const name of ["first", "second"]) {
+    const script = new File(["function " + name + "() {}"], "demo.ts");
+    assert.deepEqual((await outline({ file: script })).rows, ["1 function " + name]);
+  }
+  assert.equal(loads, 1);
+  await outline({ file });
+  await assert.rejects(outline({ edit: { action: "select", name: "second" } }), /outline first/);
+});
+
+test("failed compiler loading leaves no stale file and the next script can retry", async () => {
+  let tries = 0;
+  const outline = createOutlineSession(async () => {
+    if (!tries++) throw new Error("missing module");
+    return sourceParser();
+  });
+  const file = new File(["const fresh = 1;"], "draft.js");
+  await assert.rejects(outline({ file }), /missing module/);
+  await assert.rejects(outline({ filter: "fresh" }), /Choose a source file/);
+  assert.deepEqual((await outline({ file })).rows, ["1 binding fresh"]);
+});

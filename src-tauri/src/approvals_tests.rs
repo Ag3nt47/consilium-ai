@@ -108,6 +108,22 @@ fn a_quiet_chat_is_read_again_as_soon_as_something_is_written_there() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn an_unavailable_tool_can_start_waiting_without_a_new_message() {
+    let (dir, engine) = engine();
+    let now = now_ms();
+    for (tag, should_recheck) in [("mcp", true), (" MCP", true), ("McP extra", true), ("mcp-example", false)] {
+        let conv = engine.store.create(tag).unwrap().id;
+        let text = format!("```{tag}\n{{\"server\":\"aurelia\",\"tool\":\"gods_eye_view\",\"arguments\":{{\"query\":\"map\"}}}}\n```");
+        engine.store.append(&conv, "claude", "message", vec![], &text).unwrap();
+        assert_eq!(waiting(&engine, now).total, 0, "no server is running");
+        let path = engine.store.dir().join(format!("{conv}.jsonl"));
+        let cached = QUIET.lock().unwrap().as_ref().is_some_and(|known| known.contains_key(&path));
+        assert_eq!(!cached, should_recheck, "tag {tag}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Prints what one look costs: 40 chats used today, 1,500 messages each.
 #[test]
 #[ignore = "a measurement, not a check"]

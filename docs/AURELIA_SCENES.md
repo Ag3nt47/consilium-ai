@@ -129,6 +129,14 @@ that depend on external resources, embedded images or HTML cannot be captured. L
 images are scaled down to fit Aurelia's limits of 4096 pixels per side and 2 MiB per image.
 If the picture still exceeds the limit, the card explains why sending failed.
 
+**Sending a 3D model as a picture.** Turn or zoom the model to frame your view, then
+choose **Send snapshot to HUD**. Pause an animation first if you want a particular pose.
+The picture uses the same size limits as a diagram. Only the still picture, card title,
+ID and version go to Aurelia. The model file, part names, notes and sound stay in Consilium.
+Remove any personal skin image and wait for exports to finish before sending. To take
+another picture of the same version, close its HUD window first. Changing the view or
+receiving a new model version never sends another picture automatically.
+
 **What goes.** One card is one storyline of one window. The translation is Aurelia's
 (`scene_from_card` in its `aurelia/spatial/cards.py`); `src/card-scene.mjs` is the same few
 lines in JavaScript and is held to the Python's output card by card.
@@ -141,11 +149,12 @@ lines in JavaScript and is held to the Python's output card by card.
 | `timeline` | `schedule` | Aurelia already had a `timeline` of another kind |
 | `map` | `map_pin` | One pin at the card's place, named by its `label` or else its title. `zoom` is not carried |
 | `diagram` | Manual snapshot via `image_canvas` | The live card translation excludes Mermaid. Consilium can send a still picture separately. |
-| `model` | not carried | The HUD has no view for a 3D model |
+| `model` | Manual snapshot via `image_canvas` | A single frame from the local 3D viewer. Rotate and animate the model in Consilium. |
 | `dashboard` | not carried | It arranges other cards and holds no data of its own. Each card in it can be shown on the HUD by itself |
 
 - The card's id is the window's id, its title the window's title, and its `version` the
-  window's `version`. The task it came from (`source_run_id`) is named as the scene's source.
+  window's `version`. Live cards name the task they came from (`source_run_id`) as the scene's source.
+  Snapshots omit it.
 - A card marked out of date goes with the severity `neutral`. A light or dark choice made on
   the card does not go: Aurelia draws every window in its own theme.
 - A card that is still loading or that failed has no window, so it has no button. If a later
@@ -219,7 +228,7 @@ none of this is active and a scene reads as text.
 | `src/aurelia-link.mjs` | The connection to the bus |
 | `src/SceneChip.tsx` | The chip, and the one place the app meets the link |
 | `src/card-scene.mjs` | A card as a scene of one window, and an answer on the HUD as the card's action |
-| `src/diagram-hud.mjs` | Make a bounded PNG from a rendered diagram and check its `image_canvas` scene |
+| `src/diagram-hud.mjs` | Make a bounded PNG from a rendered diagram or model frame and check its `image_canvas` scene |
 | `src/card-hud.mjs` | Which cards are on the HUD: updates in place, answers, and when a card has gone |
 | `src/WidgetCard.tsx` | The **Show on HUD** button, and the card's own way out for an answer |
 | `src-tauri/src/aurelia_scene.rs` | Find and read the bus file |

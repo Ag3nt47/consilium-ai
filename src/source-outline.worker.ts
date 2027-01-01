@@ -1,4 +1,3 @@
-import ts from "typescript-ast";
 import { createOutlineSession, type OutlineRequest, type OutlineResult } from "../scripts/source-outline.mjs";
 import { createDiagnosticSession, type DraftFile, type SourceReport } from "../scripts/source-diagnostics.mjs";
 
@@ -6,19 +5,19 @@ export type OutlineReply = OutlineResult | { error: string };
 export type CheckRequest = { drafts: DraftFile[] };
 export type CheckReply = SourceReport | { error: string };
 
-const outline = createOutlineSession(ts);
-// Vite includes only these declarations in the local worker. No workspace discovery,
-// network resolution or project configuration is needed.
-const libraries = import.meta.glob<string>([
-  "../node_modules/typescript-ast/lib/lib.es20{15,16,17,18,19,20,21}*.d.ts",
-  "../node_modules/typescript-ast/lib/lib.{es5,dom*,decorators*,scripthost,webworker.importscripts}.d.ts",
-], { query: "?raw", eager: true, import: "default" });
-
-const diagnostics = createDiagnosticSession(ts, libraries);
+// Only JS/TS needs the compiler. Plain text outlines never load it, and
+// declaration files are needed solely when checking a draft.
+async function loadParser() { return (await import("typescript-ast")).default; }
+const outline = createOutlineSession(loadParser);
+let diagnostics: ReturnType<typeof createDiagnosticSession> | undefined;
 
 self.onmessage = async ({ data }: MessageEvent<OutlineRequest | CheckRequest>) => {
   try {
     if ("drafts" in data) {
+      if (!diagnostics) {
+        const [ts, { libraries }] = await Promise.all([loadParser(), import("./diagnostic-libraries")]);
+        diagnostics ??= createDiagnosticSession(ts, libraries);
+      }
       self.postMessage(diagnostics.check(data.drafts));
       return;
     }

@@ -402,6 +402,22 @@ fn by_meaning<'a>(ask: &crate::prompt_sections::Ask, state: &'a State) -> Option
     lessons.get(i).copied()
 }
 
+/// A topic match cannot tell "send" from "do not send". Withhold suggestions for
+/// this turn on a direct English prohibition, including one after another instruction.
+/// This is a prompt filter only. It never authorises or blocks an action.
+fn prohibits_action(request: &str) -> bool {
+    static DIRECT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r"(?im)(?:^|[.!?;:,]|\b(?:and|but)\b)\s*(?:[-*•]\s+)?(?:@[\w.-]+\s+)?(?:please\s+)?(?:do\s+not|don['’]t|never|(?:you\s+)?must\s+not)\s+"
+    ).expect("valid prohibition pattern"));
+    DIRECT.find_iter(request).any(|prefix| {
+        let mut words = request[prefix.end()..].split_whitespace();
+        let Some(first) = words.next() else { return false };
+        // "Don't forget to send" and "don't hesitate to send" ask for the action.
+        !((first.eq_ignore_ascii_case("forget") || first.eq_ignore_ascii_case("hesitate"))
+            && words.next().is_some_and(|word| word.eq_ignore_ascii_case("to")))
+    })
+}
+
 /// For a model on this computer: the lessons that fit what it was asked or what failed last.
 pub(crate) fn for_prompt(ask: &crate::prompt_sections::Ask) -> String {
     if !ask.local || ask.reviewing {
@@ -411,7 +427,11 @@ pub(crate) fn for_prompt(ask: &crate::prompt_sections::Ask) -> String {
     if state.lessons.is_empty() {
         return String::new();
     }
-    let request = ask.events.iter().rev().find(|event| event.sender == "human" && event.kind == "message").map_or("", |event| event.text.as_str());
+    let request = ask.events.iter().rev().find(|event| event.sender == "human" && event.kind == "message"
+        && crate::held::lets_go(event.trigger.as_deref(), &event.text)).map_or("", |event| event.text.as_str());
+    if prohibits_action(request) {
+        return String::new();
+    }
     let failed = ask.events.iter().rev().find(|event| event.sender == ask.agent.id && event.kind == "message").map(|event| evidence_in(&event.text)).unwrap_or_default();
     let found = found(&state.lessons, &format!("{request} {failed}"), 1);
     let Some(lesson) = found.first().copied().or_else(|| by_meaning(ask, &state)) else { return String::new() };

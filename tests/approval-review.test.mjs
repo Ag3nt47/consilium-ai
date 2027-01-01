@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { commandIsCurrent, jobIsCurrent, patchIsComplete, verifyMerge } from "../src/approval-review.mjs";
+import { commandIsCurrent, toolIsCurrent, jobIsCurrent, patchIsComplete, verifyMerge } from "../src/approval-review.mjs";
 
 const command = { kind: "command", event: "one", index: 1, sender: "council", ts: 42, text: "git status", label: "sh", risk: null, linked: false };
 const inbox = (...items) => ({ groups: [{ conversation: "a", items }] });
@@ -26,6 +26,24 @@ test("review never grants another kind of approval or a linked command", () => {
     const item = { ...command, ...over };
     assert.ok(!commandIsCurrent(inbox(item), "a", item));
   }
+});
+
+test("a tool decision requires one unchanged local call, including the server, tool and complete arguments", () => {
+  const tool = { ...command, kind: "tool", label: "files / read", text: '{ "path": "a.txt" }' };
+  assert.ok(toolIsCurrent(inbox(command, { ...tool, index: 0 }, tool), "a", tool));
+  for (const changed of [
+    { text: '{ "path": "b.txt" }' }, { label: "files / write" }, { label: "other / read" }, { kind: "command" },
+    { sender: "someone" }, { risk: "changed" }, { event: "two" }, { index: 2 }, { ts: 43 }, { linked: true },
+  ]) assert.ok(!toolIsCurrent(inbox({ ...tool, ...changed }), "a", tool));
+  for (const change of [{ linked: true }, { linked: undefined }, { label: "" }, { text: "" }, { kind: "request" }, { kind: "control" }, { kind: "command" }]) {
+    const bad = { ...tool, ...change };
+    assert.ok(!toolIsCurrent(inbox(bad), "a", bad));
+  }
+  assert.ok(!toolIsCurrent(inbox(tool), "b", tool));
+  assert.ok(!toolIsCurrent(inbox(tool, tool), "a", tool));
+  assert.ok(!toolIsCurrent({ groups: [...inbox(tool).groups, ...inbox(tool).groups] }, "a", tool));
+  assert.ok(!toolIsCurrent(inbox(), "a", tool));
+  assert.ok(!toolIsCurrent(null, "a", tool));
 });
 
 test("diff review is invalid after any change in target, outcome or review", () => {
