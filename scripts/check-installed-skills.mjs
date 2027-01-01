@@ -66,6 +66,8 @@ function environment(root) {
       USERPROFILE: home, USERNAME: "fixture", HOMEDRIVE: parse(home).root.slice(0, 2), HOMEPATH: home.slice(2),
       APPDATA: folder(home, "roaming"), LOCALAPPDATA: folder(home, "local"),
       SystemRoot: process.env.SystemRoot, WINDIR: process.env.SystemRoot, ComSpec: join(system, "cmd.exe"),
+      SystemDrive: parse(system).root.slice(0, 2), ProgramFiles: process.env.ProgramFiles,
+      ProgramData: folder(root, "program-data"), PSModuleAnalysisCachePath: join(temp, "module-cache"),
       PATH: [bin, git, system].join(";"), PATHEXT: ".COM;.EXE;.BAT;.CMD",
       PSModulePath: join(system, "WindowsPowerShell", "v1.0", "Modules"),
       POWERSHELL_TELEMETRY_OPTOUT: "1",
@@ -169,6 +171,8 @@ echo offline-engine-checked
 function exerciseSkills({ env, bin, data, project }) {
   const scripts = inventory(data);
   const git = (...args) => run(project, env, "git", args);
+  // Only the disposable project. Keep the output bounded and quote control characters.
+  const status = () => git("status", "--porcelain=v1", "--untracked-files=all").slice(0, 300);
   const write = (name, text) => writeFileSync(join(project, name), text);
   function check(name, args, expected, fragments, input = "") {
     const variables = { ...env };
@@ -183,14 +187,24 @@ function exerciseSkills({ env, bin, data, project }) {
         "[string[]]$a = ConvertFrom-Json -InputObject $env:ACCEPT_ARGS; $input | & $env:ACCEPT_SCRIPT @a; exit $LASTEXITCODE"];
     }
     const output = run(project, variables, executable, command, expected, input, name);
-    for (const fragment of fragments) requireCheck(output.includes(fragment), `${name} omitted ${JSON.stringify(fragment)}`);
+    for (const fragment of fragments) {
+      if (output.includes(fragment)) continue;
+      const detail = name === "repo-status"
+        ? ` Git status: ${JSON.stringify(status())}. Tool output: ${JSON.stringify(output.slice(0, 500))}.` : "";
+      throw new Error(`${name} omitted ${JSON.stringify(fragment)}.${detail}`);
+    }
   }
   git("init", "-q", "-b", "main");
+  git("config", "core.autocrlf", "false");
   write("Cargo.toml", '[package]\nname = "fixture"\n');
   write("fixture.txt", "edge\r\noriginal\r\nedge\r\n");
   git("add", "Cargo.toml", "fixture.txt");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "Synthetic baseline");
+  const before = status();
+  requireCheck(!before, "Unexpected changes before repo-status: " + JSON.stringify(before));
   check("repo-status", [], 0, ["Branch: main", "Remote: none.", "Changed files: none.", "Synthetic baseline"]);
+  const after = status();
+  requireCheck(!after, "Unexpected changes after repo-status: " + JSON.stringify(after));
   check("project-check", [], 0, ["Rust (Cargo.toml)", "cargo check", "cargo test"]);
   check("tool-check", [], 0, ["Installed:", "git version"]);
   const replace = "\n---- replace with ----\n";
@@ -206,6 +220,8 @@ function exerciseSkills({ env, bin, data, project }) {
   folder(folder(project, "node_modules"), "sample");
   write("node_modules/sample/index.d.ts", "export function offlineExample(): number;\n");
   check("docs-search", ["offlineExample", "sample"], 0, ["index.d.ts:1:", "RESULT: 1 definition(s)"]);
+  write("node_modules/sample/extra.d.cts", "export declare function commonJsExample(): number;\n");
+  check("docs-search", ["commonJsExample", "sample"], 0, ["extra.d.cts:1:", "RESULT: 1 definition(s)"]);
   check("docs-search", ["absentName"], 1, ["RESULT: NOT FOUND"]);
   const hook = join(project, ".git", "hooks", "pre-commit");
   check("hooks-setup", [], 0, ["Added the pre-commit hook"]);

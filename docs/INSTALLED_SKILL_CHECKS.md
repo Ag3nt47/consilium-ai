@@ -24,6 +24,8 @@ timeout causes a nonzero exit. Each child process has a 30-second limit.
 
 ## What runs
 
+The checker from 0.6.23 expects the CommonJS TypeScript support introduced in 0.6.22. To check an earlier package, use the corresponding revision of the checker.
+
 The checker starts `consilium new "Offline acceptance fixture"` with a new temporary home,
 data folder, skills folder and empty council. Automatic updates are off. It checks the new
 conversation and all 16 runbook files, verifies the toolbox commands point to the emitted
@@ -43,7 +45,7 @@ executable. For enforced network isolation, run on a disconnected host.
 | `tool-check` | Reads the local Git version. |
 | `edit-file` | Edits a unique match literally, preserves CRLF and refuses ambiguous text. |
 | `cheat-check` | Accepts a clean edit and identifies a deliberately skipped test by file and line. |
-| `docs-search` | Finds a declaration in a synthetic dependency and reports an absent name. |
+| `docs-search` | Finds both .d.ts and .d.cts declarations in a synthetic dependency and reports an absent name. |
 | `hooks-setup` | Adds and removes its own hook and preserves a pre-existing hook. |
 | `ci-status` | Handles a missing remote and parses a successful check from a stand-in GitHub CLI. |
 | `page-check` | Rejects an external URL and distinguishes a nonempty page from a blank one using simulated browser output. |

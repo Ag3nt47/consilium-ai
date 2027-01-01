@@ -88,3 +88,13 @@ test("a successful exit alone cannot stand in for correct behavior", () => {
   }), /repo-status omitted/);
   assert.equal(existsSync(root), false);
 });
+
+test("a tool printing a clean baseline cannot leave a new file behind", () => {
+  assert.throws(() => runFixture((fixture) => {
+    const folder = seed(fixture);
+    const message = "Branch: main. Remote: none. Changed files: none. Synthetic baseline.";
+    writeFileSync(join(folder, "tools", windows ? "repo-status.ps1" : "repo-status.sh"), windows
+      ? `Set-Content -LiteralPath 'unexpected.txt' -Value 'extra'\n"${message}"\nexit 0\n`
+      : `echo extra > unexpected.txt\necho "${message}"\nexit 0\n`);
+  }), /Unexpected changes after repo-status: .*unexpected\.txt/);
+});

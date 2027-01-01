@@ -24,15 +24,15 @@ jobs:
         include:
           - os: ubuntu-22.04
             asset: Consilium-Linux-amd64.deb
-            sha256: 1696ba99c6cd543be0ca19f8a2cc67c0fb4452c90d524ecfa3002ff6cac47dac
+            sha256: 65c85a3aceb12ce8c107fc75acc80da505465ad07e70f46b7d419cb37d822a50
           - os: macos-26
             asset: Consilium-macOS.dmg
-            sha256: 5279a5ec531393dceb8f6f2fa461fb13056a3f7e9fca7e860850c193e1cc025b
+            sha256: 55e90627b0e1aa70923be156b0c1e43434775f8777bde805f38c75434be2d1db
           - os: windows-latest
             asset: Consilium-Windows-Setup.exe
-            sha256: 4413824d80ed6ba3b3acc021aa2279fab2392ee8f487dc2cc0c85aa47949f47c
+            sha256: 0ca03fbdab8e2616632d39709cecaa5b4f3a84c73c3172902cdf61d14c34c692
     env:
-      VERSION: '0.6.21'
+      VERSION: '0.6.22'
       ASSET: ${{ matrix.asset }}
       DIGEST: ${{ matrix.sha256 }}
     steps:
