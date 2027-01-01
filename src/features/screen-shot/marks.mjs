@@ -37,3 +37,25 @@ export function paint(context, image, edits, width, height) {
     else { context.strokeStyle = "#ff2e4d"; context.lineWidth = Math.max(3, Math.round(Math.max(width, height) / 400)); context.strokeRect(...at); }
   }
 }
+
+export const emptyCapture = { id: 0, screens: [], chosen: 0, note: "" };
+
+/** Each screen keeps its own redactions. Only a decoded replacement starts a fresh history. */
+export function updateCapture(state, action) {
+  if (action.type === "capture") {
+    return {
+      id: state.id + 1, chosen: 0, note: action.note,
+      screens: action.images.map((image) => ({ image, edits: [] })),
+    };
+  }
+  if (action.type === "select") {
+    if (action.at === state.chosen || !state.screens[action.at]) return state;
+    return { ...state, chosen: action.at };
+  }
+  const screens = state.screens.map((screen, at) => {
+    if (at !== state.chosen) return screen;
+    const edits = action.type === "undo" ? screen.edits.slice(0, -1) : [...screen.edits, action.edit];
+    return { ...screen, edits };
+  });
+  return { ...state, screens };
+}

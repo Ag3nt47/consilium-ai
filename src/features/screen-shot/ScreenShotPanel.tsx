@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useReducer, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import { Dialog, EmptyState } from "../kit";
 import type { PanelProps } from "../registry";
-import { takePicture, type Taken } from "./api";
-import { isSlip, nudge, paint, partOf, result, type Edit, type Part, type Point } from "./marks.mjs";
+import { takePicture } from "./api";
+import { emptyCapture, isSlip, nudge, paint, partOf, result, updateCapture, type Edit, type Part, type Point } from "./marks.mjs";
 
 const TOOLS = [
   { kind: "cut", label: "Cut to", note: "Keeps only the part you draw around." },
@@ -62,10 +62,9 @@ async function finished(image: HTMLImageElement, edits: Edit[]): Promise<File> {
 }
 
 export function ScreenShotPanel({ ctx, onClose }: PanelProps) {
-  const [taken, setTaken] = useState<Taken | null>(null);
-  const [images, setImages] = useState<HTMLImageElement[]>([]);
-  const [chosen, setChosen] = useState(0);
-  const [edits, setEdits] = useState<Edit[]>([]);
+  const [{ id, screens, chosen, note }, dispatch] = useReducer(updateCapture, emptyCapture);
+  const image = screens[chosen]?.image;
+  const edits = screens[chosen]?.edits ?? [];
   const [tool, setTool] = useState<Edit["kind"]>("cut");
   const [hide, setHide] = useState(true);
   const [wait, setWait] = useState(false);
@@ -83,11 +82,10 @@ export function ScreenShotPanel({ ctx, onClose }: PanelProps) {
       const now = await takePicture({ hide });
       const read = await Promise.all(now.pictures.map(async (src) => { const image = new Image(); image.src = src; await image.decode(); return image; }));
       if (!alive.current) return;
-      setTaken(now); setImages(read); setChosen(0); setEdits([]);
+      dispatch({ type: "capture", images: read, note: now.note });
     } catch (error) { setProblem(sentence(error)); }
     setBusy("");
   };
-  const image = images[chosen];
   const attach = async () => {
     if (!image) return;
     setBusy("Adding it…");
@@ -95,7 +93,7 @@ export function ScreenShotPanel({ ctx, onClose }: PanelProps) {
   };
   return (
     <Dialog title="Picture of the screen" size="full" className="shot" onClose={onClose}
-      note={taken ? "Cut it and cover what is private. No AI has it until you send the message." : "Taken when you press the button, and kept only here until you add it to a message."}
+      note={image ? "Cut it and cover what is private. No AI has it until you send the message." : "Taken when you press the button, and kept only here until you add it to a message."}
       footer={<>
         <span className="shot-options">
           <label><input type="checkbox" checked={hide} onChange={(event) => setHide(event.target.checked)} /> Put Consilium away first</label>
@@ -109,12 +107,12 @@ export function ScreenShotPanel({ ctx, onClose }: PanelProps) {
       {image ? <>
         <div className="shot-tools" role="toolbar" aria-label="What a drawn part does">
           {TOOLS.map((one) => <button key={one.kind} type="button" className="btn small-btn" aria-pressed={tool === one.kind} title={one.note} onClick={() => setTool(one.kind)}>{one.label}</button>)}
-          <button type="button" className="btn ghost small-btn" disabled={!edits.length} onClick={() => setEdits(edits.slice(0, -1))}>Undo</button>
-          {images.length > 1 && images.map((_, at) => <button key={at} type="button" className="btn ghost small-btn" aria-pressed={chosen === at} onClick={() => { setChosen(at); setEdits([]); }}>Screen {at + 1}</button>)}
+          <button type="button" className="btn ghost small-btn" disabled={!edits.length} onClick={() => dispatch({ type: "undo" })}>Undo</button>
+          {screens.length > 1 && screens.map((_, at) => <button key={at} type="button" className="btn ghost small-btn" aria-pressed={chosen === at} onClick={() => dispatch({ type: "select", at })}>Screen {at + 1}</button>)}
           <span className="kit-note">{TOOLS.find((one) => one.kind === tool)?.note}</span>
         </div>
-        <div className="shot-room"><Editor key={chosen} image={image} tool={tool} edits={edits} add={(edit) => setEdits((all) => [...all, edit])} /></div>
-        {taken?.note && <p className="kit-note">{taken.note}</p>}
+        <div className="shot-room"><Editor key={`${id}-${chosen}`} image={image} tool={tool} edits={edits} add={(edit) => dispatch({ type: "add", edit })} /></div>
+        {note && <p className="kit-note">{note}</p>}
       </> : !busy && <EmptyState title="No picture yet.">Consilium steps aside, takes the picture and comes back with it here.</EmptyState>}
     </Dialog>
   );
