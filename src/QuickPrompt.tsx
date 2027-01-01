@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { promptKey, quickPromptOffer } from "./quick-prompt.mjs";
+import { quickPromptKeys, quickPromptOffer } from "./quick-prompt.mjs";
 import "./quick-prompt.css";
 
 export function QuickPrompt() {
   const editor = useRef<HTMLTextAreaElement>(null);
   const submitting = useRef(false);
+  const [keys] = useState(quickPromptKeys);
   const offer = useRef<ReturnType<typeof quickPromptOffer> | null>(null);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -14,8 +15,12 @@ export function QuickPrompt() {
   useEffect(() => {
     const focus = () => editor.current?.focus();
     window.addEventListener("focus", focus);
-    return () => window.removeEventListener("focus", focus);
-  }, []);
+    window.addEventListener("blur", keys.reset);
+    return () => {
+      window.removeEventListener("focus", focus);
+      window.removeEventListener("blur", keys.reset);
+    };
+  }, [keys]);
 
   async function finish(action: "add" | "cancel") {
     if (submitting.current || (action === "add" && !text.trim())) return;
@@ -35,11 +40,18 @@ export function QuickPrompt() {
 
   return (
     <main className="quick-prompt" aria-busy={busy}
+      onBlur={keys.reset} onCompositionStart={keys.reset}
       onKeyDown={(event) => {
-        const action = promptKey(event.nativeEvent);
-        if (!action || (action === "add" && event.target !== editor.current)) return;
+        const action = keys.press(event.nativeEvent);
+        if (!action) return;
         event.preventDefault();
-        void finish(action);
+        if (action === "cancel") void finish("cancel");
+      }}
+      onKeyUp={(event) => {
+        if (!keys.release(event.nativeEvent)) return;
+        event.preventDefault();
+        if (event.target === editor.current) void finish("add");
+        else if (event.target instanceof HTMLButtonElement) event.target.click();
       }}>
       <label htmlFor="quick-note">Add to the current draft</label>
       <textarea id="quick-note" ref={editor} autoFocus spellCheck={false} readOnly={busy}
