@@ -4,18 +4,25 @@
 // The file stays as it was when the declaration changed since it was printed, when the name means
 // more than one, when the new text no longer declares it, or when the file would no longer parse.
 import { createHash } from "node:crypto";
-import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, openSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseSourceText, sourceSymbols, supportedSourceExtensions } from "./source-outline.mjs";
+import { parseSourceText, SOURCE_LIMIT, sourceSymbols, supportedSourceExtensions } from "./source-outline.mjs";
 import { readSource, sourceParser } from "./parse-source.mjs";
 import { bracketFaults, lineOf, textLanguage, textSymbols } from "./text-outline.mjs";
 import { programFault } from "./syntax-programs.mjs";
 
 const USAGE = "Usage: node scripts/symbol-edit.mjs <file> <name> [--mark <mark> --with <file | ->]";
 const script = (file) => supportedSourceExtensions.has(extname(file).toLowerCase());
-const symbolsOf = (file, text) => (script(file) ? sourceSymbols(sourceParser(), parseSourceText(sourceParser(), file, text)) : textSymbols(file, text));
 const markOf = (text) => createHash("sha256").update(text.replace(/\r\n/g, "\n")).digest("hex").slice(0, 12);
+
+function symbolsOf(file, text) {
+  // Restoring CRLF and retaining the surrounding source can push a valid replacement over the file limit.
+  if (Buffer.byteLength(text) > SOURCE_LIMIT) throw new Error("The edited file would exceed 1 MiB.");
+  if (!script(file)) return textSymbols(file, text);
+  const ts = sourceParser();
+  return sourceSymbols(ts, parseSourceText(ts, file, text));
+}
 
 const span = (text, one) => { const first = lineOf(text, one.from), last = lineOf(text, one.to); return first === last ? first : `${first}-${last}`; };
 
@@ -69,7 +76,7 @@ function main([file, name, ...rest]) {
     console.log(/[ \t]*$/.exec(text.slice(0, one.from))[0] + now);
     return;
   }
-  const whole = withReplaced(place, text, name, rest[1], readFileSync(rest[3] === "-" ? 0 : rest[3], "utf8"));
+  const whole = withReplaced(place, text, name, rest[1], readSource(rest[3] === "-" ? 0 : rest[3]));
   if (whole === text) { console.log("Nothing changed: the new text is the same."); return; }
   if (readSource(place) !== text) throw new Error("The file changed in the meantime. Read it again.");
   save(place, whole);

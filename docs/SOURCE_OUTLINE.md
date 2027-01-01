@@ -21,6 +21,10 @@ The original file stays untouched. Consilium runs no source code and sends nothi
 
 Other supported languages still have their outline view. The separate command-line editor in `scripts/symbol-edit.mjs` can write to disk.
 
+## Command-line file limits
+
+The command-line outline and editor require valid UTF-8. The editor checks the original file, the replacement from `--with <file>` or `--with -` (standard input), and the resulting file against a 1 MiB limit each. It counts replacement bytes before trimming and checks the edited size after restoring line endings. An invalid byte anywhere in the source blocks the edit, even outside the chosen declaration. Convert the file to UTF-8 and read the declaration again to get a fresh mark.
+
 ## Markdown section boundaries
 
 For Markdown and MDX, the outline and command-line editor ignore headings inside backtick or tilde fences. A closing line needs the same marker repeated at least as many times as on the opening line, with up to three leading spaces and only spaces or tabs after the markers. A line with a language label inside the example leaves the fence open.
