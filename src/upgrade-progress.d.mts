@@ -18,3 +18,4 @@ export function upgradeQueue<T extends { title: string }>(doc: UpgradeDocument, 
 export function upgradeTotals(documents: UpgradeDocument[]): {
   total: number; verified: number; partial: number; building: number; next: number; later: number;
 };
+export function parseUpgradeReviews(ledger: string): UpgradeDocument[];

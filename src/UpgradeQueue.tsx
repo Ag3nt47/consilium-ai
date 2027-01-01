@@ -9,6 +9,7 @@ export function UpgradeQueue({ doc, conversation }: { doc: Document; conversatio
   const [open, setOpen] = useState(false);
   const [revision, setRevision] = useState(0);
   const [board, setBoard] = useState<TaskItem[] | null>(null);
+  const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState("");
@@ -33,7 +34,8 @@ export function UpgradeQueue({ doc, conversation }: { doc: Document; conversatio
     return () => { active = false; };
   }, [conversation, open, revision]);
 
-  const rows = upgradeQueue(doc, board ?? []);
+  const statuses = [...new Set(doc.remaining.map(({ status }) => status))];
+  const rows = upgradeQueue(doc, board ?? []).filter((row) => !filter || filter === row.status);
   const available = rows.flatMap(({ task, key }) => !task && key ? [key] : []);
   const chosen = available.filter((key) => selected.includes(key));
   const ready = !!conversation && !!board && !pending;
@@ -62,6 +64,18 @@ export function UpgradeQueue({ doc, conversation }: { doc: Document; conversatio
         ? "Add unassigned tasks to the shared board. Linked computers see them too. Board activity does not change the verified total."
         : "Open a local conversation to add tasks to the shared board."}</p>
       {failed && <p role="alert">{failed} <button type="button" className="link" onClick={() => setRevision((n) => n + 1)}>Retry</button></p>}
+      {statuses.length > 1 && <label className="upgrade-queue-filter">
+        Show tasks
+        <select value={filter} disabled={pending} onChange={(event) => {
+          setFilter(event.currentTarget.value);
+          setSelected([]);
+        }}>
+          <option value="">All ({doc.remaining.length})</option>
+          {statuses.map((status) => (
+            <option key={status} value={status}>{status} ({doc.remaining.filter((row) => row.status === status).length})</option>
+          ))}
+        </select>
+      </label>}
       {conversation && <div className="upgrade-queue-actions">
         <button type="button" className="btn small-btn" disabled={!ready || !available.length}
           onClick={() => setSelected(chosen.length === available.length ? [] : available)}>

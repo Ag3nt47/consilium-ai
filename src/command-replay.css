@@ -1,0 +1,59 @@
+.row.command-replay-launch { flex-wrap: wrap; }
+dialog.modal.command-replay {
+  width: min(800px, 94vw);
+  max-height: 90vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  margin: auto;
+}
+.command-replay:not([open]) { display: none; }
+.command-replay::backdrop { background: #03070dc2; }
+.command-replay h2, .command-replay p { margin: 0; }
+.command-replay header, .command-replay footer, .command-replay-filter,
+.command-replay-controls, .command-replay-status, .command-replay-filter label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.command-replay header, .command-replay footer, .command-replay-filter { justify-content: space-between; }
+.command-replay header > div, .command-replay footer small { flex: 1 1 12rem; min-width: 0; }
+.command-replay header p, .command-replay footer, .command-replay-body p { color: var(--muted); font-size: 13px; }
+.command-replay-filter, .command-replay footer { padding-top: 12px; border-top: 1px solid var(--border); }
+.command-replay-filter label, .command-replay-status { font-size: 13px; }
+.command-replay-controls input { flex: 1 1 8rem; min-width: 4rem; accent-color: var(--accent); }
+.command-replay-status [data-success] { border: 1px solid currentColor; border-radius: 8px; padding: 2px 7px; color: var(--accent); }
+.command-replay-status [data-success="false"] { color: var(--danger, #db715c); }
+.command-replay-body { overflow: auto; min-height: 8rem; max-height: 50vh; }
+.command-replay-body h3 { font-size: 13px; margin: 14px 0 6px; }
+.command-replay-body pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+  tab-size: 4;
+  font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin: 0;
+  padding: 12px;
+  user-select: text;
+}
+@media (max-width: 520px), (max-height: 680px) {
+  dialog.modal.command-replay {
+    width: min(800px, calc(100vw - 18px));
+    max-height: calc(100dvh - 18px);
+    padding: 12px;
+    gap: 8px;
+  }
+  .command-replay header > div, .command-replay footer small { flex-basis: 8rem; }
+  .command-replay header h2 { font-size: 17px; }
+  .command-replay footer, .command-replay-filter { padding-top: 7px; }
+  .command-replay-body h3 { margin: 8px 0 4px; }
+  .command-replay-body pre { padding: 8px; }
+}
+@media (max-width: 480px) {
+  .command-replay-controls input { order: -1; flex-basis: 100%; }
+  .command-replay-controls .btn { padding-inline: 6px; }
+}

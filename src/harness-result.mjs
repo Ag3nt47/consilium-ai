@@ -1,8 +1,9 @@
+import { localCommandReceipt } from "./local-command-receipt.mjs";
+
 // A read-only view of an existing command receipt. The original box identifies the
 // adapter. Output is untrusted text and can never select an app, file or action.
 const WAIT_ON_WINDOWS = " | Out-Default; if ($LASTEXITCODE) { exit $LASTEXITCODE }";
 const LABEL = { input: "Input", output: "Requested output", script: "Script" };
-const HEADER = /^Ran command from ([^\r\n]{1,120})'s message \((exit 0, succeeded|exit -?[1-9]\d*, failed|ended by a signal|stopped after \d+ minutes without finishing), (\d+\.\d) s\):$/;
 const unsafe = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u;
 
 // Match only a single, literal invocation. Anything needing shell evaluation stays
@@ -83,20 +84,11 @@ export function createHarnessReader(adapters) {
     app, windows: appNames(app, ["windows"]), unix: appNames(app, ["macos", "linux"]),
   }));
   return (event, source, receipt, fence, shell) => {
-    if (!receipt || !source || !fence?.closed || typeof shell !== "string" || !shell || !event.trigger ||
-        event.kind !== "message" || event.sender !== "human" || event.via || event.source_event ||
-        !event.conversation || source.conversation !== event.conversation || !(source.seq < event.seq) ||
-        source.kind !== "message" || !source.sender || ["human", "consilium"].includes(source.sender) ||
-        source.via || source.source_event || event.trigger !== source.id || receipt.eventId !== source.id ||
-        !Number.isSafeInteger(receipt.blockIndex) || receipt.blockIndex < 0 || receipt.outcome === "unknown" ||
-        typeof event.text !== "string" || event.text.length > 32768) return null;
-    const end = event.text.indexOf("\n");
-    const header = HEADER.exec(event.text.slice(0, end));
-    const start = "\n```text\n";
-    const tail = "\n```\n(command ref " + source.id + "#" + receipt.blockIndex + ")";
-    if (!header || !event.text.startsWith(start, end) || !event.text.endsWith(tail)) return null;
-    const [, who, status, elapsed] = header;
-    if (unsafe.test(who) || (status === "exit 0, succeeded") !== (receipt.outcome === "success")) return null;
+    if (!receipt || !fence?.closed || typeof shell !== "string" || !shell || receipt.outcome === "unknown") return null;
+    const saved = localCommandReceipt(event, source);
+    if (!saved || receipt.eventId !== source.id || receipt.blockIndex !== saved.blockIndex ||
+        saved.success !== (receipt.outcome === "success")) return null;
+    const { raw, status, elapsed, who } = saved;
     const cmd = words(fence.code, shell);
     if (!cmd) return null;
     const name = executable(cmd.program, cmd.windows);
@@ -110,8 +102,6 @@ export function createHarnessReader(adapters) {
     }
     if (!matched) return null;
     const { app, rows } = matched;
-    const raw = event.text.slice(end + start.length, -tail.length);
-    if (!raw.trim()) return null;
     const exit = status.match(/^exit (-?\d+)/)?.[1];
     const title = exit !== undefined ? (exit === "0" ? "Command succeeded" : "Command failed")
       : status.startsWith("stopped") ? "Command timed out" : "Command ended by a signal";

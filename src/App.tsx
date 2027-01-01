@@ -11,6 +11,7 @@ import { SkillResultCard } from "./SkillResultCard";
 import McpCallBox, { isMcpCall } from "./McpCallBox";
 import { CommandEditDialog } from "./CommandEditDialog";
 import { receiveQuickPrompt } from "./quick-prompt.mjs";
+import { CommandReplay } from "./CommandReplay";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { manualKeys, pollCommandKeys, runTracked, type ManualRun } from "./command-runs.mjs";
@@ -2994,6 +2995,8 @@ export default function App() {
     addTrigger.current?.focus();
   }
   const [showUsage, setShowUsage] = useState(false);
+  const [replayChat, setReplayChat] = useState<string | null>(null);
+  useEffect(() => { setReplayChat(null); }, [current]);
   const usageVisible = useRef(false);
   const usageRequest = useRef(0);
   const [budgetWarning, setBudgetWarning] = useState<{ id: string; text: string; message: string } | null>(null);
@@ -6169,6 +6172,7 @@ export default function App() {
     { id: "repo", name: "Inspect a GitHub repo", hint: "Sandboxed clone and report: languages, licence, build files, risks", run: () => setRepoOpen(true) },
     { id: "audit", name: "Open Audit Log", hint: "Approvals, requests, updates and errors, newest first", run: () => setAuditOpen(true) },
     { id: "usage", name: "Show Token Usage", hint: "Conversation & daily totals", run: () => openUsage() },
+    ...(current && ownsChat ? [{ id: "command-replay", name: "Replay Command Results", hint: "Read saved local command history without running anything", run: () => setReplayChat(current) }] : []),
     { id: "self-check", name: "Run Self-Check", hint: "Probe all active council models", run: () => runSelfCheck() },
     { id: "manage-ais", name: "Add / Remove AIs", hint: "Council membership", run: () => setAddPanel("ai") },
     { id: "modules", name: "Open Modules", hint: "Run installed optional workflows through the council", run: () => setShowModules(true) },
@@ -6187,7 +6191,7 @@ export default function App() {
     { id: "theme-retro84", name: "Theme: Retro '84", hint: "Synthwave CRT, neon frames and terminal readouts", run: () => setPrefs((p) => ({ ...p, theme: "retro84" })) },
     { id: "theme-netrunner", name: "Theme: Netrunner", hint: "Tactical cyberdeck HUD and dense telemetry", run: () => setPrefs((p) => ({ ...p, theme: "netrunner" })) },
   // Every value the commands above read when they run, or they act on an old one.
-  ], [council, current, discuss, inbox.refresh, inbox.waiting, members, openUsage, pressure, requestingStatus, turn]);
+  ], [council, current, discuss, inbox.refresh, inbox.waiting, members, openUsage, ownsChat, pressure, requestingStatus, turn]);
 
   // Spoken commands: "Consilium, open settings", "Computer, open Safari", "Consilium, stop".
   // Returns false for ordinary speech, which goes to the AIs as a message.
@@ -8816,8 +8820,12 @@ export default function App() {
                 )}
               </div>
             ) : null}
-            <div className="row end">
+            <div className="row end command-replay-launch">
               <FeatureSlot name="usage-actions" />
+              {current && ownsChat && <button type="button" className="btn ghost" onClick={() => {
+                setShowUsage(false);
+                setReplayChat(current);
+              }}>Replay command results</button>}
               <ScorecardButton conversation={current} members={members} agents={agents} />
               <button title="Close the Usage panel" className="btn primary" onClick={() => setShowUsage(false)}>
                 Done
@@ -8825,6 +8833,10 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+      {replayChat && replayChat === current && ownsChat && (
+        <CommandReplay key={replayChat} conversation={replayChat} title={meta?.title ?? "Current chat"} events={events}
+          onShow={event => { setReplayChat(null); openSearchResult(replayChat, event); }} onClose={() => setReplayChat(null)} />
       )}
       {showInbox && (
         <ApprovalInbox waiting={inbox.waiting} failed={inbox.failed} agents={agents} onDecide={decideWaiting} onRefresh={inbox.refresh}

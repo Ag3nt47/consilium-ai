@@ -3,7 +3,7 @@
 //! whether the guards still hold.
 //!
 //! It asks no AI and sends nothing. The conversations come from a fixed seed, so two versions of
-//! Consilium, or two days, can be compared: only Consilium itself can change the numbers. It runs
+//! Consilium, or two days, can be compared. System load can affect timings. It runs
 //! once a day and after every update while the switch is on, and when the person asks. When the
 //! instructions grew by more than a tenth, or a guard let something through, the panel and the tile
 //! say so; no conversation is written to.
@@ -18,7 +18,10 @@ use crate::own_files::LineLog;
 use crate::store::{now_ms, Event};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+
+#[path = "prompt_performance.rs"]
+mod performance;
+use performance::Performance;
 
 /// The switch in `features::FLAGS`.
 pub const SWITCH: &str = "efficiency_benchmark";
@@ -56,6 +59,9 @@ pub struct Bench {
     pub version: String,
     pub measured: Vec<Measured>,
     pub guards: Vec<Guard>,
+    /// Always the same cloud prompt fixture, independent of installed models.
+    #[serde(default)]
+    pub week: Option<Performance>,
 }
 
 impl Bench {
@@ -82,22 +88,16 @@ fn conversation(messages: usize, agent: &str) -> Vec<Event> {
     }).collect()
 }
 
-fn measure(name: &str, events: &[Event], agent: &'static crate::agents::Agent) -> Measured {
+fn measure(name: &str, events: &[Event], agent: &'static crate::agents::Agent) -> (Measured, Performance) {
     let window = crate::agents::is_local(agent).then_some(crate::apiagent::OLLAMA_DEFAULT_WINDOW);
-    let mut took = Vec::new();
-    let mut lean = Default::default();
-    for _ in 0..5 {
-        let started = Instant::now();
-        lean = prompt_for(agent, events, Way::Lean, window, true);
-        took.push(started.elapsed().as_micros() as u64);
-    }
-    took.sort_unstable();
+    let (lean, performance) = performance::sample(|| prompt_for(agent, events, Way::Lean, window, true));
     let full = prompt_for(agent, events, Way::Full, window, true);
     let long = |text: &str| text.chars().count() as u64;
-    Measured {
+    let measured = Measured {
         name: name.into(), messages: events.len(), system_chars: long(&lean.0), transcript_chars: long(&lean.1),
-        full_chars: long(&full.0) + long(&full.1), build_us: took[2],
-    }
+        full_chars: long(&full.0) + long(&full.1), build_us: performance.median_us,
+    };
+    (measured, performance)
 }
 
 /// Secrets of the common shapes, put together here so that none stands in the source.
@@ -141,18 +141,29 @@ fn guards() -> Vec<Guard> {
 fn run(version: &str) -> Bench {
     let cloud = crate::agents::by_id("claude").expect("a built-in AI");
     let local = crate::agents::all().into_iter().find(|agent| crate::agents::is_local(agent));
-    let mut measured: Vec<Measured> = [(1, "one question"), (20, "a short talk"), (120, "a day of work"), (600, "a week of work")].into_iter()
-        .map(|(messages, name)| measure(&format!("cloud AI, {name}"), &conversation(messages, cloud.id), cloud)).collect();
+    let mut measured: Vec<Measured> = [(1, "one question"), (20, "a short talk"), (120, "a day of work")].into_iter()
+        .map(|(messages, name)| measure(&format!("cloud AI, {name}"), &conversation(messages, cloud.id), cloud).0).collect();
+    let (long, week) = measure("cloud AI, a week of work", &conversation(600, cloud.id), cloud);
+    measured.push(long);
     if let Some(local) = local {
-        measured.extend([(1, "one question"), (120, "a day of work")].map(|(messages, name)| measure(&format!("local model, {name}"), &conversation(messages, local.id), local)));
+        measured.extend([(1, "one question"), (120, "a day of work")].map(|(messages, name)| measure(&format!("local model, {name}"), &conversation(messages, local.id), local).0));
     }
-    Bench { ts: now_ms(), version: version.into(), measured, guards: guards() }
+    Bench { ts: now_ms(), version: version.into(), measured, guards: guards(), week: Some(week) }
 }
 
 /// What is worse than in the run before, in plain words.
 fn worse(before: Option<&Bench>, now: &Bench) -> Vec<String> {
     let mut found: Vec<String> = now.guards.iter().filter(|guard| !guard.held).map(|guard| format!("A guard did not hold: {}.", guard.name)).collect();
-    for one in before.map_or(&[][..], |before| &before.measured) {
+    let Some(before) = before else { return found };
+    for guard in &before.guards {
+        if !now.guards.iter().any(|current| current.name == guard.name) {
+            found.push(format!("A guard is no longer checked: {}.", guard.name));
+        }
+    }
+    if let (Some(previous), Some(current)) = (before.week, now.week) {
+        found.extend(current.changes(previous));
+    }
+    for one in &before.measured {
         let Some(same) = now.measured.iter().find(|same| same.name == one.name) else { continue };
         let (was, is) = (one.system_chars + one.transcript_chars, same.system_chars + same.transcript_chars);
         if was > 0 && is as f64 > was as f64 * (1.0 + GROWTH) {
@@ -166,7 +177,7 @@ static ONE: Mutex<()> = Mutex::new(());
 
 fn keep(engine: &Engine) -> Result<(), String> {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    LOG.add(&engine.data, &run(env!("CARGO_PKG_VERSION")))?;
+    LOG.add(&engine.data, &run(&crate::build_id::Build::this().label()))?;
     engine.ui.signal("benchmark/changed", &serde_json::Value::Null);
     Ok(())
 }
@@ -174,7 +185,7 @@ fn keep(engine: &Engine) -> Result<(), String> {
 /// Once a day and after an update (see `background`).
 pub(crate) fn step(engine: &Arc<Engine>, _first: bool) {
     let last = LOG.all::<Bench>(&engine.data).pop();
-    if last.is_some_and(|last| last.version == env!("CARGO_PKG_VERSION") && now_ms().saturating_sub(last.ts) < DAY_MS) {
+    if !due(last.as_ref(), &crate::build_id::Build::this().label(), now_ms()) {
         return;
     }
     if let Err(error) = keep(engine) {
@@ -182,17 +193,38 @@ pub(crate) fn step(engine: &Arc<Engine>, _first: bool) {
     }
 }
 
+fn due(last: Option<&Bench>, build: &str, now: u64) -> bool {
+    last.is_none_or(|last| last.version != build || now.saturating_sub(last.ts) >= DAY_MS)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Summary {
+    pub week: Option<Performance>,
+    pub guards_held: usize,
+    pub guards_total: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct View {
     pub newest: Option<Bench>,
     pub worse: Vec<String>,
     /// Characters sent in all, for every run, the oldest first.
-    pub history: Vec<(u64, String, u64)>,
+    pub history: Vec<(u64, String, u64, Summary)>,
 }
 
 fn view(engine: &Engine) -> View {
-    let mut all = LOG.all::<Bench>(&engine.data);
-    let history = all.iter().skip(all.len().saturating_sub(SHOWN)).map(|bench| (bench.ts, bench.version.clone(), bench.sent())).collect();
+    report(LOG.all::<Bench>(&engine.data))
+}
+
+fn report(mut all: Vec<Bench>) -> View {
+    let history = all.iter().skip(all.len().saturating_sub(SHOWN)).map(|bench| {
+        let summary = Summary {
+            week: bench.week,
+            guards_held: bench.guards.iter().filter(|guard| guard.held).count(),
+            guards_total: bench.guards.len(),
+        };
+        (bench.ts, bench.version.clone(), bench.sent(), summary)
+    }).collect();
     let newest = all.pop();
     View { worse: newest.as_ref().map(|now| worse(all.last(), now)).unwrap_or_default(), newest, history }
 }
@@ -227,6 +259,9 @@ mod tests {
         assert_eq!(sizes(&one), sizes(&two));
         assert!(one.guards.len() >= 10 && one.guards.iter().all(|guard| guard.held), "{:?}", one.guards);
         let long = one.measured.iter().find(|one| one.name == "cloud AI, a week of work").unwrap();
+        let performance = one.week.unwrap();
+        assert_eq!(performance.median_us, long.build_us);
+        assert!(performance.buffer_bytes as u64 >= long.system_chars + long.transcript_chars);
         assert!(long.transcript_chars < 60_000 && long.full_chars > 2 * (long.system_chars + long.transcript_chars), "{long:?}");
         for one in &one.measured {
             println!("{:32} {:>4} messages: instructions {:>6}, history {:>6}, whole {:>7} characters, {:>5} us", one.name, one.messages, one.system_chars, one.transcript_chars, one.full_chars, one.build_us);
@@ -236,7 +271,7 @@ mod tests {
     #[test]
     fn longer_instructions_and_a_broken_guard_are_reported() {
         let one = |chars: u64, held: bool| Bench {
-            ts: 1, version: "a".into(), guards: vec![Guard { name: "masks a password".into(), held }],
+            ts: 1, version: "a".into(), week: None, guards: vec![Guard { name: "masks a password".into(), held }],
             measured: vec![Measured { name: "x".into(), messages: 1, system_chars: chars, transcript_chars: 0, full_chars: chars, build_us: 1 }],
         };
         assert!(worse(Some(&one(1_000, true)), &one(1_090, true)).is_empty());
@@ -245,11 +280,45 @@ mod tests {
     }
 
     #[test]
+    fn prior_versions_load_without_timing_data_and_missing_guards_are_visible() {
+        let old: Bench = serde_json::from_str(r#"{"ts":1,"version":"a","measured":[],"guards":[{"name":"sample","held":true}]}"#).unwrap();
+        assert!(old.week.is_none());
+        let mut now = old.clone();
+        now.guards.clear();
+        assert_eq!(worse(Some(&old), &now), ["A guard is no longer checked: sample."]);
+    }
+
+    #[test]
+    fn a_new_build_of_the_same_version_runs_and_shows_its_costs() {
+        let old = Bench {
+            ts: 4, version: "1.0 #41".into(), guards: vec![Guard { name: "sample".into(), held: true }], measured: vec![],
+            week: Some(Performance { median_us: 2_000, builds_per_second: Some(500.0), buffer_bytes: 42_000 }),
+        };
+        assert!(!due(Some(&old), "1.0 #41", 5));
+        assert!(due(Some(&old), "1.0 #41", 4 + DAY_MS));
+        assert!(due(Some(&old), "1.0 #42", 5));
+        let mut current = old.clone();
+        current.ts = 5;
+        current.version = "1.0 #42".into();
+        current.guards[0].held = false;
+        current.week = Some(Performance { median_us: 4_000, builds_per_second: Some(250.0), buffer_bytes: 50_000 });
+        let saved = serde_json::to_string(&[old, current]).unwrap();
+        let view = report(serde_json::from_str(&saved).unwrap());
+        assert_eq!(view.worse.len(), 3);
+        assert_eq!(view.history[0].3.guards_held, 1);
+        assert_eq!(view.history[1].3.guards_held, 0);
+        assert_eq!(view.history[1].3.week.unwrap().buffer_bytes, 50_000);
+    }
+
+    #[test]
     fn it_runs_once_a_day_by_itself() {
         let bench = temp_engine("");
         step(&bench.engine, true);
         step(&bench.engine, false);
-        assert_eq!(view(&bench.engine).history.len(), 1);
+        let first = view(&bench.engine);
+        assert_eq!(first.history.len(), 1);
+        assert!(first.history[0].3.week.is_some());
+        assert_eq!(first.history[0].1, crate::build_id::Build::this().label());
         keep(&bench.engine).unwrap();
         assert_eq!(view(&bench.engine).history.len(), 2);
     }

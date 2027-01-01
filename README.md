@@ -104,6 +104,12 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.10
+
+- Open **Usage → Replay command results** in a local chat to step through saved receipts, play the sequence, filter failures or jump to the original output. Playback runs nothing. It shows only unambiguous matches in the loaded chat.
+- In **Settings → App and updates → Upgrade document progress**, filter unfinished tasks by status. Older local AI, maintenance and reliability checks have their own list because they can overlap the seven plans.
+- The optional prompt benchmark compares builds using the same 600-message conversation. Check latency, builds per second, output buffer size and guard results without calling a provider.
+
 ### New in 0.6.9
 
 - [Search selected documents](docs/PROJECT_LIBRARY.md#search-selected-documents) to quote a passage from a PDF or Word file with its source. Readable text is required.

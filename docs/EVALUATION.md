@@ -61,6 +61,19 @@ Measured with this version, for a cloud AI, in characters (about four make a tok
 
 `cargo test --lib prompt_bench -- --nocapture` prints it again.
 
+**Build history** shows the latest 60 measurements, including the build number and commit when
+available. Moving to a different build triggers a new measurement even within a version.
+The timing and memory columns use the same 600-message conversation on every computer.
+Consilium builds the prompt five times and records the median duration, the number of builds
+per second across all five trials, and the largest combined allocation retained by the two
+resulting text buffers. These figures exclude temporary allocations, other app memory and
+model inference. Older entries without those measurements show “Not reported”.
+
+The tile warns when both median latency rises by more than 25% and 250 microseconds and
+throughput falls by more than 20% against the previous run. Repeat a slowdown on a quiet
+computer before drawing conclusions. The tile also flags buffer growth above both 10% and
+1 KiB, any failed guard and any guard missing since the last run.
+
 ## Edge cases for a program
 
 Paste a few records as JSON or CSV. Consilium takes their shape and makes records in which one field
