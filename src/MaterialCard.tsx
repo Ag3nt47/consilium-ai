@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, IN_APP } from "./api";
+import { WorkspaceCardOpen } from "./WorkspaceCardOpen";
 import { CardReveal, nestedRevealStyle } from "./CardReveal";
 import { CardWriting } from "./typed";
 import { netrunnerNestedWritingDelay } from "./card-writing.mjs";
@@ -50,6 +51,11 @@ function MaterialActions({ material, source, reveal, order, writing }: { materia
   const [note, setNote] = useState("");
   const previewDocument = useMemo(() => materialPreviewDocument(material), [material]);
   const isLink = material.format === "link";
+  const open = useContext(WorkspaceCardOpen);
+  function openLive() {
+    setWindowOpen(false);
+    setNote(open?.(material.content, material.title) ? "" : "Couldn’t open this link in the current workspace. Try Open website.");
+  }
 
   useEffect(() => {
     if (!windowOpen) return;
@@ -126,8 +132,9 @@ function MaterialActions({ material, source, reveal, order, writing }: { materia
             </button>
             {isLink && <>
               <button type="button" className="btn small-btn" data-chat-expands
-                data-chat-hint={inlineLive ? "Unload the live website from this preview." : "Load the live website in this preview."}
+                data-chat-hint={IN_APP ? "Open the live site in Project Workspace." : inlineLive ? "Unload the live website from this preview." : "Load the live website in this preview."}
                 onClick={() => {
+                  if (IN_APP) return openLive();
                   setInlineLive((loaded) => !loaded);
                   setPreviewMounted(true);
                   setPreview(true);
@@ -151,7 +158,7 @@ function MaterialActions({ material, source, reveal, order, writing }: { materia
         {note && <div className="material-note" role="status">{note}</div>}
         {isLink && <div className="material-link-summary">
           <span>{material.content}</span>
-          <small>External content stays offline until you choose Load live. Some sites may refuse to appear in a frame.</small>
+          <small>External content stays offline until you choose Load live. {IN_APP ? "The site opens in Project Workspace." : "Some sites may refuse to appear in a frame."}</small>
         </div>}
         <div className="chat-card-expansion" data-open={preview ? "true" : "false"} aria-hidden={!preview}>
           <div className="chat-card-expansion-inner" inert={!preview ? true : undefined}>
@@ -185,7 +192,7 @@ function MaterialActions({ material, source, reveal, order, writing }: { materia
               <header>
                 <span className="material-title">{material.title}</span>
                 <span className="material-format">{material.format}</span>
-                {isLink && <button type="button" className="btn small-btn" onClick={() => setWindowLive((loaded) => !loaded)}>
+                {isLink && <button type="button" className="btn small-btn" onClick={() => IN_APP ? openLive() : setWindowLive((loaded) => !loaded)}>
                   {windowLive ? "Unload live" : "Load live"}
                 </button>}
                 <button type="button" className="btn small-btn" autoFocus onClick={() => {
@@ -221,7 +228,7 @@ function MaterialActions({ material, source, reveal, order, writing }: { materia
 export function MaterialCard({ source, reveal = false, order = 0, writing = false }: { source: string; reveal?: boolean; order?: number; writing?: boolean }) {
   const parsed = useMemo(() => parseMaterial(source), [source]);
   const [copied, setCopied] = useState(false);
-  if (parsed.ok) return <MaterialActions material={parsed.material} source={source} reveal={reveal} order={order} writing={writing} />;
+  if (parsed.ok) return <MaterialActions key={parsed.material.format === "link" ? parsed.material.content : "offline"} material={parsed.material} source={source} reveal={reveal} order={order} writing={writing} />;
   const copy = () => {
     void navigator.clipboard.writeText(source).then(() => {
       setCopied(true);

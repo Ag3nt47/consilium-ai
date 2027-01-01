@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.16
+
+- Compare saved rule books and unsaved drafts side by side with the shipped text. Restoring checks for newer changes first.
+- [Reassemble a project](docs/DECONSTRUCT.md) with selected local images after reviewing the list. Changed files stop the copy.
+- Map cards wait for a click before sharing coordinates. Live links and maps open in the current conversation’s workspace.
+
 ## 0.6.15
 
 - Choose **Check local AI** in a council member's menu for a private readiness report. Busy or powered-off models skip the test question.

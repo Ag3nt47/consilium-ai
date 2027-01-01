@@ -225,6 +225,14 @@ export function saveWorkspaceLayout(storage, conversation, layout) {
   }
 }
 
+/** A live card may open an address only. Never reinterpret a malformed URL as a project file. */
+export function workspaceCardUpdate(raw, title) {
+  const address = workspaceAddress(raw);
+  if (!address || workspaceTarget(address).kind === "file") return null;
+  // If another pane filled the workspace, reveal the requested one without closing its neighbours.
+  return (layout) => openWorkspacePane({ ...layout, maximized: null }, address, "human", title);
+}
+
 export function openWorkspacePane(layout, path, owner, title = null) {
   return addWorkspacePane(layout, path, owner, title, owner === "human");
 }

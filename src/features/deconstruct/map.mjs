@@ -24,7 +24,7 @@ export function leftOut(map) {
   if (secret) out.push(`${secret} ${secret === 1 ? "file holds a secret by its name and was" : "files hold secrets by their names and were"} never opened.`);
   if (big) out.push(`${big} ${big === 1 ? "file is" : "files are"} too large to read.`);
   if (links) out.push(`${links} symbolic ${links === 1 ? "link was" : "links were"} not followed.`);
-  if (other) out.push(`${other} ${other === 1 ? "file is" : "files are"} not text, or of a kind this map does not know. A copy leaves ${other === 1 ? "it" : "them"} out.`);
+  if (other) out.push(`${other} ${other === 1 ? "file is" : "files are"} not text, or of a kind this map does not know. A copy leaves ${other === 1 ? "it" : "them"} out by default. You can include referenced images when putting the project together.`);
   if (folders.length) out.push(`Folders passed over because of their name: ${folders.join(", ")}.`);
   if (map.not_followed.length) out.push(`Counted, but not read for what they lead to: ${map.not_followed.join(", ")}.`);
   const missing = map.files.reduce((sum, file) => sum + (file.missing?.length ?? 0), 0);

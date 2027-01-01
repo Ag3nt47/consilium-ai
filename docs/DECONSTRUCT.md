@@ -31,6 +31,12 @@ An isolated Linux test used the application’s repository and process code with
 
 ## The copy
 
-`/reassemble` adds whatever the chosen parts lead to. The card names the new folder, the number of files, the size and a checksum of the list. The copy goes only into a folder that is not there yet. A file that changed since the map stops it. Afterwards the copy is read again and links that lead nowhere are named. `REASSEMBLY.md` in it says where the files come from, their licence, what they need and in which order to read them. Only text files up to 512 KB are in a map, so pictures, fonts and other binary files are not copied; those that the copied files name are listed before you approve and in the note. Hidden files are left out too. Nothing is installed or run, so whether it builds is for you to try.
+`/reassemble` adds whatever the chosen parts lead to. The card names the new folder, the number of files, the size and a checksum of the list. The copy goes only into a folder that is not there yet. A file that changed since the map stops it. Afterwards the copy is read again and links that lead nowhere are named. `REASSEMBLY.md` in it says where the files come from, their licence, what they need and in which order to read them. The default copy includes only mapped text files up to 512 KiB each. Nothing runs or installs automatically.
+
+## Include referenced images
+
+In **Put together**, select **Include referenced images** to inspect the local pictures named by your selection. The preview shows the files and sizes before you request a copy. Use **Refresh preview** if you edit the images. The new approval lists the total file count, image count, size and checksum. Consilium compares that checksum with your preview before requesting approval and again before copying. If the source changes during the copy, the incomplete folder is removed.
+
+Consilium checks at most 128 distinct referenced PNG, JPEG, GIF or WebP paths in name order. The limits are 2 MiB per image and 8 MiB read in total, including files that fail the header check. It skips links, hidden paths and names reserved for secrets. It checks file headers without decoding images. A matching header does not guarantee a usable image. Copies retain all original bytes, including photo metadata. Other formats and files beyond the limits stay out of the copy. The chat command keeps its text-only behavior.
 
 Maps are kept in `deconstructions` in the data folder, the newest 40.

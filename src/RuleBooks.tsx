@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api, type RuleBook, type RuleBookAudience, type RuleBookDepth, type RuleBooksOverview } from "./api";
+import { RuleBookReview } from "./RuleBookReview";
 import { wrappedFocusIndex } from "./feature-request.mjs";
 
 /** What a new rule book starts as: the parts Consilium reads, each with a line that says what goes there. */
@@ -60,6 +61,8 @@ export function RuleBooks({ conversation, onClose }: {
   const [text, setText] = useState("");
   const [saved, setSaved] = useState("");
   const [shipped, setShipped] = useState<string | null>(null);
+  const [reviewing, setReviewing] = useState(false);
+  const compareButton = useRef<HTMLButtonElement>(null);
   const [naming, setNaming] = useState(false);
   const [newName, setNewName] = useState("");
   const [pending, setPending] = useState<Pending | null>(null);
@@ -71,6 +74,14 @@ export function RuleBooks({ conversation, onClose }: {
   const [checked, setChecked] = useState("");
   const dirty = open !== null && text !== saved;
   const book: RuleBook | null = overview?.books.find((candidate) => candidate.name === open?.name) ?? null;
+
+  const changedOnDisk = book?.built_in && (book.edited || shipped !== null);
+
+  function backToEditor() {
+    if (busy) return;
+    setReviewing(false);
+    requestAnimationFrame(() => compareButton.current?.focus());
+  }
 
   const refresh = useCallback(async () => {
     const next = await api.listRuleBooks();
@@ -84,6 +95,7 @@ export function RuleBooks({ conversation, onClose }: {
     setText(body);
     setSaved(body);
     setShipped(original);
+    setReviewing(false);
     setConfirmDelete(false);
     setStatus("");
   }, []);
@@ -153,11 +165,12 @@ export function RuleBooks({ conversation, onClose }: {
   });
 
   const restore = () => run("restore the rule book", async () => {
-    if (!open) return;
-    await api.restoreRuleBook(open.name);
+    if (!open || !reviewing || !book?.built_in || shipped === null) return;
+    await api.restoreRuleBook(open.name, saved);
     await refresh();
     await load(open.name);
     setStatus(`${open.name} is back to the text it shipped with.`);
+    requestAnimationFrame(() => dialog.current?.querySelector("textarea")?.focus());
   });
 
   const remove = () => run("delete the rule book", async () => {
@@ -203,7 +216,8 @@ export function RuleBooks({ conversation, onClose }: {
   // outside the dialog, where its own key handler would not hear it.
   const escape = useRef<() => void>(() => undefined);
   escape.current = () => {
-    if (naming) setNaming(false);
+    if (reviewing) backToEditor();
+    else if (naming) setNaming(false);
     else if (pending) setPending(null);
     else if (confirmDelete) setConfirmDelete(false);
     else ask({ kind: "close" });
@@ -221,28 +235,15 @@ export function RuleBooks({ conversation, onClose }: {
   const off = overview?.audience === "off";
   const favourite = overview?.favourite ?? null;
 
-  return (
-    <div className="modal-backdrop" onClick={() => ask({ kind: "close" })}>
-      <div
-        ref={dialog}
-        className="modal rule-books"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={title}
-        aria-busy={busy}
-        onClick={(event) => event.stopPropagation()}
-        onKeyDown={(event) => {
-          if (event.key !== "Tab") return;
-          const stops = Array.from(
-            event.currentTarget.querySelectorAll<HTMLElement>("button, select, textarea, input"),
-          ).filter((stop) => !(stop as HTMLButtonElement).disabled);
-          const next = wrappedFocusIndex(stops.indexOf(document.activeElement as HTMLElement), stops.length, event.shiftKey);
-          if (next >= 0) {
-            event.preventDefault();
-            stops[next].focus();
-          }
-        }}
-      >
+  function contents() {
+    if (reviewing && open) {
+      return (
+        <RuleBookReview titleId={title} name={open.name} draft={text} saved={saved} shipped={shipped}
+          busy={busy} back={backToEditor} restore={() => void restore()} />
+      );
+    }
+    return (
+      <>
         <h2 id={title}>Rule books</h2>
         <p className="muted small">
           The standards your AIs work to, as files you can read and change. The enabled <strong>core</strong> and <strong>local-reliability</strong> checklists go to every local AI with every request. A larger local model also gets the checklist of the rule book its request is about, and any AI can open a whole
@@ -351,9 +352,12 @@ export function RuleBooks({ conversation, onClose }: {
                   <div key="actions" className="row rule-books-actions">
                     <button type="button" className="btn primary" disabled={busy || !dirty || !text.trim()} onClick={() => void save()}>Save</button>
                     <button type="button" className="btn ghost" disabled={busy || !dirty || open.draft} onClick={() => setText(saved)}>Undo changes</button>
-                    {book?.built_in && (book.edited || shipped !== null) && (
-                      <button type="button" className="btn ghost" disabled={busy} title="Put back the text this rule book shipped with" onClick={() => void restore()}>
-                        Restore shipped version
+                    {(changedOnDisk || (book?.built_in && dirty)) && (
+                      <button ref={compareButton} type="button" className="btn ghost" disabled={busy} onClick={() => {
+                        setError("");
+                        setReviewing(true);
+                      }}>
+                        Compare with shipped version
                       </button>
                     )}
                     {book && !book.built_in && (
@@ -383,11 +387,38 @@ export function RuleBooks({ conversation, onClose }: {
           </div>
           {checked && <p className="small rule-books-checked" role="status">{checked}</p>}
         </div>
-        {error && <p className="error small" role="alert">{error}</p>}
         <div className="row end rule-books-foot">
           {overview && <small className="muted rule-books-dir" title="The folder the rule books are in">{overview.dir}</small>}
           <button type="button" className="btn primary" onClick={() => ask({ kind: "close" })}>Done</button>
         </div>
+      </>
+    );
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={() => reviewing ? backToEditor() : ask({ kind: "close" })}>
+      <div
+        ref={dialog}
+        className="modal rule-books"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={title}
+        aria-busy={busy}
+        onClick={(event) => event.stopPropagation()}
+        onKeyDown={(event) => {
+          if (event.key !== "Tab") return;
+          const stops = Array.from(
+            event.currentTarget.querySelectorAll<HTMLElement>('button, select, textarea, input, [tabindex="0"]'),
+          ).filter((stop) => !(stop as HTMLButtonElement).disabled);
+          const next = wrappedFocusIndex(stops.indexOf(document.activeElement as HTMLElement), stops.length, event.shiftKey);
+          if (next >= 0) {
+            event.preventDefault();
+            stops[next].focus();
+          }
+        }}
+      >
+        {contents()}
+        {error && <p className="error small" role="alert">{error}</p>}
       </div>
     </div>
   );

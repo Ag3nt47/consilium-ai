@@ -14,6 +14,7 @@
 //! What a project's files say is data. Names from them are shown and are never followed.
 
 mod assemble;
+mod image_copy;
 mod intent;
 mod parts;
 mod scan;
@@ -469,7 +470,7 @@ fn new_folder(engine: &Engine, conversation: &str, map: &Map) -> PathBuf {
 fn ask_to_copy(engine: &Arc<Engine>, conversation: &str, map: &Map, plan: &assemble::Plan, chosen: &[String]) -> Result<String, String> {
     let to = new_folder(engine, conversation, map);
     crate::feature_approval::ask(engine, conversation, SWITCH, json!({
-        "copy": map.id, "name": map.name, "chosen": chosen, "goal": plan.goal, "files": plan.files.len(), "bytes": plan.bytes, "digest": plan.digest, "to": to.display().to_string(),
+        "copy": map.id, "name": map.name, "chosen": chosen, "goal": plan.goal, "images": plan.images.len(), "files": plan.files.len(), "bytes": plan.bytes, "digest": plan.digest, "to": to.display().to_string(),
     }))
 }
 
@@ -481,7 +482,12 @@ pub fn approval_words(action: &Value) -> Result<String, String> {
     let text = |field: &str| action[field].as_str().filter(|text| !text.is_empty()).ok_or("This is not something it does.");
     let chosen: Vec<&str> = action["chosen"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let chosen = if chosen.is_empty() { "all but tests and documents".into() } else if chosen.len() > 8 { format!("{} and {} more", chosen[..8].join(", "), chosen.len() - 8) } else { chosen.join(", ") };
-    Ok(format!("make the new folder {} and copy {} files of {} ({} KB, list {}) into it. Parts: {chosen}, with what they need. Nothing is run",
+    let images = match action["images"].as_u64().unwrap_or(0) {
+        0 => String::new(),
+        1 => " Includes one referenced image with any embedded metadata.".to_string(),
+        count => format!(" Includes {count} referenced images with any embedded metadata."),
+    };
+    Ok(format!("make the new folder {} and copy {} files of {} ({} KB, list {}) into it. Parts: {chosen}, with what they need.{images} Nothing is run",
         text("to")?, action["files"].as_u64().ok_or("no count")?, text("name")?, action["bytes"].as_u64().ok_or("no size")?.div_ceil(1024), text("digest")?.chars().take(12).collect::<String>()))
 }
 
@@ -507,7 +513,8 @@ fn act(engine: &Arc<Engine>, ok: &Approved) -> Result<String, String> {
     }
     let chosen: Vec<String> = action["chosen"].as_array().into_iter().flatten().filter_map(|part| part.as_str().map(str::to_string)).collect();
     let map = load(&engine.data, action["copy"].as_str().unwrap_or(""))?;
-    let plan = assemble::plan(&map, &chosen, action["goal"].as_str().unwrap_or(""))?;
+    let include_images = action["images"].as_u64().unwrap_or(0) > 0;
+    let plan = assemble::preview(&map, &chosen, action["goal"].as_str().unwrap_or(""), include_images)?;
     if action["digest"].as_str() != Some(&plan.digest) {
         return Err("the files are not the ones on the card any more".into());
     }
@@ -515,7 +522,7 @@ fn act(engine: &Arc<Engine>, ok: &Approved) -> Result<String, String> {
     let mut checked = if made.broken.is_empty() { "Read again afterwards: every link between the files leads to a file in the copy.".to_string() }
         else { format!("Read again afterwards: {} links lead nowhere in the copy, such as {}.", made.broken.len(), made.broken.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) };
     if !plan.beside.is_empty() {
-        checked.push_str(&format!(" {} named files are not text, too large or secret by name and were not copied, such as {}.", plan.beside.len(), plan.beside.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
+        checked.push_str(&format!(" Some references were left out ({} listed), including {}.", plan.beside.len(), plan.beside.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
     }
     Ok(format!("Put {} files of {} together in {}. {checked} {} in it says where they come from, what they need and in what order to read them. Nothing was installed or run, so whether it builds is not known yet.", made.files, map.name, made.folder.display(), made.note))
 }
@@ -584,22 +591,26 @@ pub struct Planned {
 }
 
 #[tauri::command]
-pub async fn deconstruct_plan(state: tauri::State<'_, crate::AppState>, id: String, parts: Vec<String>, goal: String) -> Result<Planned, String> {
+pub async fn deconstruct_plan(state: tauri::State<'_, crate::AppState>, id: String, parts: Vec<String>, goal: String, include_images: Option<bool>) -> Result<Planned, String> {
     let engine = state.engine.clone();
     crate::ui_request::blocking(move || {
-        let plan = assemble::plan(&load(&engine.data, &id)?, &parts, &scan::plain(&goal, 300))?;
+        let plan = assemble::preview(&load(&engine.data, &id)?, &parts, &scan::plain(&goal, 300), include_images.unwrap_or(false))?;
         Ok(Planned { text: assemble::words(&plan), plan })
     }).await
 }
 
 /// Puts the question whether to make the copy into the chat. The copy itself is made by the answer.
 #[tauri::command]
-pub async fn deconstruct_ask_copy(state: tauri::State<'_, crate::AppState>, conversation: String, id: String, parts: Vec<String>, goal: String) -> Result<String, String> {
+pub async fn deconstruct_ask_copy(state: tauri::State<'_, crate::AppState>, conversation: String, id: String, parts: Vec<String>, goal: String, include_images: Option<bool>, preview_digest: Option<String>) -> Result<String, String> {
     let engine = state.engine.clone();
     crate::ui_request::blocking(move || {
         known_conversation(&engine, &conversation)?;
         let map = load(&engine.data, &id)?;
-        let plan = assemble::plan(&map, &parts, &scan::plain(&goal, 300))?;
+        let images = include_images.unwrap_or(false);
+        let plan = assemble::preview(&map, &parts, &scan::plain(&goal, 300), images)?;
+        if (images || preview_digest.is_some()) && preview_digest.as_deref() != Some(plan.digest.as_str()) {
+            return Err("The files changed since the preview. Refresh the list and review it again.".into());
+        }
         if !plan.changed.is_empty() {
             return Err("Files changed since the map was made. Make it again first.".into());
         }

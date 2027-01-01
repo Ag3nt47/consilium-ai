@@ -111,33 +111,49 @@ function PartsView({ map, ctx, on, onClose }: { map: ProjectMap; ctx: PanelProps
   const [goal, setGoal] = useState(map.goal);
   const [said, setSaid] = useState<{ wrong: boolean; text: string } | null>(null);
   const [asking, setAsking] = useState(false);
-  const { data, error } = useEngine(() => planParts({ id: map.id, parts: [...picked], goal: "" }), undefined, [map.id, picked]);
+  const [includeImages, setIncludeImages] = useState(false);
+  const { data, error, loading, refresh } = useEngine(() => planParts({ id: map.id, parts: [...picked], goal: "", includeImages: on && includeImages }), undefined, [map.id, picked, on, includeImages]);
   const plan = data?.plan;
   const ask = async () => {
-    if (!ctx.conversation) return;
+    if (!ctx.conversation || !on || !plan || loading || error) return;
     setAsking(true);
     setSaid(null);
     try {
-      await askCopy({ conversation: ctx.conversation, id: map.id, parts: [...picked], goal });
+      await askCopy({ conversation: ctx.conversation, id: map.id, parts: [...picked], goal, includeImages, previewDigest: plan.digest });
       setSaid({ wrong: false, text: "A request with the exact folder waits in the chat. The copy is made when you approve it there." });
     } catch (reason) { setSaid({ wrong: true, text: sentence(reason) }); } finally { setAsking(false); }
   };
   return <>
     <Section title="Parts to take" note="None ticked takes all of them but tests and documents. Whatever the chosen parts lead to comes along by itself.">
       <div className="deconstruct-picks">{map.parts.map((part) => <label key={part.id} className="deconstruct-check">
-        <input type="checkbox" checked={picked.includes(part.id)} onChange={(event) => setPicked((now) => (event.target.checked ? [...now, part.id] : now.filter((item) => item !== part.id)))} /> {part.id}
+        <input type="checkbox" disabled={asking} checked={picked.includes(part.id)} onChange={(event) => {
+          setSaid(null);
+          setPicked(event.target.checked ? [...picked, part.id] : picked.filter((item) => item !== part.id));
+        }} /> {part.id}
       </label>)}</div>
+      <label className="deconstruct-check">
+        <input type="checkbox" disabled={!on || asking} checked={on && includeImages} onChange={(event) => { setSaid(null); setIncludeImages(event.target.checked); }} />
+        Include referenced images
+      </label>
+      <p className="kit-note">Preview up to 128 local PNG, JPEG, GIF or WebP files. The limit is 2 MiB each and 8 MiB in total. Copies retain embedded metadata.</p>
+      <button type="button" className="btn ghost" disabled={asking || loading} onClick={() => { setSaid(null); void refresh(); }}>Refresh preview</button>
       <label className="deconstruct-goal">What for<input value={goal} maxLength={300} onChange={(event) => setGoal(event.target.value)} /></label>
     </Section>
     {error && <p className="kit-error" role="alert">{error}</p>}
-    {plan && <Section title={`Build order: ${num(plan.files.length)} files, ${num(Math.ceil(plan.bytes / 1024))} KB`} note="Each part needs only parts above it, circles apart.">
+    {loading && <p role="status">Checking the files…</p>}
+    {!loading && !error && plan && <Section title={`Build order: ${num(plan.files.length)} files, ${num(Math.ceil(plan.bytes / 1024))} KB`} note="Each part needs only parts above it, circles apart.">
       <ol className="deconstruct-stages">{plan.stages.map((stage) => <li key={stage.part}>
         <strong>{stage.part}</strong> {!stage.chosen && <Badge tone="info">Comes along</Badge>} <span className="kit-note">{num(stage.files.length)} of {num(stage.of)} files, {num(stage.lines)} lines{stage.uses.length ? `. Uses ${stage.uses.join(", ")}` : ""}</span>
       </li>)}</ol>
       {plan.packages.length > 0 && <p>Packages it needs: {plan.packages.map((item) => `${item.name} ${item.version}`.trim()).join(", ")}.</p>}
       {plan.unlisted.length > 0 && <p>Named in the code but on no list: {plan.unlisted.join(", ")}.</p>}
       {plan.changed.length > 0 && <p className="kit-error" role="alert">Changed since the map was made: {plan.changed.slice(0, 5).join(", ")}. Take the project apart again before a copy is made.</p>}
-      {plan.beside.length > 0 && <p className="deconstruct-caution">Named by these files and not copied, because they are not text, too large or secret by name: {plan.beside.slice(0, 8).join("; ")}{plan.beside.length > 8 ? "; and more" : ""}. Bring them over yourself.</p>}
+      {on && includeImages && <div className="deconstruct-images">
+        <strong>Images in the copy ({Object.keys(plan.images ?? {}).length})</strong>
+        <ul className="deconstruct-files">{Object.entries(plan.images ?? {}).map(([path, image]) =>
+          <li key={path}>{path} · {num(Math.ceil(image.bytes / 1024))} KB</li>)}</ul>
+      </div>}
+      {plan.beside.length > 0 && <p className="deconstruct-caution">References outside this copy include {plan.beside.slice(0, 8).join("; ")}{plan.beside.length > 8 ? "; and more" : ""}.</p>}
       {plan.missing.length > 0 && <p className="kit-note">Already missing in the original: {plan.missing.slice(0, 5).join("; ")}.</p>}
       <div className="kit-row">
         <button type="button" className="btn" disabled={!on || asking || !ctx.conversation || plan.changed.length > 0} onClick={() => void ask()}>Copy them to a new folder…</button>

@@ -25,6 +25,7 @@ import {
   saveWorkspaceLayout,
   visibleWorkspacePanes,
   workspaceAddressFromEntry,
+  workspaceCardUpdate,
   workspaceOverflowPanes,
   workspacePaneLabel,
   workspaceTarget,
@@ -90,7 +91,16 @@ export function useProjectWorkspace(conversation: string | null, events: ChatEve
   const update = useCallback((change: LayoutUpdate) => {
     setStored((current) => typeof change === "function" ? change(current) : change);
   }, []);
-  return { layout, update };
+  const shown = events[events.length - 1]?.conversation;
+  const openCard = useCallback((raw: string, title: string) => {
+    // The old chat can still be visible as the next one loads.
+    if (!conversation || shown !== conversation || loadedFor !== conversation || activeConversation.current !== conversation) return false;
+    const change = workspaceCardUpdate(raw, title);
+    if (!change) return false;
+    setStored(change);
+    return true;
+  }, [conversation, loadedFor, shown]);
+  return { layout, update, openCard };
 }
 
 function previewDocument(preview: ProjectWorkspacePreview, content = preview.content): string | null {
@@ -660,7 +670,7 @@ function PaneCard({
         </div>
       </header>
       {target.kind !== "file" ? (
-        <WorkspaceAddressPane conversation={conversation} target={target} title={label} hidden={hidden} />
+        <WorkspaceAddressPane conversation={conversation} target={target} title={label} hidden={idle} />
       ) : root ? (
         <WorkspacePreview
           conversation={conversation}

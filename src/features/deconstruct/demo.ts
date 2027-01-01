@@ -48,7 +48,7 @@ export function demoMap(): ProjectMap {
   };
 }
 
-export function demoPlan(map: ProjectMap, chosen: string[], goal: string): { plan: Plan; text: string } {
+export function demoPlan(map: ProjectMap, chosen: string[], goal: string, includeImages = false): { plan: Plan; text: string } {
   const wanted = map.parts.filter((part) => (chosen.length ? chosen.includes(part.id) : !["tests", "documents"].includes(part.role))).flatMap((part) => part.files);
   const taken = new Set(wanted);
   for (let grew = true; grew;) {
@@ -62,10 +62,13 @@ export function demoPlan(map: ProjectMap, chosen: string[], goal: string): { pla
   })).filter((stage) => stage.files.length).sort((a, b) => a.level - b.level || a.part.localeCompare(b.part));
   const there = new Set(stages.map((stage) => stage.part));
   const files = map.files.filter((file) => taken.has(file.path));
+  const needsImage = taken.has("src/view/page.tsx");
+  const images: Plan["images"] = needsImage && includeImages ? { "src/view/logo.png": { bytes: 4096, hash: "sample" } } : {};
   const plan: Plan = {
+    images,
     id: map.id, name: map.name, goal, stages: stages.map(({ level: _, ...stage }) => ({ ...stage, uses: stage.uses.filter((used) => there.has(used)) })),
-    files: files.map((file) => file.path), bytes: files.reduce((sum, file) => sum + file.bytes, 0),
-    packages: map.packages.filter((item) => files.some((file) => file.packages?.includes(item.name))), unlisted: [], along: ["package.json"], changed: [], missing: [], beside: files.some((file) => file.path === "src/view/page.tsx") ? ["src/view/page.tsx names src/view/logo.png"] : [], digest: "demo",
+    files: [...files.map((file) => file.path), ...Object.keys(images)], bytes: files.reduce((sum, file) => sum + file.bytes, 0) + (images["src/view/logo.png"]?.bytes ?? 0),
+    packages: map.packages.filter((item) => files.some((file) => file.packages?.includes(item.name))), unlisted: [], along: ["package.json"], changed: [], missing: [], beside: needsImage && !includeImages ? ["src/view/page.tsx names src/view/logo.png"] : [], digest: "demo",
   };
   return { plan, text: `Plan to put ${map.name} together again: ${plan.files.length} files in ${plan.stages.length} parts, the ones others lean on first.\n${goal ? `Goal: ${goal}\n` : ""}${plan.stages.map((stage, at) => `${at + 1}. ${stage.part} (${stage.role}, ${stage.files.length} of ${stage.of} files): ${stage.uses.length ? `uses ${stage.uses.join(", ")}` : "leans on nothing else here"}`).join("\n")}` };
 }

@@ -23,7 +23,7 @@ test("every rule book in docs/rulebooks ships inside the app", () => {
 
 test("Settings opens a Rule books menu of its own, with an editor", () => {
   const app = read("src/App.tsx");
-  const dialog = read("src/RuleBooks.tsx");
+  const dialog = read("src/RuleBooks.tsx") + read("src/RuleBookReview.tsx");
   const css = read("src/styles.css");
   assert.match(app, /<div className="section-label">Rule books<\/div>[\s\S]{0,600}aria-haspopup="dialog" onClick=\{\(\) => setShowRuleBooks\(true\)\}>Rule books…<\/button>/);
   assert.match(app, /\{showRuleBooks && <RuleBooks conversation=\{current\} onClose=\{\(\) => setShowRuleBooks\(false\)\} \/>\}/);
@@ -31,7 +31,7 @@ test("Settings opens a Rule books menu of its own, with an editor", () => {
   assert.match(app, /\{showSettings && !showRuleBooks && \(/);
   assert.match(dialog, /role="dialog"\s+aria-modal="true"/);
   assert.match(dialog, /<textarea[\s\S]{0,200}className="memory-editor rule-book-text"/);
-  for (const action of ["Save", "Undo changes", "Restore shipped version", "Delete", "New rule book", "Ask it now"]) {
+  for (const action of ["Save", "Undo changes", "Compare with shipped version", "Restore shipped version", "Delete", "New rule book", "Ask it now"]) {
     assert.ok(dialog.includes(`>${action}<`) || dialog.includes(`${action}\n`) || dialog.includes(`"${action}"`), action);
   }
   // Unsaved text is never dropped silently: switching rule book, starting a new one and closing all ask.

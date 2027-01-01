@@ -403,3 +403,79 @@ fn this_project_is_mapped_in_reasonable_time() {
     assert!(file("deconstruct/mod.rs").missing.is_empty(), "{:?}", file("deconstruct/mod.rs").missing);
     assert!(map.parts.len() <= 24 && brief(&map).chars().count() <= BRIEF_CHARS);
 }
+
+#[test]
+fn a_reviewed_copy_includes_only_the_selected_parts_referenced_images() {
+    let dir = temp("deconstruct-images");
+    let root = dir.0.join("project");
+    lay(&root, &[
+        ("index.html", r#"<img src="media/mark.GIF"><img src="media/mark.GIF"><img src="media/invalid.png"><img src="secrets.jpg"><img src="media/huge.jpg">"#),
+        ("other.html", r#"<img src="elsewhere.gif">"#), ("media/invalid.png", "<html/>"),
+    ]);
+    let image = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    std::fs::write(root.join("media/mark.GIF"), image).unwrap();
+    std::fs::write(root.join("elsewhere.gif"), image).unwrap();
+    std::fs::write(root.join("secrets.jpg"), [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+    let mut oversized = vec![0xff; 2 * 1024 * 1024 + 1];
+    oversized[1] = 0xd8;
+    std::fs::write(root.join("media/huge.jpg"), oversized).unwrap();
+    let map = read(Source { root: root.display().to_string(), label: "test".into(), ..Default::default() }, "c", "").unwrap();
+    let parts = ["index.html".into()];
+    let plain = assemble::plan(&map, &parts, "").unwrap();
+    assert!(plain.images.is_empty());
+    let preview = assemble::preview(&map, &parts, "", true).unwrap();
+    assert_eq!(preview.files, ["index.html", "media/mark.GIF"]);
+    assert_eq!(preview.images.len(), 1);
+    assert_eq!(preview.bytes, plain.bytes + image.len() as u64);
+    assert_ne!(plain.digest, preview.digest);
+    assert!(!preview.beside.iter().any(|s| s.ends_with("mark.GIF")));
+    assert!(preview.beside.iter().any(|s| s.ends_with("invalid.png")));
+    let to = dir.0.join("copy");
+    let made = assemble::write(&map, &preview, &to).unwrap();
+    assert_eq!(made.files, 2);
+    assert_eq!(std::fs::read(to.join("media/mark.GIF")).unwrap(), image);
+    assert!(!to.join("elsewhere.gif").exists());
+    let mut other = *image;
+    other[13] = 0x7f;
+    std::fs::write(root.join("media/mark.GIF"), other).unwrap();
+    assert_ne!(preview.digest, assemble::preview(&map, &parts, "", true).unwrap().digest);
+    let stale = dir.0.join("stale");
+    assert!(assemble::write(&map, &preview, &stale).is_err());
+    assert!(!stale.exists());
+}
+
+#[test]
+fn image_reads_are_bounded_even_when_candidates_are_rejected() {
+    let dir = temp("deconstruct-budget");
+    let root = dir.0.canonicalize().unwrap();
+    let mut bytes = vec![0; 2 * 1024 * 1024];
+    let mut file = scan::FileFact::default();
+    for i in 0..5 {
+        let name = format!("{i}.webp");
+        if i == 1 { bytes[..12].copy_from_slice(b"RIFF\x00\x00\x00\x00WEBP"); }
+        std::fs::write(root.join(&name), &bytes).unwrap();
+        file.beside.push(name);
+    }
+    let images = image_copy::collect(&root, &[&file]);
+    assert_eq!(images.keys().map(String::as_str).collect::<Vec<_>>(), ["1.webp", "2.webp", "3.webp"]);
+    assert!(image_copy::read(&root, "../1.webp", 100).is_none());
+    assert!(image_copy::read(&root, "1.webp", 1024).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn switching_a_mapped_folder_to_a_link_invalidates_the_preview_even_for_identical_content() {
+    let dir = temp("deconstruct-relinked");
+    let root = dir.0.join("project");
+    lay(&root, &[("src/page.html", r#"<img src="mark.png">"#)]);
+    std::fs::write(root.join("src/mark.png"), b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+    let map = read(Source { root: root.display().to_string(), label: "test".into(), ..Default::default() }, "c", "").unwrap();
+    let before = assemble::preview(&map, &[], "", true).unwrap();
+    assert_eq!(before.images.len(), 1);
+    std::fs::rename(root.join("src"), root.join("moved")).unwrap();
+    std::os::unix::fs::symlink("moved", root.join("src")).unwrap();
+    let after = assemble::preview(&map, &[], "", true).unwrap();
+    assert_eq!(after.changed, ["src/page.html"]);
+    assert!(after.images.is_empty());
+    assert!(assemble::write(&map, &before, &dir.0.join("copy")).is_err());
+}

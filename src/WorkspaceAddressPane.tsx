@@ -3,8 +3,8 @@ import { api, IN_APP } from "./api";
 import WebPageView from "./WebPageView";
 import { workspaceMapEmbedUrl, type WorkspaceTarget } from "./workspace-state.mjs";
 
-// In the app a web page gets a web view of its own (WebPageView). The frame below is for maps, and
-// for web pages on Linux and in the browser demo.
+// Maps and sites use a separate web view. The sandboxed frame is the browser-demo fallback
+// and is also used where native views are unavailable (Linux).
 // A web page runs as its own site inside the frame, which is what lets it keep a sign-in and its
 // own storage. That is safe only because the address is never Consilium's own or a project file's:
 // `workspaceAddress` accepts https alone and refuses every localhost name. The page has no access
@@ -42,13 +42,13 @@ export default function WorkspaceAddressPane({ conversation, target, title, hidd
       src={address}
     />
   );
-  const own = target.kind === "web" && !framed;
+  const own = !framed;
   // Share the starting site's home, independent of any sign-in redirects or current navigation.
   const site = target.kind === "web" ? `${new URL(target.url).origin}/` : null;
   return (
     <div className="project-workspace-address-pane">
       <div className="project-workspace-address-bar">
-        {own && <button type="button" className="link" onClick={() => void api.webPaneGo(address, "back").catch(() => undefined)}>Back</button>}
+        {own && target.kind === "web" && <button type="button" className="link" onClick={() => void api.webPaneGo(address, "back").catch(() => undefined)}>Back</button>}
         <span title={shown}>{target.kind === "web" ? shown : `OpenStreetMap · ${target.latitude}, ${target.longitude} · zoom ${target.zoom}`}</span>
         <button type="button" className="link" onClick={() => {
           if (own) void api.webPaneGo(address, "reload").catch(() => undefined);
@@ -70,9 +70,7 @@ export default function WorkspaceAddressPane({ conversation, target, title, hidd
       </div>
       {shareStatus && <small className="project-workspace-address-note" role="status">{shareStatus}</small>}
       {/* Not drawn while its pane is hidden, so a page or game in a background pane stops running. */}
-      {!hidden && (target.kind === "web"
-        ? <WebPageView url={address} onAddress={setCurrent} onFramed={setFramed} fallback={frame} />
-        : frame)}
+      {!hidden && <WebPageView url={address} onAddress={setCurrent} onFramed={setFramed} fallback={frame} />}
       {target.kind === "web" && framed && (
         <small className="project-workspace-address-note">
           Blank? Some sites refuse to be shown inside another app. Use Open in browser for those.

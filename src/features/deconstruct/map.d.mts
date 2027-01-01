@@ -14,6 +14,7 @@ export interface Plan {
   id: string; name: string; goal: string;
   stages: { part: string; role: string; chosen: boolean; files: string[]; of: number; lines: number; uses: string[] }[];
   files: string[]; bytes: number; packages: MapPackage[]; unlisted: string[]; along: string[]; changed: string[]; missing: string[]; beside: string[]; digest: string;
+  images: Record<string, { bytes: number; hash: string }>;
 }
 export interface CommandMap {
   text: string; intent: string; effect: string; cautions: string[];
