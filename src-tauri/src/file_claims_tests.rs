@@ -27,6 +27,25 @@ fn the_first_copy_to_change_a_file_has_it_until_it_lets_go() {
     assert!(claims.is_empty());
 }
 
+#[test]
+fn a_claim_holds_a_shared_advisory_lock_until_the_file_is_released() {
+    let root = temp("claim-lock");
+    let repository = root.0.join(".git");
+    std::fs::create_dir_all(&repository).unwrap();
+    let repository = repository.to_string_lossy().into_owned();
+    let claims = Claims::from([(repository.clone(), BTreeMap::from([("src/lib.rs".into(), Claim {
+        folder: "/worktree".into(), title: "First work".into(), conversation: "one".into(), since: 1, told: vec![],
+    })]))]);
+    assert!(sync_disk_locks(&claims).is_empty());
+    let second = OpenOptions::new().read(true).write(true).open(lock_path(&repository, "src/lib.rs")).unwrap();
+    assert!(lock_handle(&second).is_err(), "a second process must not acquire the active claim lock");
+    drop(second);
+    assert!(sync_disk_locks(&Claims::new()).is_empty());
+    let third = OpenOptions::new().read(true).write(true).open(lock_path(&repository, "src/lib.rs")).unwrap();
+    assert!(lock_handle(&third).is_ok(), "releasing the claim must release the OS lock");
+    unlock_handle(&third);
+}
+
 /// With real worktrees: found, told, and shown to the AIs of the other copy.
 #[test]
 fn worktrees_of_one_project_are_told_apart_and_the_second_is_told_once() {

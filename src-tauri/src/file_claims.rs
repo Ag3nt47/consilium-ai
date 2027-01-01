@@ -15,9 +15,11 @@ use crate::night_copy;
 use crate::prompt_sections::Ask;
 use crate::restore::git;
 use crate::store::{self, now_ms};
+use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -59,9 +61,92 @@ pub struct Place {
 
 static FILES: Mutex<()> = Mutex::new(());
 static CACHE: crate::file_cache::FileCache<Claims> = crate::file_cache::FileCache::new();
+/// Handles stay open for the lifetime of each active claim. The lock files live
+/// in the repository's common Git directory, shared by all worktrees/processes.
+static DISK_LOCKS: Mutex<BTreeMap<String, File>> = Mutex::new(BTreeMap::new());
 
 fn known(data: &Path) -> Claims {
     CACHE.get(&data.join(FILE), crate::saved::read_to_show)
+}
+
+fn lock_name(repository: &str, file: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"consilium-file-claim-v1\0");
+    hash.update(repository.as_bytes());
+    hash.update([0]);
+    hash.update(file.as_bytes());
+    crate::watchdog::hex_encode(&hash.finalize()[..16])
+}
+
+fn lock_path(repository: &str, file: &str) -> PathBuf {
+    Path::new(repository).join("consilium-file-locks").join(lock_name(repository, file))
+}
+
+fn open_lock(path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(path).map_err(|error| error.to_string())?;
+    lock_handle(&file).map(|()| file)
+}
+
+#[cfg(unix)]
+fn lock_handle(file: &File) -> Result<(), String> {
+    let result = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(file), libc::LOCK_EX | libc::LOCK_NB) };
+    (result == 0).then_some(()).ok_or_else(|| std::io::Error::last_os_error().to_string())
+}
+
+#[cfg(windows)]
+fn lock_handle(file: &File) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY};
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    let mut overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
+    let result = unsafe { LockFileEx(file.as_raw_handle() as _, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut overlapped) };
+    (result != 0).then_some(()).ok_or_else(|| std::io::Error::last_os_error().to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_handle(_: &File) -> Result<(), String> { Ok(()) }
+
+#[cfg(unix)]
+fn unlock_handle(file: &File) {
+    unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(file), libc::LOCK_UN); }
+}
+
+#[cfg(windows)]
+fn unlock_handle(file: &File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    let mut overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
+    unsafe { UnlockFileEx(file.as_raw_handle() as _, 0, 1, 0, &mut overlapped); }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn unlock_handle(_: &File) {}
+
+fn sync_disk_locks(claims: &Claims) -> Vec<String> {
+    let wanted: BTreeMap<String, (String, String)> = claims.iter().flat_map(|(repository, files)| files.keys().map(|file| {
+        let key = format!("{repository}\0{file}");
+        (key, (repository.clone(), file.clone()))
+    })).collect();
+    let mut held = DISK_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|key, file| {
+        if wanted.contains_key(key) { true } else { unlock_handle(file); false }
+    });
+    let mut blocked = Vec::new();
+    for (key, (repository, file)) in wanted {
+        if held.contains_key(&key) { continue; }
+        let path = lock_path(&repository, &file);
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() { blocked.push(file); continue; }
+        }
+        match open_lock(&path) {
+            Ok(handle) => { held.insert(key, handle); }
+            Err(_) => blocked.push(file),
+        }
+    }
+    blocked.sort();
+    blocked.dedup();
+    blocked
 }
 
 /// The repository a folder belongs to: the same for a project and all its worktrees.
@@ -151,10 +236,17 @@ fn look(engine: &Engine) -> Result<Vec<Clash>, String> {
     let mut claims: Claims = crate::saved::read_to_change(&path)?;
     let before = claims.clone();
     let clashes = settle(&mut claims, &seen, now_ms());
+    let blocked = sync_disk_locks(&claims);
     if claims != before {
         store::write_atomic(&path, &serde_json::to_vec_pretty(&claims).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         CACHE.forget(&path);
         engine.ui.signal("file-claims/changed", &json!({}));
+    }
+    if blocked.is_empty() { return Ok(clashes); }
+    let blocked_names: std::collections::HashSet<_> = blocked.iter().map(String::as_str).collect();
+    let mut clashes = clashes;
+    if let Some((_, place, _)) = seen.iter().find(|(_, _, files)| files.iter().any(|file| blocked_names.contains(file.as_str()))) {
+        clashes.push(Clash { conversation: place.conversation.clone(), file: blocked.join(", "), owner: Claim { folder: String::new(), title: "another Consilium process".into(), conversation: String::new(), since: now_ms(), told: vec![] } });
     }
     Ok(clashes)
 }

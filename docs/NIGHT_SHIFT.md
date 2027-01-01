@@ -30,7 +30,7 @@ Nothing is pushed or published by the night shift.
 
 ## Jobs side by side
 
-One job at a time is the default. With **Jobs at the same time** at two or three, a list is done sooner and your allowance is used as much faster. Each job is told which files the others have changed and to leave them alone. It can still change one when it has to: files are not locked.
+One job at a time is the default. With **Jobs at the same time** at two or three, a list is done sooner and your allowance is used as much faster. Each job is told which files the others have changed and to leave them alone. Once a changed file is recorded, Consilium also holds an advisory lock for it in the repository's common Git directory. Another Consilium process reports a conflict until that lock is released. This protects cooperating Consilium jobs; programs that do not honor advisory locks can still write the file and must not be treated as coordinated.
 
 When finished jobs change the same files, the panel and the report say which. Merge one, then run the project's checks before merging the other. A merge that conflicts is refused, and your project stays as it was. If Consilium merges by itself, it merges only the first of the jobs that began from the same commit, and leaves the others to you.
 
@@ -60,7 +60,7 @@ The permission to run commands holds in the jobs' own chats and ends with the jo
 
 ## Not there yet
 
-- Files are not locked between jobs that run side by side. With [Keep work in copies out of each other's files](SELF_MAINTENANCE.md) on, a job that holds a file of another does not count as finished.
+- Advisory locks now protect recorded files between cooperating Consilium jobs that run side by side. With [Keep work in copies out of each other's files](SELF_MAINTENANCE.md) on, a job that holds a file of another does not count as finished. Programs that ignore advisory locks, and the period before a first change is recorded, still require the existing review and completion guard.
 - Nothing is released or pushed by itself. That stays yours.
 - A review is another AI's reading of the change. It finds faults; it does not prove there are none.
 - The night shift has been tested with scripted AIs, and not yet through a whole night with real ones.
