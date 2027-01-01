@@ -211,3 +211,36 @@ fn the_longest_report_still_fits_on_the_card() {
     let words = words(&json!({ "case": "1", "mentor": "claude", "agent": "gpt", "report": long })).unwrap();
     assert!(words.chars().count() <= 1_000 && !words.contains('\n'));
 }
+
+#[test]
+fn only_a_kept_lesson_has_a_private_link_to_its_own_failure() {
+    let bench = crate::test_support::temp_engine("");
+    let engine = &bench.engine;
+    let conversation = engine.store.create("Routes").unwrap().id;
+    let request = engine.store.append(&conversation, "human", "message", vec![], "Map the ridge path").unwrap();
+    let failed = engine.store.append(&conversation, "claude", "message", vec![], &failing("x")).unwrap();
+    let next = engine.store.append(&conversation, "human", "message", vec![], "How much is dinner?").unwrap();
+    let case = Case {
+        id: "case".into(), ts: 1, conversation: conversation.clone(), agent: "claude".into(), mentor: "gpt".into(),
+        check: CHECK.into(), report: "Trail length".into(), stage: Stage::Answered, answer: "Unreviewed advice".into(), seq: failed.seq,
+    };
+    FILE.change(&engine.data, |state| { state.cases.push(case); Ok(()) }).unwrap();
+    assert!(source(engine, "case").is_none(), "Search by meaning is off");
+    engine.config.set_meaning_search(true).unwrap();
+    assert!(source(engine, "case").is_none(), "no model chosen");
+    engine.config.set_meaning_model("http://127.0.0.1:9", "topics").unwrap();
+    assert!(FILE.read(&engine.data).sources.is_empty());
+    keep(engine, "case", &format!("Count each segment once. {}", secret())).unwrap();
+    let state = FILE.read(&engine.data);
+    let lesson = &state.lessons[0];
+    assert!(!lesson.text.contains(&secret()));
+    assert_eq!(state.sources[&lesson.id], Context { request: Anchor::of(&request), failure: Anchor::of(&failed) });
+    assert!(!serde_json::to_string(lesson).unwrap().contains("sources"));
+    assert!(!serde_json::to_string(&state).unwrap().contains("ridge path"));
+    let now = context(&engine.store.load(&conversation).unwrap(), &conversation, "claude");
+    assert_eq!(now, Context { request: Anchor::of(&next), failure: None }, "the earlier failure is from another task");
+    forget_conversation(&engine.data, &conversation);
+    let state = FILE.read(&engine.data);
+    assert!(state.sources.is_empty());
+    assert_eq!(state.lessons.len(), 1, "the reviewed lesson stays available by words");
+}

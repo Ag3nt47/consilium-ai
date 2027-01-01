@@ -82,11 +82,19 @@ test("the index and the text stay on this computer", () => {
   assert.match(embed, /\.no_proxy\(\)\s+\.redirect\(reqwest::redirect::Policy::none\(\)\)\s+\.resolve_to_addrs\("localhost", &here\)/);
   assert.match(embed, /pub fn new\(server: &str, model: &str\)[^{]*\{\s+Ok\(Embedder \{ server: check_server\(server\)\?/);
   assert.ok(!(code + index).match(/reqwest|TcpStream|\.post\(|\.get\(&?format/), "only meaning_embed talks to a server");
-  // The parts of the app that sync, export, build prompts or talk to other computers and AIs know nothing of it.
+  // No sync, export or AI transport sees the index. The mentor can ask only for a position
+  // in a list of already reviewed lessons, through a read-only memory lookup.
   const sources = readdirSync(new URL("../src-tauri/src/", import.meta.url), { recursive: true }).map(String)
     .filter((name) => name.endsWith(".rs")).map((name) => name.replaceAll("\\", "/"));
   const users = sources.filter((name) => /\bmeaning(_embed|_index)?::|meaning-index/.test(read(`src-tauri/src/${name}`))).sort();
-  assert.deepEqual(users, ["lib.rs", "meaning.rs", "meaning_embed.rs", "meaning_tests.rs", "store.rs"]);
+  assert.deepEqual(users, ["lib.rs", "meaning.rs", "meaning_embed.rs", "meaning_tests.rs", "mentor.rs", "store.rs"]);
+  const lessons = read("src-tauri/src/meaning_lessons.rs").split("#[cfg(test)]")[0];
+  const mentor = read("src-tauri/src/mentor.rs");
+  assert.deepEqual(mentor.match(/\bmeaning(?:_embed|_index)?::\w+/g), ["meaning::lessons"]);
+  assert.match(mentor, /if !ask\.local \|\| ask\.reviewing/);
+  assert.match(lessons, /pub\(crate\) fn best\([^)]*\) -> Option<usize>/);
+  assert.match(lessons, /service\.state\.try_lock\(\)/);
+  assert.doesNotMatch(lessons, /reqwest|TcpStream|\bembed(?:der)?\b|\bfs::|\.add\(|\.write\(|\.send\(|\.search\(|\.await|peer_sync|link::|prompt::|bridge::|signal_|send_to|\.append\(/i);
   assert.deepEqual(read("src-tauri/src/store.rs").match(/crate::meaning::\w+/g), ["crate::meaning::deleted_something", "crate::meaning::deleted_something"]);
   assert.ok(!(code + embed + index).match(/peer_sync|link::|prompt::|bridge::|signal_|send_to|\.append\(&?[a-z_.]+, "/), "its own code sends nothing on and writes no message");
   assert.match(code, /folder: data\.join\("meaning-index"\)/);

@@ -63,6 +63,7 @@ const FORM: &str = "1";
 static DELETED: Notify = Notify::const_new();
 
 pub fn deleted_something() {
+    lessons::invalidate();
     DELETED.notify_one();
 }
 
@@ -106,6 +107,8 @@ struct Chat {
 #[derive(Default)]
 struct State {
     index: Option<Index>,
+    /// Only a completed inventory may supply reviewed lessons with matches.
+    lesson_run: Option<(Run, usize)>,
     chats: HashMap<String, Chat>,
     /// With the switch off: the conversations and deletions the kept index was last held to.
     held_to: Option<Vec<(String, Marks)>>,
@@ -393,6 +396,7 @@ impl Meaning {
 
     /// The background task. `after` lets the app finish starting first.
     pub async fn run(self: Arc<Self>, after: Duration) {
+        lessons::register(&self);
         let mut wait = after;
         loop {
             tokio::select! {
@@ -635,6 +639,8 @@ impl Meaning {
 
     fn look_now(&self, run: &Run) -> Result<Vec<(String, Vec<Planned>)>, Halt> {
         // The conversations are read without holding the lock a search needs.
+        let revision = lessons::revision();
+        let mut complete = true;
         let mut chats = std::mem::take(&mut lock(&self.state).chats);
         let ids: Vec<String> = self.store.list().into_iter().map(|meta| meta.id).collect();
         let here: HashSet<&String> = ids.iter().collect();
@@ -651,7 +657,7 @@ impl Meaning {
                 continue;
             }
             // One that cannot be read now is left as it was and tried again at the next look.
-            let Ok(events) = self.store.load(id) else { continue };
+            let Ok(events) = self.store.load(id) else { complete = false; continue };
             let messages = events.iter().filter(|event| worth_indexing(event)).map(|event| Planned {
                 message: message_key(id, &event.id), text: hash(&[&event.text]), ts: event.ts, most: most_pieces(event.text.trim().chars().count()),
             }).collect();
@@ -703,6 +709,7 @@ impl Meaning {
         let to_come: usize = missing.iter().map(|(_, plans)| plans.len()).sum();
         self.tell(|status| (status.total, status.left_out) = (total, total.saturating_sub(indexed + to_come)));
         state.chats = chats;
+        state.lesson_run = complete.then(|| (run.clone(), revision));
         Ok(missing)
     }
 
@@ -798,6 +805,9 @@ impl Meaning {
         }).collect()
     }
 }
+
+#[path = "meaning_lessons.rs"]
+pub(crate) mod lessons;
 
 /// The same model, lent to the search of files.
 #[path = "meaning_files.rs"]

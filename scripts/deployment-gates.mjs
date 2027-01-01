@@ -5,7 +5,7 @@
 // A gate rests on named tests, on a figure in a saved measurement, or it says what is missing.
 // The gates are in docs/deployment-gates.json. Rust tests are named and not run: CI runs them.
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -13,51 +13,115 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const read = (root, file) => (existsSync(resolve(root, file)) ? readFileSync(resolve(root, file), "utf8") : null);
 const plain = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** Whether `file` holds a test of that name that is not switched off. */
-export function hasTest(text, file, name) {
-  if (text === null) return false;
-  if (!file.endsWith(".rs")) return new RegExp(`^test\\("${plain(name)}"`, "m").test(text);
-  const found = new RegExp(`((?:^[ \\t]*(?:#\\[.*\\]|//.*)\\r?\\n)+)[ \\t]*(?:async )?fn ${plain(name)}\\(`, "m").exec(text);
-  return Boolean(found) && /#\[(?:tokio::)?test/.test(found[1]) && !/#\[ignore/.test(found[1]);
+// Gates name a literal top-level test. Catch simple disabled declarations and stubs
+// during inventory. Only the runner can see conditional registration and runtime skips.
+function nodeTestLine(text, name) {
+  const call = new RegExp(`^test\\(\\s*(["'])${plain(name)}\\1\\s*,\\s*`, "m").exec(text);
+  if (!call) return null;
+  let body = text.slice(call.index + call[0].length);
+  const options = /^\{([^{}]*)\}\s*,\s*/.exec(body);
+  if (options) {
+    if (/\b(?:skip|todo)\s*:\s*(?:true\b|["'`])/.test(options[1])) return null;
+    body = body.slice(options[0].length);
+  }
+  if (/^[{)]|^(?:async\s+)?(?:function\s*\w*\s*\([^)]*\)|(?:\([^)]*\)|\w+)\s*=>)\s*\{\s*\}/.test(body)) return null;
+  return text.slice(0, call.index).split("\n").length;
 }
 
+/** Whether the file declares a named test without an explicit skip or TODO. */
+export function hasTest(text, file, name) {
+  if (text === null || !name?.trim()) return false;
+  if (!file.endsWith(".rs")) return nodeTestLine(text, name) !== null;
+  const found = new RegExp(`((?:^[ \\t]*(?:#\\[.*\\]|//.*)\\r?\\n)+)[ \\t]*(?:async )?fn ${plain(name)}\\(`, "m").exec(text);
+  if (!found) return false;
+  const attributes = found[1].replace(/^[ \t]*\/\/.*$/gm, "");
+  return /#\[(?:tokio::)?test\b/.test(attributes) && !/#\[ignore\b/.test(attributes);
+}
+
+const disabled = (item) => item.disabled || item.enabled === false;
+
 export function judge(gate, root = ROOT, run = null) {
+  if (disabled(gate)) return { met: false, invalid: true, why: "This gate is disabled." };
   if (gate.open) return { met: false, why: gate.open };
   if (gate.measured) {
     const { source, value, atLeast, what } = gate.measured, text = read(root, source);
     if (!text?.includes(value) || !text.includes(atLeast)) return { met: false, why: `The figures are not in ${source}.` };
-    return { met: Number(value) >= Number(atLeast), why: `${value} against ${atLeast} (${what}; ${source})` };
+    return { met: Number(value) >= Number(atLeast), why: `Saved result of ${value} against ${atLeast} (${what}, ${source})` };
   }
+  const evidence = [];
   for (const [file, name] of gate.tests ?? []) {
-    if (!hasTest(read(root, file), file, name)) return { met: false, why: `${file} has no test “${name}” that runs.` };
-    if (run && !file.endsWith(".rs") && !run(file, name)) return { met: false, why: `${file}: “${name}” fails.` };
+    const rust = file.endsWith(".rs");
+    if (!hasTest(read(root, file), file, name)) return { met: false, invalid: true, why: `${file} has no active test “${name}”.` };
+    if (run && !rust && !run(file, name, root)) return { met: false, invalid: true, why: `“${name}” in ${file} did not pass with all its subtests.` };
+    const kind = rust ? "Rust declaration" : run ? "Node passed" : "Node declaration";
+    evidence.push(`${kind} · ${file} · ${name}`);
   }
-  return gate.tests?.length ? { met: true, why: gate.tests.map(([file, name]) => `${file}: ${name}`).join("; ") } : { met: false, why: "The gate rests on nothing." };
+  return evidence.length ? { met: true, why: evidence.join("\n      ") } : { met: false, invalid: true, why: "No evidence is listed." };
 }
 
 /** A stage is open when all its gates are met and so is every stage it needs. */
 export function stages(gates, root = ROOT, run = null) {
   const out = new Map();
   for (const [id, stage] of Object.entries(gates).sort(([a], [b]) => Number(a) - Number(b))) {
-    const results = stage.gates.map((gate) => ({ gate: gate.gate, ...judge(gate, root, run) }));
+    const results = [];
+    if (disabled(stage)) results.push({ gate: "Stage disabled", met: false, invalid: true, why: "This stage is disabled." });
+    else if (!stage.gates?.length) results.push({ gate: "No gates", met: false, invalid: true, why: "No gates are listed." });
+    else for (const gate of stage.gates) results.push({ gate: gate.gate, ...judge(gate, root, run) });
     const closed = (stage.needs ?? []).filter((need) => !out.get(need)?.open);
     out.set(id, { title: stage.title, results, closed, open: !closed.length && results.every((result) => result.met) });
   }
   return out;
 }
 
-function runTest(file, name) {
-  return spawnSync(process.execPath, ["--test", "--test-name-pattern", `^${plain(name)}$`, file], { cwd: ROOT, stdio: "ignore", timeout: 120_000 }).status === 0;
+// Node reports skipped and TODO cases as passes and may emit a passing file wrapper
+// for zero matches. Read structured events, not TAP text or a zero exit code alone.
+// Child results arrive before their parent, in test order.
+export default async function* gateReporter(events) {
+  let childrenPassed = true;
+  for await (const { type, data } of events) {
+    if (type !== "test:pass" && type !== "test:fail") continue;
+    const passed = type === "test:pass" && data.skip === undefined && data.todo === undefined;
+    if (data.nesting > 0) {
+      childrenPassed &&= passed;
+      continue;
+    }
+    yield JSON.stringify({ file: data.file, line: data.line, name: data.name, passed: passed && childrenPassed }) + "\n";
+    childrenPassed = true;
+  }
+}
+
+export function runTest(file, name, root = ROOT) {
+  const text = read(root, file);
+  const line = text && nodeTestLine(text, name);
+  if (!line) return false;
+  const path = realpathSync(resolve(root, file));
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT; // The gate tests themselves run inside node --test.
+  const result = spawnSync(process.execPath, [
+    "--test", "--test-reporter", import.meta.url, "--test-name-pattern", `^${plain(name)}$`, "--", path,
+  ], { cwd: root, env, encoding: "utf8", timeout: 120_000 });
+  if (result.error || result.status !== 0 || !result.stdout.trim()) return false;
+  try {
+    const matches = result.stdout.trim().split(/\r?\n/).map((row) => JSON.parse(row))
+      .filter((test) => test.name === name && test.file === path);
+    return matches.length === 1 && matches[0].line === line && matches[0].passed === true;
+  } catch {
+    return false;
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2), at = args.indexOf("--stage"), wanted = at < 0 ? null : args[at + 1];
-  const all = stages(JSON.parse(read(ROOT, "docs/deployment-gates.json")), ROOT, args.includes("--run") ? runTest : null);
+  const running = args.includes("--run");
+  const all = stages(JSON.parse(read(ROOT, "docs/deployment-gates.json")), ROOT, running ? runTest : null);
   if (at >= 0 && !all.has(wanted)) { console.error(`Name a stage: ${[...all.keys()].join(", ")}`); process.exit(2); }
+  console.log(running ? "Running named Node tests. Rust tests are checked by name only." : "Checking test declarations only. Use --run to run named Node tests.");
+  console.log("Measurements come from saved reports. No hardware trials run here.");
   for (const [id, stage] of all) {
     if (wanted && id !== wanted) continue;
     console.log(`Stage ${id}, ${stage.title}: ${stage.open ? "open" : "closed"}${stage.closed.length ? ` (stage ${stage.closed.join(" and ")} comes first)` : ""}`);
     for (const { gate, met, why } of stage.results) console.log(`  [${met ? "x" : " "}] ${gate}\n      ${why}`);
+    if (running && stage.results.some((result) => result.invalid)) process.exitCode = 1;
   }
   if (wanted && !all.get(wanted).open) process.exitCode = 1;
 }

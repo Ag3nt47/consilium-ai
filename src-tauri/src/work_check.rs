@@ -595,13 +595,44 @@ pub(crate) fn hold_done_for_handoff(reply: &str, conversations: &Path) -> Option
         return Some(hold_done_until(reply, condition, |_| true));
     }
     let ops = tasks::task_lines(reply);
-    if !ops.iter().any(|op| matches!(op, Op::Hand { .. })) || !ops.iter().any(|op| matches!(op, Op::Done { .. })) {
+    if !ops.iter().any(|op| matches!(op, Op::Done { .. })) {
+        return None;
+    }
+    // A model can emit a completion followed by just the end of a checkpoint.
+    // Without a complete packet and a matching transfer, no completion is safe to infer.
+    if unresolved_checkpoint(reply, &ops) {
+        return Some(hold_done_until(reply, condition, |_| true));
+    }
+    if !ops.iter().any(|op| matches!(op, Op::Hand { .. })) {
         return None;
     }
     let board = tasks::load_checked(conversations).ok();
     Some(hold_done_until(reply, condition, |task| {
         board.as_ref().is_none_or(|board| board.handed_off_in(task, &ops))
     }))
+}
+
+fn unresolved_checkpoint(reply: &str, ops: &[crate::tasks::Op]) -> bool {
+    use crate::tasks::{self, Op};
+    if !reply.contains("HANDOFF") { return false; }
+    let (mut starts, mut ends, mut fence) = (0, 0, None);
+    for line in reply.lines().map(str::trim) {
+        if let Some(marker) = fence {
+            if line == marker { fence = None; }
+        } else if let Some(marker) = ["```", "~~~"].into_iter().find(|marker| line.starts_with(*marker)) {
+            fence = Some(marker);
+        } else if line.starts_with("HANDOFF #") {
+            starts += 1;
+        } else if line == "END HANDOFF" {
+            ends += 1;
+        }
+    }
+    if starts != ends { return true; }
+    if starts == 0 { return false; }
+    let packets = tasks::handoff::readable(reply);
+    packets.len() != starts || packets.iter().any(|(id, _, _)| {
+        !ops.iter().any(|op| matches!(op, Op::Hand { task, .. } if tasks::exact_task_number(task) == Some(*id)))
+    })
 }
 
 fn hold_done_until(reply: &str, condition: &str, hold: impl Fn(&str) -> bool) -> String {
@@ -783,6 +814,27 @@ mod tests {
             }
         }
         assert!(hold_done_for_handoff(&format!("{example}TASK: done #1"), &dir).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_partial_checkpoint_cannot_close_a_local_task_even_without_a_transfer_line() {
+        use crate::tasks::{self, Op};
+        let dir = scratch("incomplete-handoff");
+        let packet = format!("HANDOFF #81\nTask binding: {}\nRemaining steps: Find the missing assets\nEND HANDOFF", "a".repeat(32));
+        for incomplete in ["END HANDOFF", "HANDOFF #81", "HANDOFF #81\nEND HANDOFF", &packet] {
+            let text = format!("Task: completed #81\r\n{incomplete}");
+            let held = hold_done_for_handoff(&text, &dir).unwrap();
+            assert!(held.contains("held back"));
+            assert!(tasks::task_lines(&held).is_empty());
+        }
+        for fence in ["```", "~~~"] {
+            assert!(hold_done_for_handoff(&format!("{fence}text\nEND HANDOFF\n{fence}\nTASK: done #81"), &dir).is_none());
+        }
+        let transfer = tasks::task_lines("TASK: hand #81 to @nova");
+        assert!(matches!(transfer.as_slice(), [Op::Hand { .. }]));
+        assert!(!unresolved_checkpoint(&packet, &transfer));
+        assert!(unresolved_checkpoint(&packet, &tasks::task_lines("TASK: hand #82 to @nova")));
         let _ = std::fs::remove_dir_all(dir);
     }
 

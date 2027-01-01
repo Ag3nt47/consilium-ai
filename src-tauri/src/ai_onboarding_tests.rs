@@ -160,3 +160,50 @@ async fn preferred_skills_reach_only_the_checked_member_and_tools_need_project_a
     assert!(keep(engine, checked).unwrap().preferred.is_empty());
     assert!(!prompt(&ask).contains("kit-debug.md"));
 }
+
+#[tokio::test]
+async fn each_onboarding_question_uses_the_selected_cli_model_including_the_shorter_retry() {
+    let bench = temp_engine(r#"{"members":["claude"]}"#);
+    let engine = &bench.engine;
+    crate::features::set(&engine.data, SWITCH, true).unwrap();
+    let agent = agents::by_id("claude").unwrap();
+    for choice in [Some("checked-model"), None] {
+        engine.config.set_model(agent.id, choice).unwrap();
+        let sent = Mutex::new(Vec::new());
+        let checked = check_selected_model(engine, agent, engine.config.model(agent.id), LONG, |system, prompt, selected| {
+            // Exercise the CLI argument builder without launching a provider.
+            let plan = agents::Plan { args: vec![], input: String::new() };
+            let args = agents::with_model(plan, agent.kind, selected.as_deref()).args;
+            sent.lock().unwrap().push(args);
+            async move { Ok(good(&system, &prompt, 10_000)) }
+        }).await.unwrap();
+        assert_eq!(checked.model, choice.unwrap_or_default());
+        assert_eq!(checked.holds, LONG / 3);
+        let sent = sent.into_inner().unwrap();
+        assert_eq!(sent.len(), 4);
+        for args in sent {
+            match choice {
+                Some(id) => assert_eq!(args, ["--model", id].map(std::ffi::OsString::from)),
+                None => assert!(args.is_empty()),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_model_change_stops_the_check_and_never_replaces_a_previous_profile() {
+    let bench = temp_engine(r#"{"members":["claude"]}"#);
+    let engine = &bench.engine;
+    crate::features::set(&engine.data, SWITCH, true).unwrap();
+    let agent = agents::by_id("claude").unwrap();
+    let before = keep(engine, profile(agent.id, LONG, &[])).unwrap();
+    engine.config.set_model(agent.id, Some("first")).unwrap();
+    let checked = check_selected_model(engine, agent, engine.config.model(agent.id), LONG, |system, prompt, selected| {
+        assert_eq!(selected.as_deref(), Some("first"));
+        assert!(system.contains("The code is "), "a second question must not be sent");
+        engine.config.set_model(agent.id, Some("other")).unwrap();
+        async move { Ok(good(&system, &prompt, usize::MAX)) }
+    }).await;
+    assert!(checked.unwrap_err().contains("selected model changed"));
+    assert_eq!(saved(&engine.data).profiles[agent.id], before);
+}
