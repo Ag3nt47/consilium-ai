@@ -2774,8 +2774,7 @@ impl Sync {
         }
         let data = self.workspace_dir.parent().and_then(Path::parent)
             .ok_or("Linked workspace data folder is invalid.")?;
-        let linked_path = format!("{}{}{}{}", crate::project_workspace::LINKED_PREFIX, open.transfer, "/", open.main);
-        if crate::project_workspace::preview_linked(data, &self.store, &local, &linked_path).is_ok() {
+        if crate::project_workspace::has_verified_linked_bundle(data, &local, &open.transfer, &open.main, &open.revision) {
             // Reliable delivery can replay every chunk and the manifest after this bundle was
             // already published. Clear those newly staged chunks and do not reopen the pane or
             // emit a second notice for the same immutable transfer.
@@ -4173,7 +4172,7 @@ fn workspace_directory(parent: &Path, name: &str, create: bool) -> Result<Option
     Ok(Some(path))
 }
 
-fn workspace_relative(value: &str) -> Option<PathBuf> {
+pub(crate) fn workspace_relative(value: &str) -> Option<PathBuf> {
     // A shared path must be a normal portable file path, including on Windows where
     // device names and alternate data streams can otherwise escape file semantics.
     let portable = value.split('/').all(|part| {
@@ -5215,6 +5214,17 @@ mod tests {
             .unwrap());
         assert!(!staged.exists(), "the replayed manifest clears its redundant staged chunks");
         assert!(crate::project_workspace::preview_linked(&data, &store, &local, &format!("@linked/{transfer}/notes.md")).is_ok());
+
+        let cached = link_dir.join("workspaces/mirrors").join(&local).join(&transfer).join("files/notes.md");
+        std::fs::write(&cached, "damaged mirror").unwrap();
+        for (index, payload) in chunks.iter().cloned().enumerate() {
+            let packet = incoming(&format!("repair-chunk-{index}"), payload.clone());
+            let shared: Shared = serde_json::from_value(payload).unwrap();
+            sync.take_workspace_chunk(&packet, &shared).unwrap();
+        }
+        let repair_packet = incoming("repair-open", open.clone());
+        assert!(sync.take_workspace_open(&repair_packet, &first_open, "Other computer").unwrap());
+        assert_eq!(std::fs::read_to_string(cached).unwrap(), "# Shared once");
         std::fs::remove_dir_all(root).unwrap();
     }
 

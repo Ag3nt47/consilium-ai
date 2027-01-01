@@ -295,31 +295,9 @@ fn mark_from_internet(file: &Path) {
     let _ = file;
 }
 
-/// Create a previously unused name atomically, including on drives without hard links.
-#[cfg(windows)]
-fn move_new(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let (from, to) = (wide(from), wide(to));
-    // SAFETY: both paths are NUL-terminated and live for the call. No replace or copy flag.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn move_new(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both paths are valid C strings for the duration of the call.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
+// Create a previously unused name atomically, including on drives without hard links.
+#[cfg(any(windows, target_os = "macos"))]
+use crate::store::rename_new as move_new;
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn move_new(from: &Path, to: &Path) -> io::Result<()> {

@@ -410,6 +410,7 @@ fn drift_key(drift: &Drift) -> &'static str {
         Drift::Echo => "echo",
         Drift::Changing(_) => "plan_mode",
         Drift::Unreproduced(_) => "debug_mode",
+        Drift::Misfit(_) => "misfit",
     }
 }
 
@@ -549,6 +550,14 @@ impl Recorder {
     pub fn sent_back(&mut self, drift: &Drift) {
         self.corrected(drift_key(drift));
         self.step(&format!("Sent back: {}", drift.label()));
+    }
+
+    /// Consilium put the model's edit in a command box. Those are still its own words, so the
+    /// reply counts as posted unchanged unless something is held after this.
+    pub fn edit_boxed(&mut self, text: &str) {
+        if let Some(turn) = self.0.as_mut() {
+            turn.raw = Some(text.to_string());
+        }
     }
 
     /// What was chosen after a second try. When Consilium changed the model's own words (held

@@ -1,0 +1,86 @@
+.device-switch, .device-totals, .device-search, .lan-activity li {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin: 12px 0;
+}
+.device-switch {
+  padding: 4px;
+  border-radius: 9px;
+  background: var(--bg-2);
+}
+.device-switch button {
+  padding: 8px 4px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  background: transparent;
+}
+.device-switch button:hover { color: var(--text); }
+.device-switch button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text);
+}
+.device-switch button:focus-visible { outline: 2px solid var(--accent); }
+.device-totals span { color: var(--muted); overflow-wrap: anywhere; }
+.device-totals strong, .lan-activity time {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.device-search { grid-template-columns: minmax(0, 2fr) minmax(120px, 1fr); }
+.device-manager { margin-top: 16px; }
+.device-manager > .row, .lan-activity > .row { justify-content: space-between; }
+.device-manager .stat-item { flex-direction: column; gap: 1px; }
+.device-manager .peer-stats-grid { gap: 10px; margin: 6px 0; }
+:is(.device-manager, .lan-console) :is(select, textarea, input[type="search"]) {
+  color: var(--text);
+  background: var(--bg-2);
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+  font-size: 12px;
+}
+:is(.device-manager, .lan-console) :is(input, textarea)::placeholder { color: var(--muted); }
+.lan-console .stress-test > label { margin: 6px 0; }
+.device-manager, .lan-activity, .lan-notes { overflow-wrap: anywhere; }
+.device-manager .peer-card .row { flex-wrap: wrap; }
+.lan-activity, .lan-notes {
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+}
+.lan-activity ol {
+  padding: 0;
+  margin: 0;
+  max-height: 160px;
+  overflow-y: auto;
+}
+.lan-activity li {
+  margin: 0;
+  padding: 5px 0;
+  grid-template-columns: auto 1fr 1.5fr;
+  border-top: 1px solid var(--border);
+}
+.lan-activity time { color: var(--muted); }
+.lan-notes textarea {
+  width: 100%;
+  resize: vertical;
+  margin: 8px 0;
+}
+.lan-notes .link-notes {
+  list-style: none;
+  padding: 0;
+}
+.lan-notes .link-notes li {
+  border-left: 2px solid var(--accent);
+  margin: 10px 0;
+  padding-left: 10px;
+}

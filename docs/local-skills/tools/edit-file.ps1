@@ -9,7 +9,27 @@
 # Nothing after the middle line deletes the text. The closing '@ must start its line.
 $sep = "---- replace with ----"
 $file = $args[0]
+$expected = $args[1]
+$ErrorActionPreference = "Stop"
+# Generated EDIT boxes also carry the SHA-256 of the original file. Recheck the path
+# and contents after the wait for approval and before writing.
+function Confirm-EditTarget {
+  if (-not $expected) { return }
+  if ([IO.Path]::IsPathRooted($file) -or $file.Contains(':')) { throw "Expected a project-relative file." }
+  $part = (Get-Location).Path
+  foreach ($name in ($file -split '[/\\]')) {
+    if (-not $name -or $name -eq '..' -or $name -eq '.') { throw "Invalid project path." }
+    $part = Join-Path $part $name
+    if ((Get-Item -LiteralPath $part -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+      throw "A link replaced the project path. Nothing was changed."
+    }
+  }
+  if ((Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash -ne $expected) {
+    throw "Could not verify the original $file. Read it again. Nothing was changed."
+  }
+}
 if (-not $file) { "Usage: the old text, the line '$sep' and the new text, piped to edit-file.ps1 FILE."; exit 2 }
+Confirm-EditTarget
 if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { "No such file: $file"; exit 1 }
 $path = (Resolve-Path -LiteralPath $file).Path
 $text = (@($input) -join "`n") -replace "`r", ""
@@ -62,6 +82,7 @@ $before = $content.Substring(0, $first)
 $after = $content.Substring($first + $old.Length)
 # Deleting whole lines takes their line end too.
 if (-not $new -and $after.StartsWith($nl)) { $after = $after.Substring($nl.Length) }
+Confirm-EditTarget
 [IO.File]::WriteAllText($path, $before + $new + $after, (New-Object System.Text.UTF8Encoding($bom)))
 $number = ($before.Split("`n").Count)
 "Changed $file at line $number. Check it: git diff -- $file"
