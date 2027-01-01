@@ -154,13 +154,17 @@ export function inspectDurableState(dataDir) {
   const problems = [config.error, outbox.error, mirrors.error].filter(Boolean);
   const warnings = [];
   const peers = Array.isArray(config.value?.peers) ? config.value.peers : [];
-  const queues = outbox.value && typeof outbox.value === "object" && !Array.isArray(outbox.value)
-    ? Object.values(outbox.value)
-    : [];
+  // Link::open expects a map of peer IDs to queues. Array indices are never peer IDs.
+  let queueMap = outbox.value;
+  if (queueMap === null || typeof queueMap !== "object" || Array.isArray(queueMap)) {
+    problems.push("outbox.json must be an object mapping peer IDs to peer queues.");
+    queueMap = {};
+  }
+  const queues = Object.values(queueMap);
   const queued = queues.reduce((total, queue) => total + (Array.isArray(queue) ? queue.length : 0), 0);
   if (queues.some((queue) => !Array.isArray(queue))) problems.push("outbox.json has an invalid peer queue");
   if (queued > 0) warnings.push(`${queued} packet(s) are queued for authenticated retry`);
-  const queueHealth = inspectQueues(outbox.value && typeof outbox.value === "object" ? outbox.value : {}, peers);
+  const queueHealth = inspectQueues(queueMap, peers);
   if (queueHealth.some((queue) => queue.selfRoutes === null)) {
     warnings.push("Network interfaces unavailable. Could not check whether saved routes point to this computer.");
   }
