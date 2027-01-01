@@ -61,6 +61,10 @@ Aurelia's bus says it is up; otherwise the guidance is left out of their instruc
 - **More messages:** the same `storyline_id` again adds windows or a second dataset;
   `SYNC_FOCUS` points at one element; `SCENE_RESOLVE` folds the storyline into a summary pill.
   A fence may hold up to eight messages as a JSON list.
+- **Storyline names.** Consilium reserves the lowercase prefix `card.` for cards and
+  snapshots you send to the HUD. If any message in a scene block uses that prefix, the
+  whole block stays in chat with an explanation. Use a name like `deploy-4411` instead.
+  This also applies when reopening an older scene.
 - **Meaning only.** A scene carries a severity and relation words. It has no field for a
   colour, a font, a link or a command, and a field Aurelia does not know makes the whole scene
   invalid, so the same scene is drawn in whichever theme Aurelia has on. Its text is shown as
@@ -301,8 +305,6 @@ clears its status.
 - **A card on the HUD is updated while its conversation is the open one.** A newer version
   that arrives while you are in another conversation is sent when you come back. An answer on
   the HUD is delivered to the card's conversation whichever one is open.
-- **`card.` names.** An AI-written scene called `card.` and a card's id, in the same
-  conversation, would share that card's storyline.
 - **Card focus covers polls, forms, diffs and approvals.** Other card types, dashboard cells
   and separate dock views do not follow the pointer. A highlight clears when the card is
   replaced, closed on the HUD or disconnected. Scene v1 focus messages have no version.
