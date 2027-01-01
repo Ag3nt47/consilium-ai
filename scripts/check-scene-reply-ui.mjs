@@ -81,7 +81,8 @@ try{
   assert.equal(await page.evaluate(()=>window.deliveries.length), beforeDisconnect);
   await page.waitForFunction(()=>window.bus !== window.dropped, null, {timeout:10_000});
   await page.getByRole("button",{name:"Show in Aurelia"}).click();
-  await page.waitForFunction(()=>window.hud.length===3);\n  await page.evaluate(()=>{window.choose();window.delay=true;window.choose("second");});
+  await page.waitForFunction(()=>window.hud.length===3);
+  await page.evaluate(()=>{window.choose();window.delay=true;window.choose("second");});
   await page.waitForFunction(()=>!!window.release);
   await page.evaluate(()=>{window.closeDeck();window.release();});
   await page.getByRole("status").filter({hasText:/window closed/}).waitFor();
