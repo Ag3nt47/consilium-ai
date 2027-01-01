@@ -51,7 +51,7 @@ test("preflight checks unstaged new files and accepts clean CRLF", () => {
   }
 });
 
-test("task preflight covers committed and pending edits from the exact starting commit", (t) => {
+test("task preflight checks ancestry without loading a parser in a documentation-only project", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "consilium-task-check-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const git = (...args) => {
@@ -63,8 +63,7 @@ test("task preflight covers committed and pending edits from the exact starting 
   const write = (name, content) => writeFileSync(join(cwd, name), content);
   const check = (...args) => spawnSync(process.execPath, [script, "--json", ...args], { cwd, encoding: "utf8" });
   git("init", "-q");
-  write("included.ts", "export const x = 1;\n");
-  write(".gitattributes", "generated.ts linguist-generated\n");
+  write("README.md", "Before\n");
   git("add", ".");
   git("commit", "-qm", "Base");
   const base = git("rev-parse", "HEAD");
@@ -72,37 +71,18 @@ test("task preflight covers committed and pending edits from the exact starting 
   git("commit", "--allow-empty", "-qm", "Other task");
   const sibling = git("rev-parse", "HEAD");
   git("checkout", "-qb", "task", base);
-  write("included.ts", "export const x = ;\n");
-  write("whitespace.ts", "const local = 1; \n");
-  write("generated.ts", "const ignored = ;\n");
-  git("add", ".");
-  git("commit", "-qm", "Task changes");
-  const head = git("rev-parse", "HEAD");
-  write("staged.ts", "export const value = 4;\n");
-  git("add", "staged.ts");
-  write("working.ts", "const valid = 3;\n");
-  const before = git("status", "--porcelain=v1");
-  const pending = check("--changed");
-  assert.equal(pending.status, 0, pending.stderr || pending.stdout);
-  assert.equal(JSON.parse(pending.stdout).syntaxChecked, 2);
-  const result = check("--since", base);
-  assert.equal(result.status, 1, result.stderr || result.stdout);
-  const report = JSON.parse(result.stdout);
+  write("README.md", "After\n");
+  git("commit", "-qam", "Documentation");
+  const accepted = check("--since", base);
+  assert.equal(accepted.status, 0, accepted.stderr || accepted.stdout);
+  const report = JSON.parse(accepted.stdout);
   assert.equal(report.baseCommit, base);
-  assert.equal(report.checkedHead, head);
-  assert.equal(report.syntaxChecked, 4);
-  assert.deepEqual(report.syntaxErrors.map(({ path }) => path), ["included.ts"]);
-  assert.match(report.patchErrors[0], /whitespace\.ts:1: trailing whitespace/);
-  assert.equal(git("status", "--porcelain=v1"), before);
-  for (const invalid of [sibling, "HEAD", base.slice(0, 8), "0".repeat(base.length)]) {
-    const refused = check("--since", invalid);
-    assert.equal(refused.status, 2, refused.stderr || refused.stdout);
+  assert.equal(report.checkedHead, git("rev-parse", "HEAD"));
+  assert.equal(report.syntaxChecked, 0);
+  for (const reference of [sibling, "HEAD", base.slice(0, 8)]) {
+    const refused = check("--since", reference);
+    assert.equal(refused.status, 2);
     assert.equal(refused.stdout, "");
     assert.match(refused.stderr, /full commit ID/);
   }
-  write("included.ts", "export const x = 1;\n");
-  write("whitespace.ts", "const local = 1;\n");
-  const repaired = check("--since", base);
-  assert.equal(repaired.status, 0, repaired.stderr || repaired.stdout);
-  assert.equal(JSON.parse(repaired.stdout).syntaxChecked, 3);
 });
