@@ -153,7 +153,7 @@ import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import "/src/styles.css";
 
 localStorage.setItem("consilium.prefs", JSON.stringify({autoUpdate:false, bingWallpaper:false}));
-const state = window.voiceFixture = {toggles:[], submissions:[], reads:[], checks:[], powerCalls:[], captures:0, releases:0};
+const state = window.voiceFixture = {toggles:[], submissions:[], reads:[], finishes:[], checks:[], powerCalls:[], captures:0, releases:0};
 const events = [];
 mockWindows("main");
 const { demoApi } = await import("/src/demo");
@@ -201,7 +201,12 @@ mockIPC(async (command, args) => {
       return event;
     }
     case "attach_clipboard_image":
-      return new Promise((resolve, reject) => state.reads.push({resolve, reject}));
+      if (!args.defer) throw new Error("The draft must check the result before saving");
+      return new Promise((resolve, reject) => state.reads.push({resolve, reject, id:args.id}));
+    case "finish_clipboard_image":
+      state.finishes.push(args);
+      if (!args.save) return null;
+      return {kind:"image",size:64,name:args.ticket + ".png",path:args.ticket + ".png"};
     case "send_message":
       state.submissions.push(args.text);
       state.files = args.attachments?.map(file => file.name);
@@ -544,7 +549,7 @@ try {
     }
     await click(attach);
     await until("window.voiceFixture.reads.length === 2");
-    await evaluate("window.voiceFixture.reads[0].resolve({kind:'image',size:64,name:'old.png',path:'old.png'})");
+    await evaluate("window.voiceFixture.reads[0].resolve('old')");
     await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
     assert.equal(await evaluate("!!document.querySelector('.attachments.pending [aria-label=\"Remove old.png\"]')"), false);
     assert.ok(await evaluate(`document.querySelector('${attach}').disabled`), "A late result cannot unlock another read");
@@ -558,10 +563,21 @@ try {
     await click(attach);
     await until("window.voiceFixture.reads.length === 4");
     await evaluate("window.voiceFixture.reads[2].reject('Cancelled read must stay silent')");
-    await evaluate("window.voiceFixture.reads[3].resolve({kind:'image',size:64,name:'new.png',path:'new.png'})");
+    await click('[aria-label="Cancel clipboard attachment"]');
+    await until("document.querySelector('.composer-row .primary:not(:disabled)')");
+    await click(attach);
+    await until("window.voiceFixture.reads.length === 5");
+    await evaluate("window.voiceFixture.reads[3].resolve('cancelled')");
+    await evaluate("window.voiceFixture.reads[4].resolve('new')");
     await until("document.querySelector('.attachments.pending [aria-label=\"Remove new.png\"]')");
     assert.equal(await evaluate(input + ".value"), draft);
     assert.equal(await evaluate("document.body.innerText.includes('Cancelled read must stay silent')"), false);
+    const id = await evaluate("window.voiceFixture.reads[0].id");
+    assert.deepEqual(await evaluate("window.voiceFixture.finishes"), [
+      {id, ticket:"old", save:false},
+      {id, ticket:"cancelled", save:false},
+      {id, ticket:"new", save:true},
+    ]);
     await click(".composer-row .primary");
     await until("window.voiceFixture.submissions.length === 1");
     assert.deepEqual(await evaluate("window.voiceFixture.submissions"), [draft]);

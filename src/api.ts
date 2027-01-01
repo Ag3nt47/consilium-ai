@@ -1150,7 +1150,8 @@ const appApi = {
   attachFiles: (id: string, paths: string[]) => invoke<Attachment[]>("attach_files", { id, paths }),
   /** Saves pasted file contents (a screenshot, say) for the next message. */
   attachData: (id: string, name: string, data: number[]) => invoke<Attachment>("attach_data", { id, name, data }),
-  attachClipboardImage: (id: string) => invoke<Attachment>("attach_clipboard_image", { id }),
+  attachClipboardImage: (id: string) => invoke<Attachment | string>("attach_clipboard_image", { id, defer: true }),
+  finishClipboardImage: (id: string, ticket: string, save: boolean) => invoke<Attachment | null>("finish_clipboard_image", { id, ticket, save }),
   openAttachment: (id: string, attachment: Attachment) => invoke<void>("open_attachment", { id, attachment }),
   previewAttachment: (id: string, attachment: Attachment) => invoke<AttachmentPreview>("preview_attachment", { id, attachment }),
   /** Opens an installed app by name, after the human confirms a spoken "open <app>". */
