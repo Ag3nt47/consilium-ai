@@ -190,6 +190,14 @@ pub const FLAGS: &[Flag] = &[
         widens_ai: false,
     },
     Flag {
+        id: "measured_completion",
+        title: "Use the scorecard for tied completion checks",
+        note: "When equally eligible AIs have the same allowance left, use a clear lead in tasks finished on this project over the past 30 days. Otherwise keep council order. This only affects automatic checks of a finished task board.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
         id: "spend_limits",
         title: "Spending limits",
         note: "Lets a cloud AI sit out once it has used what you allow in 24 hours, and shows what the next message is likely to use.",

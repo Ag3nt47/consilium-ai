@@ -1,5 +1,11 @@
 # App harness
 
+## Read a command result
+
+Consilium matches a local command receipt to the original command box in its chat. A direct match to a bundled adapter shows the exit status, elapsed time, requested paths and output in a read-only card. The expected file is a target. Check the file itself before relying on it. Opening the card never launches the app or runs a command.
+
+Custom, edited, linked and ambiguous commands keep the ordinary output view.
+
 ## Run a harness from the Council
 
 Open **Add → Add New Harnesses**. Choose **Game Development** to implement and playtest a feature,

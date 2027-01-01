@@ -8,6 +8,25 @@ Three switches, all off until you turn them on (Control Room, "Know" and "Reach"
 | Give the AIs passages that fit | Each new message is looked up, and passages that fit are added to what the AIs are told. | The AIs that answer, cloud AIs included |
 | Search linked computers too | Your search also asks linked computers, and they may search the folders you ticked here. | You, and your own linked computers |
 
+## Search selected documents
+
+Open **Search project files and notes → Documents** and choose up to eight PDF or DOCX files
+with distinct names. The temporary selection belongs to this conversation and disappears when
+you leave the tab. Project search, automatic passages and linked computers never receive it.
+Each file can be at most 10 MiB, and the selection can be at most 25 MiB. Read the excerpt
+before adding it to a message. Manually selected documents can contain private information
+and bypass the folder index’s name filters and automatic masking.
+
+Enter words to find passages containing all of them. Exact phrases rank first. Inspect a result
+before choosing **Put in the message**. It adds the displayed text and its citation to your draft.
+The excerpt may contain private information. Check it before sending.
+
+PDF results count pages from the first page of the file. Scans need OCR beforehand. DOCX results
+count nonempty body paragraphs, including table cells, in reading order. Comments, drawings and
+headers are outside the search. The reader accepts UTF-8 Word XML with up to 4 MiB of uncompressed
+body and style data. It refuses encrypted archives. Documents are limited to one million characters
+and 10,000 passages each, with at most 300 pages in a PDF. Unreadable files are reported individually.
+
 ## What a result is
 
 Every result names a file and the lines its text stands on, for example `docs/release.md:41-43`, with the headings above it. Before a result is shown, the file is looked at again: if it changed since, the old passage is not shown. "Put in the message" quotes the passage with its source.
@@ -20,7 +39,7 @@ You can narrow a search: `"exact words"`, `path:docs`, and in a vault `tag:proje
 - By meaning as well, while Search by meaning is on and has a model in Settings, Access. It uses that same model on this computer. The passages are learned in the background: not while an AI answers and not when memory is short. Only numbers are kept (`library-index/vectors.bin`), never the text. "Delete what was kept" removes them.
 - Both lists are put together, so a passage that both find comes first.
 
-## What is left out
+## What folder indexing leaves out
 
 - The index skips Git-ignored files, paths marked `linguist-generated`, build folders, installed packages and oversized files. A failed Git listing skips that repository.
 - Put project-specific patterns in `.consilium/ignore` at the root of the selected folder. For example, `/drafts/` excludes that folder at the root, `*.dump` applies anywhere and `src/**/temp?.rs` matches one character after `temp` at any depth under `src`. The same simple patterns apply to notes outside Git. A changed list invalidates cached results. The separate file-type and secret filters still apply.
@@ -48,7 +67,7 @@ On the computer where you want to work, select the project folder and choose **C
 
 ## Not done
 
-- PDF and Word files are not read.
+- PDF and Word search requires choosing the files in **Documents**. Folder indexing, embeddings and cross-computer search exclude their contents.
 - The first answers after a start can come without passages: an answer waits at most 0.15 seconds for the files to be read.
 - [Manual audit receipts](AUDIT_RECEIPTS.md) cover loaded records in shared chats. Full audit logs do not sync.
 - The search across computers was tested with two engines and invented packets, not on two physical machines.

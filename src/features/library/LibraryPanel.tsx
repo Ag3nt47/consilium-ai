@@ -1,3 +1,4 @@
+import { DocumentSearch } from "./DocumentSearch";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { api } from "../../api";
 import { dateAndTime } from "../../fmt";
@@ -11,7 +12,7 @@ import {
 } from "./api";
 import { citation, comparison, marked, method, quoted, searched } from "./library.mjs";
 
-type View = "search" | "folders" | "copies";
+type View = "search" | "folders" | "copies" | "documents";
 type Shown = Hit & { place?: Merged };
 
 export const LibraryPanel = (props: PanelProps) => <Library {...props} vaults={false} />;
@@ -22,15 +23,16 @@ function Library({ ctx, onClose, vaults }: PanelProps & { vaults: boolean }) {
   const linked = useCapability("library_linked").on;
   const [view, setView] = useState<View>("search");
   const { data, error, refresh } = useEngine(() => sources({ conversation: ctx.conversation }), "library/*", [ctx.conversation, on]);
-  const tabs = [{ id: "search", label: "Search" }, { id: "folders", label: "Folders" }, ...(linked ? [{ id: "copies", label: "Compare copies" }] : [])] as const;
+  const tabs = [{ id: "search", label: "Search" }, ...(!vaults ? [{ id: "documents", label: "Documents" }] : []), { id: "folders", label: "Folders" }, ...(linked ? [{ id: "copies", label: "Compare copies" }] : [])] as const;
   return (
     <Dialog title={vaults ? "Search an Obsidian vault" : "Search project files and notes"} size="wide" onClose={onClose}
-      note="Every result names the file and the lines it stands on. The files are only read, never changed.">
+      note="Every result includes its source. The files are only read, never changed.">
       {!on && <CapabilitySwitch id="library" />}
       {error && <p className="kit-error" role="alert">{error}</p>}
       {on && data && (
         <Tabs label="Parts of the search" tabs={tabs as readonly { id: View; label: string }[]} value={view} onChange={setView}>
           {view === "search" && <Search ctx={ctx} data={data} linked={linked} vaults={vaults} toFolders={() => setView("folders")} />}
+          {view === "documents" && !vaults && <DocumentSearch ctx={ctx} key={ctx.conversation} />}
           {view === "folders" && <Folders ctx={ctx} data={data} linked={linked} refresh={refresh} />}
           {view === "copies" && linked && <Copies ctx={ctx} data={data} />}
         </Tabs>

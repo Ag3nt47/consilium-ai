@@ -1780,11 +1780,17 @@ impl Engine {
         else {
             return false;
         };
+        let measured = crate::scorecard::audit::select(self, conv, members, &usage, &auditor);
+        let auditor = measured.as_ref().map_or(auditor, |decision| decision.agent.clone());
         match crate::completion_audit::write(&self.store.files_dir(conv), &events, &whole) {
             Ok(path) => {
                 let name = agents::by_id(&auditor).map_or(auditor.as_str(), |a| a.name);
                 let note = crate::completion_audit::note(&whole, name, &path);
-                self.note_for_targets(conv, &note, vec![auditor]).is_ok()
+                let sent = self.note_for_targets(conv, &note, vec![auditor]).is_ok();
+                if sent {
+                    if let Some(decision) = measured { decision.remember(&self.store, conv); }
+                }
+                sent
             }
             Err(e) => {
                 eprintln!("completion check: could not write the request list: {e}");

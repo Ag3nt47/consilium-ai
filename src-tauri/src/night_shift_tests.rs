@@ -118,6 +118,42 @@ impl Bench {
         }
     }
     async fn to_the_end(&self) { self.until("the end of the shift", |bench| bench.shift().ended.is_some()).await; }
+
+    /// Other tests in this process may briefly have a command running.
+    async fn idle_look(&self, at: u64) -> String {
+        let started = std::time::Instant::now();
+        loop {
+            let said = crate::idle_maintenance::look(&self.engine, at).unwrap();
+            if said != "A command is running." { return said; }
+            assert!(started.elapsed() < PATIENCE, "another command never finished");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Give the real installer discovery code a local build of the same version.
+    /// Only the build number distinguishes a waiting update from a leftover stage.
+    fn stage_build(&self, newer: bool) {
+        let data = &self.data.0;
+        let mut build = crate::build_id::Build::this();
+        build.number += u64::from(newer);
+        build.commit = "abcdef123456".into();
+        #[cfg(target_os = "macos")]
+        {
+            let contents = crate::update::staged_app(data).join("Contents");
+            std::fs::create_dir_all(&contents).unwrap();
+            let plist = format!("<key>CFBundleShortVersionString</key><string>{}</string>", build.version);
+            std::fs::write(contents.join("Info.plist"), plist).unwrap();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let next = crate::update::staged_dir(data);
+            std::fs::create_dir_all(&next).unwrap();
+            std::fs::write(next.join("VERSION"), &build.version).unwrap();
+        }
+        std::fs::write(crate::update::build_stamp(data), serde_json::to_vec(&build).unwrap()).unwrap();
+        assert_eq!(crate::update::staged_build(data), Some(build));
+        assert_eq!(crate::update::staged(data).is_some(), newer);
+    }
 }
 
 fn asked_to_review(events: &[Event]) -> bool {
@@ -784,17 +820,11 @@ async fn a_shift_that_began_by_itself_gives_way_to_the_person() {
     crate::features::set(&bench.data.0, crate::idle_maintenance::SWITCH, true).unwrap();
     let (first, second) = (bench.add("Make a page"), bench.add("Make another"));
     write("Hello");
-    // Other tests of this process run commands too, and it waits for those.
-    let look = async |at: u64| loop {
-        let said = crate::idle_maintenance::look(&bench.engine, at).unwrap();
-        if said != "A command is running." { break said; }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    assert_eq!(look(now_ms()).await, "You wrote a moment ago. It waits 20 more minutes.");
+    assert_eq!(bench.idle_look(now_ms()).await, "You wrote a moment ago. It waits 20 more minutes.");
     std::fs::write(bench.data.0.join("idle-maintenance.json"), format!(r#"[{{"at":{},"tokens":500}}]"#, now_ms())).unwrap();
     // Later, as far as this look can tell; the shift counts from then.
     let later = now_ms() + 21 * MINUTE;
-    assert!(look(later).await.contains("It began with “Make a page”"));
+    assert!(bench.idle_look(later).await.contains("It began with “Make a page”"));
     assert_eq!(bench.shift().budget, Some(Settings::default().tokens - 500), "what the day has cost already is taken off");
     edit(&bench.data.0, |all| { all.shift.as_mut().unwrap().started = now_ms(); Ok(()) }).unwrap();
     std::fs::write(bench.data.0.join("idle-maintenance.json"), format!(r#"[{{"at":{},"tokens":0}}]"#, bench.shift().started)).unwrap();
@@ -809,6 +839,47 @@ async fn a_shift_that_began_by_itself_gives_way_to_the_person() {
     let state = |id: &str| bench.jobs().into_iter().find(|job| job.id == id).unwrap().state;
     assert_eq!((state(&first), state(&second)), (State::Ready, State::Waiting));
     assert_eq!(bench.shift().why.as_deref(), Some("It gave way to your work."));
+}
+
+#[tokio::test]
+async fn idle_upkeep_waits_for_an_update_and_finishes_only_the_job_underway() {
+    let bench = bench(good);
+    bench.add("Make a page");
+    bench.add("Make another");
+    bench.stage_build(true);
+    assert_eq!(bench.idle_look(now_ms()).await, "An update is ready and comes first.");
+    assert!(load(&bench.data.0).unwrap().shift.is_none());
+
+    bench.stage_build(false);
+    assert!(bench.idle_look(now_ms()).await.contains("It began with"));
+    bench.until("the first job is begun", |bench| bench.jobs()[0].conversation.is_some()).await;
+    bench.stage_build(true);
+    crate::idle_maintenance::look(&bench.engine, now_ms()).unwrap();
+    assert_eq!(bench.shift().closing.as_deref(), Some("It gave way to an update."));
+    assert!(bench.shift().ended.is_none());
+    bench.to_the_end().await;
+    assert_eq!(bench.shift().why.as_deref(), Some("It gave way to an update."));
+    let jobs = bench.jobs();
+    assert_eq!((jobs[0].state, jobs[1].state), (State::Ready, State::Waiting));
+    assert!(jobs[1].conversation.is_none() && jobs[1].copy.is_none());
+}
+
+#[tokio::test]
+async fn an_update_between_idle_polls_stops_the_next_job_but_leaves_manual_work_alone() {
+    let bench = bench(good);
+    bench.add("Make a page");
+    bench.engine.night_begin_idle(Settings::default().tokens, now_ms()).unwrap();
+    bench.stage_build(true);
+    // The faster night loop gets here before the next idle-maintenance poll.
+    bench.engine.night_step(now_ms()).unwrap();
+    assert_eq!(bench.shift().why.as_deref(), Some("It gave way to an update."));
+    assert!(bench.jobs()[0].conversation.is_none());
+
+    bench.begin();
+    crate::idle_maintenance::look(&bench.engine, now_ms()).unwrap();
+    assert_eq!(bench.shift().closing, None);
+    bench.to_the_end().await;
+    assert_eq!(bench.jobs()[0].state, State::Ready);
 }
 
 #[tokio::test]

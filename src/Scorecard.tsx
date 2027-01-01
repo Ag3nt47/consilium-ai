@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api, type AgentInfo } from "./api";
+import { useCapability } from "./features/capabilities";
 import { wrappedFocusIndex } from "./feature-request.mjs";
 import {
   FAIRNESS, MIN_SAMPLES, MIN_TAIL_SAMPLES, TOO_FEW, WINDOWS, commandsCell, localCell, scoreRows, suggestion, summaryText, tasksCell,
@@ -22,8 +23,7 @@ function Cell({ cell }: { cell: ScoreCell }) {
 /**
  * The scorecard: what each AI of this council did on this computer over the chosen days, counted
  * from records Consilium already keeps, and what those counts support saying about who has
- * finished the tasks it took. It reads when it opens, when the window or Refresh is chosen; it
- * shows, and never changes who a message goes to.
+ * finished the tasks it took. Its optional tie-break affects only automatic completion checks.
  */
 export function Scorecard({ conversation, members, agents, onClose }: {
   conversation: string | null;
@@ -32,6 +32,7 @@ export function Scorecard({ conversation, members, agents, onClose }: {
   onClose: () => void;
 }) {
   const title = useId();
+  const audit = useCapability("measured_completion");
   const dialog = useRef<HTMLDivElement>(null);
   const [window, setWindow] = useState<ScorecardWindowId>("7d");
   const [scope, setScope] = useState<Scope>("project");
@@ -207,10 +208,29 @@ export function Scorecard({ conversation, members, agents, onClose }: {
             <strong>What the figures support</strong>
             {said.lines.map((line) => <p key={line}>{line}</p>)}
             <p className="muted small">
-              {FAIRNESS} Consilium does not record what kind of task each one was. This is shown here and nowhere else: it never
-              changes who a message goes to, and no AI is told it.
+              {FAIRNESS} Consilium does not record what kind of task each one was. No AI receives these figures.
             </p>
           </div>
+        )}
+        {audit.known && (
+          <>
+            <label className="toggle">
+              <input type="checkbox" checked={audit.on} disabled={audit.saving} onChange={(event) => void audit.set(event.target.checked)} />
+              Use the scorecard for tied completion checks
+            </label>
+            <p className="muted small">
+              Only when the task board reaches 100%. Among eligible AIs tied on provider priority and remaining allowance,
+              each must have at least {MIN_SAMPLES} tasks in this project over the past 30 days. One AI’s 90% range for
+              tasks finished must be above all the others. Otherwise council order wins. The filters above do not change this rule.
+            </p>
+            {audit.on && report?.audit && (
+              <p className="small">
+                Last check with this setting in this chat ({new Date(report.audit.at).toLocaleString()}).
+                {" "}<strong>{names[report.audit.agent] ?? report.audit.agent}</strong> was selected. {report.audit.reason}
+              </p>
+            )}
+            {audit.error && <p className="kit-error" role="alert">{audit.error}</p>}
+          </>
         )}
         <details className="scorecard-columns small">
           <summary>What each column counts</summary>

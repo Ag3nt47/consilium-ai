@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.9
+
+- **Documents** — Search selected PDF and DOCX files together. Add one excerpt to the draft with its page or paragraph number. The selection stays on this computer and clears when you leave the tab.
+- **Updates** — Let a running maintenance job finish when an installer is waiting. A newer staged build blocks the next automatic job. Older installers and manual shifts no longer interfere.
+- **App harness** — Read the status, time and expected output of a recognized local app command in its chat card.
+- **Scorecard** — Optionally use a clear lead in the project's completed tasks to break a tie between eligible completion reviewers. Open the Scorecard to see how Consilium picked the reviewer.
+
 ## 0.6.8
 
 - **Mission handoff** — Continue a stopped mission or one with missing evidence from another local chat in the same project. Inspect the goals and previous evidence before starting.
