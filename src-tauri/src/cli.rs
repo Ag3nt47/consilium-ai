@@ -1321,7 +1321,7 @@ mod tests {
             source_event: None,
             trigger: None,
             signal_group: None,
-            harness: false,
+            harness: false, harness_scope: None,
         };
         assert_eq!(render(p, &e), "Claude\n  Done.\n  REQUEST: pick a name\n\n");
         let to_both = Event { sender: "human".into(), to: vec!["gpt".into(), "claude".into()], text: "hi".into(), ..e.clone() };

@@ -58,6 +58,38 @@ pub(crate) struct LocalHarnessDestination {
     pub(crate) access: Access,
 }
 
+// Bind a queued launch to the reviewed project (None means Chat files), pilot
+// and access. Store no path in the message or in anything sent to a peer.
+fn harness_scope(conversation: &str, agent: &str, project: Option<&str>, access: Access) -> String {
+    use sha2::{Digest, Sha256};
+    let fields = serde_json::to_vec(&("local-harness-v1", conversation, agent, project, access))
+        .expect("harness settings are serializable");
+    crate::watchdog::hex_encode(&Sha256::digest(fields))
+}
+
+/// Resolve exactly the directory and permissions used for this answer. A new
+/// default project must never turn a queued Chat files request into a project run.
+fn answer_folder(store: &Store, conversation: &str, agent: &str, settings: &crate::config::Council, scope: Option<&str>)
+    -> Result<(Option<String>, bool, Access), String> {
+    let folder = crate::working_folder(store, conversation, settings.default_workspace.clone()).ok();
+    let temporary = folder.as_ref().is_some_and(|(_, automatic)| *automatic);
+    let access = settings.access.get(agent).copied().unwrap_or(settings.default_access);
+    if let Some(expected) = scope {
+        let changed = "The harness project or pilot access changed. Check Settings and start a new run.";
+        let (path, _) = folder.as_ref().ok_or(changed)?;
+        let project = if temporary {
+            None
+        } else {
+            if path.canonicalize().ok().as_ref() != Some(path) { return Err(changed.into()); }
+            Some(path.to_str().ok_or(changed)?)
+        };
+        if harness_scope(conversation, agent, project, access) != expected {
+            return Err(changed.into());
+        }
+    }
+    Ok((folder.map(|(path, _)| path.display().to_string()), temporary, access))
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct TurnState {
     pub conversation: String,
@@ -612,7 +644,7 @@ impl Engine {
             return Err("Run this harness on the computer that owns the conversation.".into());
         }
         self.check_harness_pilot(agent, prompt)?;
-        self.post_harness(id, agent, prompt.trim())
+        self.post_harness(id, agent, prompt.trim(), None)
     }
 
     /// Start a separate conversation. The source contributes no history, attachments,
@@ -645,7 +677,8 @@ impl Engine {
                 return Err("The default project folder moved before the harness could start.".into());
             }
         }
-        self.post_harness(&chat.id, agent, prompt.trim())
+        let scope = harness_scope(&chat.id, agent, project.as_deref(), expected.access);
+        self.post_harness(&chat.id, agent, prompt.trim(), Some(scope))
     }
 
     fn check_harness_pilot(&self, agent: &str, prompt: &str) -> Result<(), String> {
@@ -665,7 +698,7 @@ impl Engine {
         Ok(())
     }
 
-    fn post_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str) -> Result<Event, String> {
+    fn post_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str, scope: Option<String>) -> Result<Event, String> {
         if crate::switched::is_off(self.store.dir(), id, agent) {
             return Err("The selected AI is switched off in this conversation.".into());
         }
@@ -676,7 +709,7 @@ impl Engine {
         crate::held::let_go(self.store.dir(), id)?;
         let event = {
             let mut mine = self.mine.lock().unwrap();
-            let event = self.store.append_harness_run(id, agent, &text)?;
+            let event = self.store.append_harness_request(id, agent, &text, scope)?;
             mine.insert(event.id.clone());
             event
         };
@@ -4260,12 +4293,19 @@ impl council::Host for RealHost {
     }
 
     fn ask_harness(&self, agent: &'static Agent, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+        // The council cuts the journal at the dispatched request. Do not
+        // mistake an older message for it after a deletion or a failed load.
+        if events.last().is_none_or(|request| !request.harness || request.to.len() != 1 || request.to[0] != agent.id) {
+            return Box::pin(async { Err("The harness request is no longer available.".into()) });
+        }
         let mut host = self.clone();
         host.harness_turn = true;
         host.ask(agent, 1, 1, events, cancel)
     }
 
     fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, mut events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+        // Take the launch expectation before late offline imports reorder the transcript.
+        let scope = if self.harness_turn { events.last().and_then(|e| e.harness_scope.clone()) } else { None };
         // Imported offline messages retain their original time but necessarily have later local
         // sequence numbers. Give every AI the same chronological transcript the window shows.
         store::order_chronologically(&mut events);
@@ -4274,10 +4314,10 @@ impl council::Host for RealHost {
         // One settings read per answer keeps UI/terminal changes fresh without reparsing
         // council.json separately for access, model, members, grants and isolation.
         let settings = self.config.regular();
-        let folder = crate::working_folder(&self.store, conv, settings.default_workspace.clone()).ok();
-        let temporary = folder.as_ref().is_some_and(|(_, automatic)| *automatic);
-        let workspace = folder.map(|(path, _)| path.display().to_string());
-        let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
+        let (workspace, temporary, configured_access) = match answer_folder(&self.store, conv, agent.id, &settings, scope.as_deref()) {
+            Ok(folder) => folder,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         let local_process = !agents::is_api(agents::effective_kind(agent));
         let can_use_grant = !reviewing && !temporary && !self.harness_turn
             && !crate::night_shift::is_job(&self.data, conv);
@@ -4680,6 +4720,11 @@ checking what it would remove (list the folder first), so everything else still 
             // Do not admit an answer during CLI maintenance. Carry this lease into council's
             // durable reply commit, including API answers and local post-processing.
             let maintenance = crate::cli_updates::wait_shared(&cancel).await?;
+            // Workload, machine capacity and maintenance can all delay dispatch.
+            if let Some(expected) = scope.as_deref() {
+                answer_folder(&workload_host.store, &workload_host.conversation, agent.id,
+                    &workload_host.config.regular(), Some(expected))?;
+            }
             // An exact answer uses the same admission and durable commit leases as a
             // model response. No project scan, server probe or extra inference is needed.
             let mut super_hint = String::new();
@@ -5097,6 +5142,13 @@ checking what it would remove (list the folder first), so everything else still 
             // This applies even when focus is disabled or a request was not inferred.
             if let Ok(ref mut answer) = reply {
                 let mut held = Vec::new();
+                if local && !reviewing && !workload_host.harness_turn {
+                    if let Some(text) = crate::local_focus::quote_task_examples(&events, agent.id, &answer.text) {
+                        answer.text = text;
+                        held.push(format!("Consilium showed {}’s task lines as quoted text because those changes were outside the request.", agent.name));
+                        work_log.held("task_example", held.last().map_or("", String::as_str));
+                    }
+                }
                 // Do this before any filter removes a rejected box. Neither a proposal nor
                 // a rejected command is a receipt, even if the project was clean beforehand.
                 if local && crate::local_focus::proposes_action(&answer.text) {
@@ -7631,6 +7683,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn saved_harness_scope_keeps_chat_files_separate_from_a_new_default_project() {
+        let dir = std::env::temp_dir().join(format!("harness-chat-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(dir.join("conversations")).unwrap();
+        let chat = store.create("Local harness").unwrap().id;
+        let mut settings = crate::config::Council::default();
+        settings.access.insert("gpt".into(), Access::Own);
+        let scope = harness_scope(&chat, "gpt", None, Access::Own);
+        store.append_harness_request(&chat, "gpt", "@gpt Review", Some(scope)).unwrap();
+        let saved = store.load(&chat).unwrap().remove(0);
+        let scope = saved.harness_scope.as_deref();
+        assert!(saved.harness && scope.is_some());
+        assert!(answer_folder(&store, &chat, "gpt", &settings, scope).unwrap().1);
+        settings.default_workspace = Some(dir.canonicalize().unwrap().display().to_string());
+        assert!(answer_folder(&store, &chat, "gpt", &settings, scope).is_err());
+        // Earlier harnesses with no saved expectation keep ordinary settings behavior.
+        let legacy = store.append_harness_run(&chat, "gpt", "@gpt Later").unwrap();
+        let json = serde_json::to_string(&legacy).unwrap();
+        assert!(!json.contains("harness_scope"));
+        let old: Event = serde_json::from_str(&json).unwrap();
+        assert!(!answer_folder(&store, &chat, "gpt", &settings, old.harness_scope.as_deref()).unwrap().1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saved_harness_scope_checks_the_actual_project_and_pilot_before_dispatch() {
+        let dir = std::env::temp_dir().join(format!("harness-project-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(dir.join("conversations")).unwrap();
+        let chat = store.create("Local harness").unwrap().id;
+        let project = dir.join("private-project");
+        std::fs::create_dir(&project).unwrap();
+        let pinned = store.set_workspace(&chat, project.to_str()).unwrap().workspace.unwrap();
+        let mut settings = crate::config::Council::default();
+        let scope = harness_scope(&chat, "gpt", Some(&pinned), Access::Chat);
+        let saved = store.append_harness_request(&chat, "gpt", "@gpt Review", Some(scope)).unwrap();
+        assert!(!serde_json::to_string(&saved).unwrap().contains("private-project"));
+        let scope = saved.harness_scope.as_deref();
+        assert_eq!(answer_folder(&store, &chat, "gpt", &settings, scope).unwrap(), (Some(pinned), false, Access::Chat));
+        assert!(answer_folder(&store, &chat, "claude", &settings, scope).is_err());
+        settings.access.insert("gpt".into(), Access::Unrestricted);
+        assert!(answer_folder(&store, &chat, "gpt", &settings, scope).is_err());
+        settings.access.clear();
+        store.set_workspace(&chat, dir.to_str()).unwrap();
+        assert!(answer_folder(&store, &chat, "gpt", &settings, scope).is_err());
+        store.set_workspace(&chat, None).unwrap();
+        assert!(answer_folder(&store, &chat, "gpt", &settings, scope).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn council_harness_from_a_mirror_starts_a_separate_local_chat() {
         let (app, other, dir) = pair(1);
@@ -7640,6 +7741,7 @@ mod tests {
         let expected = LocalHarnessDestination { workspace: None, access: app.config.access("gpt") };
         let event = app.run_local_council_harness(&source, "gpt", "Review this example", expected).unwrap();
         assert_ne!(event.conversation, source);
+        assert_eq!(event.harness_scope, Some(harness_scope(&event.conversation, "gpt", None, app.config.access("gpt"))));
         assert_eq!(event.to, ["gpt"]);
         assert!(event.attachments.is_empty());
         assert!(event.text.contains("Review this example"));
@@ -7681,6 +7783,7 @@ mod tests {
         let workspace = app.config.set_default_workspace(project.to_str()).unwrap().default_workspace;
         let expected = || LocalHarnessDestination { workspace: workspace.clone(), access: app.config.access("gpt") };
         let event = app.run_local_council_harness(&source, "gpt", "Check this example", expected()).unwrap();
+        assert_eq!(event.harness_scope, Some(harness_scope(&event.conversation, "gpt", workspace.as_deref(), app.config.access("gpt"))));
         app.config.set_default_workspace(None).unwrap();
         until_idle(&[&app, &other], &event.conversation).await;
         assert_eq!(app.store.saved_workspace(&event.conversation).unwrap(), workspace);

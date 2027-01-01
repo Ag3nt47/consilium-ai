@@ -135,6 +135,7 @@ async fn a_server_that_ends_is_noticed_and_can_be_started_again() {
     use std::sync::Arc;
     let home = std::env::temp_dir().join(format!("consilium-ollama-down-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
+    crate::apiagent::init(home.join("api-keys.json"));
     crate::customai::init(home.join("custom-ais.json"));
     let id = crate::customai::add("Stand In", "http://127.0.0.1:11434/v1", "stand-in", true).unwrap();
     let told: Arc<Mutex<Vec<Option<Down>>>> = Arc::default();

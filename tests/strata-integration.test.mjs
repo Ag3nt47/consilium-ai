@@ -48,6 +48,10 @@ test("late Strata scans cannot overwrite a newer provider or manual model edit",
   assert.match(form, /const strataScan = useRef\(0\)/);
   assert.match(form, /const scan = \+\+strataScan\.current/);
   assert.match(form, /if \(scan !== strataScan\.current\) return/);
-  assert.match(form, /invalidateStrataScan\(\);\s*setUrl\(e\.target\.value\)/);
+  const change = form.slice(form.indexOf("function changeService("), form.indexOf("function pick("));
+  assert.match(change, /invalidateStrataScan\(\);[\s\S]*setUrl\(address\)/);
+  assert.match(change, /if \(address !== url \|\| isLocal !== local\) setKey\(""\)/);
+  assert.match(form, /changeService\(e\.target\.value, local\)/);
+  assert.match(form, /changeService\(p\.url, p\.local\)/);
   assert.match(form, /invalidateStrataScan\(\);\s*setModel\(e\.target\.value\)/);
 });

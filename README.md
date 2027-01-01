@@ -104,6 +104,12 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.19
+
+- A local harness checks its pilot, folder and access again before starting. Changing the default project can no longer redirect a queued Chat files run.
+- The local model scout reads additional Intel and AMD memory reports. [Task replay tests](docs/SHAPED_REPLY_TRIAL.md#task-board-replay) show how Consilium handles repeated closures and quoted examples.
+- A custom AI name stays reserved if its saved key cannot be removed.
+
 ### New in 0.6.18
 
 - Resume a paused worker only at the step you reviewed. Catch-up summaries keep failures visible even when newer missions have finished.
@@ -478,7 +484,7 @@ Changing from one connection to another when a cable is pulled has only been tes
 - **Tidy.** Split the 958 kB main bundle further and the 3.5 MB outline worker into lazy chunks, and cache the runbook index.
 
 <!-- upgrade-progress:start -->
-The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **35 of 123 items verified**. The 88 remaining include 68 partly verified, 19 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
+The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **35 of 123 items verified**. The 88 remaining include 69 partly verified, 18 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
 
 | Plan | Verified | Remaining | Excluded |
 |---|---:|---:|---:|

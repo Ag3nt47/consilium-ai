@@ -39,15 +39,21 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
     setProbingStrata(false);
   }
 
-  function pick(i: number) {
+  // A typed key belongs only to the destination the person entered it for.
+  function changeService(address: string, isLocal: boolean) {
     invalidateStrataScan();
+    if (address !== url || isLocal !== local) setKey("");
+    setUrl(address);
+    setLocal(isLocal);
+  }
+
+  function pick(i: number) {
     setPreset(i);
     const p = PRESETS[i];
     if (!p) return;
     setName(p.name);
-    setUrl(p.url);
+    changeService(p.url, p.local);
     setModel(p.model ?? "");
-    setLocal(p.local);
     setOllamaModels([]);
     setStrataModels([]);
     if (p.label.startsWith("Ollama")) {
@@ -162,10 +168,7 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
           <input
             value={url}
             spellCheck={false}
-            onChange={(e) => {
-              invalidateStrataScan();
-              setUrl(e.target.value);
-            }}
+            onChange={(e) => changeService(e.target.value, local)}
             placeholder="https://api.example.com/v1"
           />
         </label>
@@ -234,7 +237,7 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
           />
         </label>
         <label className="row">
-          <input type="checkbox" checked={local} onChange={(e) => setLocal(e.target.checked)} />
+          <input type="checkbox" checked={local} onChange={(e) => changeService(url, e.target.checked)} />
           Runs on this computer or my home network (no key)
         </label>
         {!local && (

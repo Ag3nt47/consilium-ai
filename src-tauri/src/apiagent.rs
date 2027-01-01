@@ -150,8 +150,23 @@ fn write_entries(path: &Path, all: &HashMap<String, Entry>) -> Result<(), String
     crate::link::write_private(path, &serde_json::to_vec_pretty(&sealed(path, all)?).map_err(|e| e.to_string())?)
 }
 
+/// A name with a saved key or model must not be reassigned to a different service.
+/// Check even locked vault entries, without opening the vault or rewriting a damaged file.
+pub(crate) fn has_saved_entry(agent: &str) -> Result<bool, String> {
+    let path = PATH.get().ok_or("key storage isn't ready")?;
+    let entries = crate::saved::read_json::<HashMap<String, Entry>>(path).map_err(|fault| fault.of(path))?;
+    Ok(entries.is_some_and(|all| all.contains_key(agent)))
+}
+
 fn key(agent: &str, provider: &Provider) -> Option<String> {
     let stored = load().get(agent).map(|e| e.key.trim().to_string()).filter(|k| !k.is_empty());
+    // A turn can retain an old Provider after the person deletes and reuses its name.
+    // Never send the replacement's key to the old address.
+    if stored.is_some() && provider.family.is_empty()
+        && crate::customai::entry(agent).is_none_or(|ai| ai.base_url != provider.base_url)
+    {
+        return None;
+    }
     let env = || {
         (!provider.env_var.is_empty())
             .then(|| std::env::var(provider.env_var).ok())

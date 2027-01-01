@@ -37,6 +37,7 @@ const CORRECTIONS = {
   empty_reply: "answered with nothing to post",
   check_failed: "reported work finished that failed a check",
   command_batch: "posted several command boxes at once",
+  task_example: "suggested a task change outside the request",
   answer_only: "suggested a command when asked for an answer without commands",
   missing_checkout: "tried to pull updates outside a Git checkout",
   bare_request: "asked a question that named no task or command",

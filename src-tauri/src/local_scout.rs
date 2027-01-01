@@ -8,10 +8,11 @@
 //!
 //! The ranking is an estimate from file size, parameter count, quantisation and the model's name.
 //! It measures memory, processor cores and the graphics card: NVIDIA cards on every system
-//! (through `nvidia-smi`), AMD cards on Linux, and the graphics chip of an Apple Silicon Mac,
-//! which shares the computer's memory. Other cards are not measured, so with one of those a
-//! bigger model than the one it picks may also run well.
+//! (through `nvidia-smi`), AMD and Intel cards where Linux exposes dedicated memory
+//! or Windows reports it via DXGI, and the shared memory of an Apple Silicon Mac.
+//! Memory capacity alone does not establish which cards a model runtime supports.
 
+mod video;
 pub(crate) mod folder;
 
 use crate::customai::LocalModel;
@@ -53,7 +54,7 @@ pub(crate) fn pins(data: &std::path::Path) -> std::io::Result<Vec<Pin>> {
     Ok(pins)
 }
 
-/// A card with less memory than this is the one built into the processor, not one to load a model onto.
+/// Do not budget small graphics allocations for loading a local model.
 const SMALLEST_CARD_MB: u64 = 3 * 1024;
 
 /// What the scout knows about this computer.
@@ -75,20 +76,6 @@ fn nvidia_memory_mb(output: &str) -> u64 {
     output.lines().filter_map(|line| line.split_whitespace().next()?.trim_end_matches(',').parse::<u64>().ok()).sum()
 }
 
-/// The largest AMD card Linux lists under `drm` (`/sys/class/drm`), in MiB.
-fn amd_memory_mb(drm: &std::path::Path) -> u64 {
-    let Ok(cards) = std::fs::read_dir(drm) else { return 0 };
-    cards
-        .filter_map(|entry| entry.ok())
-        // `card0`, not its outputs (`card0-HDMI-A-1`).
-        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with("card") && !name.contains('-')))
-        .filter_map(|entry| std::fs::read_to_string(entry.path().join("device").join("mem_info_vram_total")).ok())
-        .filter_map(|bytes| bytes.trim().parse::<u64>().ok())
-        .map(|bytes| bytes / (1024 * 1024))
-        .max()
-        .unwrap_or(0)
-}
-
 /// The graphics memory a model can use here, and whether it is the computer's own memory.
 /// Measured once: a card does not change while the app runs.
 fn graphics() -> (u64, bool) {
@@ -105,9 +92,8 @@ fn graphics() -> (u64, bool) {
         )
         .map(|output| nvidia_memory_mb(&output))
         .unwrap_or(0);
-        let amd = if std::env::consts::OS == "linux" { amd_memory_mb(std::path::Path::new("/sys/class/drm")) } else { 0 };
-        let card = nvidia.max(amd);
-        (if card >= SMALLEST_CARD_MB { card } else { 0 }, false)
+        let card = video::budget_mb(nvidia, video::native_mb());
+        (card, false)
     })
 }
 
@@ -576,8 +562,8 @@ mod tests {
             std::fs::write(drm.join(card).join("device").join("mem_info_vram_total"), format!("{bytes}\n")).unwrap();
         }
         std::fs::create_dir_all(drm.join("card2").join("device")).unwrap();
-        assert_eq!(amd_memory_mb(&drm), 16368, "the largest card, not an output of one");
-        assert_eq!(amd_memory_mb(&drm.join("missing")), 0);
+        assert_eq!(video::drm_memory_mb(&drm), 16368, "the largest card, not an output of one");
+        assert_eq!(video::drm_memory_mb(&drm.join("missing")), 0);
         let _ = std::fs::remove_dir_all(drm);
         // Whatever this computer has, sampling it does not fail.
         let here = Machine::sample();

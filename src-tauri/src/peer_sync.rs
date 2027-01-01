@@ -6200,6 +6200,23 @@ mod tests {
     }
 
     #[test]
+    fn harness_launch_scope_stays_out_of_live_and_backfilled_messages() {
+        let root = std::env::temp_dir().join(format!("peer-harness-{}", uuid::Uuid::new_v4()));
+        let sync = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
+        let chat = sync.store.create("Local harness").unwrap().id;
+        let request = sync.store.append_harness_request(&chat, "gpt", "@gpt Review", Some("local-only-marker".into())).unwrap();
+        let live = sync.outgoing_prepared(&request, vec![], 0).unwrap();
+        let history = sync.history(&chat, None, "history-test").unwrap();
+        assert_eq!(live["text"], "@gpt Review");
+        assert_eq!(history["history"][0]["text"], "@gpt Review");
+        for packet in [live, history] {
+            let wire = packet.to_string();
+            assert!(!wire.contains("harness_scope") && !wire.contains("local-only-marker"));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn earlier_messages_arrive_once_when_a_conversation_is_first_shared() {
         let root = std::env::temp_dir().join(format!("peer-sync-history-{}", uuid::Uuid::new_v4()));
         let (a_dir, b_dir) = (root.join("a"), root.join("b"));

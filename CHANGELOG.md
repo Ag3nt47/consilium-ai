@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.19
+
+- Check a queued local harness against the project, pilot and access reviewed at launch, including after a restart.
+- Clear a typed key when the service changes and block name reuse after a failed key removal.
+- Count each task in a batch once when resetting a local model’s read allowance. Quote task lines when a model drops an example’s code fences or marks an explicit claim as done.
+- Use dedicated graphics memory reported by more Linux and Windows drivers without counting shared system memory twice.
+
 ## 0.6.18
 
 - Recover from invalid update delays and preserve verified release information during browser storage failures.

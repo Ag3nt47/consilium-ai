@@ -318,6 +318,12 @@ pub fn local_models() -> Vec<LocalModel> {
 
 /// Adds an AI and returns its @mention id.
 pub fn add(name: &str, base_url: &str, model: &str, local: bool) -> Result<String, String> {
+    add_with_key(name, base_url, model, local, "")
+}
+
+/// Keep creation, key changes and deletion serialized for each mention. Do not
+/// publish the AI in memory until any key has also been saved.
+pub fn add_with_key(name: &str, base_url: &str, model: &str, local: bool, key: &str) -> Result<String, String> {
     let _g = WRITE.lock().unwrap();
     let c = CustomAi {
         id: slug(name),
@@ -336,11 +342,28 @@ pub fn add(name: &str, base_url: &str, model: &str, local: bool) -> Result<Strin
     if all.len() >= MAX_AIS {
         return Err(format!("You can add up to {MAX_AIS} AIs of your own. Remove one first."));
     }
-    all.retain(|x| x.id != c.id);
+    if all.iter().any(|other| other.id == c.id) || crate::apiagent::has_saved_entry(&c.id)? {
+        return Err(format!("There are already saved settings for @{}. Pick another name.", c.id));
+    }
     all.push(c.clone());
     save(&all)?;
+    if !key.trim().is_empty() {
+        if let Err(why) = crate::apiagent::set_key(&c.id, key) {
+            all.pop();
+            save(&all)?;
+            return Err(why);
+        }
+    }
     LIST.write().unwrap().push(leak(&c));
     Ok(c.id)
+}
+
+pub fn set_key(agent: &Agent, key: &str) -> Result<(), String> {
+    let _g = WRITE.lock().unwrap();
+    if by_id(agent.id).is_none_or(|current| !std::ptr::eq(current, agent)) {
+        return Err("This AI changed. Open Add AI again.".into());
+    }
+    crate::apiagent::set_key(agent.id, key)
 }
 
 pub fn remove(id: &str) -> Result<(), String> {
@@ -349,6 +372,11 @@ pub fn remove(id: &str) -> Result<(), String> {
         return Err("Only AIs you added yourself can be deleted.".into());
     }
     let mut all = load_to_change()?;
+    // Keep the name reserved if the credentials could not be cleared. A
+    // keyless local model does not need a new or rewritten credentials file.
+    if crate::apiagent::has_saved_entry(id)? {
+        crate::apiagent::set_key(id, "")?;
+    }
     all.retain(|x| x.id != id);
     save(&all)?;
     LIST.write().unwrap().retain(|a| a.id != id);
@@ -412,3 +440,7 @@ mod tests {
         assert!(!listed.contains("http") && !listed.contains("key"));
     }
 }
+
+#[cfg(test)]
+#[path = "customai_tests.rs"]
+mod lifecycle_tests;

@@ -46,3 +46,9 @@ For this single-reply trial, `--require-reply` requires exactly one nonempty mes
 A journal cannot establish which button was pressed, prove two physical installations, confirm live approvals or verify the response quality. The code is a correlation aid. Keep the manual checks separate.
 
 Record only versions, OS pair, folder mode, the three check outcomes, and whether the displayed folder, pilot, draft, switches, approvals and chat separation matched. Use **pending** for any observation you could not make.
+
+## Check a queued launch
+
+On an updated worker, open a disposable chat with **Chat files** selected. Start a harmless local run while the pilot is busy. Change the default to a disposable project before dispatch. The request should stop and ask you to check settings. Verify no project context or request went to the pilot. Repeat after restarting the worker and with a changed pilot access setting. Restore the original choices before running the unchanged control.
+
+The local journal stores a fingerprint of the selection. Linked peers receive neither the fingerprint nor the folder path through this field. Older workers can read the journal but cannot enforce this check. The automated tests use isolated records. A linked installation trial is still required.

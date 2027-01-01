@@ -196,6 +196,9 @@ pub struct Event {
     /// while the council is busy with something else (see `resume::Dispatch::is_harness`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub harness: bool,
+    /// Local expectation for a harness started in a new chat. Never a permission grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) harness_scope: Option<String>,
 }
 
 #[derive(Default)]
@@ -1197,14 +1200,19 @@ impl Store {
         )
     }
 
-    /// The human's request to run a harness with `agent`, marked as one in the same journal write.
+    #[cfg(test)]
     pub(crate) fn append_harness_run(&self, id: &str, agent: &str, text: &str) -> Result<Event, String> {
+        self.append_harness_request(id, agent, text, None)
+    }
+
+    /// Mark the request and its optional destination in the same journal write.
+    pub(crate) fn append_harness_request(&self, id: &str, agent: &str, text: &str, scope: Option<String>) -> Result<Event, String> {
         Self::check(id)?;
         let text = &crate::redact::scrub(text);
         let _lock = self.lock_event_append(id)?;
         self.append_event_locked(
             id, "human", "message", vec![agent.into()], text, None, vec![], vec![],
-            None, false, None, None, DeliveryContext::default(), true,
+            None, false, None, None, DeliveryContext::default(), true, scope,
         )
     }
 
@@ -1585,7 +1593,7 @@ impl Store {
         timestamp: Option<u64>,
         context: DeliveryContext,
     ) -> Result<Event, String> {
-        self.append_event_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp, context, false)
+        self.append_event_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp, context, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1605,6 +1613,7 @@ impl Store {
         timestamp: Option<u64>,
         context: DeliveryContext,
         harness: bool,
+        harness_scope: Option<String>,
     ) -> Result<Event, String> {
         if !self.conversation_exists(id) {
             return Err("no such conversation".into());
@@ -1633,6 +1642,7 @@ impl Store {
             trigger: context.trigger,
             signal_group: context.signal_group,
             harness,
+            harness_scope,
         };
         let line = serde_json::to_vec(&event).map_err(|e| e.to_string())?;
         crate::saved::append_line(&self.log_path(id), &line).map_err(|e| format!("The message could not be saved: {e}"))?;

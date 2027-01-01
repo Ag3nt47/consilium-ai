@@ -2523,7 +2523,7 @@ mod tests {
             source_event: None,
             trigger: None,
             signal_group: None,
-            harness: false,
+            harness: false, harness_scope: None,
         }
     }
 

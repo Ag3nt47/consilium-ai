@@ -27,9 +27,9 @@ test("the Local AIs dialog can scan installed models and make the best one the f
   assert.match(dialog, /Scan installed models/);
   assert.match(dialog, /candidate\.in_council \? "Make favorite" : "Add as favorite"/);
   // What was measured is said either way: a card that was found, a Mac's shared chip, or none.
-  assert.match(dialog, /A graphics card with \$\{gigabytes\(report\.machine\.gpu_memory_mb\)\} was found and counted\./);
+  assert.match(dialog, /The estimate counts \$\{gigabytes\(report\.machine\.gpu_memory_mb\)\} of graphics memory\./);
   assert.match(dialog, /This Mac's graphics chip shares that memory and was counted\./);
-  assert.match(dialog, /No graphics card was measured: NVIDIA cards are read on every system and AMD cards on Linux\./);
+  assert.match(dialog, /No dedicated graphics memory was counted\. The scout checks NVIDIA cards on every system\. On Linux and Windows it also checks AMD and Intel cards when their drivers report dedicated memory\./);
   // Reachable with no local AI in the council yet: that is when unused models matter most.
   assert.match(app, /\{council && \(\s*<button\s+type="button"\s+className="link local-ai-preferences-trigger"/);
   for (const [call, command] of [["scoutLocalModels", "scout_local_models"], ["adoptLocalModel", "adopt_local_model"]]) {

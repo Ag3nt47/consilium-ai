@@ -461,10 +461,10 @@ export function LocalAiPreferences({
               <p className="muted small">
                 An estimate from each model's size against {gigabytes(report.machine.total_memory_mb)} of memory and {report.machine.cores} processor cores.{" "}
                 {report.machine.gpu_memory_mb
-                  ? `A graphics card with ${gigabytes(report.machine.gpu_memory_mb)} was found and counted.`
+                  ? `The estimate counts ${gigabytes(report.machine.gpu_memory_mb)} of graphics memory. Check that your model runtime supports the hardware.`
                   : report.machine.gpu_shared
                     ? "This Mac's graphics chip shares that memory and was counted."
-                    : "No graphics card was measured: NVIDIA cards are read on every system and AMD cards on Linux."}
+                    : "No dedicated graphics memory was counted. The scout checks NVIDIA cards on every system. On Linux and Windows it also checks AMD and Intel cards when their drivers report dedicated memory."}
               </p>
             </>
           )}

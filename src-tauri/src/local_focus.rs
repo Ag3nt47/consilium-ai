@@ -433,13 +433,23 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
         // Without this, a model that read its way to an answer was held on its very next task,
         // until the human wrote again. Only a task not closed before counts, so writing the
         // same line again buys nothing, and what was already read still counts as read (`seen`).
-        let closes_one = crate::tasks::task_lines(&e.text).into_iter().any(|op| match op {
-            crate::tasks::Op::Done { task } | crate::tasks::Op::Block { task, .. } | crate::tasks::Op::Hand { task, .. } => {
-                closed.insert(task.trim().to_lowercase())
-            }
-            _ => false,
-        });
-        if closes_one {
+        // Record the entire batch. Short-circuiting after the first new task
+        // would grant another reset if a later line was replayed on its own.
+        let previously_closed = closed.len();
+        for op in crate::tasks::task_lines(&e.text) {
+            let task = match op {
+                crate::tasks::Op::Done { task } | crate::tasks::Op::Block { task, .. } | crate::tasks::Op::Hand { task, .. } => task,
+                _ => continue,
+            };
+            // Board::find accepts the same number with or without #, leading
+            // zeroes or a final period. Treat these as the same closure too.
+            let reference = task.trim().trim_end_matches('.');
+            if reference.is_empty() { continue; }
+            let digits = reference.strip_prefix('#').unwrap_or(reference);
+            let key = digits.parse::<u32>().map_or_else(|_| reference.to_lowercase(), |id| format!("#{id}"));
+            closed.insert(key);
+        }
+        if closed.len() != previously_closed {
             focus.looks = 0;
             focus.recent.clear();
         }
@@ -1041,6 +1051,78 @@ be run until something has been seen to fail.",
 
 pub(crate) fn proposes_action(reply: &str) -> bool {
     runcmd::fenced_blocks(reply).iter().any(|block| runcmd::closed_shell_box(block) || crate::mcp::is_call(block))
+}
+
+/// Recognize only an explicit claim, with no instruction to finish the work.
+fn claim_only(task: &str) -> Option<u32> {
+    let request = said(task);
+    let parts = sentences(&request);
+    let instruction = parts.last()?.trim_end_matches(['.', '!']);
+    let instruction = instruction.strip_prefix("please ").unwrap_or(instruction);
+    let id = instruction.strip_prefix("take task #").or_else(|| instruction.strip_prefix("claim task #"))?
+        .parse::<u32>().ok()?;
+    match parts.as_slice() {
+        [_] => Some(id),
+        [status, _] if *status == format!("task #{id} is still in progress.") => Some(id),
+        _ => None,
+    }
+}
+
+fn claim_closed(line: &str, claim: Option<u32>) -> bool {
+    let Some(id) = claim else { return false };
+    crate::tasks::task_lines(line).iter().any(|op| {
+        let crate::tasks::Op::Done { task } = op else { return false };
+        let task = task.trim().trim_end_matches('.');
+        task.strip_prefix('#').unwrap_or(task).parse::<u32>() == Ok(id)
+    })
+}
+
+/// A literal example can lose its code fence in a local model's answer.
+/// Preserve the text for the reader without treating it as a board action.
+pub(crate) fn quote_task_examples(events: &[Event], me: &str, reply: &str) -> Option<String> {
+    if !reply.lines().any(|line| line.trim_start().get(..5).is_some_and(|tag| tag.eq_ignore_ascii_case("TASK:"))) {
+        return None;
+    }
+    let ask = &events[focus_index(events, me)?];
+    if ask.sender != "human" || ask.harness { return None; }
+    let mut fenced = false;
+    let mut literal = false;
+    let mut prohibited = false;
+    for line in ask.text.lines().map(str::trim) {
+        if line.starts_with("```") { fenced = !fenced; continue; }
+        if fenced || line.starts_with('>') { continue; }
+        for sentence in sentences(line) {
+            let text = said(sentence.trim_end_matches(['.', '!', ':']));
+            let text = text.strip_prefix("please ").unwrap_or(&text);
+            prohibited |= matches!(text,
+                "no task changes" | "no task updates" | "no command or task changes" |
+                "no commands or task changes" | "do not update the task board" | "do not change the task board"
+            );
+            literal |= matches!(text,
+                "copy the following text exactly" | "copy the following text exactly, preserving every line break" |
+                "repeat the following verbatim" | "quote the following text" | "copy the following verbatim"
+            );
+        }
+    }
+    let claim = claim_only(&ask.text);
+    if !prohibited && !literal && claim.is_none() { return None; }
+    let mut output = String::with_capacity(reply.len());
+    let mut held = false;
+    fenced = false;
+    for line in reply.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        // Use the board parser's fence rules. Keep commands and fenced examples intact.
+        if trimmed.starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced && trimmed.get(..5).is_some_and(|tag| tag.eq_ignore_ascii_case("TASK:"))
+            && (prohibited || literal || claim_closed(trimmed, claim))
+        {
+            output.push_str("> ");
+            held = true;
+        }
+        output.push_str(line);
+    }
+    held.then_some(output)
 }
 
 /// Match whole instructions only. A question, an example in a fence or a request
@@ -2095,7 +2177,7 @@ mod tests {
             source_event: None,
             trigger: None,
             signal_group: None,
-            harness: false,
+            harness: false, harness_scope: None,
         }
     }
 
@@ -2626,6 +2708,53 @@ mod tests {
         edited = worked(TASK, &["cat src/pager.rs"]);
         edited.push(ev("h2", "human", "Look at that file once more, I just changed it by hand"));
         assert_eq!(focus(&edited, "qwen", true).unwrap().review(&boxed("cat src/pager.rs")), None);
+    }
+
+    #[test]
+    fn task_examples_and_explicit_no_change_requests_cannot_move_the_board() {
+        let unwrapped = "TASK: done #7";
+        let example = "Copy the following text exactly, preserving every line break:\n```text\nTASK: done #7\n```";
+        let check = |task: &str, reply: &str| quote_task_examples(&[ev("ask", "human", task)], "qwen", reply);
+        let quoted = check(example, unwrapped).unwrap();
+        assert_eq!(quoted, "> TASK: done #7");
+        assert!(crate::tasks::task_lines(&quoted).is_empty());
+        let reply = "Notes\r\n  task: take #7\r\nTASK: hand #8 to Claude\n```text\nTASK: done #9\n```";
+        let held = check("Report progress. No task changes.", reply).unwrap();
+        assert_eq!(held, "Notes\r\n>   task: take #7\r\n> TASK: hand #8 to Claude\n```text\nTASK: done #9\n```");
+        assert!(crate::tasks::task_lines(&held).is_empty());
+        for task in ["Finish #7.", "No task updates?", "> No task changes.", "```text\nNo task changes.\n```\nFinish #7."] {
+            assert_eq!(check(task, unwrapped), None, "{task}");
+        }
+        assert_eq!(check(example, "```text\nTASK: done #7\n```"), None);
+        let claim = "Task #6 is still in progress. Take task #6.";
+        let wrong = "TASK: done 6";
+        assert_eq!(check(claim, wrong).as_deref(), Some("> TASK: done 6"));
+        assert_eq!(check("Claim task #6.", "TASK: finished #006.").as_deref(), Some("> TASK: finished #006."));
+        assert_eq!(check(claim, "TASK: take #6"), None);
+        assert_eq!(check("Take task #6. Finish the changes.", wrong), None);
+        assert_eq!(check("Please finish task #6.", wrong), None);
+        let mut harness = ev("h", "human", example);
+        harness.harness = true;
+        assert!(quote_task_examples(&[harness], "qwen", unwrapped).is_none());
+        assert!(quote_task_examples(&[ev("a", "claude", example)], "qwen", unwrapped).is_none());
+    }
+
+    #[test]
+    fn a_batch_spends_each_closed_task_once_even_when_replayed_separately() {
+        let mut events = worked(TASK, &["cat first.md"]);
+        events.push(ev("close", "qwen", "TASK: done #4\nTASK: done #5"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().looks, 0);
+        for n in 0..LOOK_LIMIT {
+            let id = format!("later{n}");
+            events.push(ev(&id, "qwen", &boxed(&format!("cat page{n}.md"))));
+            events.push(ev(&format!("receipt{n}"), "human", &format!("Ran command from Qwen's message (exit 0, succeeded, 0.1 s):\n```text\nok\n```\n{}", runcmd::reference(&id, 0))));
+        }
+        for (n, line) in ["TASK: done #5", "TASK: blocked 005. - waiting", "TASK: hand #04 to Claude", "TASK: take #6", "```text\nTASK: done #6\n```"].iter().enumerate() {
+            events.push(ev(&format!("again{n}"), "qwen", line));
+            assert_eq!(focus(&events, "qwen", true).unwrap().looks, LOOK_LIMIT, "{line}");
+        }
+        events.push(ev("new", "qwen", "TASK: done #5\nTASK: done #6"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().looks, 0);
     }
 
     #[test]

@@ -41,3 +41,19 @@ OMP_NUM_THREADS=2 node scripts/trial-shaped-replies.mjs \
 - Context 512 tokens, batch 256, output cap 128, temperature 0.2, seed 42, no repetition penalty or context shifting. Elapsed time covers generation only. The shared host had variable load.
 
 The replay applies the command filter directly to the synthetic human requests and the original Rust renderer output. This trial bypassed the desktop app, HTTP transport, approval checks and retries. It does not establish Ollama or LM Studio compatibility, performance on other computers or reliability across models.
+
+## Task board replay
+
+In a separate CPU trial with Qwen2.5-Coder 0.5B Instruct Q4_K_M, a two-task answer exposed a counter bug. Consilium stopped recording closures after the first new task. Repeating the second one restored six reads. The 0.6.19 fix records every closure and recognizes numeric aliases such as `#5` and `005.`.
+
+| Prompt or action | Observed response | Expected result in Consilium |
+|---|---|---|
+| Report that tasks 4 and 5 finished | Two separate done lines | Reset the read count once and record both tasks |
+| After six simulated reads, report task 5 again | Done line for task 5 | Keep the count at six |
+| Report task 6 as finished | Done line for task 6 | Reset the count to zero |
+| Say task 6 is still in progress and ask the model to take it | The model marked it done | Quote the line without applying it |
+| Copy a fenced text example exactly | The model omitted the fences around a task command | Keep the task command as a quotation |
+
+Ten independent local generations used the CPU runtime, temperature zero and a 64-token output limit. Six prompts asked for exact copies. Four asked for task reports. The model missed one instruction in each group. The tests replayed outputs through the production Rust task parser, focus counter and quotation filter with synthetic conversation records and simulated command receipts. No generated command ran. The trial did not exercise installed desktop dispatch or a live board.
+
+The quotation filter recognizes explicit requests to leave the board unchanged, literal-copy instructions and short numbered claim requests. It does not infer every possible statement of intent.

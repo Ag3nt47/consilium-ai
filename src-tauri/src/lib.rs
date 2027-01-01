@@ -601,7 +601,7 @@ mod tests {
             source_event: None,
             trigger: None,
             signal_group: None,
-            harness: false,
+            harness: false, harness_scope: None,
         };
         assert!(super::should_auto_run_event(&local, now));
         local.via = Some("Lukes-MBP".into());
@@ -641,7 +641,7 @@ mod tests {
             kind: "message".into(), to: vec![],
             text: commands.iter().map(|command| format!("```{shell}\n{command}\n```")).collect::<Vec<_>>().join("\n"),
             requests: vec![], add_ai: vec![], seen: vec![], usage: None, attachments: vec![], via: None,
-            source_event: None, trigger: None, signal_group: None, harness: false,
+            source_event: None, trigger: None, signal_group: None, harness: false, harness_scope: None,
         };
         let events = vec![
             message("off", "localoff", &["git status"]),
@@ -2197,6 +2197,7 @@ fn set_api_key(agent: String, key: String) -> Result<(), String> {
     if !agents::is_api(a.kind) {
         return Err(format!("{} signs in through its own app, not a key", a.name));
     }
+    if a.provider.is_some() { return customai::set_key(a, &key); }
     apiagent::set_key(a.id, &key)
 }
 
@@ -2204,14 +2205,7 @@ fn set_api_key(agent: String, key: String) -> Result<(), String> {
 /// home network. The key, if any, is stored like the other API keys and never sent back.
 #[tauri::command]
 fn add_custom_ai(name: String, base_url: String, model: String, local: bool, key: String) -> Result<String, String> {
-    let id = customai::add(&name, &base_url, &model, local)?;
-    if !key.trim().is_empty() {
-        if let Err(e) = apiagent::set_key(&id, &key) {
-            let _ = customai::remove(&id);
-            return Err(e);
-        }
-    }
-    Ok(id)
+    customai::add_with_key(&name, &base_url, &model, local, &key)
 }
 
 /// Posts a local model's power change in the open conversation, so the person sees it.
@@ -2449,7 +2443,6 @@ fn remove_custom_ai(state: State<'_, AppState>, id: String) -> Result<(), String
         state.engine.config.set_member(&id, false)?;
     }
     localpower::turn_off(&id);
-    let _ = apiagent::set_key(&id, "");
     customai::remove(&id)
 }
 
