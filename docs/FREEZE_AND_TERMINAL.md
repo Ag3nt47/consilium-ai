@@ -8,11 +8,13 @@ The tile **Freeze controls** in the Control Room, also from the live terminal. T
 - **Kill** also ends every program the AI started, one by one if it must, and keeps the AI switched
   off in this chat until you start it again. On Linux and macOS it finds programs that had left
   their process group. On Windows it ends the process tree.
-- **Restart** ends the answer, waits until it is gone and asks the AI again. A command box runs only
-  once: it cannot be restarted, and a restart of the AIs leaves it at work.
+- **Restart** ends the selected AI's answer and current background work in this chat.
+  **Restart all** does the same for the whole chat. Consilium waits for those runs to finish
+  and asks only the AIs whose answers it interrupted. Running command boxes keep going.
+  **Start again** still lets you bring back an AI you switched off here.
 
 Background work (workers, specialists and the AIs asked by a trial or a proposed update) is ended by Interrupt all and Kill all, and a worker's job
-then waits until you let it go on. One job alone is ended in its own panel. A restart leaves it at work.
+then waits until you let it go on. To pause a worker job, use its own panel. Restart cancels a current attempt, and the worker's normal retry policy still applies.
 A mentor's answer belongs to its chat in the same way. A measurement, an onboarding and a linked vote
 belong to no chat: the panel counts them, and only the button for every conversation ends them there.
 

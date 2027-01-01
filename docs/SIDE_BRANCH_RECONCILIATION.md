@@ -61,3 +61,12 @@ The exact same-version gateway correction #873 passed all eight hosted CI jobs a
 - #875 and #878 have native Mac still running when reviewed; retain them for the next integration once fully verified. Other new independent PRs #879–#883 remain separate pending exact hosted gates.
 
 The ledger stays **45/123 (36.6%)**, with 78 remaining. No actual linked devices, personal credentials, hardware wake, installed Windows/macOS feature trial or general cloud-provider quality is inferred from these fixtures.
+
+### Further verified side paths: cleanup and Restart
+
+The exact #885 tree `55c8e96d883eaa0df7411d236a0bf8cd84ab2f0f` was reconstructed from repaired main and verified by its Git tree SHA before applying these two independent patches. Both exact side heads have completed CI (all eight jobs) and CodeQL successfully:
+
+- [#875](https://github.com/Ag3nt47/consilium-ai/pull/875) `a4997ccb25cd19d81166325fb48650c14b12d834`: installed Linux 0.6.24 cleanup checks, repeatable fixture and receipt checker. The ordinary code is unchanged. Keep the verified evidence of a stale refresh and approved selective deletion; installed Windows/macOS remain open.
+- [#878](https://github.com/Ag3nt47/consilium-ai/pull/878) `e0e0ec3c328740a0f06afc10bca19a675366c27c`: current adaptation of #863 that ends matching background attempts on Restart while preserving unrelated activity, command boxes and explicit Start again. The old #863 implementation is not separately merged. Preserve #865's process-family ownership. Installed restart is still unverified.
+
+Nine non-ledger paths apply exactly without conflict to #885. Both complete original ledger rows match their unchanged #885 preimages; use the two updated notes without promoting either row. Version remains 0.6.26 and **45/123**; no additional release is requested. Exact integrated native CI, CodeQL, Rust advisories and WebKit still gate the candidate. The 0.6.25 main checks and successful exact release/installer verification must finish first. Other newer independent side heads are retained; integrate only after their own checks and exact compatibility review.
