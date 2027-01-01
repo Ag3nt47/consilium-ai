@@ -295,16 +295,24 @@ async fn a_tunnel_opens_only_by_the_person_and_ends_with_the_gateway() {
     // One that is closed before it has said its address does not go on by itself.
     stand_in(&fake, "#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 60\n");
     let (path, port, pid) = (fake.clone(), door.port, engine.data.join("cloudflared.pid"));
-    let starting = tokio::spawn(async move { open_stand_in(program, &path, port).await });
-    let mut id = 0;
-    for _ in 0..500 {
-        id = std::fs::read_to_string(&pid).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0);
-        if id > 0 { break; }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(id > 0 && tunnel::open_now().is_none(), "not open yet");
-    super::stop();
-    assert!(starting.await.unwrap().is_err());
+    // These two futures only need concurrent polling, not a separately spawned task.
+    // Keeping the borrowed fixture retry future local avoids imposing a Send bound on its
+    // lending async closure. The stop still happens while the child is awaiting an address.
+    let (starting, id) = tokio::join!(
+        open_stand_in(program, &path, port),
+        async {
+            let mut id = 0;
+            for _ in 0..500 {
+                id = std::fs::read_to_string(&pid).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0);
+                if id > 0 { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(id > 0 && tunnel::open_now().is_none(), "not open yet");
+            super::stop();
+            id
+        }
+    );
+    assert!(starting.is_err());
     // SAFETY: signal 0 only asks whether the process is there.
     let there = || unsafe { libc::kill(id, 0) } == 0;
     for _ in 0..500 {
