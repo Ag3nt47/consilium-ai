@@ -107,6 +107,7 @@ Small local models wander. Consilium keeps them on the request and checks their 
 ### New in 0.6.22
 
 - Worker resume uses one native checkpoint-guarded action, so a stale panel cannot race a separate UI reread into the decision.
+- The packaged docs-search runbook finds CommonJS TypeScript declarations (`.cts`) on Bash and PowerShell.
 
 ### New in 0.6.21
 
