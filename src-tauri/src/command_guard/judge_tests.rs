@@ -53,7 +53,6 @@ fn work_that_can_be_lost_is_looked_at() {
     assert_eq!(wrong(&codes, Some(Level::Look)), Vec::<String>::new());
 }
 
-/// A guard that cries wolf is switched off. These are what a working AI runs all day.
 #[test]
 fn downloaded_scripts_are_stopped_before_execution() {
     let codes = [
@@ -65,6 +64,7 @@ fn downloaded_scripts_are_stopped_before_execution() {
     assert_eq!(wrong(&codes, Some(Level::Stop)), Vec::<String>::new());
 }
 
+/// A guard that cries wolf is switched off. These are what a working AI runs all day.
 #[test]
 fn everyday_commands_pass() {
     let codes = [
