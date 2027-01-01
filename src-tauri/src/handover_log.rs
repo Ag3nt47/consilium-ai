@@ -9,6 +9,7 @@
 //! Training pairs are curated separately with scripts/curate-handovers.mjs.
 
 use crate::file_cache::FileCache;
+use crate::saved::WriteLease;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -56,31 +57,13 @@ pub fn path(data: &Path) -> PathBuf {
 
 /// An empty lock file shared by the desktop, CLI and opt-in switch. A reply
 /// cannot consume a pending hand-over while another process is resolving it.
-pub(crate) struct Lease(File);
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        // A child starting concurrently can briefly share the file description
-        // before exec. End our lock now, even if a duplicate is still open.
-        let _ = self.0.unlock();
-    }
-}
-
-pub(crate) fn lease(data: &Path) -> std::io::Result<Lease> {
-    let file = std::fs::OpenOptions::new().create(true).truncate(false)
-        .read(true).write(true).open(data.join("handover-log.lock"))?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        Err(std::fs::TryLockError::WouldBlock) => return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock, "The hand-over log is busy. Try again in a moment.")),
-    }
-    Ok(Lease(file))
+pub(crate) fn lease(data: &Path) -> std::io::Result<WriteLease> {
+    WriteLease::acquire(&data.join("handover-log.lock"), "The hand-over log is busy. Try again in a moment.")
 }
 
 /// Background writers allow a brief collision with another reply. The Settings
 /// switch itself always uses the immediate, non-blocking lease above.
-fn writer(data: &Path) -> Option<Lease> {
+fn writer(data: &Path) -> Option<WriteLease> {
     for _ in 0..5 {
         match lease(data) {
             Ok(file) => return Some(file),
@@ -321,7 +304,7 @@ mod tests {
     fn a_duplicate_file_handle_cannot_extend_a_completed_log_write() {
         let data = profile();
         let held = lease(&data).unwrap();
-        let duplicate = held.0.try_clone().unwrap();
+        let duplicate = held.duplicate();
         assert!(matches!(lease(&data), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
         drop(held);
         let next = lease(&data).unwrap();

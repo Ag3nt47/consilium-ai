@@ -17,6 +17,36 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::de::DeserializeOwned;
 
+/// Nonblocking ownership of a short write, shared by the app and CLI.
+/// Only a successful acquisition creates a guard. A failed contender must
+/// never issue an unlock against the current owner's lock.
+pub(crate) struct WriteLease(std::fs::File);
+
+impl WriteLease {
+    pub(crate) fn acquire(path: &Path, busy: &'static str) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false)
+            .read(true).write(true).open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+            Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(ErrorKind::WouldBlock, busy)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn duplicate(&self) -> std::fs::File {
+        self.0.try_clone().unwrap()
+    }
+}
+
+impl Drop for WriteLease {
+    fn drop(&mut self) {
+        // A process starting at the same time can inherit the file description
+        // until exec. Closing our copy alone would leave the lock in place.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Why a file gave no value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fault {

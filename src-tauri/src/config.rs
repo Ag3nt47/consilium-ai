@@ -486,12 +486,15 @@ impl Config {
         self.save_checked(c, c)
     }
 
+    fn settings_lease(&self) -> Result<crate::saved::WriteLease, String> {
+        crate::saved::WriteLease::acquire(&self.path.with_added_extension("lock"), "Settings are busy. Try again in a moment.")
+            .map_err(|error| error.to_string())
+    }
+
     /// All processes compare consent under the same short settings lock. Ordinary
     /// preference saves never hold the log writer lock or change the opt-in period.
     fn save_checked(&self, expected: &Council, next: &Council) -> Result<(), String> {
-        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .open(self.path.with_added_extension("lock")).map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|_| "Settings are busy. Try again in a moment.")?;
+        let _lease = self.settings_lease()?;
         let changed = "Hand-over logging changed. Review Settings and try again.";
         match (*self.fault.lock().unwrap(), Self::read(&self.path)) {
             (Some(fault @ Fault::Unavailable(_)), _) => return Err(fault.of(&self.path)),
@@ -835,12 +838,16 @@ mod tests {
         assert!(first.save(&stale).is_err());
         assert_eq!(second.get().handover_log_session, current.handover_log_session);
 
-        let lock = std::fs::OpenOptions::new().read(true).write(true)
-            .open(file.with_added_extension("lock")).unwrap();
-        lock.try_lock().unwrap();
+        let held = first.settings_lease().unwrap();
+        let duplicate = held.duplicate();
         assert!(first.set_live_replies(false).is_err());
-        drop(lock);
+        drop(held);
         assert_eq!(first.set_live_replies(false).unwrap().handover_log_session, current.handover_log_session);
+        let next = second.settings_lease().unwrap();
+        drop(duplicate);
+        assert!(first.set_live_replies(true).is_err());
+        drop(next);
+        assert!(first.set_live_replies(true).unwrap().handover_log);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
