@@ -72,7 +72,16 @@ try{
   const [entry]=await page.evaluate(()=>window.deliveries);
   assert.equal(entry.c,"home");assert.deepEqual(entry.to,["gpt"]);
   assert.deepEqual(entry.line.match(/@[\w-]+/g),["@gpt"]);
-  // A live HUD loss must revoke stale scene ownership before a reconnect.\n  await page.evaluate(()=>window.dropHud());\n  await page.getByRole("status").filter({hasText:/Aurelia is not running/}).waitFor();\n  const beforeDisconnect = await page.evaluate(()=>window.deliveries.length);\n  await page.evaluate(()=>window.choose());\n  await page.waitForTimeout(50);\n  assert.equal(await page.evaluate(()=>window.deliveries.length), beforeDisconnect);\n  await page.waitForFunction(()=>window.bus !== window.dropped, null, {timeout:10_000});\n  await page.getByRole("button",{name:"Show in Aurelia"}).click();\n  await page.waitForFunction(()=>window.hud.length===3);\n  await page.evaluate(()=>{window.choose();window.delay=true;window.choose("second");});
+  // A live HUD loss must revoke stale scene ownership before a reconnect.
+  await page.evaluate(()=>window.dropHud());
+  await page.getByRole("status").filter({hasText:/Aurelia is not running/}).waitFor();
+  const beforeDisconnect = await page.evaluate(()=>window.deliveries.length);
+  await page.evaluate(()=>window.choose());
+  await page.waitForTimeout(50);
+  assert.equal(await page.evaluate(()=>window.deliveries.length), beforeDisconnect);
+  await page.waitForFunction(()=>window.bus !== window.dropped, null, {timeout:10_000});
+  await page.getByRole("button",{name:"Show in Aurelia"}).click();
+  await page.waitForFunction(()=>window.hud.length===3);\n  await page.evaluate(()=>{window.choose();window.delay=true;window.choose("second");});
   await page.waitForFunction(()=>!!window.release);
   await page.evaluate(()=>{window.closeDeck();window.release();});
   await page.getByRole("status").filter({hasText:/window closed/}).waitFor();
