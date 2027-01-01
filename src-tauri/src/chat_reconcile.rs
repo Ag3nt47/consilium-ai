@@ -981,7 +981,7 @@ fn retry_conversation(
             conversation: conversation.to_string(), title: String::new(), id: event.id.clone(),
             sender: event.sender.clone(), kind, to, text: event.text.clone(),
             via: None, owner: Some(node.to_string()), history: vec![],
-            routing: ChatRouting::outgoing(event, |trigger| {
+            routing: ChatRouting::live(event, |trigger| {
                 events.iter().find(|candidate| candidate.id == trigger)
                     .and_then(|candidate| canonical_source_of(candidate, &me))
             }),
@@ -2169,8 +2169,8 @@ mod tests {
 
         // Mirror → owner: a reply typed on the mirror, deleted there while the owner was offline.
         let store = owner.store.clone();
-        let _ = owner.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>, _trigger| {
-            store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
+        let _ = owner.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: JournalSource<'_>, attachments: Vec<crate::attach::Attachment>, _trigger| {
+            store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source.id))
         }));
         let (shown, payload) = mirror.reply(&local, "and this", &[]).unwrap();
         owner.file(&packet("mirror-node", payload), "PC").unwrap().unwrap();
@@ -2183,6 +2183,59 @@ mod tests {
         repair(&owner, &mirror, &conversation);
         assert_eq!(texts(&mirror, &local), ["keep"]);
         assert_eq!(texts(&owner, &conversation), ["keep"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn crossed_offline_messages_keep_original_times_after_live_delivery_repair_and_reload() {
+        let (root, owner, mirror, chat) = setup();
+        let start = owner.store.append(&chat, "human", "message", vec![], "Shared").unwrap();
+        let local = mirror.file(&packet("owner-node", owner.outgoing(&start).unwrap()), "Owner")
+            .unwrap().unwrap().conversation;
+        let store = owner.store.clone();
+        let _ = owner.relay.set(Box::new(move |id, text, to, computer, source, files, trigger| {
+            store.append_human_with_context(id, to, text, files, Some(computer), Some(source),
+                crate::store::DeliveryContext { trigger, signal_group: None })
+        }));
+
+        for owner_first in [true, false] {
+            // Both messages are saved locally before either packet arrives.
+            let write_owner = || owner.store.append(&chat, "human", "message", vec![], &format!("Owner {owner_first}")).unwrap();
+            let write_mirror = || mirror.reply(&local, &format!("Mirror {owner_first}"), &[]).unwrap();
+            let (a, (b, reply)) = if owner_first {
+                (write_owner(), write_mirror())
+            } else {
+                let b = write_mirror();
+                (write_owner(), b)
+            };
+            let live = owner.outgoing(&a).unwrap();
+            assert_eq!(live["journal_time_v1"].as_u64(), Some(a.ts));
+            assert_eq!(reply["journal_time_v1"].as_u64(), Some(b.ts));
+            let imported_a = mirror.file(&packet("owner-node", live.clone()), "Owner").unwrap().unwrap();
+            let imported_b = owner.file(&packet("mirror-node", reply.clone()), "Mirror").unwrap().unwrap();
+            assert_eq!((imported_a.ts, imported_b.ts), (a.ts, b.ts));
+            assert!(imported_a.seq > b.seq && imported_b.seq > a.seq, "storage cursors keep arrival order");
+            assert!(mirror.file(&packet("owner-node", live), "Owner").unwrap().is_none());
+            assert!(owner.file(&packet("mirror-node", reply), "Mirror").unwrap().is_none());
+        }
+        let answer = mirror.store.append(&local, "gpt", "message", vec![], "Linked answer").unwrap();
+        let mut retry = Vec::new();
+        retry_conversation(&mirror, &local, "owner-node", &chat, &HashSet::from([answer.id.clone()]),
+            |packet| { retry.push(packet); true });
+        assert_eq!(retry.len(), 1);
+        let imported = owner.file(&packet("mirror-node", retry.pop().unwrap()), "Mirror").unwrap().unwrap();
+        assert_eq!(imported.ts, answer.ts);
+        repair(&owner, &mirror, &chat);
+        repair(&owner, &mirror, &chat);
+        let read = |side: &str, id: &str| {
+            let store = Store::new(root.join(side).join("conversations")).unwrap();
+            let mut rows = store.load(id).unwrap();
+            crate::store::order_chronologically(&mut rows);
+            rows.into_iter().map(|e| (e.text, e.ts)).collect::<Vec<_>>()
+        };
+        let expected = read("owner", &chat);
+        assert_eq!(expected.len(), 6);
+        assert_eq!(read("mirror", &local), expected);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2522,8 +2575,8 @@ mod tests {
         repair(&owner, &mirror, &conversation);
         let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
         let store = owner.store.clone();
-        let _ = owner.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>, _trigger| {
-            store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
+        let _ = owner.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: JournalSource<'_>, attachments: Vec<crate::attach::Attachment>, _trigger| {
+            store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source.id))
         }));
         // In the app the note is written by the engine, which also shows it in the window.
         let notes = mirror.store.clone();

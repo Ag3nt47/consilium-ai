@@ -7,6 +7,9 @@
 - Add per-device runtime allowances to local model fit and placement estimates, reject malformed audit versions, and restore exact Windows candidate feature acceptance checks.
 - Document the measured installed Linux update, terminal, approval inbox, Aurelia bus, skill approval and WebKit outline trials; upgrade the base64 dependency.
 - Require producer ownership markers for shared temporary-directory cleanup; keep matching unmarked names and recheck identity/activity before deletion.
+- Verify real local reply streaming and compact handoffs; keep peer handoff evidence in small context windows.
+- Preserve ordinary linked chat timestamps during first import without trusting remote clocks for command-receipt recovery.
+- Recheck stale passive receipts, preserve shell approval boundaries for quoted data, and bind skill replacement approval to the active vault instance.
 
 ## 0.6.24
 
