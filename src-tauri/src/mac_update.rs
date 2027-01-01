@@ -869,6 +869,9 @@ mod tests {
         held.creator_pid = std::process::id().wrapping_add(1);
         drop(held);
         assert!(claim_installation(&data, &request).is_err());
+        // Model the original owner's explicit unlock, not the last descriptor closing.
+        // Other parallel fork tests may briefly inherit this open file description.
+        inherited.unlock().unwrap();
         drop(inherited);
         let next = claim_installation(&data, &request).unwrap();
         drop(next);

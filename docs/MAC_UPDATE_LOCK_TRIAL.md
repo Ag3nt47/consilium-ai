@@ -1,0 +1,7 @@
+# Installed-target lock test race
+
+On 2027-01-01 the Intel Mac native core job for [#838](https://github.com/Ag3nt47/consilium-ai/actions/runs/53170641704) failed in `a_noncreator_drop_does_not_unlock_an_inherited_installed_target_claim`. After the simulated noncreator and its test clone closed, the next acquisition returned would-block. The lock and test code are identical on the 0.6.24 main and the old candidate.
+
+An isolated Linux Rust fixture used the exact production lock and claim routines and the two native test bodies. A controlled unrelated fork inherited the open file description and waited on a pipe. The original simulated noncreator could not unlock the shared claim, as intended, but closing the test clone did not release the lock while that other descriptor remained open. The original creator's real Drop, in contrast, explicitly released the lock while the child was still alive. No production updater behavior was changed.
+
+The native test now models the owner's explicit unlock using the test's remaining clone, after asserting the simulated noncreator did not release the claim. This avoids depending on unrelated fork fixtures closing every descriptor. The acquisition after explicit release still runs, with no sleep or timeout increase. Five isolated tests, including the forced-fork before/after, passed 100 serial repetitions. The exact historical Intel Mac interleaving is not established by this Linux fixture; hosted native checks remain required.
