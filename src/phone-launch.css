@@ -1,0 +1,11 @@
+dialog.modal.phone-launch {
+  width: min(440px, calc(100% - 24px));
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.phone-launch:not([open]) { display: none; }
+.phone-launch::backdrop { background: #03070dba; }
+.phone-launch p { margin: 0; }
+.phone-launch h2:focus { outline: none; }
+.phone-launch .row { flex-wrap: wrap; }
+.toast.phone-launch-notice { max-width: min(540px, 92vw); overflow-wrap: anywhere; border-radius: var(--radius); }

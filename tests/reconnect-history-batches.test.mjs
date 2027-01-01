@@ -31,3 +31,24 @@ test("a repeated ID cannot replace message content or actions", () => {
   const changed = { ...event(1), text: "changed", requests: ["unexpected"], attachments: [{ name: "bad" }] };
   assert.equal(mergeConversationEvents(original, [changed]), original);
 });
+
+test("a small repair against a long snapshot preserves message identity, ties and attachment rules", () => {
+  const long = Array.from({ length: 20_000 }, (_, i) => ({ ...event(i + 1), ts: i + 1 }));
+  const first = long[0], last = long.at(-1);
+  const file = { name: "recovered.txt", path: "/chat/recovered.txt", size: 5, kind: "text" };
+  assert.equal(mergeConversationEvents(long, []), long);
+  assert.equal(mergeConversationEvents(long, [last, first, last]), long);
+  const late = { ...event(21_000), ts: 50.5 };
+  const changed = { ...last, text: "different", attachments: [file] };
+  const result = mergeConversationEvents(long, [
+    { ...first, attachments: [file] }, changed, late, late,
+    { ...late, attachments: [file] }, { ...late, text: "different" },
+  ]);
+  assert.equal(result.length, long.length + 1);
+  assert.deepEqual(result[0], { ...first, attachments: [file] });
+  assert.deepEqual(result[50], { ...late, attachments: [file] });
+  assert.equal(result[51], long[50]);
+  assert.equal(result.at(-1), last);
+  assert.deepEqual(first.attachments, []);
+  assert.deepEqual(late.attachments, []);
+});

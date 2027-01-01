@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.14
+
+- [Signal launch requests](docs/MESSAGING_BRIDGE.md) wait for a one-time decision on the desktop. A request expires after 90 seconds. A physical phone trial remains open.
+- Keep a slow clipboard image capture with the draft that requested it. Cancel or switch chats to discard a pending attachment.
+- Reconnect to [long conversations](docs/PAGED_CHATS.md) without processing the full history on every live update.
+
 ## 0.6.13
 
 - Check the exact arguments before deciding on an MCP tool call in the [approval inbox](docs/APPROVAL_INBOX.md). A changed or missing call requires a fresh review.
@@ -15,6 +21,7 @@
 - Spending limits show how much of the next reply estimate has a known price. Unpriced usage stays visible, and saving a money limit requires at least one price.
 - Compare a local npm audit report with a verified [evidence pack](docs/EVIDENCE_PACK.md). Add the matching lock file to check exact versions. The report and lock file stay on this computer.
 - [Trial and measurement](docs/EVOLVE.md) flags editable checks, restores the trial copy between measurements and rejects invalid final scores.
+- [Long chats](docs/PAGED_CHATS.md) use less temporary memory during reconnects. Switching away stops new recovery reads, and stalled paging falls back to a single full read.
 
 ## 0.6.11
 

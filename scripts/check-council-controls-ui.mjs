@@ -153,7 +153,7 @@ import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import "/src/styles.css";
 
 localStorage.setItem("consilium.prefs", JSON.stringify({autoUpdate:false, bingWallpaper:false}));
-const state = window.voiceFixture = {toggles:[], submissions:[], captures:0, releases:0};
+const state = window.voiceFixture = {toggles:[], submissions:[], reads:[], captures:0, releases:0};
 const events = [];
 mockWindows("main");
 const { demoApi } = await import("/src/demo");
@@ -188,8 +188,11 @@ mockIPC(async (command, args) => {
       await emit("consilium://event", event);
       return event;
     }
+    case "attach_clipboard_image":
+      return new Promise((resolve, reject) => state.reads.push({resolve, reject}));
     case "send_message":
       state.submissions.push(args.text);
+      state.files = args.attachments?.map(file => file.name);
       throw new Error("The fixture does not send messages");
     default: return null;
   }
@@ -498,6 +501,59 @@ try {
     assert.deepEqual(final.submissions,[]);
     await capture("composer-voice-inactive");
     return {initial,final};
+  });
+
+  await check("clipboard capture stays with the draft that requested it", async () => {
+    await page.call("Page.navigate", {url:origin + voiceFixturePath + "?clipboard"});
+    const attach = '[aria-label="Attach clipboard image"]';
+    const draft = "Look at this screenshot";
+    const input = "document.querySelector('.composer-row textarea')";
+    await until(`location.search === '?clipboard' && document.querySelector('${attach}:not(:disabled)')`, 1500);
+    await evaluate(input + ".focus()");
+    await page.call("Input.insertText", {text:draft});
+    await until("document.querySelector('.composer-row .primary:not(:disabled)')");
+    await click(attach);
+    await until("window.voiceFixture.reads.length === 1");
+    await evaluate(input + ".focus()");
+    await key("Enter", 13);
+    assert.deepEqual(await evaluate("window.voiceFixture.submissions"), [], "Enter must not send the draft before the image arrives");
+    assert.equal(await evaluate(input + ".value"), draft);
+    assert.ok(await evaluate("document.querySelector('.composer-row .primary').disabled"));
+    assert.ok(await evaluate(`document.querySelector('${attach}').disabled`));
+
+    // Return to the same ID and start a second read before the first completes.
+    for (const index of [2, 1]) {
+      await click(".chat-select-btn");
+      const row = ".chat-select-list .conv:nth-child(" + index + ")";
+      await until(`document.querySelector('${row}:not(.active)')`);
+      const title = await evaluate(`document.querySelector('${row} .conv-title').textContent`);
+      await click(row);
+      await until(`document.querySelector('.chat-select-current').textContent === ${literal(title)}`);
+    }
+    await click(attach);
+    await until("window.voiceFixture.reads.length === 2");
+    await evaluate("window.voiceFixture.reads[0].resolve({kind:'image',size:64,name:'old.png',path:'old.png'})");
+    await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    assert.equal(await evaluate("!!document.querySelector('.attachments.pending [aria-label=\"Remove old.png\"]')"), false);
+    assert.ok(await evaluate(`document.querySelector('${attach}').disabled`), "A late result cannot unlock another read");
+    await evaluate("window.voiceFixture.reads[1].reject('Clipboard fixture unavailable')");
+    await until("document.body.innerText.includes('Clipboard fixture unavailable')");
+    await until(`document.querySelector('${attach}:not(:disabled)')`);
+    await click(attach);
+    await until("window.voiceFixture.reads.length === 3");
+    await click('[aria-label="Cancel clipboard attachment"]');
+    await until("document.querySelector('.composer-row .primary:not(:disabled)')");
+    await click(attach);
+    await until("window.voiceFixture.reads.length === 4");
+    await evaluate("window.voiceFixture.reads[2].reject('Cancelled read must stay silent')");
+    await evaluate("window.voiceFixture.reads[3].resolve({kind:'image',size:64,name:'new.png',path:'new.png'})");
+    await until("document.querySelector('.attachments.pending [aria-label=\"Remove new.png\"]')");
+    assert.equal(await evaluate(input + ".value"), draft);
+    assert.equal(await evaluate("document.body.innerText.includes('Cancelled read must stay silent')"), false);
+    await click(".composer-row .primary");
+    await until("window.voiceFixture.submissions.length === 1");
+    assert.deepEqual(await evaluate("window.voiceFixture.submissions"), [draft]);
+    assert.deepEqual(await evaluate("window.voiceFixture.files"), ["new.png"]);
   });
 
   for(const [width,height] of [[760,520],[1000,700]]) {
