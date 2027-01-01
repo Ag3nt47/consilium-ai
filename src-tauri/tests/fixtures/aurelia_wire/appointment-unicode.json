@@ -1,0 +1,26 @@
+{
+  "description": "Appointment content with RFC 8785 Unicode ordering and escaping probes.",
+  "canonicalization": "RFC 8785",
+  "encoding": "UTF-8",
+  "content": {
+    "schema_id": "aurelia.context.window-entities.v1",
+    "untrusted": true,
+    "data": {
+      "entities": [
+        {
+          "kind": "appointment",
+          "person": "José 🚀",
+          "place": "Café ",
+          "starts_at": "2026-12-18T17:00:00-07:00"
+        }
+      ],
+      "unicode_probe": {
+        "": " ",
+        "a": "quote\" backslash\\ slash/ line\n null\u0000",
+        "🚀": "José"
+      }
+    }
+  },
+  "canonical_utf8_hex": "7b2264617461223a7b22656e746974696573223a5b7b226b696e64223a226170706f696e746d656e74222c22706572736f6e223a224a6f73c3a920f09f9a80222c22706c616365223a22436166c3a920ee8080222c227374617274735f6174223a22323032362d31322d31385431373a30303a30302d30373a3030227d5d2c22756e69636f64655f70726f6265223a7b2261223a2271756f74655c22206261636b736c6173685c5c20736c6173682f206c696e655c6e206e756c6c5c7530303030222c22f09f9a80223a224a6f7365cc81222c22ee8080223a22e280a8227d7d2c22736368656d615f6964223a22617572656c69612e636f6e746578742e77696e646f772d656e7469746965732e7631222c22756e74727573746564223a747275657d",
+  "context_sha256": "f4b68ed6edc64bf250b8ccc4f7f8a792a8f1b4ee91430019143d3b3c6d5a4bea"
+}

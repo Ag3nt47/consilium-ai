@@ -6,3 +6,4 @@ export function quoted(hit: { path: string; start: number; end: number; text: st
 export function searched(answer: { files: number; passages: number; left_out: LeftOut }): string;
 export function method(model: ModelState): string;
 export function comparison(found: Compared): string;
+export function comparisonCoverage(found: Compared): string;

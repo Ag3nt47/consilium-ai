@@ -104,6 +104,26 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.18
+
+- Resume a paused worker only at the step you reviewed. Catch-up summaries keep failures visible even when newer missions have finished.
+- Review the estimated size of selected job copies. Cleanup checks the exact revision again and keeps copies with possible private files.
+- Count equivalent test commands together. A successful output filter can no longer clear a failed check’s retry count.
+- Choose **Local AIs → Choose model folder** to estimate memory for LM Studio or llama.cpp GGUF files, including complete split sets. The scan reads file headers locally and leaves your favorite unchanged.
+- [Card replies](docs/GENERATIVE_WIDGETS.md) and [Aurelia scene choices](docs/AURELIA_SCENES.md) check the original conversation and author before sending.
+- Return [approved appointment cards](docs/AURELIA_APPOINTMENTS.md) to a local Aurelia client.
+
+### New in 0.6.17
+
+- Respect update rate limits, coordinate overlapping checks and verify the sync listener before repair.
+- Review skill exports by checksum and run offline checks against a verified Git ancestor.
+- Keep worker recovery answers with the current step and report latency from successful saved results.
+- Compare audit receipts and indexed files with clearer evidence, and prioritize failures in catch-up summaries.
+
+### New in 0.6.16
+
+- Compare saved rule books with the shipped text, review local images before project copying and keep map coordinates local until chosen.
+
 ### New in 0.6.15
 
 - Choose **Check local AI** in a council member's menu for a private readiness report. Busy or powered-off models skip the test question.
@@ -458,7 +478,7 @@ Changing from one connection to another when a cable is pulled has only been tes
 - **Tidy.** Split the 958 kB main bundle further and the 3.5 MB outline worker into lazy chunks, and cache the runbook index.
 
 <!-- upgrade-progress:start -->
-The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **35 of 123 items verified**. The 88 remaining include 67 partly verified, 20 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
+The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **35 of 123 items verified**. The 88 remaining include 68 partly verified, 19 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
 
 | Plan | Verified | Remaining | Excluded |
 |---|---:|---:|---:|

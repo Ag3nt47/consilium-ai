@@ -34,6 +34,9 @@ pub struct Dispatch {
     /// The human ran a harness with this request (see `is_harness`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     harness: bool,
+    /// A card answer stays with its author, but uses the ordinary chat provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    widget_reply: bool,
 }
 
 impl From<&crate::store::Event> for Dispatch {
@@ -41,7 +44,8 @@ impl From<&crate::store::Event> for Dispatch {
         let peer_receipt = event.sender == "human" && event.via.is_some()
             && event.source_event.is_some() && event.trigger.is_some()
             && crate::signal_chat::signal_text::command_outcome(event).is_some();
-        Self { id: event.id.clone(), seq: event.seq, peer_receipt, recovered: false, harness: event.harness }
+        Self { id: event.id.clone(), seq: event.seq, peer_receipt, recovered: false, harness: event.harness,
+            widget_reply: crate::engine::is_widget_reply(event) }
     }
 }
 
@@ -55,6 +59,11 @@ impl Dispatch {
     /// over, and that gives the other AIs nothing to answer.
     pub(crate) fn is_harness(&self) -> bool {
         self.harness
+    }
+
+    /// These requests have one recipient, no stand-in, and their own answer budget.
+    pub(crate) fn is_individual(&self) -> bool {
+        self.harness || self.widget_reply
     }
 
     pub(crate) fn requires_exact_reply(&self, events: &[crate::store::Event]) -> bool {
@@ -77,7 +86,7 @@ impl Dispatch {
     }
 
     fn has_scoped_history(&self, events: &[crate::store::Event]) -> bool {
-        self.recovered || self.harness || self.comes_from_signal(events) || crate::cloud_review::invitation_for_dispatch(events, &self.id)
+        self.recovered || self.is_individual() || self.comes_from_signal(events) || crate::cloud_review::invitation_for_dispatch(events, &self.id)
     }
 
     pub(crate) fn comes_from_signal(&self, events: &[crate::store::Event]) -> bool {
@@ -169,6 +178,11 @@ impl Pending {
         let mut pending = Self::new(conversation, targets, rounds);
         let dispatch = Dispatch::from(event);
         pending.dispatch_start = Some(event.seq);
+        // A standalone card has no earlier discussion to resume. Cards joined
+        // to an existing turn leave that turn's original boundary intact.
+        if dispatch.widget_reply {
+            pending.after = Some(event.seq);
+        }
         pending.dispatches.extend(pending.targets.iter().cloned().map(|id| (id, VecDeque::from([dispatch.clone()]))));
         pending
     }
@@ -329,11 +343,11 @@ impl Pending {
         // A run can finish just before a restart, on either side of its queue save.
         // A target added solely for that run has no ordinary answer to give on resume.
         if previous.is_none() && !recovering_stopped {
-            let runs: HashSet<_> = events.iter().filter(|e| e.seq >= start && e.harness)
+            let runs: HashSet<_> = events.iter().filter(|e| e.seq >= start && (e.harness || crate::engine::is_widget_reply(e)))
                 .map(|e| e.id.as_str()).collect();
             if !runs.is_empty() {
                 self.dispatches.retain(|agent, queue| {
-                    queue.retain(|d| !d.is_harness() || !answered.contains(&(agent.as_str(), d.id.as_str())));
+                    queue.retain(|d| !d.is_individual() || !answered.contains(&(agent.as_str(), d.id.as_str())));
                     !queue.is_empty()
                 });
                 self.targets.retain(|agent| {
@@ -1130,7 +1144,7 @@ mod tests {
         let path = temp();
         let journal = Journal::load(path.clone());
         let mut pending = Pending::new("active", vec!["gpt".into()], 1);
-        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true, recovered: false, harness: false };
+        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true, recovered: false, harness: false, widget_reply: false };
         pending.dispatches.insert("gpt".into(), VecDeque::from([receipt]));
         journal.begin(pending.clone());
         let legacy = serde_json::from_str::<HashMap<String, Pending>>(&std::fs::read_to_string(&path).unwrap()).unwrap();

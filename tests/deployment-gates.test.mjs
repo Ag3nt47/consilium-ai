@@ -99,3 +99,55 @@ test("proof v!", () => assert.fail("must not run a partial or regex match"));
   assert.ok(proof.met, proof.why);
   assert.match(proof.why, /Node passed/);
 });
+
+test("saved generation rates must match the placement and baseline in one unambiguous table", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "consilium rates "));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = "benchmark.md";
+  const measured = { source, placement: "Split", baseline: "Single", value: "5.24", atLeast: "5.73", what: "generation" };
+  const table = [
+    "| Placement | Prompt tok/s | Generation tok/s | Generation vs direct |",
+    "| --- | ---: | ---: | ---: |",
+    "| Single | 11.1 ± 1 | 5.73 ± 0.3 | baseline |",
+    "| Split | 12.9 ± 1 | 5.24 ± 0.2 | −8.6% |",
+  ].join("\r\n");
+  const verify = (report, changed = {}) => {
+    writeFileSync(join(dir, source), report);
+    return judge({ measured: { ...measured, ...changed } }, dir);
+  };
+  const slower = verify(table);
+  assert.equal(slower.met, false);
+  assert.equal(slower.invalid, undefined, "valid evidence of a slower result is different from missing evidence");
+  for (const value of ["5.73", "6.1"]) {
+    assert.equal(verify(table.replace("5.24", value), { value }).met, true);
+  }
+  const fast = table.replace("5.24", "6.1");
+  const checkFast = (report) => verify(report, { value: "6.1" });
+  const fenced = ["```markdown", fast, "```"].join("\n");
+  for (const example of [fenced, ["~~~~", "~~~", fast, "~~~~"].join("\n")]) {
+    assert.equal(checkFast(example).invalid, true, "a fenced example is not evidence");
+    assert.equal(checkFast(`${example}\n\n${fast}`).met, true, "only the real report counts");
+  }
+  for (const continuation of [
+    "Split | 12.9 ± 1 | 3.14 ± 0.2 | −45% |",
+    "Single | 11.1 ± 1 | 8.2 ± 0.3 | baseline",
+    "\n" + table.replace(/^\| /gm, ""),
+  ]) {
+    assert.equal(checkFast(`${fast}\n${continuation}`).invalid, true);
+  }
+  for (const [report, changed] of [
+    [table, { value: "5.73", atLeast: "5.24" }],
+    [table, { placement: "Single", baseline: "Split", value: "5.73", atLeast: "5.24" }],
+    [table, { value: "12.9" }], [table, { atLeast: "0.3" }], [table, { atLeast: "5.7" }],
+    [table, { value: "" }], [table, { baseline: "Split", atLeast: "5.24" }],
+    [table.replace("5.24", "0"), { value: "0" }],
+    [table.replace("Prompt tok/s", "Generation tok/s")],
+    [table.replace("baseline", "missing")], [table.replace("Split", "Other")],
+    [table + "\n| Split | 12.9 ± 1 | 7 ± 0.2 | +22% |"],
+    [table + "\n\n" + table], ["In prose 5.73 and 5.24", { value: "5.73", atLeast: "5.24" }],
+  ]) {
+    const result = verify(report, changed);
+    assert.equal(result.met, false);
+    assert.equal(result.invalid, true);
+  }
+});

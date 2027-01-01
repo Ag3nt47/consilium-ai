@@ -9,8 +9,8 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { api, IN_APP } from "./api";
 import { createSceneLink, type SceneLink, type SceneLinkStatus, type SceneSocket } from "./aurelia-link.mjs";
 import {
-  actionFromAurelia, deliverChoice, describeScene, fromWire, indexScenes, parseScene, pendingScenes, readSceneActionLine, sceneText, toWire, wireStoryline,
-  type SceneEvent, type SceneMessage, type Storyline,
+  actionFromAurelia, deliverChoice, describeScene, indexScenes, parseScene, pendingScenes, readSceneActionLine, sceneText, toWire, wireStoryline,
+  type SceneChoice, type SceneEvent, type SceneMessage, type Storyline,
 } from "./scene.mjs";
 import "./scene-chip.css";
 
@@ -18,8 +18,8 @@ import "./scene-chip.css";
 // The hub: one link to Aurelia for the whole app, and what Aurelia has said about each
 // storyline since the app started. The app feeds it (useAureliaScenes); every chip reads it.
 
-/** Sends the line for a choice made in Aurelia to `author` in `conversation`. */
-type Deliver = (conversation: string, line: string, author: string) => unknown;
+/** The window must still be open after the asynchronous recipient checks. */
+type Deliver = (conversation: string, choice: SceneChoice, stillOpen: () => boolean) => unknown;
 
 interface Feedback {
   /** When Consilium last handed this storyline to Aurelia. */
@@ -42,7 +42,7 @@ let revision = 0;
 let lastSent = "";
 let hubDeliver: Deliver | null = null;
 const feedback = new Map<string, Feedback>();
-const owners = new Map<string, Owner>();
+const owners = new Map<string, Map<string, Owner>>();
 const sentFences = new Set<string>();
 const answered = new Set<string>();
 const listeners = new Set<() => void>();
@@ -62,7 +62,11 @@ function noted(wireId: string): Feedback {
     known = { sentAt: 0, focus: null, closed: [], chosen: "", unsent: "", ended: null, refused: "" };
     feedback.set(wireId, known);
     // Only the storylines of this sitting are remembered.
-    if (feedback.size > 200) feedback.delete(feedback.keys().next().value as string);
+    if (feedback.size > 200) {
+      const oldest = feedback.keys().next().value as string;
+      feedback.delete(oldest);
+      owners.delete(oldest);
+    }
   }
   return known;
 }
@@ -79,27 +83,31 @@ function fromAurelia(frame: Record<string, unknown>) {
   if (frame.type === "SYNC_FOCUS") {
     known.focus = frame.active === false ? null : { window: text(frame.source_window), key: text(frame.focus_key) };
   } else if (frame.type === "WINDOW_CLOSED") {
+    owners.get(wireId)?.delete(text(frame.window_id));
     known.closed = [...known.closed, text(frame.window_id)];
     if (known.focus?.window === frame.window_id) known.focus = null;
   } else if (frame.type === "SCENE_RESOLVE") {
+    owners.delete(wireId);
     known.ended = { summary: text(frame.summary_badge), by: text(frame.resolved_by) || "user" };
     known.focus = null;
   } else if (frame.type === "ERROR") {
     // Only a refusal of the scene itself is the chip's business. A pointer sent to a storyline
     // that has since closed, or sent too fast, is not.
     if (!["invalid_message", "too_many_storylines", "not_owner"].includes(text(frame.code))) return;
+    owners.delete(wireId);
     known.refused = text(frame.message) || "Aurelia refused the scene.";
   } else if (frame.type === "USER_ACTION") {
-    // After a restart the app no longer knows who it sent what, but the open conversation's own
-    // messages still say which storylines are its.
-    const owner = owners.get(wireId) ?? (hubConversation && fromWire(wireId, hubConversation) !== null ? { conversation: hubConversation, stories: hubStories } : undefined);
+    // An open conversation is not proof that this deck was sent to this HUD.
+    const windowId = text(frame.source_window);
+    const owner = owners.get(wireId)?.get(windowId);
     const action = owner && actionFromAurelia(frame, owner.conversation, owner.stories);
     // A deck is answered once. A second click, or one Consilium cannot place, says nothing.
-    const once = `${wireId}:${text(frame.source_window)}`;
+    const once = JSON.stringify([wireId, windowId, action?.origin.eventId]);
     if (owner && action && hubDeliver && !answered.has(once)) {
       answered.add(once);
       const send = hubDeliver;
-      void deliverChoice(known, readSceneActionLine(action.line)?.label || text(frame.action_id), () => send(owner.conversation, action.line, action.author))
+      const stillOpen = () => owners.get(wireId)?.get(windowId) === owner && linkStatus.state === "ready" && linkStatus.hud;
+      void deliverChoice(known, readSceneActionLine(action.line)?.label || text(frame.action_id), () => send(owner.conversation, action, stillOpen))
         .then((sent) => { if (!sent) { answered.delete(once); changed(); } });
     }
   }
@@ -115,7 +123,11 @@ function ensureLink(): SceneLink | null {
       linkStatus = status;
       // Aurelia's bus and its storylines go together. Once the link drops, nothing sent before
       // can be assumed to be on the HUD still.
-      if (status.state !== "ready") for (const known of feedback.values()) { known.sentAt = 0; known.focus = null; }
+      if (status.state !== "ready") {
+        owners.clear();
+        answered.clear();
+        for (const known of feedback.values()) { known.sentAt = 0; known.focus = null; }
+      }
       cardPort?.linkChanged();
       changed();
     },
@@ -126,7 +138,7 @@ function ensureLink(): SceneLink | null {
 }
 
 /** Hands messages to Aurelia. False when there is no link to send them on. */
-function hand(messages: readonly SceneMessage[], conversation: string, stories: Map<string, Storyline>, captionsOnly: boolean): boolean {
+function hand(messages: readonly SceneMessage[], conversation: string, eventId: string, stories: Map<string, Storyline>, captionsOnly: boolean): boolean {
   if (!link || linkStatus.state !== "ready") return false;
   for (const message of messages) {
     const wire = toWire(message, conversation, { captionsOnly });
@@ -134,8 +146,27 @@ function hand(messages: readonly SceneMessage[], conversation: string, stories: 
     const known = noted(wire.storyline_id);
     known.sentAt = Date.now();
     known.refused = "";
-    if (message.type === "SCENE_SPAWN") { known.ended = null; known.closed = []; known.chosen = ""; known.unsent = ""; answered.forEach((key) => { if (key.startsWith(`${wire.storyline_id}:`)) answered.delete(key); }); }
-    owners.set(wire.storyline_id, { conversation, stories });
+    if (message.type === "SCENE_RESOLVE") owners.delete(wire.storyline_id);
+    if (message.type === "SCENE_SPAWN") {
+      known.ended = null; known.closed = []; known.chosen = ""; known.unsent = "";
+      const story = stories.get(message.storyline_id);
+      const decks = owners.get(wire.storyline_id) ?? new Map<string, Owner>();
+      describeScene(message).windows.forEach((window, i) => {
+        decks.delete(window.id);
+        if (window.component !== "action_deck") return;
+        const deck = story?.windows.get(window.id);
+        if (!story || story.resolved || !deck?.origin || deck.origin.eventId !== eventId
+          || deck.origin.source !== JSON.stringify(message.windows?.[i])) {
+          known.unsent = "These choices are out of date. Open the latest scene in this chat.";
+          return;
+        }
+        // A later spawn may add other windows. Keep just this deck and its own author.
+        const shown = { ...story, windows: new Map([[deck.id, deck]]) };
+        decks.set(deck.id, { conversation, stories: new Map([[story.id, shown]]) });
+      });
+      if (decks.size) owners.set(wire.storyline_id, decks);
+      else owners.delete(wire.storyline_id);
+    }
     lastSent = wire.storyline_id;
   }
   changed();
@@ -181,7 +212,7 @@ export function useAureliaScenes(events: readonly SceneEvent[], conversation: st
     hubCaptionsOnly = speaking;
     if (!conversation || status !== "ready") return;
     for (const due of pendingScenes(events, { now: Date.now(), sent: sentFences })) {
-      if (hand(due.messages, conversation, stories, speaking)) sentFences.add(due.key);
+      if (hand(due.messages, conversation, due.eventId, stories, speaking)) sentFences.add(due.key);
     }
   }, [events, conversation, stories, speaking, status]);
 }
@@ -202,7 +233,7 @@ function statusLine(known: Feedback | undefined, resolvedHere: string | null): {
 }
 
 /** A `scene` fence in a message. */
-export function SceneChip({ source, conversation }: { source: string; conversation: string }) {
+export function SceneChip({ source, eventId, conversation }: { source: string; eventId: string; conversation: string }) {
   useSyncExternalStore(subscribe, readRevision);
   const parsed = useMemo(() => parseScene(source), [source]);
   const [opened, setOpened] = useState<Record<string, boolean>>({});
@@ -220,7 +251,7 @@ export function SceneChip({ source, conversation }: { source: string; conversati
   const known = feedback.get(wireId);
   const story = conversation === hubConversation ? hubStories.get((spawn ?? first).storyline_id) : undefined;
   const online = linkStatus.state === "ready";
-  const show = () => { hand(parsed.messages, conversation, conversation === hubConversation ? hubStories : indexScenes([]), hubCaptionsOnly); };
+  const show = () => { hand(parsed.messages, conversation, eventId, conversation === hubConversation ? hubStories : indexScenes([]), hubCaptionsOnly); };
   const point = (window: string, key: string, active: boolean) => {
     if (online && known?.sentAt && !known.ended) link?.send({ type: "SYNC_FOCUS", storyline_id: wireId, source_window: window, focus_key: key, active });
   };

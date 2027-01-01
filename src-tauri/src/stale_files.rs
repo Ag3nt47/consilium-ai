@@ -97,23 +97,89 @@ const MADE_AGAIN: [&str; 22] = [
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".cache",
 ];
 
+fn check_generated_name(name: &str) -> Result<(), String> {
+    let name = name.to_ascii_lowercase();
+    if matches!(name.as_str(), ".git" | ".npmrc" | ".netrc" | ".env" | "credentials" | "credentials.json" | "id_rsa" | "id_ed25519")
+        || name.starts_with(".env.")
+        || [".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3", ".kdbx"].iter().any(|ext| name.ends_with(ext))
+    {
+        return Err("A generated folder contains possible private data or repository history. Review it before clearing this copy.".into());
+    }
+    Ok(())
+}
+
+/// Do not treat a build directory as disposable when it has a local database,
+/// credentials or repository metadata in it. A failed or too large scan also
+/// leaves the job alone. Never follow shared package links to the main project.
+fn check_generated(root: &Path) -> Result<(), String> {
+    let mut open = vec![root.to_path_buf()];
+    let mut left = 60_000;
+    let started = std::time::Instant::now();
+    let unknown = "The generated files could not all be checked.";
+    while let Some(dir) = open.pop() {
+        let meta = dir.symlink_metadata().map_err(|_| unknown)?;
+        if !meta.is_dir() || is_link(&dir) { continue; }
+        for entry in std::fs::read_dir(&dir).map_err(|_| unknown)? {
+            if left == 0 || started.elapsed() > Duration::from_secs(2) {
+                return Err(unknown.into());
+            }
+            left -= 1;
+            let entry = entry.map_err(|_| unknown)?;
+            check_generated_name(&entry.file_name().to_string_lossy())?;
+            if entry.file_type().map_err(|_| unknown)?.is_dir() { open.push(entry.path()); }
+        }
+    }
+    Ok(())
+}
+
+/// worktree::share_target may place one small build setting beside the copy.
+/// Other Cargo files, including credentials, belong to the user.
+fn check_cargo(dir: &Path) -> Result<(), String> {
+    let keep = "There are extra or changed settings beside the copy in .cargo.";
+    if is_link(dir) { return Err(keep.into()); }
+    for entry in std::fs::read_dir(dir).map_err(|_| keep)? {
+        let entry = entry.map_err(|_| keep)?;
+        if entry.file_name() != "config.toml" || !entry.file_type().map_err(|_| keep)?.is_file()
+            || entry.metadata().map_err(|_| keep)?.len() > 8192
+        {
+            return Err(keep.into());
+        }
+        let config = std::fs::read_to_string(entry.path()).map_err(|_| keep)?;
+        let target = config.strip_prefix("[build]\ntarget-dir = \"").and_then(|s| s.strip_suffix("\"\n")).ok_or(keep)?;
+        if target.is_empty() || target.chars().any(char::is_control) { return Err(keep.into()); }
+    }
+    Ok(())
+}
+
 /// The first ignored file that no build would make again: a `.env`, a database, notes.
 fn precious(copy: &Path) -> Result<Option<String>, String> {
     let ignored = git(copy, &["-c", "core.quotePath=false", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
-    Ok(ignored.split('\0').map(|name| name.trim_end_matches('/')).filter(|name| !name.is_empty())
-        .find(|name| !name.split('/').any(|part| MADE_AGAIN.contains(&part)) && ![".pyc", ".tsbuildinfo", ".DS_Store", "Thumbs.db"].iter().any(|end| name.ends_with(end)))
-        .map(str::to_owned))
+    for name in ignored.split('\0').filter(|name| !name.is_empty()) {
+        let plain = name.trim_end_matches('/');
+        if plain.split('/').any(|part| MADE_AGAIN.contains(&part)) {
+            // In a partly tracked folder Git lists individual ignored paths.
+            for part in plain.split('/') { check_generated_name(part)?; }
+            if name.ends_with('/') { check_generated(&copy.join(plain))?; }
+        } else if ![".pyc", ".tsbuildinfo", ".DS_Store", "Thumbs.db"].iter().any(|end| plain.ends_with(end)) {
+            return Ok(Some(plain.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 /// Why nothing is lost with this copy, or why that cannot be said.
 fn prove_copy(root: &Path, projects: &[PathBuf]) -> Result<(String, String), String> {
-    let mut inside = std::fs::read_dir(root).map_err(|_| "It cannot be read.")?.flatten().map(|entry| entry.path())
-        // Beside the copy: where a Rust project's builds go (worktree.rs).
-        .filter(|path| path.file_name().is_some_and(|name| name != ".cargo"));
+    let mut contents = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(|_| "It cannot be read.")? {
+        let entry = entry.map_err(|_| "An entry cannot be read.")?;
+        if entry.file_name() == ".cargo" { check_cargo(&entry.path())?; }
+        else { contents.push(entry.path()); }
+    }
+    let mut inside = contents.into_iter();
     let (Some(copy), None) = (inside.next(), inside.next()) else {
         return if std::fs::read_dir(root).is_ok_and(|mut any| any.next().is_none()) { Ok((String::new(), "It is an empty folder.".into())) } else { Err("It holds more than one copy.".into()) };
     };
-    if !copy.join(".git").is_dir() { return Err("What is in it is no copy that Consilium made.".into()); }
+    if is_link(&copy) || is_link(&copy.join(".git")) || !copy.join(".git").is_dir() { return Err("What is in it is no copy that Consilium made.".into()); }
     // The mark is set last: without it the copy was never whole, and no job began in it.
     let Ok(began) = git(&copy, &["rev-parse", "--verify", "refs/consilium/began"]) else { return Err("It was never finished being made, so what is in it cannot be told.".into()) };
     if !git(&copy, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() { return Err("It holds changes that were never committed.".into()); }
@@ -182,13 +248,16 @@ pub fn look(engine: &Engine) -> Result<Found, String> {
 /// Asks the person about the chosen pieces. Each must be proven now.
 pub fn ask(engine: &Arc<Engine>, conversation: &str, chosen: &[String]) -> Result<String, String> {
     let items: Vec<Item> = look(engine)?.stale.into_iter().filter(|item| chosen.contains(&mark(item))).collect();
-    if items.is_empty() { return Err("None of these is left over any more.".into()); }
+    if items.is_empty() || items.len() != chosen.len() {
+        return Err("The selection changed. Look again and choose the current items.".into());
+    }
     if items.len() > MOST_AT_ONCE { return Err(format!("Choose at most {MOST_AT_ONCE} at a time, so that the card can name each of them.")); }
     let items: Vec<Value> = items.into_iter().map(|item| json!({ "kind": item.kind, "name": item.name, "project": item.project, "at": item.at })).collect();
     crate::feature_approval::ask(engine, conversation, SWITCH, json!({ "items": items }))
 }
 
-fn mark(item: &Item) -> String { format!("{}|{}", item.project, item.name) }
+// Keep the displayed revision as part of the selection, even before the approval card.
+fn mark(item: &Item) -> String { json!([item.kind, item.project, item.name, item.at]).to_string() }
 
 fn chosen(action: &Value) -> Result<Vec<Item>, String> {
     let items: Vec<Item> = action["items"].as_array().ok_or("no items")?.iter().map(|one| {
@@ -228,7 +297,7 @@ fn clear(engine: &Arc<Engine>, action: &Value) -> Result<(usize, Stayed), String
     let (mut gone, mut stayed) = (0, Vec::new());
     for item in items {
         // The same thing at the same commit, proven again a moment ago.
-        let still = now.stale.iter().any(|one| one.kind == item.kind && mark(one) == mark(&item) && one.at == item.at);
+        let still = now.stale.iter().any(|one| one.kind == item.kind && one.project == item.project && one.name == item.name && one.at == item.at);
         let done = if !still { Err("it has changed since you were asked".to_owned()) } else { match item.kind {
             Kind::Copy => night_copy::remove_folder(&night_copy::folder(&engine.data).join(&item.name)),
             // Only while it still stands on that commit.

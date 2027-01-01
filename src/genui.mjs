@@ -1148,6 +1148,15 @@ function stable(value) {
  */
 export const CHANGE_ACTION = "request_change";
 
+export class WidgetReplyError extends Error {}
+
+/** Exact source as displayed, including the message that supplied it. */
+export function currentWidget(index, widget) {
+  const latest = index.latest.get(widget.id);
+  return !!widget.origin?.eventId && latest?.eventId === widget.origin.eventId && latest.version === widget.version
+    && index.sources.get(`${widget.id}@${widget.version}`)?.trim() === widget.origin.source.trim();
+}
+
 export function actionEvent(widget, action, payload = {}) {
   if (!isObject(payload)) return null;
   if (action === CHANGE_ACTION) {
@@ -1162,7 +1171,10 @@ export function actionEvent(widget, action, payload = {}) {
 
 /** The one line an action is delivered as. */
 export function actionLine(event) {
-  return `${ACTION_PREFIX} ${stable({ widget_id: event.widget_id, version: event.version, action: event.action, payload: event.payload })}`;
+  // The native mention scanner sees the entire line, even JSON strings. A typed
+  // @all in a form must round-trip as data without becoming another addressee.
+  const body = stable({ widget_id: event.widget_id, version: event.version, action: event.action, payload: event.payload }).replaceAll("@", "\\u0040");
+  return `${ACTION_PREFIX} ${event.recipient ? body.slice(0, -1) + ',"recipient":' + stable(event.recipient) + "}" : body}`;
 }
 
 /** Reads an action line back, or null when the line is not one. */
@@ -1172,8 +1184,9 @@ export function readActionLine(text) {
   let raw;
   try { raw = JSON.parse(text.slice(at + ACTION_PREFIX.length).split("\n")[0]); } catch { return null; }
   if (!isObject(raw) || !ID.test(line(raw.widget_id, 80)) || !Number.isInteger(raw.version) || typeof raw.action !== "string") return null;
+  if ("recipient" in raw && (!isObject(raw.recipient) || !["agent", "event", "node", "handle"].every(k => typeof raw.recipient[k] === "string"))) return null;
   const payload = isObject(raw.payload) ? raw.payload : {};
-  return { widget_id: raw.widget_id, version: raw.version, action: raw.action, payload, key: `${raw.widget_id}@${raw.version}:${raw.action}:${stable(payload)}` };
+  return { widget_id: raw.widget_id, version: raw.version, action: raw.action, payload, ...(raw.recipient && { recipient: raw.recipient }), key: `${raw.widget_id}@${raw.version}:${raw.action}:${stable(payload)}` };
 }
 
 export function closedFences(text) {
@@ -1219,6 +1232,13 @@ export function indexWidgets(events) {
       const action = readActionLine(text);
       if (!action) continue;
       const key = `${action.widget_id}@${action.version}`;
+      if (action.recipient) {
+        const owner = latest.get(action.widget_id);
+        if (!owner || owner.version !== action.version || owner.sender !== action.recipient.agent) continue;
+        // The same message has a different local ID on each linked computer.
+        const source = owner.sourceEvent?.split("/")[1] ?? owner.eventId;
+        if (source !== action.recipient.event) continue;
+      }
       sent.set(key, [...(sent.get(key) ?? []), { ...action, at: event.ts }]);
       continue;
     }
@@ -1242,7 +1262,13 @@ export function indexWidgets(events) {
       }
       const known = latest.get(made.id);
       if (!known || made.version >= known.version) {
-        latest.set(made.id, { version: made.version, sender: event.sender, eventId: event.id });
+        // Another message reusing a version starts unanswered, even for older,
+        // unaddressed action lines saved before recipient metadata was added.
+        if (known?.version === made.version && known.eventId !== event.id) sent.delete(`${made.id}@${made.version}`);
+        latest.set(made.id, { version: made.version, sender: event.sender, eventId: event.id,
+          ...(event.conversation && { conversation: event.conversation }),
+          ...(event.via != null && { via: event.via }),
+          ...(event.source_event != null && { sourceEvent: event.source_event }) });
         types.set(made.id, made.type);
       }
       broken.delete(made.id);
@@ -1351,30 +1377,34 @@ export function dashboardCells(data, index) {
  * or `{ ok: false, reason }` with reason `unknown-action`, `not-ready`, `superseded`, `answered`
  * or `failed`.
  */
-export function createActionRouter({ index, deliver }) {
-  const pending = new Set();
+export function createActionRouter({ index, deliver, pending = new Set() }) {
   return {
     async dispatch(widget, action, payload) {
       const event = actionEvent(widget, action, payload);
       if (!event) return { ok: false, reason: "unknown-action" };
       if (widget.state !== "ready" && widget.state !== "partial") return { ok: false, reason: "not-ready" };
-      const { latest, sent } = index();
+      const current = index();
+      const { latest, sent } = current;
+      if (widget.origin && !currentWidget(current, widget)) return { ok: false, reason: "superseded" };
       if ((latest.get(widget.id)?.version ?? widget.version) > widget.version) return { ok: false, reason: "superseded" };
       const earlier = sent.get(`${widget.id}@${widget.version}`) ?? [];
-      if (earlier.some((taken) => taken.key === event.key) || pending.has(event.key)) return { ok: true, repeated: true };
+      const owner = latest.get(widget.id);
+      const scope = JSON.stringify([owner?.conversation, owner?.eventId, owner?.sender, owner?.sourceEvent]);
+      const key = scope + event.key;
+      if (earlier.some((taken) => taken.key === event.key) || pending.has(key)) return { ok: true, repeated: true };
       const once = (name) => WIDGET_TYPES[widget.type].actions[name]?.once;
-      const answering = `${widget.id}@${widget.version}:answer`;
+      const answering = `${scope}:${widget.id}@${widget.version}:answer`;
       if (once(action) && (earlier.some((taken) => once(taken.action)) || pending.has(answering))) return { ok: false, reason: "answered" };
-      pending.add(event.key);
+      pending.add(key);
       if (once(action)) pending.add(answering);
       try {
         await deliver(event, widget);
         return { ok: true };
-      } catch {
-        // Nothing was sent, so the person may try again.
-        pending.delete(event.key);
-        pending.delete(answering);
-        return { ok: false, reason: "failed" };
+      } catch (error) {
+        pending.delete(key);
+        if (once(action)) pending.delete(answering);
+        if (error === "The AI that posted this card is unavailable. No reply was sent.") return { ok: false, reason: "missing-author" };
+        return { ok: false, reason: error instanceof WidgetReplyError ? error.message : "failed" };
       }
     },
   };

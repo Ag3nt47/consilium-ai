@@ -127,7 +127,7 @@ export interface AnimeSay { id: string; at: number; seconds: number; by: string;
 export interface AnimeShot { id: string; title: string; note: string; seconds: number; paper: string; camera: { keys: number[][]; timing: string; shake: number[][] }; layers: AnimeLayer[]; say: AnimeSay[]; effects: FilmShot["effects"]; sounds: { at: number; sound: string; volume: number }[] }
 export interface AnimeData { note: string; pencil: boolean; seconds: number; sheets: { id: string; widget: string }[]; shots: AnimeShot[]; sounds: ModelSound[]; songs: (ModelMusic & { id: string })[]; music: { song: string; from: number; to: number; volume: number }[] }
 
-interface WidgetBase { id: string; version: number; title: string; state: LifecycleState; run: string; theme: ThemeOverride; message: string }
+interface WidgetBase { origin?: { eventId: string; source: string }; id: string; version: number; title: string; state: LifecycleState; run: string; theme: ThemeOverride; message: string }
 export type Widget =
   | (WidgetBase & { type: "chart"; data: ChartData | null })
   | (WidgetBase & { type: "diff"; data: DiffData | null })
@@ -150,10 +150,13 @@ export type Widget =
   | (WidgetBase & { type: "anime"; data: AnimeData | null })
   | { [Kind in ExtraWidgetType]: WidgetBase & { type: Kind; data: ExtraKinds[Kind] | null } }[ExtraWidgetType];
 
-export interface ActionEvent { widget_id: string; version: number; action: string; payload: Record<string, unknown>; key: string }
+export interface WidgetAuthor {
+  version: number; sender: string; eventId: string; conversation?: string; via?: string; sourceEvent?: string;
+}
+export interface ActionEvent { recipient?: { agent: string; event: string; node: string; handle: string }; widget_id: string; version: number; action: string; payload: Record<string, unknown>; key: string }
 export interface SentAction extends ActionEvent { at: number }
 export interface WidgetIndex {
-  latest: Map<string, { version: number; sender: string; eventId: string }>;
+  latest: Map<string, WidgetAuthor>;
   sent: Map<string, SentAction[]>;
   /** The whole source of each version by `id@version`, and of each edit by `editKey`. */
   sources: Map<string, string>;
@@ -166,7 +169,7 @@ export interface WidgetIndex {
 }
 export type DispatchResult =
   | { ok: true; repeated?: true }
-  | { ok: false; reason: "unknown-action" | "not-ready" | "superseded" | "answered" | "failed" };
+  | { ok: false; reason: "missing-author" | "unknown-action" | "not-ready" | "superseded" | "answered" | "failed" };
 
 export const WIDGET_LANGUAGES: Set<string>;
 export const MAX_WIDGET_BYTES: number;
@@ -196,11 +199,16 @@ export function widgetText(widget: Widget): string[];
 export const CHANGE_ACTION: "request_change";
 export function chartCsv(data: ChartData): string;
 export function tableCsv(data: TableData): string;
+export class WidgetReplyError extends Error {
+  constructor(reason: Exclude<DispatchResult, { ok: true }>["reason"]);
+}
+export function currentWidget(index: WidgetIndex, widget: Widget): boolean;
 export function actionEvent(widget: Widget, action: string, payload?: Record<string, unknown>): ActionEvent | null;
 export function actionLine(event: ActionEvent): string;
 export function readActionLine(text: string): ActionEvent | null;
-export function indexWidgets(events: readonly { id: string; sender: string; kind: string; text: string; ts: number }[]): WidgetIndex;
+export function indexWidgets(events: readonly { id: string; sender: string; kind: string; text: string; ts: number; conversation?: string; via?: string | null; source_event?: string | null }[]): WidgetIndex;
 export function createActionRouter(options: {
   index: () => WidgetIndex;
+  pending?: Set<string>;
   deliver: (event: ActionEvent, widget: Widget) => unknown;
 }): { dispatch(widget: Widget, action: string, payload?: Record<string, unknown>): Promise<DispatchResult> };

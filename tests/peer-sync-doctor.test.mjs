@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
+import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 import {
-  OUTBOX_LIMIT, frameKind, inspectDurableState, inspectQueues, isReconcileFrame,
+  defaultDataDir, probeListener, startIfNeeded, OUTBOX_LIMIT, frameKind, inspectDurableState, inspectQueues, isReconcileFrame,
 } from "../scripts/peer-sync-doctor.mjs";
 
 const chat = (kind, minutesAgo, now) => ({ id: `${kind}-${Math.random()}`, kind: "chat", timestamp_ms: now - minutesAgo * 60000, payload: { kind } });
@@ -84,4 +85,70 @@ test("an old packet is reported with its age and kind, not as stopped delivery, 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+async function loopback(t, handler) {
+  const server = net.createServer(socket => {
+    socket.on("error", () => socket.destroy());
+    handler(socket);
+  });
+  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return server.address().port;
+}
+
+test("the doctor recognizes a split PeerLink greeting without sending a response", async t => {
+  const greeting = JSON.stringify({ t: "challenge", nonce: "aB".repeat(16) }) + "\n";
+  let received = 0;
+  const port = await loopback(t, socket => {
+    socket.on("data", bytes => { received += bytes.length; });
+    socket.write(greeting.slice(0, 8));
+    setImmediate(() => socket.end(greeting.slice(8)));
+  });
+  assert.equal(await probeListener(port), "peerlink");
+  assert.equal(received, 0);
+});
+
+test("an occupied port neither passes the check nor triggers a competing launch", async t => {
+  for (const greeting of [
+    "HTTP/1.1 200 OK\n", '{"t":"challenge","nonce":"short"}\n',
+    JSON.stringify({ t: "challenge", nonce: "z".repeat(32) }) + "\n",
+    " ".repeat(256) + JSON.stringify({ t: "challenge", nonce: "a".repeat(32) }) + "\n",
+    JSON.stringify({ t: "challenge", nonce: "a".repeat(32) }),
+  ]) {
+    const port = await loopback(t, socket => socket.end(greeting));
+    const status = await startIfNeeded({ enabled: true, peerCount: 1 }, { port, platform: "win32", env: {} });
+    assert.equal(status.started, false);
+    assert.equal(status.attempted, false);
+    assert.match(status.detail, /without a valid PeerLink greeting/);
+    assert.doesNotMatch(status.detail, /HTTP|nonce/);
+  }
+});
+
+test("a silent listener times out and the native profile override takes precedence", async t => {
+  const port = await loopback(t, () => {});
+  assert.equal(await probeListener(port), "occupied");
+  assert.equal(defaultDataDir(process.platform, { CONSILIUM_DATA: "isolated", CONSILIUM_DATA_DIR: "other" }),
+    path.resolve("isolated"));
+});
+
+test("a closed port cannot cause an automatic launch for another profile", async () => {
+  const server = net.createServer();
+  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  await new Promise(resolve => server.close(resolve));
+  const repair = await startIfNeeded({ enabled: true, peerCount: 1, dataDir: path.resolve("isolated-profile") },
+    { port, platform: "win32", env: {} });
+  assert.equal(repair.attempted, false);
+  assert.match(repair.detail, /custom profile/);
+});
+
+test("diagnostics suppress excerpts from malformed link files", t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sync-doctor-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(path.join(dir, "link"));
+  writeFileSync(path.join(dir, "link", "link.json"), '{"name":private-marker}');
+  const report = inspectDurableState(dir);
+  assert.match(report.problems.join(" "), /not valid JSON/);
+  assert.doesNotMatch(JSON.stringify(report), /private-marker/);
 });

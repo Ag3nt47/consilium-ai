@@ -35,7 +35,12 @@ test("what a computer does not say is named and never counted as room", () => {
 
 test("cold and warm starts are compared by what really gave a result", () => {
   const one = (warm, first_ms, took_ms, end = "done") => ({ at: 1, warm, end, first_ms, took_ms });
-  const jobs = [{ agent: "claude", steps: [{ tries: [one(false, 6_000, 60_000)] }, { tries: [one(true, 900, 1, "stalled"), one(true, 2_000, 30_000)] }, { tries: [one(true, null, 50_000), one(true, null, null, "working")] }] }];
+  const jobs = [{ agent: "claude", steps: [
+    { result: "saved", tries: [one(false, 6_000, 60_000)] },
+    { result: "saved", tries: [one(true, 900, 1, "stalled"), one(true, 2_000, 30_000)] },
+    { result: "saved", tries: [one(true, null, 50_000)] },
+    { result: null, tries: [one(true, null, null, "working")] },
+  ] }];
   assert.deepEqual(latencies(jobs), [{ agent: "claude", cold: 1, warm: 2, coldFirst: 6_000, warmFirst: 2_000, coldTook: 60_000, warmTook: 40_000 }]);
   assert.equal(median([]), null);
   assert.deepEqual(latencies([]), []);

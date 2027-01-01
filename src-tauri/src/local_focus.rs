@@ -123,8 +123,7 @@ pub struct Focus {
     said: HashSet<String>,
     /// The command of this AI that has failed most often for this request without passing since.
     stuck: Option<Stuck>,
-    /// Consilium's own checks (see `work_check`) that failed for this request and have not passed
-    /// since, with how often.
+    /// Full comparison keys and counts for failures since the latest request, pass or handover.
     failed_checks: Vec<(String, usize)>,
     /// Consilium's checks passed, and this AI has changed nothing since.
     checked_clean: bool,
@@ -423,10 +422,8 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
     };
     focus.mode = asked_mode(&focus.task).unwrap_or_default();
     let ran = ran_boxes(&events[at + 1..]);
-    // Commands that failed and have not passed since, in the order they first failed.
-    let mut failing: Vec<Stuck> = Vec::new();
-    // Those of them that are Consilium's own checks.
-    let mut checks: HashSet<String> = HashSet::new();
+    // One shared history for the model's command boxes and Consilium's own checks.
+    let mut failing: Vec<CheckFailure> = Vec::new();
     let mut own_references = HashSet::new();
     // Tasks this AI has closed since the request, so closing one twice counts once.
     let mut closed: HashSet<String> = HashSet::new();
@@ -446,30 +443,18 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
             focus.looks = 0;
             focus.recent.clear();
         }
-        // What was handed over is no longer this model's to count.
-        if says_beyond(&e.text) {
-            failing.clear();
-            checks.clear();
-        }
         // What Consilium's own checks found, written into this AI's message.
-        for note in crate::work_check::recorded(&e.text) {
+        for (note, passed) in crate::work_check::recorded_with_passes(&e.text) {
+            let keys: HashSet<_> = passed.into_iter().filter_map(proven_pass).collect();
+            failing.retain(|old| !keys.contains(&old.key));
             match note {
                 crate::work_check::Recorded::Passed => {
-                    failing.retain(|stuck| !checks.contains(&stuck.command));
-                    checks.clear();
                     focus.checked_clean = true;
                 }
                 crate::work_check::Recorded::Failed { check, evidence } => {
                     focus.checked_clean = false;
                     focus.failed = true;
-                    match failing.iter().position(|stuck| stuck.command == check) {
-                        Some(at) => {
-                            failing[at].times += 1;
-                            failing[at].evidence = evidence;
-                        }
-                        None => failing.push(Stuck { command: check.clone(), times: 1, evidence }),
-                    }
-                    checks.insert(check);
+                    record_failure(&mut failing, &check, evidence);
                 }
             }
         }
@@ -485,21 +470,11 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
                     focus.looks = 0;
                     focus.seen.clear();
                     focus.recent.clear();
-                    let command = clipped(&block.code.split_whitespace().collect::<Vec<_>>().join(" "), COMMAND_SHOWN_CHARS);
-                    // `npm test` and `npm run test` are one check, however it was typed.
-                    let key = same_check(&command);
-                    let known = failing.iter().position(|stuck| same_check(&stuck.command) == key);
-                    focus.failed |= failed.is_some();
-                    match (failed, known) {
-                        (Some(evidence), Some(at)) => {
-                            failing[at].times += 1;
-                            failing[at].evidence = evidence.clone();
-                        }
-                        (Some(evidence), None) => failing.push(Stuck { command, times: 1, evidence: evidence.clone() }),
-                        (None, Some(at)) => {
-                            failing.remove(at);
-                        }
-                        (None, None) => {}
+                    if let Some(evidence) = failed {
+                        focus.failed = true;
+                        record_failure(&mut failing, &block.code, evidence.clone());
+                    } else if let Some(key) = proven_pass(&block.code) {
+                        failing.retain(|old| old.key != key);
                     }
                 }
                 Step::Look { keys, shown, .. } => {
@@ -510,6 +485,10 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
                 Step::Neutral => {}
             }
         }
+        // A handover may be appended to the very note that reached the cap.
+        if says_beyond(&e.text) {
+            failing.clear();
+        }
     }
     let newest = events.last().map(|event| event.id.as_str());
     focus.latest_receipt = events[at + 1..].iter().rev().find_map(|event| {
@@ -519,9 +498,9 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
         if newest == Some(event.id.as_str()) { return Some(clipped(header, 150)); }
         Some(format!("{} {}", clipped(header, 150), clipped(&crate::redact::scrub(output), 280)))
     });
-    focus.failed_checks = failing.iter().filter(|stuck| checks.contains(&stuck.command)).map(|stuck| (stuck.command.clone(), stuck.times)).collect();
     // The one that failed most; of equals, the latest.
-    focus.stuck = failing.into_iter().filter(|stuck| stuck.times >= RETRY_WARN).rev().max_by_key(|stuck| stuck.times);
+    focus.stuck = failing.iter().map(|old| &old.stuck).filter(|stuck| stuck.times >= RETRY_WARN).rev().max_by_key(|stuck| stuck.times).cloned();
+    focus.failed_checks = failing.into_iter().map(|old| (old.key, old.stuck.times)).collect();
     Some(focus)
 }
 
@@ -605,7 +584,18 @@ impl Focus {
 
     /// How often Consilium's check `check` has failed for this request without passing since.
     pub fn check_failures(&self, check: &str) -> usize {
-        self.failed_checks.iter().find(|(known, _)| known == check).map(|(_, times)| *times).unwrap_or(0)
+        let key = same_check(check);
+        self.failed_checks.iter().find(|(known, _)| *known == key).map_or(0, |(_, times)| *times)
+    }
+
+    /// A project may run the same check twice under different spellings. Account
+    /// for a recovery in this run before deciding whether its later failure is at cap.
+    pub fn check_failures_after(&self, check: &str, earlier: &[String]) -> usize {
+        let key = same_check(check);
+        if earlier.iter().any(|name| proven_pass(name).as_ref() == Some(&key)) {
+            return 0;
+        }
+        self.check_failures(check)
     }
 
     /// What the reply is held to, lowercase: the newest request. The one before it counts only
@@ -1527,36 +1517,96 @@ fn step_of(block: &runcmd::Block) -> Option<Step> {
     Some(Step::Look { keys, survey, shown })
 }
 
-/// One spelling for the commands people type several ways, for telling that the same check
-/// failed again: `npm run test` is `npm test`, `cargo t` is `cargo test`, and what only trims
-/// the output (`2>&1`, `| tail -20`) is not part of the check.
-fn same_check(command: &str) -> String {
-    let mut text = command.split_whitespace().collect::<Vec<_>>().join(" ");
-    loop {
-        let before = text.len();
-        text = text.trim_end().trim_end_matches("2>&1").trim_end().to_string();
-        if let Some((head, tail)) = text.rsplit_once('|') {
-            let program = tail.split_whitespace().next().unwrap_or_default().to_lowercase();
-            if matches!(program.as_str(), "tail" | "head" | "tee" | "cat" | "less" | "more" | "select-object" | "out-string") {
-                text = head.to_string();
-            }
+/// The full comparison key is separate from the short command quoted in the brief.
+struct CheckFailure {
+    key: String,
+    stuck: Stuck,
+}
+
+fn record_failure(failing: &mut Vec<CheckFailure>, command: &str, evidence: String) {
+    let key = same_check(command);
+    if let Some(old) = failing.iter_mut().find(|old| old.key == key) {
+        old.stuck.times += 1;
+        old.stuck.evidence = evidence;
+    } else {
+        let command = clipped(&command.split_whitespace().collect::<Vec<_>>().join(" "), COMMAND_SHOWN_CHARS);
+        failing.push(CheckFailure { key, stuck: Stuck { command, times: 1, evidence } });
+    }
+}
+
+/// A plain output filter, never a second command, an extra input file or a shell expression.
+fn output_filter(tail: &str) -> bool {
+    let words: Vec<_> = tail.split_ascii_whitespace().collect();
+    let count = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    match words.as_slice() {
+        ["head" | "tail" | "cat" | "less" | "more" | "tee" | "Out-String"] => true,
+        ["head" | "tail", n] => n.strip_prefix('-').is_some_and(count),
+        ["head" | "tail", "-n", n] | ["Select-Object", "-First" | "-Last", n] => count(n),
+        ["tee", file] => !file.starts_with('-') && file.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b)),
+        _ => false,
+    }
+}
+
+/// A shell can report the successful status of a final filter even when the
+/// command feeding it failed. Keep grouping failures, but never use that status
+/// to clear a failure of the unfiltered command.
+fn proven_pass(command: &str) -> Option<String> {
+    let key = same_check(command);
+    (!command.contains('|') || key.contains('|')).then_some(key)
+}
+
+/// Only skip unambiguous npm options before the verb. Keep each project selector
+/// (and its value) in the key; a script named "test" in another package is a different check.
+fn npm_check(words: &[&str]) -> Option<String> {
+    let mut at = 1;
+    while let Some(&word) = words.get(at) {
+        match word {
+            "--prefix" | "--workspace" | "-w" => at += 2,
+            "--workspaces" | "--silent" | "-s" => at += 1,
+            _ if word.starts_with("--prefix=") || word.starts_with("--workspace=") => at += 1,
+            _ => break,
         }
-        if text.len() == before {
+    }
+    let args = match words.get(at..)? {
+        ["test" | "t" | "tst", rest @ ..] | ["run" | "run-script", "test", rest @ ..] => rest,
+        _ => return None,
+    };
+    let mut key = words[..at].to_vec();
+    key.push("test");
+    key.extend_from_slice(args);
+    Some(key.join(" "))
+}
+
+/// Group only known spellings of a single check. When quoting, escaping or a
+/// compound command would require interpreting a shell, compare the literal text.
+fn same_check(command: &str) -> String {
+    let raw = command.trim();
+    if raw.contains(['\n', '\r', '\'', '"', '\\', '`', '$', ';', '#', '<', '(', ')']) {
+        return raw.to_string();
+    }
+    let mut text = raw;
+    loop {
+        if let Some(head) = text.strip_suffix("2>&1").filter(|s| s.ends_with([' ', '\t'])) {
+            text = head.trim_end();
+        } else if let Some((head, _)) = text.rsplit_once('|').filter(|(_, tail)| output_filter(tail)) {
+            text = head.trim_end();
+        } else {
             break;
         }
     }
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let rest = |from: usize| words.get(from..).unwrap_or_default().join(" ");
-    let joined = |head: &str, from: usize| format!("{head} {}", rest(from)).trim_end().to_string();
+    if text.is_empty() || text.contains(['|', '&', '>']) {
+        return raw.to_string();
+    }
+    let words: Vec<_> = text.split_ascii_whitespace().collect();
+    let joined = |head: &str, from: usize| format!("{head} {}", words[from..].join(" ")).trim_end().to_string();
     match words.as_slice() {
-        ["npm", "run", "test", ..] => joined("npm test", 3),
-        ["npm", "t" | "tst", ..] => joined("npm test", 2),
-        ["yarn" | "pnpm" | "bun", "run", ..] => joined(words[0], 2),
+        ["npm", ..] => npm_check(&words).unwrap_or_else(|| text.to_string()),
+        ["yarn" | "pnpm", "run", "test" | "build" | "lint" | "typecheck", ..] => joined(words[0], 2),
         ["cargo", "t", ..] => joined("cargo test", 2),
         ["cargo", "b", ..] => joined("cargo build", 2),
         ["cargo", "c", ..] => joined("cargo check", 2),
         ["python" | "python3" | "py", "-m", "pytest", ..] => joined("pytest", 3),
-        _ => text,
+        _ => text.to_string(),
     }
 }
 
@@ -3003,6 +3053,122 @@ Shall I proceed with these changes?",
         let runs = [(edit, None), ("npm test", Some(FAIL)), (edit, None), ("npm run test", Some(FAIL)), (edit, None), ("npm t 2>&1 | tail -5", Some(FAIL))];
         let stuck = focus(&tried(TASK, &runs), "qwen", true).unwrap().stuck.expect("counted as one check");
         assert_eq!((stuck.command.as_str(), stuck.times), ("npm test", RETRY_CAP));
+    }
+
+    #[test]
+    fn automatic_checks_use_the_same_keys_as_command_receipts_and_reset_cleanly() {
+        let failed = |check: &str| crate::work_check::failed_note(check, "error: missing field");
+        let mut events = tried(TASK, &[("npm t", Some("error: missing field"))]);
+        events.push(ev("q2", "qwen", &failed("npm run-script test")));
+        let twice = focus(&events, "qwen", true).unwrap();
+        assert_eq!(twice.check_failures("npm run test"), RETRY_CAP - 1);
+        assert_eq!(twice.check_failures("npm test --silent"), 0);
+        assert_eq!(twice.stuck.unwrap().times, RETRY_CAP - 1);
+        events.push(ev("q3", "qwen", &failed("npm test")));
+        let thrice = focus(&events, "qwen", true).unwrap();
+        assert_eq!(thrice.check_failures("npm tst"), RETRY_CAP);
+        assert_eq!(thrice.stuck.unwrap().command, "npm t");
+        let passed = crate::work_check::passed_note(&crate::work_check::Verdict::Passed {
+            ran: vec!["npm test".into()], skipped: vec![], took: Default::default(),
+        }).unwrap();
+        events.push(ev("q4", "qwen", &passed));
+        assert_eq!(focus(&events, "qwen", true).unwrap().check_failures("npm test"), 0);
+        events.push(ev("q5", "qwen", &format!("{}\n\nBEYOND: cannot fix this", failed("npm test"))));
+        assert_eq!(focus(&events, "qwen", true).unwrap().check_failures("npm run test"), 0);
+    }
+
+    #[test]
+    fn a_pass_resets_only_the_matching_attempts_and_skipped_checks_do_not_count() {
+        let failed = Some("error: bad width");
+        let mut events = tried(TASK, &[("npm t", failed), ("npm run test", failed)]);
+        events.push(ev("q3", "qwen", &crate::work_check::failed_note("npm --prefix ui test", "error: different package")));
+        let passed = |check: &str| crate::work_check::passed_note(&crate::work_check::Verdict::Passed {
+            ran: vec![check.into()], skipped: vec!["`npm --prefix ui test` (not installed)".into()], took: Default::default(),
+        }).unwrap();
+        events.push(ev("q4", "qwen", &passed("cargo test")));
+        let unrelated = focus(&events, "qwen", true).unwrap();
+        assert_eq!(unrelated.check_failures("npm run test"), 2);
+        assert_eq!(unrelated.check_failures("npm --prefix ui t"), 1);
+        events.push(ev("q5", "qwen", &passed("npm test")));
+        let recovered = focus(&events, "qwen", true).unwrap();
+        assert_eq!(recovered.check_failures("npm run test"), 0);
+        assert_eq!(recovered.check_failures("npm --prefix ui test"), 1);
+        assert!(recovered.stuck.is_none());
+    }
+
+    #[test]
+    fn a_check_recovering_before_another_fails_resets_only_its_own_counter() {
+        let fail = Some("error: build");
+        let mut events = tried(TASK, &[("npm test", fail), ("npm t", fail), ("cargo check", fail)]);
+        let earlier = ["npm run test".to_string()];
+        let before = focus(&events, "qwen", true).unwrap();
+        assert_eq!(before.check_failures_after("npm tst", &earlier), 0);
+        assert_eq!(before.check_failures_after("cargo c", &earlier), 1);
+        let note = crate::work_check::failed_note_after("cargo check", "error: still broken", &earlier);
+        events.push(ev("q4", "qwen", &note));
+        let current = focus(&events, "qwen", true).unwrap();
+        assert!(!current.checked_clean);
+        assert_eq!(current.check_failures("cargo c"), 2);
+        assert_eq!(current.check_failures("npm test"), 0);
+        events.push(ev("q5", "qwen", &crate::work_check::failed_note("npm t", "error: new regression")));
+        let regression = focus(&events, "qwen", true).unwrap();
+        assert_eq!(regression.check_failures("npm run test"), 1);
+        let warning = regression.stuck.unwrap();
+        assert_eq!((warning.command.as_str(), warning.times), ("cargo check", RETRY_WARN));
+        // The same alias passes, then fails again before the run ends.
+        events.push(ev("q6", "qwen", &crate::work_check::failed_note_after("cargo c", "error: regression", &["cargo check".into()])));
+        assert_eq!(focus(&events, "qwen", true).unwrap().check_failures("cargo check"), 1);
+    }
+
+    #[test]
+    fn a_successful_output_filter_does_not_prove_the_check_passed() {
+        let fail = Some("error: bad width");
+        for filtered in ["npm t | tail -5", "npm run test 2>&1 | tee output.log", "npm test | head -n 1 2>&1"] {
+            let mut events = tried(TASK, &[("npm test", fail), ("npm run test", fail), (filtered, None)]);
+            let before = focus(&events, "qwen", true).unwrap();
+            assert_eq!(before.check_failures_after("npm test", &[filtered.into()]), 2);
+            let note = crate::work_check::passed_note(&crate::work_check::Verdict::Passed {
+                ran: vec![filtered.into()], skipped: vec![], took: Default::default(),
+            }).unwrap();
+            events.push(ev("q4", "qwen", &note));
+            assert_eq!(focus(&events, "qwen", true).unwrap().check_failures("npm t"), 2);
+        }
+        let direct = tried(TASK, &[("npm test", fail), ("npm t 2>&1", None)]);
+        assert_eq!(focus(&direct, "qwen", true).unwrap().check_failures("npm run test"), 0);
+    }
+
+    #[test]
+    fn retry_identity_preserves_project_selectors_filters_and_shell_boundaries() {
+        for prefix in ["--prefix ui", "-w app", "--workspace=core", "--workspaces"] {
+            assert_eq!(same_check(&format!("npm {prefix} t -- part")), same_check(&format!("npm {prefix} run test -- part")));
+        }
+        for (a, b) in [
+            ("npm --prefix ui test", "npm --prefix api run test"),
+            ("npm -w app test", "npm -w app2 t"),
+            ("npm test -- foo", "npm test -- bar"),
+            ("npm test -- 'a  b'", "npm test -- 'a b'"),
+            ("npm test | tail -5 && npm run build", "npm test"),
+            ("npm test | cat other.txt", "npm test"),
+            ("npm test\nrun other", "npm test run other"),
+            ("npm test || tail -20", "npm test"),
+            ("pnpm run install", "pnpm install"),
+            ("bun run test", "bun test"),
+            ("page-check site/a  b.html", "page-check site/a b.html"),
+        ] {
+            assert_ne!(same_check(a), same_check(b), "{a} / {b}");
+        }
+        // The display truncates these before the name of the package. Identity must not.
+        let prefix = "p".repeat(COMMAND_SHOWN_CHARS);
+        let first = format!("npm --prefix {prefix}/a test");
+        let other = format!("npm --prefix {prefix}/b test");
+        let pass = format!("npm --prefix {prefix}/a run test");
+        let failed = Some("error: missing field");
+        let attempts = [(first.as_str(), failed), (other.as_str(), failed), (pass.as_str(), None)];
+        let separate = focus(&tried(TASK, &attempts[..2]), "qwen", true).unwrap();
+        assert!(separate.stuck.is_none());
+        let after = focus(&tried(TASK, &attempts), "qwen", true).unwrap();
+        assert_eq!(after.check_failures(&first), 0);
+        assert_eq!(after.check_failures(&other), 1);
     }
 
     #[test]

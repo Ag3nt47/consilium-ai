@@ -247,6 +247,21 @@ export interface ScoutCandidate {
   why: string;
 }
 
+/** One explicitly selected model folder. No paths or runnable model IDs. */
+export interface ModelFolderReport {
+  budget_mb: number | null;
+  models: {
+    name: string;
+    files: number;
+    size_mb: number;
+    needs_mb: number;
+    fit: "comfortable" | "tight" | "too_big" | null;
+  }[];
+  incomplete_sets: number;
+  skipped: number;
+  limited: boolean;
+}
+
 export interface ScoutReport {
   machine: { total_memory_mb: number; available_memory_mb: number; cores: number; gpu_memory_mb?: number; gpu_shared?: boolean };
   budget_mb: number;
@@ -1481,6 +1496,7 @@ const appApi = {
     invoke<string>("import_ollama_model", { model, baseUrl }),
   /** Ranks every model Ollama has installed for this computer, including those not in the council. */
   scoutLocalModels: (baseUrl?: string) => invoke<ScoutReport>("scout_local_models", { baseUrl }),
+  scoutModelFolder: () => invoke<ModelFolderReport | null>("scout_model_folder"),
   archivedModels: () => invoke<ArchivedModel[]>("archived_models"),
   pinnedLocalModels: () => invoke<{ name: string; model: string }[]>("pinned_local_models"),
   archiveModel: (model: string, folder: string, restore: boolean, apply: boolean) =>

@@ -36,6 +36,16 @@ Tool wrappers appear here as instructions. Choosing them grants no file access o
 
 Under **Hand over** you choose skills from the vault, the tool notes that come with Consilium and your own runbooks, and one AI of the council. You see the exact text. A card in the chat names the AI, the length and the checksum. After your yes that text is sent once. If a skill changed in between, nothing is sent.
 
+### Review an offline batch before exporting
+
+From the checkout, run `node scripts/offline-skills.mjs --review local-preflight runbook:build`. Replace `runbook:build` with a runbook you installed or choose other IDs from `node scripts/offline-skills.mjs`.
+
+Read the local JSON preview. It contains the exact Markdown, the ordered IDs, the character and UTF-8 byte counts and the SHA-256 digest. Keep this output private. Review it for sensitive information yourself. To export the same text, use `node scripts/offline-skills.mjs --export-reviewed DIGEST local-preflight runbook:build`, replacing `DIGEST` with the preview’s 64 hexadecimal digits. The digest covers the final newline too.
+
+The command reads only the chosen files again and prints nothing to standard output if their exported text or order changed. Repeated IDs count once. The reviewed mode refuses malformed UTF-8, empty or NUL-containing runbooks, council request lines and batches above 24,000 characters. Each runbook is limited to 16 KiB. The original `--export` remains available for direct local output without a review check.
+
+The tests in `tests/offline-skills.test.mjs` use a temporary home folder and verify Unicode counts, missing and changed files, and refusals without partial output. Both commands run locally. They never contact an AI, authorize a handoff or run any exported instructions.
+
 ## Tool wrappers
 
 A wrapper is a small script (`.sh` and `.ps1`) that starts one tool and passes on only the options and commands you ticked. Anything else ends it before the tool starts. Put the selected command first. If the tool has commands and you chose none, the wrapper passes on options only. Removing a wrapper retires its skill.

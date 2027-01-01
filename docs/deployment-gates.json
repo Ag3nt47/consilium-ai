@@ -25,7 +25,7 @@
       { "gate": "Changed, repeated or old messages are refused", "tests": [["src-tauri/src/link.rs", "sealed_frames_reject_tampering_and_wrong_keys"], ["src-tauri/src/peer_protocol.rs", "payload_tampering_and_stale_frames_are_rejected"]] },
       { "gate": "Computers are reached over private networks only", "tests": [["src-tauri/src/link.rs", "routes_are_limited_to_private_networks"]] },
       { "gate": "A model worker answers only the one client it was given", "tests": [["tests/llama-rpc-tunnel.test.mjs", "worker requires a client certificate and TLS 1.3"], ["tests/llama-rpc-tunnel.test.mjs", "worker rejects a valid same-CA client whose certificate pin differs before opening RPC"], ["tests/llama-rpc-tunnel.test.mjs", "plaintext and unfinished TLS handshakes cannot open RPC"]] },
-      { "gate": "A split model is at least as fast as the best single computer", "measured": { "source": "docs/LLAMA_SPLIT_BENCHMARK_2026-12-05.md", "what": "tokens a second, one layer on the second computer against none", "value": "5.242639", "atLeast": "5.737860" } },
+      { "gate": "A split model is at least as fast as the best single computer", "measured": { "source": "docs/LLAMA_SPLIT_BENCHMARK_2026-12-05.md", "what": "tokens a second, one layer on the second computer against none", "placement": "1 Mac layer", "value": "5.242639", "baseline": "Windows only", "atLeast": "5.737860" } },
       { "gate": "Work goes on when the cable between the computers is pulled", "open": "The physical outage steps of docs/PEERLINK_PHYSICAL_TRIAL.md have not been carried out on two computers." },
       { "gate": "Three or more computers have run together", "open": "Every recorded trial used two computers." }
     ]

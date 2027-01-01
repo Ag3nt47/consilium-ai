@@ -57,3 +57,11 @@ Before the journal, every message paid for whole-file writes like those in the l
 What still grows: the state in memory, and the checkpoint itself.
 
 Code: `src-tauri/src/mirror_journal.rs`. Tests: `src-tauri/src/peer_sync_journal_tests.rs`.
+
+## Check the local listener
+
+Run `npm run sync:check -- --json` to inspect saved state and the local listener. The doctor reads the first line from loopback port 8470, up to 256 bytes within 750 ms. It sends no pairing data or application messages. The `listener` field distinguishes a PeerLink greeting (`peerlink`), an open port without that greeting (`occupied`), a refused connection (`closed`) and an inconclusive check (`unavailable`). A greeting alone cannot authenticate another computer or confirm which profile owns the port.
+
+`npm run sync:repair` only tries to start the installed app for a closed port with an enabled default profile and saved peers. For a custom profile, start the app with that profile yourself. The doctor honors the app’s `CONSILIUM_DATA` override before the older `CONSILIUM_DATA_DIR` option. It leaves queues, keys and journals untouched.
+
+`node --test tests/peer-sync-doctor.test.mjs scripts/peer-sync-doctor.test.mjs` checks synthetic loopback services and disposable saved state. An installed recovery test during a real link stall is still pending.

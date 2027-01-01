@@ -67,3 +67,47 @@ test("nothing opens by itself, and the records are read without an AI", () => {
   assert.doesNotMatch(read("src/CatchUp.tsx"), /api\.(send|ask|post)/);
   assert.match(read("src-tauri/src/lib.rs"), /\bcatch_up_since,/);
 });
+
+test("finished work cannot hide a failure or a warning in the briefing", () => {
+  const mixed = chat({
+    title: "🌍".repeat(200),
+    missions: [{ state: "finished", goal: "Render" }, { state: "gaps", goal: "Proof" }],
+    commands: 3, failed: ["npm test"], failed_total: 1, errors: 2,
+  });
+  const lines = chatLines(mixed, nameOf);
+  assert.deepEqual(lines.map(({ tone }) => tone), ["warn", "bad", "warn", "good", "muted"]);
+  const news = found({ chats: [mixed] });
+  assert.equal(headline(news, 0), "1 mission ended with something missing, 1 command needs a look, 2 answers ended in an error, 1 mission finished.");
+  const scene = catchUpScene(news, 0, nameOf);
+  const [event] = scene.windows[0].payload.events;
+  assert.equal(event.severity, "critical");
+  assert.match(event.label, /npm test/);
+  assert.match(scene.briefing.beats[1].say, /npm test/);
+  assert.ok(parseScene(JSON.stringify(toWire(scene, "consilium"))).ok);
+  assert.equal(headline(found({ chats: [chat({ errors: 1 })] }), 0), "1 answer ended in an error.");
+});
+
+test("the HUD selects critical updates before limiting the timeline and counts omitted conversations", () => {
+  const chats = [
+    ...Array.from({ length: 9 }, (_, i) => chat({ title: `Done ${i}`, missions: [{ state: "finished", goal: "Update" }] })),
+    chat({ title: "Warning", errors: 1 }),
+    chat({ title: "Interrupted", cut_off: ["compile"] }),
+    chat({ title: "Failed", failed_total: 1, failed: ["test"] }),
+  ];
+  const before = structuredClone(chats);
+  let lookups = 0;
+  const scene = catchUpScene(found({ chats, more: 3, unread: 2 }), 1, (id) => { lookups++; return nameOf(id); });
+  assert.deepEqual(chats, before, "the HUD does not reorder the panel");
+  assert.equal(lookups, 12, "each sender is looked up only once per chat");
+  const events = scene.windows[0].payload.events;
+  assert.equal(events.length, 8);
+  assert.deepEqual(events.map(({ label }) => label.split(":")[0]), ["Interrupted", "Failed", "Warning", "Done 0", "Done 1", "Done 2", "Done 3", "Done 4"]);
+  assert.deepEqual(events.slice(0, 4).map(({ severity }) => severity), ["critical", "critical", "warning", "info"]);
+  assert.match(scene.briefing.beats[0].say, /leaves out 7 conversations/);
+  assert.match(scene.briefing.beats[0].say, /2 conversations couldn't be read/);
+  for (const [i, event] of events.entries()) {
+    assert.equal(scene.briefing.beats[i + 1].focus_key, event.id);
+    assert.equal(scene.briefing.beats[i + 1].say, event.label);
+  }
+  assert.ok(parseScene(JSON.stringify(toWire(scene, "consilium"))).ok);
+});

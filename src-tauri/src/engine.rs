@@ -9,6 +9,8 @@
 //! - Stop in the other process leaves a stop request, which the running process acts on.
 //! - The app's window also shows what the terminal adds to any conversation, as it happens.
 
+mod widget_reply;
+
 use crate::agents::{self, Agent};
 use crate::bench::{self, Bench};
 use crate::config::{Access, Config};
@@ -189,6 +191,24 @@ struct Running {
 /// (no other human message between it and `start`), or it arrived while the turn was running.
 fn turn_answers(events: &[Event], start: u64, seq: u64) -> bool {
     seq > start || !events.iter().any(|e| e.seq > seq && e.seq <= start && e.sender == "human" && e.kind == "message")
+}
+
+pub(crate) fn is_widget_reply(event: &Event) -> bool {
+    event.sender == "human" && event.kind == "message" && matches!(widget_reply::read(&event.text), Ok(Some(_)))
+}
+
+/// A mirror stores the sender's recipient list verbatim. A same-named AI here
+/// must not inherit the sender's local answer during a late scan or after Stop.
+fn recorded_recipient(event: &Event, agent: &str) -> bool {
+    match widget_reply::read(&event.text) {
+        Ok(None) => true,
+        Err(_) => false,
+        Ok(Some(reply)) => {
+            let here = crate::link_handle().map(|l| l.node_id()).unwrap_or_default();
+            !crate::red_team::specialist(agent) && reply.agent == agent
+                && !reply.targets(&here, event.via.is_some() || event.source_event.is_some()).is_empty()
+        }
+    }
 }
 
 /// Rebuild each recipient's unanswered queue from the journal after a deletion.
@@ -781,6 +801,38 @@ impl Engine {
     ) -> Result<Event, String> {
         // A whole-council request can carry a stale selection, even a single remaining chip.
         let targets = regular_broadcast_targets(targets, use_local_fallback);
+        let reply = widget_reply::read(text)?;
+        let imported = via.is_some() || source_event.is_some();
+        let addressed_reply = if let Some(reply) = &reply {
+            let link = crate::link_handle();
+            let here = link.map(|l| l.node_id()).unwrap_or_default();
+            let selected = reply.targets(&here, imported);
+            if !imported {
+                // Recheck at the native send boundary in case the council or
+                // pairing changed since the reader pressed the button.
+                if targets != selected || use_local_fallback || rounds != 1 {
+                    return Err(widget_reply::UNAVAILABLE.into());
+                }
+                if reply.node.is_empty() {
+                    if !self.config.is_member(&reply.agent) || crate::red_team::specialist(&reply.agent)
+                        || crate::switched::is_off(self.store.dir(), id, &reply.agent)
+                        || crate::localpower::is_powered_off(&reply.agent) || !self.is_available(&reply.agent)
+                    {
+                        return Err(widget_reply::UNAVAILABLE.into());
+                    }
+                } else {
+                    let status = link.ok_or(widget_reply::UNAVAILABLE)?.status();
+                    if !status.enabled || reply.node == here
+                        || crate::peer_sync::linked_ai_enabled(id, &reply.node, &reply.agent) == Some(false)
+                        || !status.peers.iter().any(|peer| peer.connected && peer.node_id == reply.node
+                            && peer.handshake.iter().any(|ai| ai.side == "there" && ai.ai == reply.agent && ai.handle == reply.handle))
+                    {
+                        return Err(widget_reply::UNAVAILABLE.into());
+                    }
+                }
+            }
+            Some(selected)
+        } else { None };
         if crate::peer_sync::is_mirror(id) {
             // Another computer owns this conversation: it records the message and answers.
             if context.signal_group.is_some() {
@@ -833,7 +885,9 @@ impl Engine {
             t => t.to_string(),
         };
         let text = text.as_str();
-        let targets = if source_event.is_some() && context.trigger.is_some() {
+        let targets = if let Some(selected) = &addressed_reply {
+            selected.iter().filter(|agent| self.config.is_member(agent) && !crate::red_team::specialist(agent)).cloned().collect()
+        } else if source_event.is_some() && context.trigger.is_some() {
             // A linked computer's command report. Its output may quote any handle; only the AI
             // whose command it was is meant.
             targets.into_iter().filter(|agent| self.config.is_member(agent)).collect()
@@ -880,11 +934,18 @@ impl Engine {
         };
         let rounds = rounds.clamp(1, MAX_ROUNDS);
         // Only a request the person typed is routed or opens a round, never a report or an approval.
-        let plain = via.is_none() && source_event.is_none() && request_key.is_none() && !for_feature
+        let plain = reply.is_none() && via.is_none() && source_event.is_none() && request_key.is_none() && !for_feature
             && context.trigger.is_none() && context.signal_group.is_none() && crate::autocontinue::decided_request(text).is_none();
         let targets = crate::council_rounds::after_tiers(self, id, text, targets, rounds, plain);
+        // A preset such as Offline only may replace a named cloud AI with a local
+        // model. An answer can never be transferred that way. Preserve imported
+        // history without waking anyone if its intended author is unavailable.
+        let targets = if addressed_reply.as_ref().is_some_and(|wanted| wanted != &targets) {
+            if !imported { return Err(widget_reply::UNAVAILABLE.into()); }
+            vec![]
+        } else { targets };
         // Before the message is saved, so whoever finds it there also finds the chat let go.
-        if crate::held::lets_go(context.trigger.as_deref(), text) {
+        if (addressed_reply.is_none() || !targets.is_empty()) && crate::held::lets_go(context.trigger.as_deref(), text) {
             crate::held::let_go(self.store.dir(), id)?;
         }
         // Appending can wait for another process's file lock. Keep the turn table free while
@@ -905,9 +966,17 @@ impl Engine {
             self.ui.event(&event);
             return Ok(event);
         }
-        // A human message is always a wake event. Clear this before a new Council is built, or
-        // its restart-safe wait filter would correctly (but now stale-ly) omit the addressed AI.
-        let _ = crate::waiting::clear_conversation(self.store.dir(), id);
+        // An addressed card only supersedes its author's wait. An answer for
+        // another computer is history here, never a new turn or a budget reset.
+        if addressed_reply.is_some() {
+            if targets.is_empty() {
+                self.ui.event(&event);
+                return Ok(event);
+            }
+            let _ = crate::waiting::clear_agents(self.store.dir(), id, &targets);
+        } else {
+            let _ = crate::waiting::clear_conversation(self.store.dir(), id);
+        }
         self.ui.event(&event);
         if !stopped.is_empty() {
             let names: Vec<String> = stopped.iter().map(|s| format!("@{s}")).collect();
@@ -1080,6 +1149,15 @@ impl Engine {
         {
             return;
         }
+        // A copy for a different computer must not even release a local Stop.
+        let card_targets = if event.sender == "human" {
+            let Ok(reply) = widget_reply::read(&event.text) else { return };
+            reply.map(|reply| {
+                let here = crate::link_handle().map(|l| l.node_id()).unwrap_or_default();
+                reply.targets(&here, event.via.is_some() || event.source_event.is_some())
+            })
+        } else { None };
+        if card_targets.as_ref().is_some_and(Vec::is_empty) { return; }
         if event.sender == "human" && crate::held::lets_go(event.trigger.as_deref(), &event.text) {
             if let Err(error) = crate::held::let_go(self.store.dir(), id) {
                 eprintln!("consilium: couldn't let the AIs go on: {error}");
@@ -1109,6 +1187,8 @@ impl Engine {
             let targets = if event.trigger.is_some() && is_command_report(event) {
                 // Of a command run here: its output may quote any handle.
                 event.to.clone()
+            } else if let Some(selected) = card_targets {
+                selected.into_iter().filter(|agent| !crate::red_team::specialist(agent)).collect()
             } else if event.via.is_some() {
                 prompt::linked_human_mentions(&event.text, &event.to, &prompt::here_slug()).unwrap_or_else(|| members.clone())
             } else {
@@ -2611,14 +2691,19 @@ impl Engine {
             }
             let signal = dispatch.comes_from_signal(events);
             for target in &event.to {
-                if self.config.is_member(target) && !crate::switched::is_off(self.store.dir(), conv, target) {
+                if self.config.is_member(target) && !crate::switched::is_off(self.store.dir(), conv, target)
+                    && recorded_recipient(event, target)
+                {
+                    if pending.dispatch_start.is_none() && is_widget_reply(event) {
+                        pending.after = Some(event.seq);
+                    }
                     pending.dispatch_start.get_or_insert(event.seq);
                     let queue = pending.dispatches.entry(target.clone()).or_default();
                     if queue.is_empty() {
                         pending.targets.push(target.clone());
                         queue.push_back(dispatch.clone());
-                    } else if (signal || dispatch.is_harness()
-                        || queue.iter().any(|waiting| waiting.is_harness() || waiting.comes_from_signal(events)))
+                    } else if (signal || dispatch.is_individual()
+                        || queue.iter().any(|waiting| waiting.is_individual() || waiting.comes_from_signal(events)))
                         && !queue.contains(&dispatch)
                     {
                         queue.push_back(dispatch.clone());
@@ -3221,7 +3306,7 @@ don't repeat changes that are already made.",
         let off = crate::switched::off(self.store.dir(), &pending.conversation);
         let recovered = pending.recover_dispatches(events, previous, |event, agent, already_dispatched| {
             !stopped_receipts.contains(&event.id) && !is_passive_report(event, events)
-                && (already_dispatched || !mine.contains(&event.id))
+                && (already_dispatched || !mine.contains(&event.id)) && recorded_recipient(event, agent)
                 && self.config.is_member(agent) && !off.iter().any(|id| id == agent)
         });
         (events.last().map_or(0, |event| event.seq), recovered)
@@ -3676,7 +3761,15 @@ don't repeat changes that are already made.",
                 let targets = if is_command_report(&m) {
                     m.to.iter().filter(|id| self.config.is_member(id)).cloned().collect()
                 } else {
-                    self.addressed(m.to.clone(), &m.text)
+                    match widget_reply::read(&m.text) {
+                        Ok(Some(reply)) => {
+                            let here = crate::link_handle().map(|l| l.node_id()).unwrap_or_default();
+                            reply.targets(&here, m.via.is_some() || m.source_event.is_some()).into_iter()
+                                .filter(|agent| m.to.contains(agent) && self.config.is_member(agent) && !crate::red_team::specialist(agent)).collect()
+                        }
+                        Err(_) => vec![],
+                        Ok(None) => self.addressed(m.to.clone(), &m.text),
+                    }
                 };
                 let targets: Vec<String> = targets.into_iter().filter(|t| !crate::switched::is_off(self.store.dir(), conv, t)).collect();
                 if targets.is_empty() {
@@ -4859,7 +4952,7 @@ checking what it would remove (list the folder first), so everything else still 
                 (Some(focus), Some(project), Ok(first)) if focus.reports_finished(&first.text) => {
                     let checks = crate::work_check::plan(project, std::env::consts::OS, &crate::skills::library_dir(&data));
                     let compare = (!crate::work_check::asks_for_a_passing_check(&focus.task)).then_some(crate::work_check::LAST_COMMIT);
-                    let verdict = crate::work_check::run(&checks, project, &data.join("run"), std::env::consts::OS, &cancel, compare, |check| {
+                    let verdict = crate::work_check::run_with_history(&checks, project, &data.join("run"), std::env::consts::OS, &cancel, compare, |check| {
                         activity(agents::ActivitySignal {
                             kind: "thinking".into(),
                             label: format!("Checking {}'s work", agent.name),
@@ -4870,8 +4963,8 @@ checking what it would remove (list the folder first), so everything else still 
                     .await;
                     match verdict {
                         Err(stopped) => Err(stopped),
-                        Ok(crate::work_check::Verdict::Nothing) => Ok(first),
-                        Ok(passed @ crate::work_check::Verdict::Passed { .. }) => {
+                        Ok((crate::work_check::Verdict::Nothing, _)) => Ok(first),
+                        Ok((passed @ crate::work_check::Verdict::Passed { .. }, _)) => {
                             work_log.checked(None);
                             let mut first = first;
                             if let Some(note) = crate::work_check::passed_note(&passed) {
@@ -4879,9 +4972,9 @@ checking what it would remove (list the folder first), so everything else still 
                             }
                             Ok(first)
                         }
-                        Ok(crate::work_check::Verdict::Failed { check, evidence }) => {
-                            let note = crate::work_check::failed_note(&check, &evidence);
-                            let times = focus.check_failures(&check) + 1;
+                        Ok((crate::work_check::Verdict::Failed { check, evidence }, earlier)) => {
+                            let note = crate::work_check::failed_note_after(&check, &evidence, &earlier);
+                            let times = focus.check_failures_after(&check, &earlier) + 1;
                             work_log.checked(Some((&check, times)));
                             if times >= crate::local_focus::RETRY_CAP {
                                 let mut first = first;
@@ -7645,6 +7738,56 @@ mod tests {
         assert_eq!(pending.dispatches["gpt"], std::collections::VecDeque::from([Dispatch::from(&run)]));
         assert!(pending.dispatches["gpt"][0].is_harness());
         drop(lock);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn widget_reply_recovery_does_not_wake_a_namesake_on_a_mirror() {
+        let (app, _other, dir) = pair(1);
+        let conv = app.store.create("Mirror recovery").unwrap().id;
+        let line = r#"WIDGET-ACTION: {"widget_id":"trip","version":1,"action":"submit","payload":{},"recipient":{"agent":"gpt","event":"e1","handle":"@gpt","node":""}}"#;
+        let copied = app.store.append_imported(&conv, "human", "message", vec!["gpt".into()], line,
+            Some("Owner".into()), Some("ev:owner/answer".into())).unwrap();
+        let events = std::slice::from_ref(&copied);
+        let pending = app.pending_for_messages(&conv, events, 1);
+        assert!(pending.targets.is_empty() && pending.dispatches.is_empty());
+        let mut stopped = Pending::new(&conv, vec![], 1);
+        stopped.stopped = true;
+        stopped.after = Some(0);
+        let mut next = Pending::new(&conv, vec![], 1);
+        app.recover_dispatches_in(&mut next, Some(&stopped), None, events, &HashSet::new(), &HashSet::new());
+        assert!(next.targets.is_empty() && next.dispatches.is_empty());
+
+        let mut local = copied.clone();
+        local.via = None;
+        local.source_event = None;
+        local.to.push("claude".into());
+        assert_eq!(app.pending_for_messages(&conv, std::slice::from_ref(&local), 1).targets, ["gpt"]);
+        local.text = "WIDGET-ACTION: {".into();
+        assert!(app.pending_for_messages(&conv, std::slice::from_ref(&local), 1).targets.is_empty());
+        local.text = r#"WIDGET-ACTION: {"action":"request_change"}"#.into();
+        assert_eq!(app.pending_for_messages(&conv, &[local], 1).targets, ["gpt", "claude"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn widget_reply_cannot_broadcast_or_change_authors() {
+        let (app, other, dir) = pair(1);
+        let conv = app.store.create("Widget routing").unwrap().id;
+        let line = r#"WIDGET-ACTION: {"widget_id":"plan","version":1,"action":"submit","payload":{"city":"\u0040all"},"recipient":{"agent":"gpt","event":"e1","handle":"@gpt","node":""}}"#;
+        for targets in [vec![], vec!["claude".into()], vec!["gpt".into(), "claude".into()]] {
+            assert!(app.send(&conv, line, targets, 1).is_err());
+        }
+        crate::switched::set(app.store.dir(), &conv, "gpt", false).unwrap();
+        assert!(app.send(&conv, line, vec!["gpt".into()], 1).is_err());
+        assert!(app.store.load(&conv).unwrap().is_empty());
+        crate::switched::set(app.store.dir(), &conv, "gpt", true).unwrap();
+        let sent = app.send(&conv, line, vec!["gpt".into()], 1).unwrap();
+        assert_eq!(sent.to, ["gpt"]);
+        until_idle(&[&app, &other], &conv).await;
+        let events = app.store.load(&conv).unwrap();
+        let senders: Vec<_> = events.iter().filter(|e| e.kind == "message").map(|e| e.sender.as_str()).collect();
+        assert_eq!(senders, ["human", "gpt"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

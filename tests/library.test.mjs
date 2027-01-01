@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { askedWords, citation, comparison, marked, method, quoted, searched } from "../src/features/library/library.mjs";
+import { askedWords, citation, comparison, comparisonCoverage, marked, method, quoted, searched } from "../src/features/library/library.mjs";
 
 const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
@@ -30,8 +30,8 @@ test("what was not looked into, and how the results were found, is said", () => 
   assert.match(method({ ...model, model: "one" }), /still to read/);
   assert.match(method({ ...model, model: "one", kept: 2 }), /by meaning, with one on this computer\. It has read 2 passages/);
   const same = { same: 3, differ: 0, only_here: 0, only_there: 0 };
-  assert.equal(comparison(same), "Both copies are the same: 3 files.");
-  assert.equal(comparison({ ...same, same: 1, only_there: 2 }), "1 file is the same, 2 are only there.");
+  assert.equal(comparison(same), "Indexed text matches after normalizing whitespace (3 files).");
+  assert.equal(comparison({ ...same, same: 1, only_there: 2 }), "1 text match after normalizing whitespace, 2 are only there.");
 });
 
 test("a file's text leaves this computer only by the two ways the person switches on", () => {
@@ -45,4 +45,13 @@ test("a file's text leaves this computer only by the two ways the person switche
   assert.match(library, /ask\.access != Access::Chat/, "an AI that may not read the project is given none of it");
   const peers = source("src-tauri/src/peer_library.rs");
   assert.match(peers.slice(peers.indexOf("async fn answer(")), /^[\s\S]{0,260}is_on\(data, SWITCH\)/, "a linked computer is answered only while the switch is on");
+});
+
+test("copy coverage counts indexed paths once and reports differences beyond the displayed list", () => {
+  const empty = { same: 0, differ: 0, only_here: 0, only_there: 0, here: [], there: [], changed: [] };
+  assert.equal(comparisonCoverage(empty), "");
+  assert.equal(comparisonCoverage({ ...empty, same: 1 }), "1 indexed path across both copies.");
+  const many = { ...empty, same: 20, differ: 220, only_here: 2, only_there: 1,
+    changed: Array.from({ length: 200 }, (_, i) => ({ path: String(i), newer_here: null })), here: ["x", "y"], there: ["z"] };
+  assert.equal(comparisonCoverage(many), "243 indexed paths across both copies. Showing 203 of 223 differences.");
 });

@@ -153,8 +153,9 @@ import { useCommandProgress, useMessageProgress } from "./LiveProgress";
 import { StatusBoxCard, StatusDock } from "./StatusBox";
 import { isStatusLanguage } from "./status-boxes.mjs";
 import { ACTION_PREFIX, CHANGE_ACTION, actionLine, isWidgetEditLanguage, isWidgetLanguage } from "./genui.mjs";
+import { widgetReply } from "./widget-reply.mjs";
 import { WidgetActionLine, WidgetCard, WidgetEditCard, WidgetStage, useWidgetHub } from "./WidgetCard";
-import { SCENE_ACTION_PREFIX, isSceneLanguage } from "./scene.mjs";
+import { SCENE_ACTION_PREFIX, isSceneLanguage, sceneReply } from "./scene.mjs";
 import { SceneActionLine, SceneChip, useAureliaScenes } from "./SceneChip";
 import { TaskBoardPanel } from "./tasks";
 import { WindowBridgeContext } from "./WindowBridge";
@@ -886,9 +887,9 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         if (fi !== undefined) {
           const fence = fences[fi];
           if (fence.closed && isStatusLanguage(fence.lang)) return <StatusBoxCard key={i} source={fence.code} at={event.ts} />;
-          if (fence.closed && isWidgetLanguage(fence.lang)) return <WidgetCard key={i} source={fence.code} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
-          if (fence.closed && isWidgetEditLanguage(fence.lang)) return <WidgetEditCard key={i} source={fence.code} eventId={event.id} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
-          if (fence.closed && isSceneLanguage(fence.lang)) return <SceneChip key={i} source={fence.code} conversation={event.conversation} />;
+          if (fence.closed && isWidgetLanguage(fence.lang)) return <WidgetCard key={i} source={fence.code} eventId={event.id} by={senderName(event.sender, [...agents], event.via)} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
+          if (fence.closed && isWidgetEditLanguage(fence.lang)) return <WidgetEditCard key={i} source={fence.code} eventId={event.id} by={senderName(event.sender, [...agents], event.via)} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
+          if (fence.closed && isSceneLanguage(fence.lang)) return <SceneChip key={i} source={fence.code} eventId={event.id} conversation={event.conversation} />;
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
           if (isMcpCall(fence)) return <McpCallBox key={i} event={event} code={fence.code} index={fi} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
@@ -5087,14 +5088,18 @@ export default function App() {
     setPending([]);
   }, [current, discardClipboardRead]);
 
+  const availableReplyAuthors = () => members.filter(a =>
+    a.available && a.signed_in !== false && !isExhausted(a) && !isLocalOffline(a)).map(a => a.id);
   // A click in a widget (WidgetCard.tsx) goes to the AI that drew it, as one typed line. So does
   // an answer given in the widget's window on the Aurelia HUD, which may belong to a
   // conversation that is not the one open: `conversation` then says which.
-  useWidgetHub(events, (action, _widget, author, conversation = current ?? undefined) => {
+  useWidgetHub(events, async (event, widget, author, conversation) => {
     if (!conversation) throw new Error("No conversation is open.");
     // An answer goes to the AI that asked. A change request goes to whoever you are asking in
     // the message box, so any of them can take the card on.
-    const to = action.action !== CHANGE_ACTION && author && agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
+    const { action, to } = event.action === CHANGE_ACTION
+      ? { action: event, to: composerTargets().to }
+      : await widgetReply(api, conversation, widget, event, author, availableReplyAuthors());
     if (conversation === currentRef.current) ownSendRef.current = true;
     return api.send(conversation, actionLine(action), to, 1).then(showSentMessage);
   }, (sender) => senderName(sender, agents));
@@ -5111,8 +5116,9 @@ export default function App() {
   const voice = useMemo(() => voiceOn(events), [events]);
   // A `scene` fence goes to the Aurelia HUD (SceneChip.tsx). A choice made there comes back to
   // the AI that drew the scene, in the conversation it belongs to, as one typed line.
-  useAureliaScenes(events, current, voice, (conversation, line, author) => {
-    const to = agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
+  useAureliaScenes(events, current, voice, async (conversation, choice, stillOpen) => {
+    const { line, to } = await sceneReply(api, conversation, choice, availableReplyAuthors());
+    if (!stillOpen()) throw new Error("The original Aurelia window has closed");
     if (conversation === currentRef.current) ownSendRef.current = true;
     return api.send(conversation, line, to, 1).then(showSentMessage);
   });

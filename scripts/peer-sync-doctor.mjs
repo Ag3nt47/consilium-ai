@@ -90,6 +90,7 @@ export function inspectQueues(outbox, peers, now = Date.now(), ownAddresses) {
 }
 
 export function defaultDataDir(platform = process.platform, env = process.env, home = os.homedir()) {
+  if (env.CONSILIUM_DATA) return path.resolve(env.CONSILIUM_DATA);
   if (env.CONSILIUM_DATA_DIR) return path.resolve(env.CONSILIUM_DATA_DIR);
   if (platform === "darwin") return path.posix.join(home, "Library", "Application Support", APP_ID);
   if (platform === "win32") {
@@ -105,7 +106,7 @@ function jsonFile(file, fallback, required = false) {
     if (!existsSync(file)) {
       return { value: fallback, error: required ? `missing ${path.basename(file)}` : null };
     }
-    return { value: fallback, error: `${path.basename(file)} is not valid JSON: ${error.message}` };
+    return { value: fallback, error: `${path.basename(file)} is not valid JSON or could not be read` };
   }
 }
 
@@ -182,19 +183,57 @@ export function inspectDurableState(dataDir) {
   };
 }
 
-export function listenerUp(port = PORT, timeoutMs = 750) {
+// Match peerlink_greeting in link.rs. A greeting identifies the protocol only.
+// Read one bounded challenge and disconnect without sending any user or pairing data.
+export function probeListener(port = PORT, timeoutMs = 750) {
   return new Promise((resolve) => {
     const socket = net.createConnection({ host: "127.0.0.1", port });
-    const finish = (up) => {
-      socket.removeAllListeners();
+    let connected = false;
+    let line = Buffer.alloc(0);
+    let finished = false;
+    const finish = (state) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(deadline);
       socket.destroy();
-      resolve(up);
+      resolve(state);
     };
-    socket.setTimeout(timeoutMs, () => finish(false));
-    socket.once("connect", () => finish(true));
-    socket.once("error", () => finish(false));
+    const unavailable = () => finish(connected ? "occupied" : "unavailable");
+    // A trickle of bytes must not postpone the deadline.
+    const deadline = setTimeout(unavailable, timeoutMs);
+    socket.once("connect", () => { connected = true; });
+    socket.once("error", error => {
+      if (!connected && error.code === "ECONNREFUSED") finish("closed");
+      else unavailable();
+    });
+    socket.once("close", unavailable);
+    socket.on("data", chunk => {
+      line = Buffer.concat([line, chunk.subarray(0, 256 - line.length)]);
+      const end = line.indexOf(10);
+      if (end < 0) {
+        if (line.length === 256) finish("occupied");
+        return;
+      }
+      try {
+        const frame = JSON.parse(line.toString("utf8", 0, end));
+        if (frame?.t === "challenge" && typeof frame.nonce === "string" && /^[a-f0-9]{32}$/i.test(frame.nonce)) {
+          finish("peerlink");
+          return;
+        }
+      } catch { /* Unrelated service. Never include its response in diagnostics. */ }
+      finish("occupied");
+    });
   });
 }
+
+export async function listenerUp(port = PORT, timeoutMs = 750) {
+  return await probeListener(port, timeoutMs) === "peerlink";
+}
+
+const probeProblem = (state) => state === "occupied"
+  ? "Port 8470 accepted a connection without a valid PeerLink greeting. Check for a busy app or another service."
+  : state === "unavailable" ? "Could not check the local PeerLink port."
+  : "Consilium is not listening on PeerLink port 8470";
 
 export function launchCommand(platform = process.platform, env = process.env) {
   if (platform === "darwin") return { command: "/usr/bin/open", args: ["-a", "Consilium"] };
@@ -212,18 +251,29 @@ export function launchCommand(platform = process.platform, env = process.env) {
   return command ? { command, args: [] } : null;
 }
 
-export async function startIfNeeded(report, { platform = process.platform, env = process.env } = {}) {
-  if (await listenerUp()) return { attempted: false, started: true, detail: "PeerLink listener is already running" };
+export async function startIfNeeded(report, { platform = process.platform, env = process.env, port = PORT } = {}) {
+  const state = await probeListener(port);
+  if (state === "peerlink") return { attempted: false, started: true, detail: "PeerLink listener is already running" };
+  if (state !== "closed") return { attempted: false, started: false, detail: probeProblem(state) };
   if (!report.enabled || report.peerCount === 0) {
     return { attempted: false, started: false, detail: "Sync is not enabled with a saved peer, so no app was started" };
   }
+  if (env.CONSILIUM_DATA || env.CONSILIUM_DATA_DIR
+      || (report.dataDir && path.resolve(report.dataDir) !== path.resolve(defaultDataDir(platform, env)))) {
+    return { attempted: false, started: false, detail: "Open Consilium with the selected custom profile and check again." };
+  }
   const launch = launchCommand(platform, env);
   if (!launch) return { attempted: false, started: false, detail: "Could not locate the installed Consilium app" };
-  const child = spawn(launch.command, launch.args, { detached: true, stdio: "ignore", windowsHide: true });
-  child.unref();
-  for (let attempt = 0; attempt < 20; attempt += 1) {
+  const launched = await new Promise(resolve => {
+    const child = spawn(launch.command, launch.args, { detached: true, stdio: "ignore", windowsHide: true });
+    child.once("error", () => resolve(false));
+    child.once("spawn", () => { child.unref(); resolve(true); });
+  });
+  if (!launched) return { attempted: true, started: false, detail: "Could not start the installed Consilium app" };
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 500));
-    if (await listenerUp()) return { attempted: true, started: true, detail: "Started Consilium and restored the PeerLink listener" };
+    if (await listenerUp(port, Math.max(1, Math.min(750, deadline - Date.now())))) return { attempted: true, started: true, detail: "Started Consilium and restored the PeerLink listener" };
   }
   return { attempted: true, started: false, detail: "Consilium was launched, but PeerLink did not start within 10 seconds" };
 }
@@ -245,18 +295,18 @@ async function main() {
   const report = inspectDurableState(path.resolve(options.dataDir || defaultDataDir()));
   // Read-only on the queue: a closed listener doesn't prove no app owns the profile, and the
   // engine already drops stale sync frames when it reconnects (link.rs drop_stale_reconcile_frames).
-  const listeningBefore = await listenerUp();
   const repair = options.repair ? await startIfNeeded(report) : null;
-  const listening = repair?.started ?? listeningBefore;
+  const listener = await probeListener();
+  const listening = listener === "peerlink";
   if (report.enabled && report.peerCount > 0 && !listening) {
-    report.problems.push("Consilium is not listening on PeerLink port 8470");
+    report.problems.push(probeProblem(listener));
   }
-  const result = { ...report, listening, repair };
+  const result = { ...report, listening, listener, repair };
   if (options.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
     console.log(`Peer sync: ${result.problems.length === 0 ? "ready" : "needs attention"}`);
-    console.log(`App listener: ${listening ? "running" : "not reachable"}`);
+    console.log(`App listener: ${listening ? "PeerLink greeting received" : listener}`);
     console.log(`Saved peers: ${report.peerCount}; mirrored chats: ${report.mirrorCount}; queued packets: ${report.queued}`);
     for (const warning of report.warnings) console.log(`Warning: ${warning}`);
     for (const problem of report.problems) console.error(`Problem: ${problem}`);

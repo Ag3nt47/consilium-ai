@@ -6,7 +6,12 @@ export type SceneMessage =
 export type ParsedScene = { ok: true; messages: SceneMessage[] } | { ok: false; error: string };
 
 export interface SceneRow { key: string; name: string; text: string }
-export interface SceneWindow { id: string; title: string; component: string; kind: string; severity: string; rows: SceneRow[] }
+export interface DeckOrigin {
+  eventId: string; sender: string; conversation?: string; via?: string; sourceEvent?: string;
+  version: number | null; source: string; ambiguous: boolean;
+}
+export interface SceneChoice { author: string; line: string; origin: DeckOrigin }
+export interface SceneWindow { origin?: DeckOrigin; answered?: boolean; id: string; title: string; component: string; kind: string; severity: string; rows: SceneRow[] }
 export interface SceneLinkText { from: { window: string; key: string }; to: { window: string; key: string }; relation: string; text: string }
 export interface SceneDescription {
   storyline: string; title: string; phase: string; hypothesis: string;
@@ -16,7 +21,7 @@ export interface Storyline {
   id: string; title: string; windows: Map<string, SceneWindow>; resolved: string | null;
   author: string; eventId: string; at: number;
 }
-export type SceneEvent = { id: string; sender: string; kind: string; text: string; ts: number };
+export type SceneEvent = { conversation?: string; via?: string | null; source_event?: string | null; id: string; sender: string; kind: string; text: string; ts: number };
 
 export const SCENE_PROTOCOL: string;
 export const SCENE_LANGUAGES: Set<string>;
@@ -34,7 +39,7 @@ export function fromWire(wireId: unknown, conversation: string): string | null;
 export function describeScene(spawn: SceneMessage): SceneDescription;
 export function sceneText(messages: readonly SceneMessage[]): string;
 export function indexScenes(events: readonly SceneEvent[]): Map<string, Storyline>;
-export function pendingScenes(events: readonly SceneEvent[], options: { now: number; sent: { has(key: string): boolean }; freshMs?: number }): { key: string; author: string; messages: SceneMessage[] }[];
+export function pendingScenes(events: readonly SceneEvent[], options: { now: number; sent: { has(key: string): boolean }; freshMs?: number }): { key: string; eventId: string; author: string; messages: SceneMessage[] }[];
 export function sceneActionLine(action: { storyline_id: string; window: string; action_id: string; label?: string }): string;
 export function deliverChoice(known: { chosen: string; unsent: string }, label: string, send: () => unknown): Promise<boolean>;
 export function readSceneActionLine(text: string): { storyline_id: string; window: string; action_id: string; label: string } | null;
@@ -48,4 +53,5 @@ export interface UserAction {
   payload: Record<string, ActionScalar | string[] | Record<string, ActionScalar>> | null;
 }
 export function readUserAction(message: unknown): UserAction | null;
-export function actionFromAurelia(message: Record<string, unknown>, conversation: string, stories: Map<string, Storyline>): { author: string; line: string } | null;
+export function actionFromAurelia(message: Record<string, unknown>, conversation: string, stories: Map<string, Storyline>): SceneChoice | null;
+export function sceneReply(client: import("./widget-reply.mjs").ReplyClient, conversation: string, choice: SceneChoice, ready: string[]): Promise<{ line: string; to: string[] }>;

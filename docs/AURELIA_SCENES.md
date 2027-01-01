@@ -86,16 +86,22 @@ A chip in place of the fence.
 draws its links. Rest on an element on the HUD and its line lights in the chip, with its name
 beside the window title.
 
-**A choice comes back as one line.** Picking a choice in an `action_deck` on the HUD sends the
-AI that drew the scene:
+**A choice comes back as one line.** Consilium addresses the reply to the AI that posted
+that particular `action_deck`, even if another AI added a window to the same storyline.
+For example, a choice sent to the local GPT in response to message `e1` looks like this.
 
 ```
-SCENE-ACTION: {"action_id":"rollback","label":"Propose rollback","storyline_id":"deploy-4411","window":"next"}
+SCENE-ACTION: {"storyline_id":"deploy-4411","window":"next","action_id":"rollback","label":"Propose rollback","recipient":{"agent":"gpt","event":"e1","node":"","handle":"@gpt"}}
 ```
 
 It is shown in your own message as "↳ chose Propose rollback in Aurelia". It reports what you
 picked. It is not an approval: a command or a change the AI proposes next still goes through
 Consilium's usual approval. A deck is answered once.
+
+The reply stays in its original chat and can sync with linked computers. For a linked AI,
+Consilium checks the original computer and its current AI handle. If the author is unavailable,
+the deck has changed or the window closes during the check, the choice stays unsent. After
+reconnecting, use **Show in Aurelia** to present the deck again.
 
 **One voice at a time.** While Consilium is reading replies aloud in a conversation, its scenes
 ask Aurelia to caption the briefing and not speak it.
@@ -217,6 +223,17 @@ message. The AI cannot tell which surface you used.
    with the token, and from then on passes messages both ways (`aurelia-link.mjs`).
 4. Each storyline is named for its conversation on the way out, so two conversations that both
    call theirs `story-1` stay two storylines on the HUD.
+
+A greeting has five seconds to finish. If the socket fails or the greeting times out,
+Consilium drops the connection immediately and checks the bus file again in three seconds.
+It also checks again after three seconds if the token is stale. Other refusals, including
+a different scene protocol announced by the bus, wait twenty seconds. Late greetings,
+pointer changes and answers from a retired socket cannot reach the replacement session.
+
+`node --test tests/aurelia-link.test.mjs tests/card-hud.test.mjs tests/scene.test.mjs`
+checks this behavior with simulated sockets and timers, including a missing close event,
+a failed greeting send and delayed answers after reconnection. The installed desktop
+still needs a disconnect and reconnect trial.
 
 Nothing leaves the computer, and no setting has to be turned on: if Aurelia is not running,
 none of this is active and a scene reads as text.

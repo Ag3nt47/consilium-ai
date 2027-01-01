@@ -32,3 +32,39 @@ test("the expectation clears when its release appears and drops old start times"
   assert.deepEqual(recordExpected(undefined), { expected: undefined, expectedSince: undefined });
   assert.equal(checkInterval({ lastCheck: now, ...recordExpected(undefined) }), NORMAL_INTERVAL_MS);
 });
+
+test("rate limits defer expected checks while preserving ordinary scheduling", async () => {
+  const { rateLimitUntil, rateLimitRemaining } = await import("../src/update-schedule.mjs");
+  const headers = (values) => ({ get: name => values[name] ?? null });
+  assert.equal(rateLimitUntil(403, headers({}), now), undefined);
+  assert.equal(rateLimitUntil(200, headers({ "Retry-After": "3600" }), now), undefined);
+  assert.equal(rateLimitUntil(429, headers({ "Retry-After": "1200" }), now), now + 1_200_000);
+  assert.equal(rateLimitUntil(403, headers({ "Retry-After": new Date(now + 600_000).toUTCString() }), now), now + 600_000);
+  assert.equal(rateLimitUntil(403, headers({ "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": String(now / 1000 + 3600) }), now), now + 3_600_000);
+  assert.equal(rateLimitUntil(429, headers({ "Retry-After": "invalid" }), now), now + EXPECTED_INTERVAL_MS);
+  assert.equal(rateLimitUntil(429, headers({ "Retry-After": "1000000000" }), now), now + 86_400_000);
+  const cache = { lastCheck: now, expected: "2.0.0", retryNotBefore: now + 1_200_000 };
+  assert.equal(rateLimitRemaining(cache, now), 1_200_000);
+  assert.equal(nextCheckDelay(cache, now), 1_200_000);
+  assert.equal(rateLimitRemaining(cache, now + 1_200_000), 0);
+  assert.equal(rateLimitRemaining({ retryNotBefore: "bad" }, now), 0);
+});
+
+test("the 24-hour quota limit is anchored to the check, even with corrupt cache data or clock rollback", async () => {
+  const { rateLimitRemaining } = await import("../src/update-schedule.mjs");
+  const day = 86_400_000;
+  const longest = { lastCheck: now, retryNotBefore: now + day };
+  assert.equal(rateLimitRemaining(longest, now), day);
+  assert.equal(rateLimitRemaining(longest, now + day - 1), 1);
+  assert.equal(rateLimitRemaining(longest, now + day), 0);
+  for (const cache of [
+    { lastCheck: now, retryNotBefore: Number.MAX_SAFE_INTEGER },
+    { lastCheck: now, retryNotBefore: now + day + 1 },
+    { lastCheck: now + 1, retryNotBefore: now + 60_000 },
+    { retryNotBefore: now + 60_000 },
+  ]) {
+    assert.equal(rateLimitRemaining(cache, now), 0);
+    assert.equal(nextCheckDelay(cache, now), NORMAL_INTERVAL_MS);
+    assert.equal(rateLimitRemaining(cache, now + 2 * day), 0);
+  }
+});

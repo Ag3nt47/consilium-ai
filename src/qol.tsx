@@ -188,9 +188,9 @@ function ReceiptExchange(scope: { events: ChatEvent[]; conversation: string; loc
   const numbers = (seq: number[]) => seq.slice(0, 10).map(n => `#${n}`).join(", ") + (seq.length > 10 ? "…" : "");
   const report = result?.report;
   return <>
-    <p>Loaded history only, up to 4,096 records. Receipts contain fingerprints of message IDs, audit messages and proof types. Share privately. Nothing is sent automatically.</p>
+    <p>Loaded history only, up to 4,096 records. Receipts contain fingerprints of message IDs, audit messages, review outcomes and approval references. Share privately. Nothing is sent automatically.</p>
     <button className="btn small" type="button" disabled={busy} onClick={() => void run(true)}>Create receipt</button>
-    <textarea spellCheck={false} autoComplete="off" aria-label="Receipt from the other computer" rows={2} style={{ width: "100%" }} placeholder="Paste the other computer’s receipt"
+    <textarea readOnly={busy} spellCheck={false} autoComplete="off" aria-label="Receipt from the other computer" rows={2} style={{ width: "100%" }} placeholder="Paste the other computer’s receipt"
       value={input} disabled={busy} onChange={e => { setInput(e.target.value.slice(0, MAX_RECEIPT_CHARS + 1)); setResult(null); }} />
     <button className="btn small" type="button" disabled={busy || !input.trim()} onClick={() => void run(false)}>Compare locally</button>
     <div role="status">
@@ -198,7 +198,8 @@ function ReceiptExchange(scope: { events: ChatEvent[]; conversation: string; loc
         <label>Copy this receipt to the other computer
           <textarea readOnly spellCheck={false} rows={2} style={{ width: "100%" }} value={result.receipt} onFocus={e => e.currentTarget.select()} />
         </label> : report && <>
-          <p>Matching messages {report.matching} · Proof IDs and types matched {report.proofIds} · Only there {report.onlyThere}</p>
+          <p>Matching messages {report.matching} · Proof details matched {report.proofDetails} · Only there {report.onlyThere}</p>
+          {report.proofIds > 0 && <p>Older receipt · {report.proofIds} proof IDs and types matched. Decision details were not checked.</p>}
           <p>Missing there {report.missing.length} {numbers(report.missing)}<br />Changed {report.changed.length} {numbers(report.changed)}</p>
           <p>These counts describe a snapshot. A pasted receipt cannot verify delivery or authorize an action.</p>
         </>)}

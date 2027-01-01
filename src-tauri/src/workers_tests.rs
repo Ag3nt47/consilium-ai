@@ -4,6 +4,13 @@ use crate::test_support::{temp_engine, Bench};
 const LOOK: Duration = Duration::from_millis(20);
 const COUNCIL: &str = r#"{"members":["claude"],"access":{"claude":"edit"}}"#;
 
+// Existing worker scenarios act on the latest displayed state. Race tests
+// below keep and submit the revision the user originally saw.
+fn act(engine: &Arc<Engine>, id: &str, what: Act, answer: &str) -> Result<(), String> {
+    let revision = if what == Act::GoOn { checkpoint(&load(&engine.data, id)?) } else { None };
+    act_at_checkpoint(engine, id, what, answer, revision.as_deref())
+}
+
 /// What the made-up AI was given, by job title, so tests beside each other do not mix.
 static ASKED: Mutex<Vec<(PathBuf, String, Option<String>)>> = Mutex::new(Vec::new());
 
@@ -264,6 +271,69 @@ async fn an_app_that_crashes_every_time_does_not_try_for_ever() {
     let job = set.rest(&id).await;
     assert_eq!(job.status, Status::NeedsYou);
     assert!(set.asked().is_empty());
+}
+
+#[tokio::test]
+async fn go_on_rejects_a_late_result_or_changed_question_before_writing() {
+    let set = set_up(COUNCIL);
+    let engine = &set.bench.engine;
+    let id = start(engine, set.job(&["first", "second"])).unwrap().id;
+    act(engine, &id, Act::Pause, "").unwrap();
+    let shown = || view(engine).jobs.into_iter().find(|item| item.job.id == id).unwrap().checkpoint.unwrap();
+    let initial = shown();
+    // A result lands after the panel's last read but before workers_act.
+    change(engine, &id, |job| {
+        job.steps[0].result = Some("late result".into());
+        job.steps[1].counted = 2;
+        Ok(())
+    }).unwrap();
+    let next = shown();
+    let before = load(&engine.data, &id).unwrap();
+    for revision in [None, Some(initial.as_str())] {
+        assert!(act_at_checkpoint(engine, &id, Act::GoOn, "answer to first", revision).is_err());
+        assert_eq!(load(&engine.data, &id).unwrap(), before);
+    }
+    change(engine, &id, |job| { job.note = "Which project?".into(); Ok(()) }).unwrap();
+    let changed = load(&engine.data, &id).unwrap();
+    assert!(act_at_checkpoint(engine, &id, Act::GoOn, "", Some(&next)).is_err());
+    assert_eq!(load(&engine.data, &id).unwrap(), changed);
+    act_at_checkpoint(engine, &id, Act::GoOn, "the new answer", Some(&shown())).unwrap();
+    let saved = load(&engine.data, &id).unwrap();
+    assert_eq!(saved.steps[0], before.steps[0]);
+    assert_eq!(saved.steps[1].text, "second\n\nTHE PERSON ADDS: the new answer");
+    assert_eq!((saved.status, saved.steps[1].counted), (Status::Queued, 0));
+}
+
+#[tokio::test]
+async fn go_on_respects_a_live_lease_and_accepts_a_checkpoint_only_once() {
+    let set = set_up(COUNCIL);
+    let engine = &set.bench.engine;
+    let id = start(engine, set.job(&["choose"])).unwrap().id;
+    act(engine, &id, Act::Pause, "").unwrap();
+    let path = path_of(&engine.data, &id).unwrap();
+    let before = load(&engine.data, &id).unwrap();
+    let revision = checkpoint(&before).unwrap();
+    // Another session owns the job but has no heartbeat in our process.
+    let lease = program::Lease::take(&path).unwrap().unwrap();
+    assert!(act_at_checkpoint(engine, &id, Act::GoOn, "too soon", Some(&revision)).is_err());
+    assert_eq!(load(&engine.data, &id).unwrap(), before);
+    drop(lease);
+
+    let ready = std::sync::Barrier::new(2);
+    let submit = |answer: &str| {
+        ready.wait();
+        act_at_checkpoint(engine, &id, Act::GoOn, answer, Some(&revision))
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| submit("blue"));
+        let second = submit("green");
+        (first.join().unwrap(), second)
+    });
+    assert_ne!(first.is_ok(), second.is_ok());
+    let saved = load(&engine.data, &id).unwrap();
+    let winner = if first.is_ok() { "blue" } else { "green" };
+    assert_eq!(saved.status, Status::Queued);
+    assert_eq!(saved.steps[0].text, format!("choose\n\nTHE PERSON ADDS: {winner}"));
 }
 
 #[tokio::test]

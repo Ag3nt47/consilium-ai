@@ -306,25 +306,39 @@ pub async fn run(
     os: &str,
     stop: &CancellationToken,
     before_work: Option<&str>,
-    mut before: impl FnMut(&Check),
+    before: impl FnMut(&Check),
 ) -> Result<Verdict, String> {
+    run_with_history(checks, workspace, scratch, os, stop, before_work, before).await.map(|(verdict, _)| verdict)
+}
+
+/// On failure, also return the checks which passed earlier in this run. A later
+/// failure keeps the whole run red, but must not undo an individual recovery.
+pub(crate) async fn run_with_history(
+    checks: &[Check],
+    workspace: &Path,
+    scratch: &Path,
+    os: &str,
+    stop: &CancellationToken,
+    before_work: Option<&str>,
+    mut before: impl FnMut(&Check),
+) -> Result<(Verdict, Vec<String>), String> {
     let lang = if os == "windows" { "powershell" } else { "bash" };
     let started = std::time::Instant::now();
     let state = state_of(checks, workspace, before_work).await;
     if let Some((ran, skipped)) = state.as_ref().and_then(passed_already) {
-        return Ok(Verdict::Passed { ran, skipped, took: started.elapsed() });
+        return Ok((Verdict::Passed { ran, skipped, took: started.elapsed() }, Vec::new()));
     }
     let (mut ran, mut skipped) = (Vec::new(), Vec::new());
     for check in checks {
         before(check);
         if check.kind == "page-invalid" || (check.kind == "page" && !plain_page(workspace, &check.shown)) {
-            return Ok(Verdict::Failed { check: check.shown.clone(),
-                evidence: "Use page-check with one regular project HTML file, for example page-check site/index.html. Check the build output and avoid links or shell syntax.".into() });
+            return Ok((Verdict::Failed { check: check.shown.clone(),
+                evidence: "Use page-check with one regular project HTML file, for example page-check site/index.html. Check the build output and avoid links or shell syntax.".into() }, ran));
         }
         if check.kind == "files" {
             match read_files(workspace, before_work, os).await {
                 Some(faults) if faults.is_empty() => ran.push(check.shown.clone()),
-                Some(faults) => return Ok(Verdict::Failed { check: check.shown.clone(), evidence: evidence(&faults.join("\n")) }),
+                Some(faults) => return Ok((Verdict::Failed { check: check.shown.clone(), evidence: evidence(&faults.join("\n")) }, ran)),
                 None => skipped.push(format!("`{}` (nothing to compare with)", check.shown)),
             }
             if stop.is_cancelled() { return Err("stopped".into()); }
@@ -346,7 +360,7 @@ pub async fn run(
         if outcome.timed_out {
             skipped.push(format!("`{}` ({NOT_FINISHED} {} minutes)", check.shown, check.limit.as_secs() / 60));
         } else if check.kind == "page" && outcome.code == Some(0) && !page_passed(outcome.code, &outcome.output) {
-            return Ok(Verdict::Failed { check: check.shown.clone(), evidence: "The page checker returned no final verdict. Check the browser and the installed page-check tool.".into() });
+            return Ok((Verdict::Failed { check: check.shown.clone(), evidence: "The page checker returned no final verdict. Check the browser and the installed page-check tool.".into() }, ran));
         } else if outcome.code == Some(0) {
             ran.push(check.shown.clone());
         } else if check.kind == "page" && outcome.code == Some(2) {
@@ -365,16 +379,16 @@ pub async fn run(
                     continue;
                 }
             }
-            return Ok(Verdict::Failed { check: check.shown.clone(), evidence });
+            return Ok((Verdict::Failed { check: check.shown.clone(), evidence }, ran));
         }
     }
     if checks.iter().any(|check| check.kind == "page")
         && !ran.iter().any(|name| !is_consiliums_own(name)) {
         // File and cheat checks alone cannot certify the requested page.
-        return Ok(Verdict::Nothing);
+        return Ok((Verdict::Nothing, Vec::new()));
     }
     if ran.is_empty() && !skipped.iter().any(|skipped| skipped.contains(ALREADY_FAILING)) {
-        return Ok(Verdict::Nothing);
+        return Ok((Verdict::Nothing, Vec::new()));
     }
     // One that ran out of time may finish the next time. And if the files changed meanwhile,
     // nobody can say which of them passed.
@@ -383,7 +397,7 @@ pub async fn run(
         passes.retain(|_, pass| pass.at.elapsed() < STILL_COUNTS);
         passes.extend(state.map(|state| (state, Pass { at: std::time::Instant::now(), ran: ran.clone(), skipped: skipped.clone() })));
     }
-    Ok(Verdict::Passed { ran, skipped, took: started.elapsed() })
+    Ok((Verdict::Passed { ran, skipped, took: started.elapsed() }, Vec::new()))
 }
 
 /// The faults in the changed files (see `file_check`); None when there is nothing to compare with.
@@ -568,6 +582,17 @@ pub fn failed_note(check: &str, evidence: &str) -> String {
     format!("{MARK} `{check}`{FAILED}\n```text\n{evidence}\n```")
 }
 
+const EARLIER: &str = " succeeded before this failure: ";
+
+/// Keep the failure and its evidence together. The prefix is progress on this
+/// failure only, never a standalone success record or permission to close a task.
+pub(crate) fn failed_note_after(check: &str, evidence: &str, earlier: &[String]) -> String {
+    let names = earlier.iter().filter(|name| !name.contains(['`', '\n', '\r']))
+        .map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+    let failure = failed_note(check, evidence);
+    if names.is_empty() { failure } else { format!("{MARK}{EARLIER}{names}.\n{failure}") }
+}
+
 /// The note for checks that passed; None when nothing ran.
 pub fn passed_note(verdict: &Verdict) -> Option<String> {
     let Verdict::Passed { ran, skipped, took } = verdict else { return None };
@@ -623,19 +648,31 @@ pub enum Recorded {
 
 /// The check notes in a message, in order.
 pub fn recorded(text: &str) -> Vec<Recorded> {
+    recorded_with_passes(text).map(|(note, _)| note).collect()
+}
+
+/// Individual successes in a pass note or directly before a failure. Never
+/// include "Not counted" entries, which may be checks that did not run at all.
+pub(crate) fn recorded_with_passes(text: &str) -> impl Iterator<Item = (Recorded, Vec<&str>)> {
     let lines: Vec<&str> = text.lines().collect();
-    let mut found = Vec::new();
-    for at in note_lines(&lines) {
+    note_lines(&lines).into_iter().filter_map(move |at| {
         let rest = &lines[at][MARK.len()..];
-        if rest.starts_with(PASSED) {
-            found.push(Recorded::Passed);
-        } else if let Some(check) = rest.trim_start().strip_prefix('`').and_then(|rest| rest.split_once('`')).filter(|(_, after)| after.starts_with(FAILED)).map(|(check, _)| check) {
+        if let Some(passed) = rest.strip_prefix(PASSED) {
+            let ran = passed.strip_prefix('`').and_then(|list| list.split_once("` ("))
+                .map(|(names, _)| names.split("`, `").filter(|name| !name.contains('`')).collect())
+                .unwrap_or_default();
+            Some((Recorded::Passed, ran))
+        } else {
+            let check = rest.trim_start().strip_prefix('`').and_then(|rest| rest.split_once('`')).filter(|(_, after)| after.starts_with(FAILED))?.0;
             // The first line of the evidence, inside the block that follows.
             let evidence = lines.iter().skip(at + 1).map(|line| line.trim()).find(|line| !line.is_empty() && !line.starts_with("```")).unwrap_or("no output");
-            found.push(Recorded::Failed { check: check.to_string(), evidence: evidence.to_string() });
+            let earlier = at.checked_sub(1).and_then(|line| lines[line].strip_prefix(MARK))
+                .and_then(|rest| rest.strip_prefix(EARLIER)?.strip_prefix('`')?.strip_suffix("`."))
+                .map(|list| list.split("`, `").filter(|name| !name.contains('`')).collect())
+                .unwrap_or_default();
+            Some((Recorded::Failed { check: check.to_string(), evidence: evidence.to_string() }, earlier))
         }
-    }
-    found
+    })
 }
 
 /// `reply` with its `TASK: done` lines held back, so the board keeps the task open until the
@@ -876,6 +913,15 @@ mod tests {
         .unwrap();
         assert_eq!(passed, "[Consilium check] passed: `cheat-check`, `cargo check --quiet` (12 s). Not counted: `npm test --silent` (not finished after 7 minutes).");
         assert_eq!(recorded(&format!("Done.\n{passed}")), vec![Recorded::Passed]);
+        assert_eq!(recorded_with_passes(&passed).next().unwrap().1, ["cheat-check", "cargo check --quiet"]);
+        let mixed = failed_note_after("npm test", "error: failed", &["git --version".into(), "cargo c".into(), "echo `unsafe`".into()]);
+        let prefix = mixed.lines().next().unwrap();
+        assert!(recorded(prefix).is_empty(), "partial progress is never a clean result");
+        assert_eq!(recorded(&mixed), vec![Recorded::Failed { check: "npm test".into(), evidence: "error: failed".into() }]);
+        assert_eq!(recorded_with_passes(&mixed).next().unwrap().1, ["git --version", "cargo c"]);
+        assert_eq!(after_last_note(&mixed)[1], "error: failed");
+        assert!(recorded_with_passes(&format!("{prefix}\n\n{failed}")).next().unwrap().1.is_empty());
+        assert!(recorded_with_passes(&format!("```text\n{prefix}\n```\n{failed}")).next().unwrap().1.is_empty());
         assert_eq!(passed_note(&Verdict::Nothing), None);
         assert!(recorded("The [Consilium check] is a good idea.").is_empty());
         assert!(recorded("Done.\n  [Consilium check] passed: `cargo test` (3 s).").is_empty(), "an indented note is not Consilium's");
@@ -1129,6 +1175,25 @@ mod tests {
             println!("check {look}: {:.2} s, {verdict:?}", started.elapsed().as_secs_f64());
         }
         let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[tokio::test]
+    async fn a_failure_preserves_only_earlier_checks_that_actually_passed() {
+        let dir = scratch("earlier");
+        let check = |command: &str| Check::new("project", command, Duration::from_secs(180));
+        let checks = [check("git --version"), check("no-such-program-anywhere --version"),
+            check("git no-such-command-consilium"), check("git status")];
+        let (verdict, earlier) = run_with_history(&checks, &dir, &dir.join("scratch"), std::env::consts::OS,
+            &CancellationToken::new(), None, |_| {}).await.unwrap();
+        let Verdict::Failed { check, evidence } = verdict else { panic!("expected a failure") };
+        assert_eq!(check, "git no-such-command-consilium");
+        assert_eq!(earlier, ["git --version"]);
+        let note = failed_note_after(&check, &evidence, &earlier);
+        let (record, passed) = recorded_with_passes(&note).next().unwrap();
+        assert_eq!(passed, ["git --version"]);
+        assert!(matches!(record, Recorded::Failed { .. }));
+        assert_eq!(recorded(&note), vec![record]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Runs real commands in this computer's own shell: bash here, PowerShell on Windows.

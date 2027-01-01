@@ -14,10 +14,20 @@ listed first.
 - **Being here** means using the Consilium window: a pointer move, a key, or coming back to it. A
   window left in front while you walk away counts as an absence.
 - **Any time:** "Catch Me Up" in the command palette covers the last 24 hours.
-- **On the HUD:** "Brief me on the HUD" sends the same briefing to Aurelia as a storyline. Aurelia
-  draws it and tells it, in captions or its voice.
+- **On the HUD**, choose “Brief me on the HUD” to send an overview and up to eight conversation
+  updates. Aurelia draws them and tells them in captions or its voice. The overview counts
+  omitted conversations separately from unread ones. A failed or interrupted command takes
+  priority over a finished mission, even when both happened in the same chat.
 - An absence is told for at most the last seven days, and at most 12 conversations in full.
 - Keys and tokens are masked, as everywhere else.
+
+## Local checks
+
+`node --test tests/catch-up.test.mjs tests/scene.test.mjs` checks the panel summary and the
+Aurelia scene contract. A fixture with twelve conversations places two command failures and
+one warning after nine completed missions. The HUD puts both failures and the warning first,
+keeps the spoken lines linked to their events and counts the four remaining conversations
+plus three beyond the panel limit. Long titles leave space for the failure description.
 
 ## Not verified
 

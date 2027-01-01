@@ -89,3 +89,34 @@ fn secrets_are_masked_and_long_absences_are_capped() {
     let now = now_ms();
     assert_eq!(since(&bench.1, 0, now).since, now - MOST_MS);
 }
+
+#[test]
+fn failures_and_warnings_survive_a_full_page_of_newer_finished_missions() {
+    use mission::State;
+
+    let chat = |latest: u64, states: &[State]| Chat {
+        conversation: latest.to_string(), title: format!("Chat {latest}"), latest,
+        replies: 1, by: vec!["claude".into()], newest: None, commands: 0,
+        failed: vec![], failed_total: 0, cut_off: vec![], errors: 0,
+        missions: states.iter().enumerate().map(|(i, &state)| mission::View {
+            id: i.to_string(), goal: "Build".into(), done_when: vec![], state,
+            started: 0, ended: Some(latest), tries: 1, report: None,
+            undone: None, can_undo: false, no_undo: None,
+        }).collect(),
+    };
+    let mut out = CatchUp::default();
+    out.chats.push(Chat { commands: 1, failed_total: 1, failed: vec!["npm test".into()], ..chat(1, &[]) });
+    out.chats.push(Chat { commands: 1, cut_off: vec!["build".into()], ..chat(2, &[]) });
+    out.chats.push(chat(3, &[State::Finished, State::Gaps]));
+    out.chats.push(Chat { errors: 1, ..chat(4, &[]) });
+    out.chats.extend((0..MAX_CHATS).map(|i| chat(5 + i as u64, &[State::Finished])));
+    out.chats.push(chat(100, &[]));
+
+    select_chats(&mut out);
+
+    assert_eq!((out.chats.len(), out.more), (MAX_CHATS, 5));
+    let times: Vec<_> = out.chats.iter().map(|c| c.latest).collect();
+    assert_eq!(&times[..4], &[2, 1, 4, 3], "command problems first, then warnings, newest in each group");
+    assert_eq!(times[4], 4 + MAX_CHATS as u64, "the newest finished mission precedes ordinary replies");
+    assert_eq!(times.last(), Some(&9), "the four oldest successes made room for unresolved work");
+}

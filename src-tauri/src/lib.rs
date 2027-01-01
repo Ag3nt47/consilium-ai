@@ -15,6 +15,9 @@ mod api_stream;
 mod apiagent;
 mod attach;
 mod aurelia_scene;
+mod aurelia_wire;
+#[doc(hidden)]
+pub use aurelia_wire::serve_aurelia_provider_stdio;
 mod autocontinue;
 mod completion_audit;
 mod computer_control;
@@ -2526,6 +2529,24 @@ async fn scout_local_models(state: State<'_, AppState>, base_url: Option<String>
     local_scout::scan(base_url.as_deref(), &members).await
 }
 
+/// A folder can only come from the desktop picker, never from an AI or a webview argument.
+#[tauri::command]
+async fn scout_model_folder(window: tauri::Webview) -> Result<Option<local_scout::folder::Report>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    if window.label() != "main" {
+        return Err("Choose a model folder from the main Consilium window.".into());
+    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    window.app_handle().dialog().file().set_title("Choose a local LM Studio or llama.cpp model folder")
+        .pick_folder(move |selected| { let _ = send.send(selected); });
+    let Some(selected) = receive.await.map_err(|_| "The folder chooser closed.")? else { return Ok(None) };
+    let folder = selected.into_path().map_err(|_| "Choose a local model folder.")?;
+    ui_request::blocking(move || {
+        let total_mb = pressure::sample().total_memory_mb;
+        local_scout::folder::scan(&folder, total_mb).map(Some)
+    }).await
+}
+
 #[tauri::command]
 async fn pinned_local_models() -> Result<Vec<local_scout::Pin>, String> {
     ui_request::blocking(move || {
@@ -4400,6 +4421,7 @@ pub fn run() {
             probe_strata,
             import_ollama_model,
             scout_local_models,
+            scout_model_folder,
             archived_models,
             pinned_local_models,
             archive_model,

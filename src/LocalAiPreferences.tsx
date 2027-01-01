@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from "react";
-import { api, type AgentInfo, type ScoutCandidate, type ScoutReport } from "./api";
+import { api, IN_APP, type ModelFolderReport, type AgentInfo, type ScoutCandidate, type ScoutReport } from "./api";
 import { blueModel } from "./blue-models.mjs";
 import { hiveCapacity } from "./hive-fit.mjs";
 import { wrappedFocusIndex } from "./feature-request.mjs";
@@ -16,6 +16,75 @@ const FIT_LABEL: Record<ScoutCandidate["fit"], string> = {
 };
 
 const gigabytes = (mb: number) => `${(mb / 1024).toFixed(1)} GB`;
+
+/** GGUF files are memory estimates only. They never enter the runnable Ollama list. */
+function ModelFolderScout() {
+  const [report, setReport] = useState<ModelFolderReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const memory = (mb: number) => mb > 0 && mb < 102.4 ? "<0.1 GiB" : `${(mb / 1024).toFixed(1)} GiB`;
+
+  async function choose() {
+    if (busy) return;
+    setBusy(true);
+    setReport(null);
+    setMessage("");
+    try {
+      const result = await api.scoutModelFolder();
+      if (result) setReport(result);
+      else setMessage("No folder selected.");
+    } catch {
+      setMessage("Could not scan this folder. Choose a readable folder on a supported local drive without links.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="local-ai-scout" aria-label="LM Studio and llama.cpp model files">
+      <div className="local-ai-scout-head">
+        <strong>LM Studio and llama.cpp</strong>
+        <button type="button" className="btn ghost small-btn" aria-disabled={busy} onClick={() => void choose()}>
+          {busy ? "Checking…" : IN_APP ? "Choose model folder" : "Show sample folder"}
+        </button>
+      </div>
+      <p className="muted small">
+        Estimate memory from GGUF sizes and headers, up to three folders deep. The scan stays here and does not start a model or change your favorite.
+      </p>
+      {message && <p role="status" className="small">{message}</p>}
+      {report && (
+        <>
+          <div className="small" role="status">
+            {report.models.length ? `Model estimates in order of size (${report.models.length}).` : "No supported GGUF models found."}{" "}
+            {report.budget_mb === null ? "RAM could not be measured." : `RAM budget after system reserve is ${memory(report.budget_mb)}.`}{" "}
+            {report.limited && "Partial scan. Choose a smaller folder to check more files. "}
+            {report.incomplete_sets > 0 && `Incomplete or conflicting shard sets skipped (${report.incomplete_sets}). `}
+            {report.skipped > 0 && `Other files or folders skipped (${report.skipped}).`}
+          </div>
+          {report.models.length > 0 && (
+            <ol className="local-ai-scout-list" tabIndex={0} aria-label="GGUF memory estimates">
+              {report.models.map((model, i) => (
+                <li className={`local-ai-scout-row fit-${model.fit ?? "unknown"}`} key={i}>
+                  <span className="local-ai-scout-name">
+                    <bdi>{model.name}</bdi>
+                    <small className="local-ai-scout-fit">{model.fit ? FIT_LABEL[model.fit] : "Fit unknown"}</small>
+                  </span>
+                  <small className="muted local-ai-scout-why">
+                    {model.files === 1 ? "1 file" : `${model.files} shards`} · {memory(model.size_mb)} on disk · about {memory(model.needs_mb)} to run
+                  </small>
+                </li>
+              ))}
+            </ol>
+          )}
+          <p className="muted small">
+            System RAM only. Actual memory depends on context and GPU use. File integrity, chat support and runner compatibility are unverified.
+          </p>
+          <button type="button" className="link" onClick={() => setReport(null)}>Clear folder results</button>
+        </>
+      )}
+    </section>
+  );
+}
 
 const RAM_RESERVE_OPTIONS = [
   { mb: 768, label: "0.8 GB (default)" },
@@ -215,7 +284,7 @@ export function LocalAiPreferences({
           }
           if (event.key !== "Tab") return;
           const focusable = Array.from(
-            event.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled)"),
+            event.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex='0']"),
           );
           const next = wrappedFocusIndex(focusable.indexOf(document.activeElement as HTMLElement), focusable.length, event.shiftKey);
           if (next >= 0) {
@@ -400,6 +469,7 @@ export function LocalAiPreferences({
             </>
           )}
         </div>
+        <ModelFolderScout />
         <div className="local-ai-scout">
           <div className="local-ai-scout-head">
             <strong>Practice run</strong>

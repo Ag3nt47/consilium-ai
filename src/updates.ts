@@ -6,7 +6,7 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { OS } from "./platform";
 import { api } from "./api";
-import { checkInterval, nextCheckDelay, recordExpected } from "./update-schedule.mjs";
+import { checkInterval, nextCheckDelay, rateLimitRemaining, rateLimitUntil, recordExpected } from "./update-schedule.mjs";
 import { validRepository } from "./update-repository.mjs";
 
 export let RELEASES_URL = "";
@@ -17,6 +17,8 @@ interface Source {
   releases: string;
   key: string;
   requests: Set<AbortController>;
+  memory?: { cache: Cache; unsaved: boolean };
+  check?: { force: boolean; promise: Promise<UpdateInfo | null>; finish: () => void };
 }
 
 let source: Source | null = null;
@@ -31,6 +33,7 @@ export function setUpdateRepository(repo: string | null): void {
     repo: next, releases: RELEASES_URL, key: `consilium.updates.v2.${OS}.${next.toLowerCase()}`, requests: new Set(),
   } : null;
   queuedStage = null;
+  old?.check?.finish();
   for (const controller of old?.requests ?? []) controller.abort();
   staging?.finish();
 }
@@ -59,6 +62,7 @@ interface Cache {
   expected?: string;
   /** Written by earlier builds; always cleared now. */
   expectedSince?: number;
+  retryNotBefore?: number;
 }
 
 interface ReleaseAsset {
@@ -107,13 +111,14 @@ function validAsset(s: Source, version: string, asset: ReleaseAsset, linuxPackag
     && releasePath(s, asset.url, `/download/${version}/${asset.name}`);
 }
 
-function readCache(s: Source | null): Cache {
-  const empty = { lastCheck: 0 };
-  if (!s) return empty;
+function parseCache(s: Source, text: string): Cache {
+  const empty: Cache = { lastCheck: 0 };
+  if (!text) return empty;
   try {
-    const cache = JSON.parse(localStorage.getItem(s.key) || "") as Cache;
+    const cache = JSON.parse(text) as Cache;
     if (!Number.isSafeInteger(cache?.lastCheck)) return empty;
     const result: Cache = { lastCheck: cache.lastCheck };
+    if (rateLimitRemaining(cache)) result.retryNotBefore = cache.retryNotBefore;
     if (validVersion(cache.expected)) result.expected = cache.expected;
     const latest = cache.latest;
     if (latest) {
@@ -131,6 +136,23 @@ function readCache(s: Source | null): Cache {
   }
 }
 
+function readCache(s: Source | null): Cache {
+  if (!s) return { lastCheck: 0 };
+  const memory = s.memory;
+  try {
+    const stored = parseCache(s, localStorage.getItem(s.key) || "");
+    if (!memory) return stored;
+    // A failed write leaves the old value readable. Prefer our newer result,
+    // but still honor a longer valid cooldown recorded by another window.
+    const now = Date.now();
+    const storedWait = rateLimitRemaining(stored, now);
+    if (rateLimitRemaining(memory.cache, now) > storedWait || (memory.unsaved && !storedWait)) return memory.cache;
+    return stored;
+  } catch {
+    return memory?.cache ?? { lastCheck: 0 };
+  }
+}
+
 /** The version on main whose release is still being built, if the last check found one. */
 export function expectedRelease(): string | null {
   return readCache(source).expected || null;
@@ -142,10 +164,15 @@ export function nextUpdateCheckDelay(): number {
 
 function writeCache(s: Source, c: Cache) {
   if (s !== source) return;
+  // The fallback belongs to this verified source only and passes through the
+  // same version, installer URL, digest and ETag validation as disk metadata.
+  const text = JSON.stringify(c);
+  const cache = parseCache(s, text);
   try {
-    localStorage.setItem(s.key, JSON.stringify(c));
+    localStorage.setItem(s.key, text);
+    s.memory = { cache, unsaved: false };
   } catch {
-    /* storage unavailable: just check again next time */
+    s.memory = { cache, unsaved: true };
   }
 }
 
@@ -232,20 +259,71 @@ export async function checkForUpdate(force = false, hooks: UpdateCheckHooks = {}
     if (force) throw new Error("Could not verify your update repository. Check the signed-in GitHub account in Settings → Updates.");
     return null;
   }
+  // A scheduled check, a peer request and a manual check can overlap. Only one
+  // network check may write this repository's metadata at a time. Calls with the
+  // same error/reporting policy share it. A manual check that followed an automatic
+  // one still reports an unpublished version or a GitHub error explicitly.
+  while (s.check) {
+    const pending = s.check;
+    if (pending.force === force) return pending.promise;
+    await pending.promise.catch(() => null);
+    if (s !== source) return null;
+    const stillVerified = await api.getUpdateRepository().catch(() => null);
+    if (s !== source) return null;
+    if (stillVerified !== s.repo) {
+      if (force) throw new Error("Could not verify your update repository. Check the signed-in GitHub account in Settings → Updates.");
+      return null;
+    }
+  }
   const cache = readCache(s);
+  const cooldown = rateLimitRemaining(cache);
+  if (cooldown) {
+    if (force) throw rateLimitError(cooldown);
+    stageRelease(s, current, cache.latest, cache.asset, hooks);
+    return cache.latest && compareVersions(cache.latest.latest, current) > 0 ? { current, ...cache.latest } : null;
+  }
   const age = Date.now() - cache.lastCheck;
   const fresh = age >= 0 && age < checkInterval(cache);
   if (!force && !onStartup && fresh) {
     stageRelease(s, current, cache.latest, cache.asset, hooks);
     return cache.latest && compareVersions(cache.latest.latest, current) > 0 ? { current, ...cache.latest } : null;
   }
-  hooks.onChecking?.(true);
-  try {
-    const result = await askGitHub(s, force, current, cache, hooks);
-    return s === source ? result : null;
-  } finally {
+  // Publish the shared promise before running callbacks (which can synchronously
+  // trigger another check). A source change isolates old callers and aborts fetches.
+  let announced = false;
+  const finish = () => {
+    if (!announced) return;
+    announced = false;
     hooks.onChecking?.(false);
+  };
+  const promise = Promise.resolve().then(async () => {
+    if (s !== source) return null;
+    announced = true;
+    hooks.onChecking?.(true);
+    try {
+      const result = await askGitHub(s, force, current, cache, hooks);
+      return s === source ? result : null;
+    } finally {
+      finish();
+    }
+  }).finally(() => {
+    if (s.check?.promise === promise) s.check = undefined;
+  });
+  s.check = { force, promise, finish };
+  return promise;
+}
+
+function rateLimitError(wait: number): Error {
+  return new Error(`GitHub has limited update checks. Try again in about ${Math.max(1, Math.ceil(wait / 60_000))} minute(s).`);
+}
+
+function rateLimitResponse(s: Source, res: Response): number | undefined {
+  const now = Date.now();
+  const retryNotBefore = rateLimitUntil(res.status, res.headers, now);
+  if (retryNotBefore !== undefined) {
+    writeCache(s, { ...readCache(s), lastCheck: now, retryNotBefore });
   }
+  return retryNotBefore;
 }
 
 /** Asks GitHub for the newest release, starts its download when it is newer, and reports it. */
@@ -263,8 +341,16 @@ async function askGitHub(s: Source, force: boolean, current: string, cache: Cach
       headers, signal: controller.signal, redirect: "error", credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store",
     });
     if (s !== source) return null;
+    const limitedUntil = rateLimitResponse(s, res);
+    if (limitedUntil !== undefined) {
+      if (force) throw rateLimitError(limitedUntil - Date.now());
+      // The current cached installer is still bound to the verified source.
+      // Do not spend another request on package.json during the cooldown.
+      stageRelease(s, current, cache.latest, cache.asset, hooks);
+      return cache.latest && compareVersions(cache.latest.latest, current) > 0 ? { current, ...cache.latest } : null;
+    }
     if (res.status === 304 && cache.latest) {
-      writeCache(s, { ...cache, lastCheck: Date.now() });
+      writeCache(s, { ...cache, lastCheck: Date.now(), retryNotBefore: undefined });
     } else if (res.ok) {
       const r = await res.json();
       if (s !== source) return null;
@@ -278,7 +364,7 @@ async function askGitHub(s: Source, force: boolean, current: string, cache: Cach
       const pkg = OS === "linux" ? await api.linuxPackageKind().catch(() => null) : null;
       if (s !== source) return null;
       const asset = Array.isArray(r.assets) ? releaseAsset(s, latest.latest, r.assets, pkg) : undefined;
-      writeCache(s, { ...cache, lastCheck: Date.now(), etag: res.headers.get("ETag") || undefined, latest, asset });
+      writeCache(s, { ...cache, lastCheck: Date.now(), retryNotBefore: undefined, etag: res.headers.get("ETag") || undefined, latest, asset });
     } else {
       // Keep rate-limit and missing-release checks on schedule. Retry server failures on reconnect.
       if (res.status < 500) writeCache(s, { ...cache, lastCheck: Date.now() });
@@ -303,6 +389,8 @@ async function askGitHub(s: Source, force: boolean, current: string, cache: Cach
   // reports it, marked unreleased, so "up to date" is never claimed while GitHub has something newer.
   const main = await mainVersion(s);
   if (s !== source) return null;
+  const mainCooldown = rateLimitRemaining(readCache(s));
+  if (mainCooldown && force) throw rateLimitError(mainCooldown);
   const pending = main && compareVersions(main, current) > 0 &&
     (!c.latest || compareVersions(main, c.latest.latest) > 0) ? main : undefined;
   if (main !== null) writeCache(s, { ...readCache(s), ...recordExpected(pending) });
@@ -321,7 +409,7 @@ async function mainVersion(s: Source): Promise<string | null> {
       headers: { Accept: "application/vnd.github.raw+json" },
       signal: controller.signal, redirect: "error", credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store",
     });
-    if (!res.ok || s !== source) return null;
+    if (s !== source || rateLimitResponse(s, res) !== undefined || !res.ok) return null;
     const version = (await res.json()).version;
     return s === source && validVersion(version) ? version : null;
   } catch {

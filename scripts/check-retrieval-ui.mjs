@@ -89,7 +89,10 @@ const checks = {
     await turnOn(page, "library_linked");
     await page.getByRole("tab", { name: "Compare copies" }).click();
     await page.getByRole("button", { name: "Compare" }).click();
-    await page.getByText("408 files are the same, 2 differ, 1 is only here, 1 is only there.").waitFor();
+    await page.getByText("407 text matches after normalizing whitespace, 3 differ, 1 is only here, 1 is only there.").waitFor();
+    await page.getByText("412 indexed paths across both copies. Showing 5 of 5 differences.").waitFor();
+    await page.getByText("Different, equal or missing timestamps").waitFor();
+    await page.getByText("docs/checklist.md", { exact: true }).waitFor();
     await shoot(page, `library-copies-${theme}`);
     await page.getByRole("tab", { name: "Search" }).click();
     await page.getByRole("switch", { name: "Ask linked computers too" }).click();

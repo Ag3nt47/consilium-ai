@@ -11,7 +11,7 @@
 // arrivals, following and the working indicators under load; `window.__consiliumDemo` delivers
 // one message, turn, activity update or draft on request.
 // Nothing here touches the network or real conversations.
-import type { AgentActivity, AgentDraft, AgentInfo, ChatEvent, Conversation, Council, LocalWorkLogView, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import type { AgentActivity, AgentDraft, AgentInfo, ChatEvent, Conversation, Council, LocalWorkLogView, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ModelFolderReport, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 import type { HarnessView } from "./app-harness.mjs";
 import type { McpCallStatus, McpCallView, McpDraft, McpServer, McpView } from "./mcp.mjs";
 import type { WaitingItem } from "./approval-inbox.mjs";
@@ -1662,6 +1662,13 @@ export const demoApi = {
   importOllamaModel: async () => "llama",
   archivedModels: async () => [],
   pickModelDrive: async () => null,
+  scoutModelFolder: async (): Promise<ModelFolderReport> => ({
+    budget_mb: 12288, incomplete_sets: 1, skipped: 0, limited: false,
+    models: [
+      { name: "Sample-Chat-Q4", files: 1, size_mb: 4096, needs_mb: 5734, fit: "comfortable" },
+      { name: "Sample-Large-Q8", files: 2, size_mb: 14336, needs_mb: 17510, fit: "too_big" },
+    ],
+  }),
   scoutLocalModels: async (): Promise<ScoutReport> => ({
     machine: { total_memory_mb: 16384, available_memory_mb: 9200, cores: 8 },
     budget_mb: 13108,

@@ -56,7 +56,20 @@ const PANELS = [
   },
   {
     param: "clearup", shows: ["Your folders, your other branches"],
-    steps: [["asked", async (panel) => { for (const text of ["Everything in it is on a branch", "It holds changes that were never committed."]) await panel.getByText(text).waitFor(); await panel.getByRole("checkbox").first().check(); await panel.getByRole("button", { name: "Delete the chosen" }).click(); await panel.getByText("Nothing is deleted before you approve it.").waitFor(); }]],
+    steps: [["asked", async (panel) => {
+      for (const text of ["Everything in it is on a branch", "It holds changes that were never committed."]) await panel.getByText(text).waitFor();
+      const pick = panel.getByRole("checkbox").first();
+      const remove = panel.getByRole("button", { name: "Delete the chosen" });
+      await pick.check();
+      await panel.getByText(/1 selected.*412 MB/).waitFor();
+      await panel.getByRole("button", { name: "Look again" }).click();
+      await panel.getByText(/1 selected/).waitFor({ state: "hidden" });
+      assert.equal(await pick.isChecked(), false);
+      assert.equal(await remove.isDisabled(), true);
+      await pick.check();
+      await remove.click();
+      await panel.getByText("Nothing is deleted before you approve it.").waitFor();
+    }]],
   },
   {
     param: "handoffs", shows: ["Hand over unfinished work", "Met", "Points met"],

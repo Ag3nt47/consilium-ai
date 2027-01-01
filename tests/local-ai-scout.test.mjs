@@ -38,3 +38,19 @@ test("the Local AIs dialog can scan installed models and make the best one the f
     assert.match(lib, new RegExp(`^\\s+${command},$`, "m"));
   }
 });
+
+test("loose GGUF files come only from the main window's picker and stay out of automatic backup", () => {
+  const ui = read("src/LocalAiPreferences.tsx");
+  const lib = read("src-tauri/src/lib.rs");
+  const command = lib.match(/async fn scout_model_folder\(window: tauri::Webview\)[\s\S]*?^\}/m)?.[0] ?? "";
+  assert.match(command, /window\.label\(\) != "main"/);
+  assert.match(command, /\.pick_folder\(/);
+  assert.match(command, /local_scout::folder::scan/);
+  assert.match(lib, /^\s+scout_model_folder,$/m);
+  assert.match(read("src/api.ts"), /scoutModelFolder: \(\) => invoke<ModelFolderReport \| null>\("scout_model_folder"\)/);
+  assert.match(read("src/demo.ts"), /scoutModelFolder: async/);
+  const panel = ui.match(/function ModelFolderScout\(\) \{[\s\S]*?^\}/m)?.[0] ?? "";
+  assert.match(ui, /<ModelFolderScout \/>/);
+  assert.deepEqual([...panel.matchAll(/\bapi\.(\w+)/g)].map((item) => item[1]), ["scoutModelFolder"]);
+  assert.doesNotMatch(panel, /onAdopt|onSave|onMove|localStorage/);
+});

@@ -25,6 +25,8 @@
 
 import SCHEMA from "./aurelia-scene-schema.mjs";
 import { closedFences } from "./genui.mjs";
+import { orderConversationEvents } from "./conversation-events.mjs";
+import { replyRecipient } from "./widget-reply.mjs";
 
 export const SCENE_PROTOCOL = "aurelia.scene/1";
 export const SCENE_LANGUAGES = new Set(["scene", "aurelia-scene"]);
@@ -365,6 +367,20 @@ function sceneFences(event) {
 export function indexScenes(events) {
   const stories = new Map();
   for (const event of events.slice(-NEWEST_EVENTS)) {
+    if (event.kind === "message" && event.sender === "human") {
+      // A saved answer survives another Show, a reconnect or a restart. Quotes
+      // and command output are not choices.
+      const text = event.text?.trim() ?? "";
+      const choice = text.startsWith(SCENE_ACTION_PREFIX) && !text.includes("\n") && readSceneActionLine(text);
+      if (choice) {
+        const deck = stories.get(choice.storyline_id)?.windows.get(choice.window);
+        if (deck?.origin && deck.rows.some(row => row.key === choice.action_id)) {
+          const { recipient } = JSON.parse(text.slice(SCENE_ACTION_PREFIX.length));
+          const source = deck.origin.sourceEvent?.split("/")[1] ?? deck.origin.eventId;
+          if (!recipient || (recipient.agent === deck.origin.sender && recipient.event === source)) deck.answered = true;
+        }
+      }
+    }
     for (const fence of sceneFences(event)) {
       const parsed = parseScene(fence.code);
       if (!parsed.ok) continue;
@@ -377,7 +393,22 @@ export function indexScenes(events) {
           const story = known && !known.resolved ? known : { id, title: "", windows: new Map(), resolved: null, author: event.sender, eventId: event.id, at: event.ts };
           story.author = event.sender;
           if (message.title || !story.title) story.title = scene.title;
-          for (const window of scene.windows) story.windows.set(window.id, window);
+          // A different AI may add another window to this storyline. An existing
+          // deck still belongs to the message that actually supplied its choices.
+          scene.windows.forEach((window, i) => {
+            if (window.component === "action_deck") {
+              const raw = message.windows[i];
+              const previous = story.windows.get(window.id)?.origin;
+              window.origin = {
+                eventId: event.id, sender: event.sender, conversation: event.conversation,
+                via: event.via ?? undefined, sourceEvent: event.source_event ?? undefined,
+                version: raw.version ?? null, source: JSON.stringify(raw),
+                ambiguous: !!previous && (previous.ambiguous || previous.sender !== event.sender
+                  || previous.sourceEvent?.split("/")[0] !== event.source_event?.split("/")[0]),
+              };
+            }
+            story.windows.set(window.id, window);
+          });
           stories.set(id, story);
         } else if (message.type === "SCENE_RESOLVE" && stories.has(id)) {
           const story = stories.get(id);
@@ -402,7 +433,7 @@ export function pendingScenes(events, { now, sent, freshMs = FRESH_MS }) {
       const key = `${event.id}#${index}`;
       if (sent.has(key)) return;
       const parsed = parseScene(fence.code);
-      if (parsed.ok) out.push({ key, author: event.sender, messages: parsed.messages });
+      if (parsed.ok) out.push({ key, eventId: event.id, author: event.sender, messages: parsed.messages });
     });
   }
   return out;
@@ -487,8 +518,33 @@ export function actionFromAurelia(message, conversation, stories) {
   const id = fromWire(read.storyline_id, conversation);
   const story = id === null ? undefined : stories.get(id);
   const window = story?.windows.get(read.source_window);
-  if (!story || !window || window.component !== "action_deck") return null;
+  if (!story || story.resolved || !window?.origin || window.component !== "action_deck") return null;
+  if (window.origin.version !== null && window.origin.version !== read.version) return null;
   const row = window.rows.find((item) => item.key === read.action_id);
   if (!row) return null;
-  return { author: story.author, line: sceneActionLine({ storyline_id: id, window: window.id, action_id: read.action_id, label: row.name }) };
+  return { author: window.origin.sender, origin: window.origin, line: sceneActionLine({ storyline_id: id, window: window.id, action_id: read.action_id, label: row.name }) };
+}
+
+/** Recheck the exact deck handed to Aurelia before sending a human choice. */
+export async function sceneReply(api, conversation, choice, ready) {
+  const { origin } = choice;
+  const picked = readSceneActionLine(choice.line);
+  if (!picked || !origin || origin.ambiguous) throw new Error("The original scene author cannot be verified");
+  const recipient = await replyRecipient(api, conversation, origin, ready);
+  if (!recipient) throw new Error("The AI that posted these choices is unavailable. Check the council and linked computers");
+  const events = orderConversationEvents(await api.load(conversation));
+  const story = indexScenes(events).get(picked.storyline_id);
+  const deck = story?.windows.get(picked.window);
+  const current = deck?.origin;
+  if (!current || story.resolved || current.ambiguous || current.conversation !== conversation
+    || current.eventId !== origin.eventId || current.sender !== origin.sender || current.via !== origin.via
+    || current.sourceEvent !== origin.sourceEvent || current.source !== origin.source
+    || !deck.rows.some(row => row.key === picked.action_id && row.name === picked.label)) {
+    throw new Error("The deck has changed or closed. Open the current scene in its chat");
+  }
+  if (deck.answered) throw new Error("This deck was already answered");
+  // Mentions in an AI-written label are data. Only the checked handle may route the message.
+  const body = JSON.stringify(picked).replaceAll("@", "\\u0040");
+  const line = SCENE_ACTION_PREFIX + " " + body.slice(0, -1) + ',"recipient":' + JSON.stringify(recipient) + "}";
+  return { line, to: recipient.node ? [] : [recipient.agent] };
 }

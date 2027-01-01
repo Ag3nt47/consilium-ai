@@ -40,12 +40,61 @@ export function hasTest(text, file, name) {
 
 const disabled = (item) => item.disabled || item.enabled === false;
 
+// The retained split-model report has prompt and generation rates, each with a spread.
+// Only the mean generation rate in the named row counts. A missing or ambiguous table
+// needs review, even if the same digits happen to appear elsewhere in the report.
+function matchesGenerationRates(text, { placement, baseline, value, atLeast }) {
+  if (!text || !placement || !baseline || placement === baseline) return false;
+  // Examples in code fences are not measurements. Only a matching marker at
+  // least as long as the opener can close a fence. Keep the line boundaries.
+  let fence = "";
+  const lines = text.split(/\r\n?|\n/).map((line) => {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = "";
+      return "";
+    }
+    if (marker) {
+      fence = marker;
+      return "";
+    }
+    // Preserve code indentation so an indented example cannot become a table.
+    return /^(?: {4}| {0,3}\t)/.test(line) ? line : line.trim();
+  });
+  const cells = (line) => line?.startsWith("|") && line.endsWith("|")
+    ? line.slice(1, -1).split("|").map((part) => part.trim()) : [];
+  const headings = lines.flatMap((line, i) => /^\|?\s*Placement\s*\|/.test(line) ? [i] : []);
+  if (headings.length !== 1) return false;
+  const start = headings[0];
+  const header = cells(lines[start]);
+  const rate = header.indexOf("Generation tok/s"), delta = header.indexOf("Generation vs direct");
+  if (rate < 1 || delta < 1 || new Set(header).size !== header.length) return false;
+  const separator = cells(lines[start + 1]);
+  if (separator.length !== header.length || !separator.every((part) => /^:?-{3,}:?$/.test(part))) return false;
+  const rates = new Map();
+  // Markdown allows rows without a leading pipe. A malformed or unsupported
+  // row must invalidate this table, never silently hide a conflicting rate.
+  for (let i = start + 2; i < lines.length && lines[i].includes("|"); i++) {
+    const row = cells(lines[i]);
+    const name = row[0];
+    if (!name || rates.has(name) || row.length !== header.length) return false;
+    if ((row[delta] === "baseline") !== (name === baseline)) return false;
+    const mean = /^(\d{1,9}(?:\.\d{1,6})?)\s*±\s*\d+(?:\.\d+)?$/.exec(row[rate])?.[1];
+    if (!mean || Number(mean) <= 0) return false;
+    rates.set(name, mean);
+  }
+  return rates.has(placement) && rates.has(baseline) && rates.get(placement) === value && rates.get(baseline) === atLeast;
+}
+
 export function judge(gate, root = ROOT, run = null) {
   if (disabled(gate)) return { met: false, invalid: true, why: "This gate is disabled." };
   if (gate.open) return { met: false, why: gate.open };
   if (gate.measured) {
-    const { source, value, atLeast, what } = gate.measured, text = read(root, source);
-    if (!text?.includes(value) || !text.includes(atLeast)) return { met: false, why: `The figures are not in ${source}.` };
+    const { source, value, atLeast, what } = gate.measured;
+    if (typeof source !== "string" || !source.trim()) return { met: false, invalid: true, why: "No measurement report is named." };
+    if (!matchesGenerationRates(read(root, source), gate.measured)) {
+      return { met: false, invalid: true, why: `Check the placements, baseline and generation rates in ${source}.` };
+    }
     return { met: Number(value) >= Number(atLeast), why: `Saved result of ${value} against ${atLeast} (${what}, ${source})` };
   }
   const evidence = [];

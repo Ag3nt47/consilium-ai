@@ -174,10 +174,21 @@ fn program_review(id: &str) -> String {
         Confirm the worker and its child processes have exited before retrying. If the record is incomplete or has no PID, see docs/WORKERS.md.")
 }
 
+// The worker's program lease spans an entire run. A separate short lock
+// serializes job-file changes across app sessions, including Pause and Stop,
+// which must remain available while that lease is held by a worker.
+fn lock_changes(data: &Path) -> Result<std::fs::File, String> {
+    let lock = std::fs::File::options().read(true).write(true).create(true).truncate(false)
+        .open(data.join(FOLDER).join("changes.lock")).map_err(|e| format!("Could not open the job lock: {e}"))?;
+    lock.lock().map_err(|e| format!("Could not lock job changes: {e}"))?;
+    Ok(lock)
+}
+
 fn remove_idle(data: &Path, id: &str) -> Result<(), String> {
     let path = path_of(data, id)?;
     let lease = program::Lease::take(&path)?.ok_or("Stop the job first.")?;
     lease.recover().map_err(|_| program_review(id))?;
+    let _changes = lock_changes(data)?;
     std::fs::remove_file(&path).map_err(|_| "There is no such job.")?;
     let _ = std::fs::remove_file(path.with_extension("worker-lock"));
     Ok(())
@@ -209,9 +220,11 @@ fn all(data: &Path) -> (Vec<Job>, usize) {
 /// Changes one job. Nothing is written when `work` refuses.
 fn change<T>(engine: &Engine, id: &str, work: impl FnOnce(&mut Job) -> Result<T, String>) -> Result<T, String> {
     let _one = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let changes = lock_changes(&engine.data)?;
     let mut job = load(&engine.data, id)?;
     let result = work(&mut job)?;
     save(&engine.data, &job)?;
+    drop(changes);
     engine.ui.signal("workers/changed", &json!({ "id": id }));
     Ok(result)
 }
@@ -683,8 +696,16 @@ pub enum Act {
     Delete,
 }
 
+// Bind the panel's answer to the exact saved job, including the project,
+// question, attempts and earlier results. The UI only echoes a revision.
+fn checkpoint(job: &Job) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !matches!(job.status, Status::Paused | Status::NeedsYou) { return None; }
+    Some(crate::watchdog::hex_encode(&Sha256::digest(serde_json::to_vec(job).ok()?)))
+}
+
 /// `answer` is what the person adds when a job goes on, for a step that asked for something.
-fn act(engine: &Arc<Engine>, id: &str, what: Act, answer: &str) -> Result<(), String> {
+fn act_at_checkpoint(engine: &Arc<Engine>, id: &str, what: Act, answer: &str, expected: Option<&str>) -> Result<(), String> {
     let path = path_of(&engine.data, id)?;
     if what == Act::Delete {
         if running().contains_key(&path) { return Err("Stop the job first.".into()); }
@@ -693,6 +714,11 @@ fn act(engine: &Arc<Engine>, id: &str, what: Act, answer: &str) -> Result<(), St
         engine.ui.signal("workers/changed", &json!({ "id": id }));
         return Ok(());
     }
+    // An attempt may still be finishing in a different session, invisible
+    // to this process's heartbeat. Never wait on it or mutate its next step.
+    let _lease = if what == Act::GoOn {
+        Some(program::Lease::take(&path)?.ok_or("The previous worker is still finishing. Check the job again.")?)
+    } else { None };
     change(engine, id, |job| {
         if job.finished() { return Err("This job has ended.".into()); }
         match what {
@@ -701,6 +727,9 @@ fn act(engine: &Arc<Engine>, id: &str, what: Act, answer: &str) -> Result<(), St
             Act::GoOn => {
                 if !crate::features::is_on(&engine.data, SWITCH) { return Err("Turn workers on first.".into()); }
                 if !matches!(job.status, Status::Paused | Status::NeedsYou) { return Err("It is already going on.".into()); }
+                if expected.is_none() || checkpoint(job).as_deref() != expected {
+                    return Err("The job changed. Check the current step before continuing.".into());
+                }
                 if let Some(at) = job.next() {
                     let step = &mut job.steps[at];
                     step.counted = 0;
@@ -726,6 +755,7 @@ fn act(engine: &Arc<Engine>, id: &str, what: Act, answer: &str) -> Result<(), St
 pub struct Shown {
     #[serde(flatten)]
     job: Job,
+    checkpoint: Option<String>,
     /// The last sign of life, while it runs.
     beat_at: Option<u64>,
     doing: Option<String>,
@@ -751,10 +781,12 @@ pub struct View {
 
 fn view(engine: &Arc<Engine>) -> View {
     let (jobs, damaged) = all(&engine.data);
-    let now_running = running();
     let jobs = jobs.into_iter().map(|job| {
+        let checkpoint = checkpoint(&job);
+        let now_running = running();
         let one = path_of(&engine.data, &job.id).ok().and_then(|path| now_running.get(&path));
         Shown {
+            checkpoint,
             beat_at: one.map(|one| one.beat.load(Ordering::SeqCst)),
             doing: one.map(|one| one.doing.lock().unwrap_or_else(|e| e.into_inner()).clone()).filter(|words| !words.is_empty()),
             job,
@@ -780,9 +812,13 @@ pub async fn workers_start(state: tauri::State<'_, crate::AppState>, job: Wanted
 }
 
 #[tauri::command]
-pub async fn workers_act(state: tauri::State<'_, crate::AppState>, id: String, act: Act, answer: Option<String>) -> Result<(), String> {
+pub async fn workers_act(state: tauri::State<'_, crate::AppState>, id: String, act: Act, answer: Option<String>, checkpoint: Option<String>) -> Result<(), String> {
     let engine = state.engine.clone();
-    crate::ui_request::blocking(move || { self::act(&engine, &id, act, answer.as_deref().unwrap_or(""))?; if act == Act::GoOn { step(&engine, false); } Ok(()) }).await
+    crate::ui_request::blocking(move || {
+        act_at_checkpoint(&engine, &id, act, answer.as_deref().unwrap_or(""), checkpoint.as_deref())?;
+        if act == Act::GoOn { step(&engine, false); }
+        Ok(())
+    }).await
 }
 
 #[cfg(test)]

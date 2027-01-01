@@ -2,7 +2,7 @@
   "local-preflight": {
     "summary": "Check a selected file scope before escalating an edit.",
     "command": "node scripts/local-preflight.mjs <file>",
-    "guidance": "Run from the Git worktree with up to 16 files. In an isolated worktree, use --changed to discover changed source files automatically. This checks patch whitespace and syntax: JavaScript and TypeScript with a parser, Go, PHP, Ruby, Python and shell with their own program when it is installed, other languages by their brackets and quotes. Include the short failure diagnostic in your handoff."
+    "guidance": "Run from the Git worktree with up to 16 files. In an isolated worktree, use --changed for pending source edits or --since <full-commit> with the task’s starting commit to include committed changes too. This checks patch whitespace and syntax: JavaScript and TypeScript with a parser, Go, PHP, Ruby, Python and shell with their own program when it is installed, other languages by their brackets and quotes. Include the short failure diagnostic in your handoff."
   },
   "typescript-feedback": {
     "summary": "Find JavaScript and TypeScript errors separately from IDE hints.",

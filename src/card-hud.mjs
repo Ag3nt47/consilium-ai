@@ -159,6 +159,8 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
         if (newest <= entry.version || newest === entry.behind) continue;
         const source = index.sources.get(`${entry.id}@${newest}`);
         const parsed = source === undefined ? { ok: false, error: "its source is not in the newest messages." } : parseWidget(source);
+        // An action is for the exact message shown, even when a later card reuses its ID and version.
+        if (parsed.ok) parsed.widget.origin = { eventId: index.latest.get(entry.id).eventId, source };
         forgetFocus(entry);
         const sent = parsed.ok ? hand(conversation, parsed.widget) : { ok: false, reason: parsed.error };
         if (sent.ok) {

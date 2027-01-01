@@ -36,10 +36,17 @@ On the command line:
 node scripts/symbol-map.mjs <file> --filter <name>     declarations and their lines, in 17 languages
 node scripts/symbol-edit.mjs <file> <name>             prints one declaration and its mark
 node scripts/symbol-edit.mjs <file> <name> --mark <mark> --with <file>
-node scripts/local-preflight.mjs --changed             syntax of every changed file
+node scripts/local-preflight.mjs --changed             changed sources since HEAD
+node scripts/local-preflight.mjs --json --since <full-commit>
 ```
 
 `symbol-edit` changes the file only when the declaration is still the one that was read and the result parses.
+
+### Check an entire task in a Git worktree
+
+Record `git rev-parse HEAD` when work starts. Pass that full commit ID to `--since` from the same worktree to check the final source changes, including edits already committed by the AI and new files Git would track. A change reverted before the check drops out. The report names the base and current commits, so a reviewer can tell which history was checked. Missing or unrelated commits, unresolved merges and a change of HEAD during the check stop the report with exit code 2.
+
+The same 16-source limit and generated-file exclusions apply as for `--changed`. The check reads the current files, including unstaged edits. Pause edits while checking because the files are not locked. A passing check covers whitespace and supported syntax only. The local Git fixture in `tests/local-preflight.test.mjs` checks a committed syntax fault alongside pending edits and verifies the index stays untouched.
 
 ## How AIs hand work over
 
@@ -47,7 +54,7 @@ Control Room → **Hand-off check** (`?handoffs=1`) asks one AI four fixed, made
 
 ## Clearing up
 
-Control Room → **Clear up after finished work** (`?clearup=1`) lists copies and `consilium/` branches that no job needs. A copy can go only when every commit in it is on a branch of the project and nothing in it is uncommitted. One that holds a file Git ignores, such as `.env`, stays too, unless it is in a folder that a build or a test makes again (`node_modules`, `target`, `dist` and the like). A branch can go only when all its commits are in the current one. The rest is shown with the reason it stays. You approve each piece by name, and each is proven again just before it goes.
+Control Room → **Clear up after finished work** (`?clearup=1`) lists copies and `consilium/` branches that no job needs. A copy can go only when every commit in it is on a branch of the project and nothing in it is uncommitted. Ignored files keep a copy unless they are in a known build or test folder. Inside those folders Consilium looks for private files, databases and nested repositories. It leaves the copy alone if inspection fails or reaches its limit of 60,000 entries or two seconds per generated folder. Extra settings in the job's Cargo folder also stop cleanup. A branch can go only when all its commits are in the current one. The rest is shown with the reason it stays. The selection shows an estimated size. **Look again** clears it. The approval binds each name to the project and commit you reviewed. A changed revision requires a fresh selection.
 
 ## What the engine spends its time on
 

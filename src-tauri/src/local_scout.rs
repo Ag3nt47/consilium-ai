@@ -12,6 +12,8 @@
 //! which shares the computer's memory. Other cards are not measured, so with one of those a
 //! bigger model than the one it picks may also run well.
 
+pub(crate) mod folder;
+
 use crate::customai::LocalModel;
 use crate::ollama::OllamaTagModel;
 use serde::Serialize;
@@ -109,6 +111,14 @@ fn graphics() -> (u64, bool) {
     })
 }
 
+fn system_budget_mb(total_mb: u64) -> u64 {
+    total_mb.saturating_sub(RESERVE_MB.max(total_mb / 5))
+}
+
+fn memory_needed_mb(size_mb: u64) -> u64 {
+    (size_mb as f64 * RUNTIME_FACTOR) as u64 + CONTEXT_MB
+}
+
 impl Machine {
     pub fn sample() -> Machine {
         let pressure = crate::pressure::sample();
@@ -135,7 +145,7 @@ impl Machine {
 
     /// The most memory a model should take here.
     pub fn budget_mb(&self) -> u64 {
-        self.total_memory_mb.saturating_sub(RESERVE_MB.max(self.total_memory_mb / 5))
+        system_budget_mb(self.total_memory_mb)
     }
 }
 
@@ -248,7 +258,7 @@ fn low_precision(model: &OllamaTagModel) -> bool {
 
 fn candidate(model: &OllamaTagModel, machine: &Machine, council: &[LocalModel], members: &[String]) -> Candidate {
     let size_mb = model.size / (1024 * 1024);
-    let needs_mb = (size_mb as f64 * RUNTIME_FACTOR) as u64 + CONTEXT_MB;
+    let needs_mb = memory_needed_mb(size_mb);
     let budget = machine.budget_mb();
     let parameters_b = parameters(model);
     let coder = is_coder(&model.name);

@@ -527,11 +527,15 @@ typed out, then its contents filling in, with chart lines drawing themselves.
 
 ## Actions
 
-A click never changes anything by itself. It is delivered to the AI that drew the card as one
-line in a message from you:
+A click never changes anything by itself. An answer is a message in the card’s original
+conversation. Only the AI that posted the card is asked to respond. As with other messages,
+the answer stays in the chat history and can sync to linked computers. The recipient records
+the original message and AI. A linked AI also has its computer’s node ID and qualified handle.
+If the AI is unavailable or the card has changed, the card explains why the reply stopped.
+An explicit **Ask for a change** still goes to the AIs selected in the message box.
 
 ```
-WIDGET-ACTION: {"action":"approve_once","payload":{},"version":1,"widget_id":"deploy-gate"}
+WIDGET-ACTION: {"action":"approve_once","payload":{},"version":1,"widget_id":"deploy-gate","recipient":{"agent":"gpt","event":"e1","handle":"@gpt","node":""}}
 ```
 
 | Type | Actions |

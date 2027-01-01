@@ -1,20 +1,25 @@
 // Drives Deconstruct, the Skill vault, Tool wrappers, the Agent Shed and the onboarding panel in a
 // real browser, in all three themes. It uses the browser demo: no engine, app data or account.
 //   node scripts/check-workshop-ui.mjs [folder for screenshots]     (needs playwright and Chromium)
-// CONSILIUM_CHECK_PORT chooses the port.
+// CONSILIUM_CHECK_PORT chooses the port. Set CONSILIUM_WORKSHOP_BUILD to a
+// completed build directory to run this against a packaged front end.
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "vite";
+import { createServer, preview } from "vite";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
 const shots = process.argv[2];
 if (shots) await mkdir(shots, { recursive: true });
 const cacheDir = await mkdtemp(join(tmpdir(), "consilium-workshop-"));
-const server = await createServer({ cacheDir, logLevel: "error", server: { host: "127.0.0.1", port: Number(process.env.CONSILIUM_CHECK_PORT) || 0, strictPort: false, hmr: false } });
-await server.listen();
+const host = { host: "127.0.0.1", port: Number(process.env.CONSILIUM_CHECK_PORT) || 0, strictPort: false };
+const built = process.env.CONSILIUM_WORKSHOP_BUILD;
+const server = built
+  ? await preview({ build: { outDir: built }, logLevel: "error", preview: host })
+  : await createServer({ cacheDir, logLevel: "error", server: { ...host, hmr: false } });
+if (!built) await server.listen();
 const base = `http://127.0.0.1:${server.httpServer.address().port}/`;
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
 const errors = [];
@@ -25,7 +30,7 @@ async function open(theme, param, width = 1280) {
   page.on("console", (message) => { if (message.type() === "error") errors.push(`${theme} ${param}: ${message.text()}`); });
   await page.goto(`${base}?theme=${theme}&scene=cards&step=99&${param}=1`);
   const panel = page.locator(".kit-dialog");
-  await panel.waitFor();
+  await panel.waitFor({ timeout: 60_000 });
   const shot = async (name) => {
     const wide = await panel.evaluate((element) => [element, ...element.querySelectorAll(".kit-dialog-body, .fields-card, .fields")].filter((part) => part.scrollWidth > part.clientWidth + 1).map((part) => part.className));
     assert.deepEqual(wide, [], `${theme} ${name}: something is wider than its place`);
@@ -192,6 +197,7 @@ try {
   console.log("The five workshop panels work in all three themes.");
 } finally {
   await browser.close();
-  await server.close();
+  if (built) server.httpServer.close();
+  else await server.close();
   await rm(cacheDir, { recursive: true, force: true });
 }

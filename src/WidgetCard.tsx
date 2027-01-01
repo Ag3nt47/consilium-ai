@@ -13,9 +13,9 @@ import { diagramPng } from "./diagram-hud.mjs";
 import { orderConversationEvents } from "./conversation-events.mjs";
 import { clock } from "./fmt";
 import {
-  CHANGE_ACTION, WIDGET_TYPES, animeSheets, chartCsv, tableCsv, createActionRouter, dashboardCells, editKey, filmCast, indexWidgets, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
+  CHANGE_ACTION, WIDGET_TYPES, animeSheets, chartCsv, tableCsv, createActionRouter, currentWidget, dashboardCells, editKey, filmCast, indexWidgets, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
   type ActionEvent, type ApprovalData, type ChartData, type DashboardData, type DiffData, type DispatchResult, type ModelData,
-  type SentAction, type TableData, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetIndex,
+  type SentAction, type TableData, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetAuthor, type WidgetIndex,
 } from "./genui.mjs";
 import type { FilmExports } from "./WidgetFilm";
 import type { ModelExports } from "./WidgetModel";
@@ -40,8 +40,8 @@ const EXTRA_BODIES = new Map(Object.entries(import.meta.glob<{ default: Componen
 // The hub: what the open conversation says about its widgets, and how an action leaves the app.
 // The app feeds it (useWidgetHub); every card reads it.
 
-/** `conversation` is the one the widget is in, when that is known; without it, the one that is open. */
-type Deliver = (event: ActionEvent, widget: Widget, author: string | undefined, conversation?: string) => unknown;
+/** The author and conversation come from the event that belongs to this card. */
+type Deliver = (event: ActionEvent, widget: Widget, author: WidgetAuthor | undefined, conversation?: string) => unknown;
 
 const EMPTY: WidgetIndex = { latest: new Map(), sent: new Map(), sources: new Map(), failed: new Map(), types: new Map(), broken: new Map() };
 let hubIndex = EMPTY;
@@ -54,18 +54,21 @@ const hubListeners = new Set<() => void>();
 const subscribeHub = (listener: () => void) => { hubListeners.add(listener); return () => { hubListeners.delete(listener); }; };
 const readHub = () => hubIndex;
 
+// A docked card and its HUD window share the same in-flight answer, even across chat switches.
+const pending = new Set<string>();
 const router = createActionRouter({
+  pending,
   index: readHub,
   deliver: (event, widget) => {
     if (!hubDeliver) throw new Error("No conversation is open.");
-    return hubDeliver(event, widget, hubIndex.latest.get(widget.id)?.sender, hubConversation ?? undefined);
+    return hubDeliver(event, widget, hubIndex.latest.get(widget.id), hubConversation ?? undefined);
   },
 });
 
 // The pinned view: one widget kept beside the chat, where new messages do not push it away.
 // A widget pins itself when it arrives. Its down arrow sends it back to its message, where it
 // then sits minimized until the pointer rests on it or a click keeps it open.
-interface Pinned { id: string; version: number; source: string; by: string; at: number }
+interface Pinned { eventId: string; id: string; version: number; source: string; by: string; at: number }
 let pinned: Pinned | null = null;
 const sentBack = new Set<string>();
 const stageListeners = new Set<() => void>();
@@ -85,7 +88,8 @@ function sendBack() {
 export function useWidgetHub(events: readonly { id: string; sender: string; kind: string; text: string; ts: number; conversation?: string }[], deliver: Deliver, nameOf?: (sender: string) => string) {
   const index = useMemo(() => indexWidgets(events), [events]);
   const conversation = events.length ? events[events.length - 1].conversation ?? null : null;
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (conversation !== hubConversation) { pin(null); sentBack.clear(); }
     hubIndex = index;
     hubConversation = conversation;
     for (const listener of hubListeners) listener();
@@ -94,7 +98,7 @@ export function useWidgetHub(events: readonly { id: string; sender: string; kind
     // A card the person put on the HUD takes its newer versions there, where it stands.
     if (conversation) cardHud.sync(conversation, index);
   }, [index, conversation]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     hubDeliver = deliver;
     if (nameOf) hubNameOf = nameOf;
     return () => { hubDeliver = null; };
@@ -102,9 +106,10 @@ export function useWidgetHub(events: readonly { id: string; sender: string; kind
 }
 
 const REFUSED: Record<Exclude<DispatchResult, { ok: true }>["reason"], string> = {
+  "missing-author": "Reply not sent. The AI that posted this card is unavailable. Check the council and linked computers, then try again.",
   "unknown-action": "This widget cannot send that.",
   "not-ready": "This widget is not ready for an answer.",
-  superseded: "A newer version of this widget is further down the chat. Answer that one.",
+  superseded: "Reply not sent. This card changed or was removed. Open the latest card in its chat.",
   answered: "This widget was already answered.",
   failed: "That could not be sent. Try again.",
 };
@@ -140,7 +145,7 @@ async function dispatchElsewhere(conversation: string, widget: Widget, action: s
   if (!deliver) return { ok: false, reason: "failed" };
   let index: WidgetIndex;
   try { index = indexWidgets(orderConversationEvents(await api.load(conversation))); } catch { return { ok: false, reason: "failed" }; }
-  const there = createActionRouter({ index: () => index, deliver: (event, card) => deliver(event, card, index.latest.get(card.id)?.sender, conversation) });
+  const there = createActionRouter({ pending, index: () => index, deliver: (event, card) => deliver(event, card, index.latest.get(card.id), conversation) });
   return there.dispatch(widget, action, payload);
 }
 
@@ -178,7 +183,7 @@ export function AwayCard({ conversation, id, index }: { conversation: string; id
   const source = newest && index.sources.get(`${id}@${newest.version}`);
   const away = useMemo(() => ({ conversation, index }), [conversation, index]);
   if (!newest || !source) return null;
-  return <Away.Provider value={away}><WidgetCard key={newest.version} source={source} by={hubNameOf(newest.sender)} at={0} cell={index.types.get(id) === "dashboard" ? undefined : ALONE} /></Away.Provider>;
+  return <Away.Provider value={away}><WidgetCard key={newest.version} source={source} eventId={newest.eventId} by={hubNameOf(newest.sender)} at={0} cell={index.types.get(id) === "dashboard" ? undefined : ALONE} /></Away.Provider>;
 }
 
 /** A card that is looked at only: one an AI is still writing, or an example. Nothing in it can be pressed or focused. */
@@ -631,7 +636,7 @@ function DashboardWidget({ data }: { data: DashboardData }) {
         {cells.map((cell) => (
           <div key={cell.widget} className="genui-cell" data-span={cell.span} data-height={cell.height}>
             {cell.state === "card"
-              ? <WidgetCard key={`${cell.widget}@${cell.version}`} source={cell.source} by={hubNameOf(cell.sender)} at={0}
+              ? <WidgetCard key={`${cell.widget}@${cell.version}`} source={cell.source} by={hubNameOf(cell.sender)} eventId={index.latest.get(cell.widget)?.eventId} at={0}
                 cell={{ holdModel: THREE_D.has(cell.type ?? "") && cell.widget !== drawnModel, drawModel: () => setAsked(cell.widget) }} />
               : <div className="genui-cell-empty" role="note" data-cell-state={cell.state}><b>{cell.widget}</b><span>{cell.reason}</span></div>}
           </div>
@@ -718,9 +723,9 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   const body = useId();
   const { note, send } = useActions(widget, by);
   const newest = index.latest.get(widget.id)?.version ?? widget.version;
-  const replaced = newest > widget.version;
+  const replaced = newest > widget.version || (!!widget.origin?.eventId && index.latest.has(widget.id) && !currentWidget(index, widget));
   const state = replaced ? "stale" : widget.state;
-  const sent = index.sent.get(`${widget.id}@${widget.version}`) ?? [];
+  const sent = replaced ? [] : index.sent.get(`${widget.id}@${widget.version}`) ?? [];
   const answer = sent.find((taken) => WIDGET_TYPES[widget.type].actions[taken.action]?.once);
   const locked = state !== "ready" && state !== "partial";
   const ExtraBody = EXTRA_BODIES.get(widget.type);
@@ -770,16 +775,16 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   const filmed = isFilm ? film : widget.type === "model" && widget.data && (widget.data as ModelData).animations.length > 0 ? model : null;
   const [recording, setRecording] = useState(false);
   const [videoSize, setVideoSize] = useState<VideoSize>("1080p");
-  const here = { id: widget.id, version: widget.version, source, by, at };
+  const here = { eventId: widget.origin?.eventId ?? "", id: widget.id, version: widget.version, source, by, at };
   // In its message, a widget that is pinned beside the chat is only a line saying so, and one
   // sent back from there is minimized until the pointer rests on it or a click keeps it open.
   // A cell of a dashboard is neither: it draws its card whether or not that card is also pinned.
-  const elsewhere = !staged && !cell && stage?.id === widget.id && stage.version === widget.version;
+  const elsewhere = !staged && !cell && stage?.id === widget.id && stage.version === widget.version && stage.eventId === here.eventId;
   // On the Aurelia HUD: offered on the newest version of a card Aurelia has a window for, and
   // only while Aurelia's bus is there. In a browser there is no bus, so there is no button.
   useSyncExternalStore(subscribeHud, readHud);
   const conversation = hubConversation;
-  const onHud = conversation && !replaced ? cardHud.status(conversation, widget.id) : OFF_HUD;
+  const onHud = conversation && !away && !replaced ? cardHud.status(conversation, widget.id) : OFF_HUD;
   const canSend = !away && !replaced && !elsewhere && !cell && aureliaLink.ready();
   const offerHud = conversation && canSend && (!onHud.on || onHud.snapshot) && cardWindow(widget).ok;
   const sendModelSnapshot = widget.type === "model" && conversation && canSend && !locked && !recording
@@ -801,7 +806,8 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   useEffect(() => {
     // An arriving widget takes the place beside the chat when it is free, or when it is a newer
     // version of the one already there. It never pushes out a different widget you are looking at.
-    if (reveal && !staged && !cell && widget.state !== "error" && (!pinned || pinned.id === widget.id)) pin(here);
+    if (reveal && !staged && !cell && widget.state !== "error"
+      && (!pinned || (pinned.id === widget.id && pinned.by === by && pinned.version < widget.version))) pin(here);
     // Only the arrival pins: `here` is rebuilt on every draw.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal, staged]);
@@ -935,7 +941,8 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
               </div>
             )}
             {staged && !locked && <ChangeBox title={widget.title} send={send} />}
-            {(note || saved || onHud.note) && <div className="genui-note" role="status">{note || saved || onHud.note}</div>}
+            {(note || saved) && <div className="genui-note" role="status">{note || saved}</div>}
+            {onHud.note && <div className="genui-note" role="status">{onHud.note}</div>}
           </div>
         )}
         <footer className="genui-foot">
@@ -972,7 +979,7 @@ export function WidgetStage() {
   if (!stage) return null;
   return (
     <aside className="genui-stage" aria-label="Pinned widget">
-      <WidgetCard key={`${stage.id}@${stage.version}`} source={stage.source} by={stage.by} at={stage.at} reveal staged />
+      <WidgetCard key={`${stage.id}@${stage.version}`} source={stage.source} eventId={stage.eventId} by={stage.by} at={stage.at} reveal staged />
     </aside>
   );
 }
@@ -982,13 +989,17 @@ export function WidgetStage() {
  * that does not, or whose drawing throws, is shown as plain text, so a bad widget never breaks
  * the chat.
  */
-export function WidgetCard({ source, by, at, reveal = false, writing = false, order = 0, staged = false, cell }: { source: string; by: string; at: number; reveal?: boolean; writing?: boolean; order?: number; staged?: boolean; cell?: InCell }) {
-  const parsed = useMemo(() => parseWidget(source), [source]);
+export function WidgetCard({ source, eventId = "", by, at, reveal = false, writing = false, order = 0, staged = false, cell }: { source: string; eventId?: string; by: string; at: number; reveal?: boolean; writing?: boolean; order?: number; staged?: boolean; cell?: InCell }) {
+  const parsed = useMemo(() => {
+    const result = parseWidget(source);
+    if (result.ok) result.widget.origin = { eventId, source };
+    return result;
+  }, [source, eventId]);
   if (!parsed.ok) return <WidgetFallback source={source} error={parsed.error} reveal={reveal} order={order} />;
   const text = <WidgetFallback source={source} error="it could not be drawn on this computer." reveal={reveal} order={order} />;
   return (
     <DrawGuard fallback={text}>
-      <WidgetShell widget={parsed.widget} source={source} by={by} at={at} reveal={reveal} writing={writing} order={order} staged={staged} cell={cell} />
+      <WidgetShell key={eventId} widget={parsed.widget} source={source} by={by} at={at} reveal={reveal} writing={writing} order={order} staged={staged} cell={cell} />
     </DrawGuard>
   );
 }
@@ -1007,7 +1018,7 @@ export function WidgetEditCard({ source, eventId, by, at, reveal = false, writin
   if (made === undefined) {
     return <WidgetFallback source={source} error={index.failed.get(key) ?? "the widget it changes is not in this conversation."} reveal={reveal} order={order} />;
   }
-  return <WidgetCard source={made} by={by} at={at} reveal={reveal} writing={writing} order={order} />;
+  return <WidgetCard source={made} by={by} eventId={eventId} at={at} reveal={reveal} writing={writing} order={order} />;
 }
 
 export function WidgetActionLine({ text }: { text: string }) {

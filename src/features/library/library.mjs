@@ -46,6 +46,16 @@ export function method(model) {
 }
 
 export function comparison({ same, differ, only_here: here, only_there: there }) {
-  if (!differ && !here && !there) return same ? `Both copies are the same: ${some(same, "file")}.` : "There are no files to compare.";
-  return [`${some(same, "file is", "files are")} the same`, differ && `${some(differ, "differs", "differ")}`, here && `${some(here, "is", "are")} only here`, there && `${some(there, "is", "are")} only there`].filter(Boolean).join(", ").concat(".");
+  if (!differ && !here && !there) return same ? `Indexed text matches after normalizing whitespace (${some(same, "file")}).` : "There are no files to compare.";
+  return [`${some(same, "text match", "text matches")} after normalizing whitespace`, differ && `${some(differ, "differs", "differ")}`, here && `${some(here, "is", "are")} only here`, there && `${some(there, "is", "are")} only there`].filter(Boolean).join(", ").concat(".");
+}
+
+/** Summarize the union of indexed paths, including differences beyond the display cap. */
+export function comparisonCoverage(found) {
+  const total = found.same + found.differ + found.only_here + found.only_there;
+  if (!total) return "";
+  const differences = total - found.same;
+  const listed = found.changed.length + found.here.length + found.there.length;
+  const coverage = `${some(total, "indexed path")} across both copies.`;
+  return differences ? `${coverage} Showing ${listed} of ${differences} differences.` : coverage;
 }

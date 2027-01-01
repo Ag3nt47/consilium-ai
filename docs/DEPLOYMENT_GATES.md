@@ -10,6 +10,18 @@ node scripts/deployment-gates.mjs --stage 4    ends with an error while stage 4 
 
 The default command checks test declarations and reads saved measurements. Add `--run` to run each named Node test. The exact test in the listed file and every reported child case must pass. Skips, TODOs and a filter that matches nothing fail the check. A test failure gives `--run` a nonzero exit code. Use `--stage 4` to require the entire stage to be open, including its prerequisites.
 
+The split-model gate checks the **Generation tok/s** means for the two placements named in
+the manifest. The **Generation vs direct** column must identify the named baseline. Keep
+the exact decimal strings from the report, including trailing zeros. Only one placement
+table is supported, with one row per placement and rates in the form `mean ± spread`.
+A missing or ambiguous measurement counts as invalid evidence. A valid slower result
+keeps the performance gate closed.
+
+`node --test tests/deployment-gates.test.mjs` checks the saved report and temporary tables
+with swapped roles, truncated decimals, duplicate rows and prompt rates. The saved comparison
+remains 5.242639 against 5.737860 generation tokens per second. The checker reads the
+report locally and does not run inference or establish that a hardware trial took place.
+
 Rust entries show declarations only. CI runs the Rust tests. This command does not run installed apps, benchmark computers or simulate a cable outage.
 
 **Stage 2 (safety)** is open. **Stage 3 (skills)** waits for a run of the skills in an installed app on all three systems. **Stage 4 (several computers as one mesh)** is closed. Its hardware gates still need evidence.

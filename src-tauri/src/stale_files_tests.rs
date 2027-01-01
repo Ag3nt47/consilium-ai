@@ -160,3 +160,77 @@ fn the_card_names_each_piece() {
     assert!(said.contains("the copy abc") && said.contains("the merged branch consilium/night-x in /work/site") && said.starts_with("delete for good"));
     assert!(words(&json!({ "items": [] })).is_err() && words(&json!({ "items": vec![action["items"][0].clone(); 9] })).is_err());
 }
+
+#[test]
+fn keep_private_build_output_and_extra_cargo_files_before_and_after_review() {
+    let parent = std::env::temp_dir().join(format!("consilium-review-{}", uuid::Uuid::new_v4()));
+    let project = parent.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    git(&project, &["init", "--quiet"]).unwrap();
+    std::fs::write(project.join(".gitignore"), "target/\n").unwrap();
+    git(&project, &["add", ".gitignore"]).unwrap();
+    git(&project, &["commit", "--quiet", "-m", "Initial"]).unwrap();
+    git(&project, &["update-ref", "refs/consilium/began", "HEAD"]).unwrap();
+    let build = project.join("target/debug");
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("application"), "generated").unwrap();
+    assert!(prove_copy(&parent, &[]).is_ok());
+    for name in [".env.local", "history.sqlite3", "private.key"] {
+        std::fs::write(build.join(name), "private").unwrap();
+        assert!(prove_copy(&parent, &[]).unwrap_err().contains("private data"));
+        std::fs::remove_file(build.join(name)).unwrap();
+    }
+    let cargo = parent.join(".cargo");
+    std::fs::create_dir(&cargo).unwrap();
+    std::fs::write(cargo.join("config.toml"), "[build]\ntarget-dir = \"shared/target\"\n").unwrap();
+    assert!(prove_copy(&parent, &[]).is_ok());
+    std::fs::write(cargo.join("credentials.toml"), "private").unwrap();
+    assert!(prove_copy(&parent, &[]).unwrap_err().contains(".cargo"));
+    std::fs::remove_file(cargo.join("credentials.toml")).unwrap();
+    std::fs::write(cargo.join("config.toml"), "[alias]\ncustom = \"run\"\n").unwrap();
+    assert!(prove_copy(&parent, &[]).is_err());
+    std::fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn an_ignored_file_beside_a_tracked_build_artifact_keeps_its_copy() {
+    let project = std::env::temp_dir().join(format!("consilium-mixed-{}", uuid::Uuid::new_v4()));
+    let dist = project.join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    git(&project, &["init", "--quiet"]).unwrap();
+    std::fs::write(project.join(".gitignore"), "dist/*\n").unwrap();
+    std::fs::write(dist.join("index.html"), "tracked").unwrap();
+    git(&project, &["add", "--force", "dist/index.html", ".gitignore"]).unwrap();
+    std::fs::write(dist.join("generated.css"), "output").unwrap();
+    assert!(precious(&project).unwrap().is_none());
+    std::fs::write(dist.join("private.key"), "fixture").unwrap();
+    let result = precious(&project);
+    std::fs::remove_dir_all(project).unwrap();
+    assert!(result.unwrap_err().contains("private data"));
+}
+
+#[test]
+fn selection_names_the_kind_project_and_exact_commit_even_with_vertical_bars() {
+    let mut item = Item { kind: Kind::Branch, name: "consilium/a|consilium/b".into(), project: "/work".into(), at: "old".into(), proof: String::new(), bytes: 0 };
+    let selected = mark(&item);
+    assert_eq!(selected, r#"["branch","/work","consilium/a|consilium/b","old"]"#);
+    item.at = "new".into();
+    assert_ne!(selected, mark(&item));
+    item.at = "old".into();
+    item.project = "/work|consilium/a".into();
+    item.name = "consilium/b".into();
+    assert_ne!(selected, mark(&item));
+}
+
+#[test]
+fn do_not_request_an_approval_for_a_partial_or_changed_selection() {
+    let (bench, project) = setup();
+    git(&project.0, &["branch", "consilium/review"]).unwrap();
+    let current = look(&bench.engine).unwrap().stale.remove(0);
+    let mut moved = current.clone();
+    moved.at = "different".into();
+    let talk = bench.engine.store.list()[0].id.clone();
+    assert!(ask(&bench.engine, &talk, &[mark(&current), mark(&moved)]).unwrap_err().contains("selection changed"));
+    assert!(ask(&bench.engine, &talk, &[mark(&moved)]).is_err());
+    git(&project.0, &["rev-parse", "--verify", "refs/heads/consilium/review"]).unwrap();
+}

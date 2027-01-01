@@ -262,7 +262,7 @@ test("any card can be asked to change, in words, and any AI may post the next ve
   const index = indexWidgets([fence(1, "claude", 1), fence(2, "gemini", 2)]);
   assert.equal(index.latest.get("world").version, 2, "another AI's higher version replaces the card");
   const app = read("../src/App.tsx");
-  assert.match(app, /action\.action !== CHANGE_ACTION && author/, "a change request goes to the AIs being asked, not only the card's author");
+  assert.match(app, /event\.action === CHANGE_ACTION\s+\? \{ action: event, to: composerTargets\(\)\.to \}\s+: await widgetReply\(/, "a change request goes to the AIs being asked, not only the card's author");
   assert.match(read("../src/WidgetCard.tsx"), /\{staged && !locked && <ChangeBox/);
 });
 
@@ -617,7 +617,7 @@ test("a widget can be kept beside the chat and sent back to its message", () => 
   const card = read("../src/WidgetCard.tsx");
   assert.match(card, /export function WidgetStage\(\)/);
   assert.match(card, /if \(!stage\) return null;/, "the chat column is untouched while nothing is pinned");
-  assert.match(card, /\(!pinned \|\| pinned\.id === widget\.id\)\) pin\(here\)/, "an arriving widget never pushes out a different pinned one");
+  assert.match(card, /\(!pinned \|\| \(pinned\.id === widget\.id && pinned\.by === by && pinned\.version < widget\.version\)\)\) pin\(here\)/, "an arriving widget never pushes out a different pinned one");
   assert.match(card, /aria-label=\{`Send \$\{widget\.title\} back to the chat`\} onClick=\{sendBack\}/);
   assert.match(card, /const closed = !staged && \(elsewhere \|\| \(minimized \? !\(kept \|\| hover\) : collapsed\)\);/, "sent back, it is minimized until hovered or clicked");
   assert.match(read("../src/App.tsx"), /<WidgetStage \/>\s*<section className="messages"/);
@@ -961,7 +961,7 @@ test("an edit to a card reaches the dashboard, and the dashboard is not sent aga
   assert.equal(dashboardCells(board.data, again)[0].source, cell.source);
   const card = read("../src/WidgetCard.tsx");
   assert.match(card, /const cells = useMemo\(\(\) => dashboardCells\(data, index\), \[data, index\]\);/);
-  assert.match(card, /const parsed = useMemo\(\(\) => parseWidget\(source\), \[source\]\);/, "a card is checked once for each source it is given");
+  assert.match(card, /const result = parseWidget\(source\);[\s\S]*?\[source, eventId\]\);/, "a card is checked once for each source it is given");
 });
 
 test("an action in a cell is the card's own: the same router, the same line, to the AI that drew that card", async () => {
@@ -1001,7 +1001,7 @@ test("an action in a cell is the card's own: the same router, the same line, to 
   // A cell is drawn by the card every message uses, so its clicks go through the one router.
   assert.match(card, /\? <WidgetCard key=\{`\$\{cell\.widget\}@\$\{cell\.version\}`\} source=\{cell\.source\} by=\{hubNameOf\(cell\.sender\)\}/);
   assert.equal(card.match(/createActionRouter\(/g).length, 2, "one router for the open conversation, and one for an answer from the HUD to another");
-  assert.match(card, /return hubDeliver\(event, widget, hubIndex\.latest\.get\(widget\.id\)\?\.sender, hubConversation \?\? undefined\);/);
+  assert.match(card, /return hubDeliver\(event, widget, hubIndex\.latest\.get\(widget\.id\), hubConversation \?\? undefined\);/);
   assert.match(card, /const result = await router\.dispatch\(widget, action, payload\);/);
 });
 

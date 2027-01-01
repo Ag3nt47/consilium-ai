@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.6.18
+
+- Recover from invalid update delays and preserve verified release information during browser storage failures.
+- Recheck the saved job under a lock before resuming it. An answer for a previous step cannot advance a newer one.
+- Keep failed and interrupted work visible when more than 12 chats have updates.
+- Distinguish missing file lists from empty folders and explain how whitespace affects comparison.
+- Reject embedded requests in reviewed exports even after Unicode whitespace. Exclude example tables from deployment evidence.
+- Review the estimated size of selected job copies. Cleanup checks the exact revision again and keeps copies with possible private files.
+- Count equivalent test commands together. A successful output filter can no longer clear a failed check’s retry count.
+- Inspect an LM Studio or llama.cpp folder from **Local AIs**. Compare estimated RAM for individual GGUF files and complete split sets without loading a model.
+- Check the original chat and author before sending a card reply or Aurelia scene choice. If the author is unavailable, keep the answer for review.
+- Serve [approved appointment cards](docs/AURELIA_APPOINTMENTS.md) to Aurelia over local pipes. Reconnecting requires fresh approval.
+
+## 0.6.17
+
+- Share overlapping update checks and honor GitHub retry limits without blocking a previously verified installer.
+- Verify the live loopback sync listener before repairing, and avoid starting a different profile.
+- Review skill exports by checksum, and check changes since a verified Git ancestor.
+- Keep worker recovery drafts with the current step, and exclude failed attempts from successful-run latency.
+- Compare indexed files and audit receipts with stronger validation and clearer limitations.
+- Prioritize failed work in catch-up briefings, retry broken Aurelia handshakes and bind deployment evidence to named measurements.
+
 ## 0.6.16
 
 - Compare saved rule books and unsaved drafts side by side with the shipped text. Restoring checks for newer changes first.

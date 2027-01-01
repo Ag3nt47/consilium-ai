@@ -6,8 +6,8 @@ export type Try = { at: number; warm: boolean; end: End; first_ms: number | null
 export type Job = {
   id: string; title: string; agent: string; conversation: string; folder: string; access: "read" | "edit";
   steps: { text: string; result: string | null; tries: Try[]; counted: number }[];
-  status: Status; note: string; stall_minutes: number; after_restart: boolean; created_at: number; not_before: number;
-  beat_at: number | null; doing: string | null;
+  status: Status; note: string; stall_minutes: number; after_restart: boolean; created_at: number; since?: number; not_before: number;
+  beat_at: number | null; doing: string | null; checkpoint?: string | null;
 };
 export type Worker = { id: string; name: string; keeps_sessions: boolean; may_read: boolean; may_edit: boolean };
 export type WorkersView = { jobs: Job[]; damaged: number; workers: Worker[]; tries: number };
@@ -48,7 +48,7 @@ export const startJob = command<{ job: NewJob }, string>("workers_start", ({ job
   }, ...jobs];
   return id;
 });
-export const actOnJob = command<{ id: string; act: Act; answer: string | null }, void>("workers_act", ({ id, act }) => {
+export const actOnJob = command<{ id: string; act: Act; answer: string | null; checkpoint: string | null }, void>("workers_act", ({ id, act }) => {
   const status: Record<Exclude<Act, "delete">, Status> = { pause: "paused", go_on: "queued", stop: "stopped" };
   jobs = act === "delete" ? jobs.filter((job) => job.id !== id) : jobs.map((job) => (job.id === id ? { ...job, status: status[act], note: act === "pause" ? "You paused it." : act === "stop" ? "You stopped it." : "", beat_at: null, doing: null } : job));
 });

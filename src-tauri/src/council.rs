@@ -197,7 +197,7 @@ struct State {
     dispatches: Dispatches,
     /// Native Signal receipts accepted by this turn, including those removed from its queue.
     peer_receipts: HashSet<String>,
-    /// AIs in this turn only to run a harness: apart from it they answer nothing until asked.
+    /// AIs in this turn only for an individual request: apart from it they answer nothing until asked.
     only_runs: HashSet<String>,
 
     /// An AI asked the human something: nobody starts a new answer until they reply.
@@ -220,12 +220,12 @@ struct State {
 }
 
 impl State {
-    /// During a pause only a harness can run, even behind a held ordinary request.
+    /// During a pause only an individual request can run, even behind a held ordinary request.
     /// finish_dispatch removes the selected request by identity, preserving the others.
     fn next_dispatch(&self, id: &str) -> Option<&Dispatch> {
         let queue = self.dispatches.get(id)?;
         if self.paused {
-            queue.iter().find(|request| request.is_harness())
+            queue.iter().find(|request| request.is_individual())
         } else {
             queue.front()
         }
@@ -235,7 +235,7 @@ impl State {
         self.paused && self.next_dispatch(id).is_none()
     }
 
-    /// Leaves the AIs that are here only for a harness no answers for the discussion.
+    /// Leaves the AIs that are here only for an individual request no answers for the discussion.
     fn spend_answers_of_runs(&mut self, rounds: u32) {
         for id in &self.only_runs {
             let answered = self.answered.entry(id.clone()).or_default();
@@ -243,10 +243,10 @@ impl State {
         }
     }
 
-    /// Takes the harness runs waiting for `id` out of its queue and leaves the rest.
-    fn take_harness_runs(&mut self, id: &str) -> VecDeque<Dispatch> {
+    /// Takes the individual requests waiting for `id` out of its queue and leaves the rest.
+    fn take_individual_requests(&mut self, id: &str) -> VecDeque<Dispatch> {
         let Some(queue) = self.dispatches.remove(id) else { return VecDeque::new() };
-        let (runs, rest): (VecDeque<_>, VecDeque<_>) = queue.into_iter().partition(Dispatch::is_harness);
+        let (runs, rest): (VecDeque<_>, VecDeque<_>) = queue.into_iter().partition(Dispatch::is_individual);
         if !rest.is_empty() {
             self.dispatches.insert(id.to_string(), rest);
         }
@@ -408,7 +408,7 @@ pub struct Progress {
 /// Whether `e` asks the council for a fresh round: the human's message, or a Consilium note
 /// addressed to the council (auto-continue, failed GitHub checks). Answers before it don't count.
 fn starts_turn(e: &Event) -> bool {
-    (e.sender == "human" && e.kind == "message" && !e.harness)
+    (e.sender == "human" && e.kind == "message" && !e.harness && !crate::engine::is_widget_reply(e))
         || (e.sender == CONSILIUM && e.kind == "system" && !e.to.is_empty() && !crate::prompt::is_handoff_receipt(e))
 }
 
@@ -418,12 +418,13 @@ pub fn progress(events: &[Event]) -> Progress {
 
 fn progress_after(events: &[Event], after: Option<u64>) -> Progress {
     let start = events.iter().rposition(starts_turn).map_or(0, |i| i + 1);
-    let harness_ids: HashSet<&str> = events.iter().filter(|e| e.harness).map(|e| e.id.as_str()).collect();
+    let individual_ids: HashSet<&str> = events.iter()
+        .filter(|e| e.harness || crate::engine::is_widget_reply(e)).map(|e| e.id.as_str()).collect();
     let mut p = Progress::default();
     for e in events[start..].iter().filter(|e| after.is_none_or(|seq| e.seq > seq)) {
         // A namesake on another computer never uses this computer's answers or passes.
         if e.sender == "human" || e.sender == CONSILIUM || e.via.is_some()
-            || e.trigger.as_deref().is_some_and(|trigger| harness_ids.contains(trigger)) {
+            || e.trigger.as_deref().is_some_and(|trigger| individual_ids.contains(trigger)) {
             continue;
         }
         if e.kind == "message" {
@@ -540,9 +541,9 @@ impl Council {
         state.answered = done.answered.clone();
         state.passed = done.passed.clone();
         (state.extra, state.pulled_in) = allowance;
-        // An AI here only to run a harness has no answers of its own to give in the discussion.
+        // An AI here only for one request has no answers of its own to give in the discussion.
         state.only_runs = state.dispatches.iter()
-            .filter(|(_, queue)| !queue.is_empty() && queue.iter().all(Dispatch::is_harness))
+            .filter(|(_, queue)| !queue.is_empty() && queue.iter().all(Dispatch::is_individual))
             .map(|(id, _)| id.clone()).collect();
         state.spend_answers_of_runs(turn.rounds);
         // Everyone addressed, plus anyone who joined in before a restart cut the turn short.
@@ -620,8 +621,8 @@ impl Council {
         spawn: &crate::engine::Spawn,
         admit: impl FnOnce(&Dispatches) -> Result<(), String>,
     ) -> JoinResult {
-        if message.harness {
-            return self.join_harness(message, targets, spawn);
+        if message.harness || crate::engine::is_widget_reply(message) {
+            return self.join_individual(message, targets, spawn);
         }
         let s = &self.shared;
         let mut start = Vec::new();
@@ -716,9 +717,9 @@ impl Council {
         JoinResult::Joined
     }
 
-    /// Adds a harness run to the active council. The AI it is for starts it now, or right after
+    /// Adds a harness run or card answer to the active council. The AI it is for starts it now, or right after
     /// the answer it is writing. The others keep their work, their answers left and any pause.
-    fn join_harness(&self, message: &Event, targets: &[String], spawn: &crate::engine::Spawn) -> JoinResult {
+    fn join_individual(&self, message: &Event, targets: &[String], spawn: &crate::engine::Spawn) -> JoinResult {
         let s = &self.shared;
         let mut start = Vec::new();
         {
@@ -1022,7 +1023,7 @@ enum AnswerOutcome {
     NeedsProjectFolder,
     PolicyBlocked,
     ReviewFailed,
-    HarnessFailed,
+    IndividualFailed,
 }
 
 /// A rejected transfer must not clear a wait or wake its proposed recipient. Keep
@@ -1130,21 +1131,21 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             }
             let dispatch = st.next_dispatch(&id).cloned();
             let budget = rounds + st.extra.get(&id).copied().unwrap_or(0);
-            let harness = dispatch.as_ref().is_some_and(Dispatch::is_harness);
-            if !harness && st.answered.get(&id).copied().unwrap_or(0) >= budget {
+            let individual = dispatch.as_ref().is_some_and(Dispatch::is_individual);
+            if !individual && st.answered.get(&id).copied().unwrap_or(0) >= budget {
                 if dispatch.is_none() {
                     break;
                 }
                 // Exact dispatches can queue independent requests for the same worker.
                 st.answered.remove(&id);
             }
-            let n = if harness { 1 } else { st.answered.get(&id).copied().unwrap_or(0) + 1 };
+            let n = if individual { 1 } else { st.answered.get(&id).copied().unwrap_or(0) + 1 };
             let generation = st.generation;
             st.thinking.push((id.clone(), n, generation));
             emit_thinking(&s, &st);
             let mine = st.own_cancel.entry(id.clone()).or_insert_with(|| s.cancel.child_token()).clone();
             let later_runs: HashSet<String> = st.dispatches.get(&id).into_iter().flatten()
-                .filter(|waiting| waiting.is_harness() && Some(*waiting) != dispatch.as_ref())
+                .filter(|waiting| waiting.is_individual() && Some(*waiting) != dispatch.as_ref())
                 .map(|waiting| waiting.id.clone()).collect();
             (n, st.generation, mine, dispatch, later_runs)
         };
@@ -1185,7 +1186,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 s.host.event(&receipt);
             }
         }
-        let harness = dispatch.as_ref().is_some_and(Dispatch::is_harness);
+        let individual = dispatch.as_ref().is_some_and(Dispatch::is_individual);
         let request_context = policy_context(&events);
         // Delivery provenance comes from dispatch, even if the bounded transcript omitted it.
         // The human context used for receipts and deletion remains limited to visible requests.
@@ -1209,8 +1210,10 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         };
         let request = if cloud_review {
             s.host.ask_review(agent, n, rounds, events, mine)
-        } else if harness {
+        } else if dispatch.as_ref().is_some_and(Dispatch::is_harness) {
             s.host.ask_harness(agent, events, mine)
+        } else if individual {
+            s.host.ask(agent, 1, 1, events, mine)
         } else {
             s.host.ask(agent, n, rounds, events, mine)
         };
@@ -1441,20 +1444,20 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     // A local AI's explicit @mention wakes that participant in this conversation.
                     let _ = crate::waiting::clear_agents(s.store.dir(), &s.turn.conversation, &to);
                     // An answer begun before the human's newest message doesn't use up the
-                    // answers that message gave. Nor does a harness run, which is no part of the
+                    // answers that message gave. Nor does an individual request, which is no part of the
                     // discussion and gives the others nothing to react to.
-                    if st.generation == asked_in && !harness {
+                    if st.generation == asked_in && !individual {
                         *st.answered.entry(id.clone()).or_default() += 1;
                     }
                     finish_thinking(&s, &mut st, &id);
-                    if !harness {
+                    if !individual {
                         st.latest.insert(id.clone(), ev.seq);
                     }
                     // A question for one Signal group can't suspend a separate request queued
                     // for the same worker by another group.
                     let separate_request = st.dispatches.get(&id).into_iter().flatten()
-                        .any(|waiting| !waiting.is_harness());
-                    if !harness && !ev.requests.is_empty() && !separate_request {
+                        .any(|waiting| !waiting.is_individual());
+                    if !individual && !ev.requests.is_empty() && !separate_request {
                         st.paused = true;
                     }
                     // @mentioned members get another answer, and join in if they aren't taking part.
@@ -1463,7 +1466,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     let mut allowance_changed = false;
                     for m in to.iter().filter(|m| {
                         **m != id
-                            && !harness
+                            && !individual
                             && s.turn.members.contains(m)
                             && agents::by_id(m).is_some()
                             && s.bench.until(m, now).is_none()
@@ -1530,7 +1533,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     {
                         st.policy_blocked.insert(id.clone());
                     }
-                    if harness {
+                    if individual {
                         finish_dispatch(&s, &mut st, &id, dispatch.as_ref());
                     }
                     finish_thinking(&s, &mut st, &id);
@@ -1553,7 +1556,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 {
                     let mut st = s.state.lock().unwrap();
                     // A failed run is over. Left in the queue, another AI would take it.
-                    if harness {
+                    if individual {
                         finish_dispatch(&s, &mut st, &id, dispatch.as_ref());
                     }
                     finish_thinking(&s, &mut st, &id);
@@ -1590,7 +1593,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                                     _ = s.cancel.cancelled() => {}
                                 }
                             }
-                            if !harness {
+                            if !individual {
                                 alarm(&s, agent, &why);
                             }
                         }
@@ -1598,8 +1601,8 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 }
                 outcome = if cloud_review {
                     AnswerOutcome::ReviewFailed
-                } else if harness {
-                    AnswerOutcome::HarnessFailed
+                } else if individual {
+                    AnswerOutcome::IndividualFailed
                 } else {
                     AnswerOutcome::Failed(dispatch)
                 };
@@ -1638,7 +1641,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             }
         }
         let mut power_on: Vec<&'static Agent> = Vec::new();
-        let (mut carry_on, mut not_run) = (false, false);
+        let (mut carry_on, mut not_run, mut card_waiting) = (false, false, false);
         let stand_in = {
             let mut st = s.state.lock().unwrap();
             // The human said something new while this AI was finishing: stay and read it.
@@ -1655,9 +1658,9 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             let dispatched = st.dispatches.contains_key(&id);
             let unread = dispatched
                 || last_seen.is_some_and(|seen| st.latest.iter().any(|(who, seq)| who != &id && *seq > seen));
-            // The failed harness was already removed. Preserve the order of every request
+            // The failed individual request was already removed. Preserve the order of every request
             // behind it, including a lone ordinary message with no further harness.
-            let more_queued = dispatched && matches!(outcome, AnswerOutcome::NeedsProjectFolder | AnswerOutcome::HarnessFailed);
+            let more_queued = dispatched && matches!(outcome, AnswerOutcome::NeedsProjectFolder | AnswerOutcome::IndividualFailed);
             if (outcome == AnswerOutcome::Finished || more_queued)
                 && !s.cancel.is_cancelled()
                 && !st.holds(&id)
@@ -1670,9 +1673,9 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             }
             st.live.remove(&id);
             st.waiting.remove(&id);
-            // What another AI may take over never includes a harness run, which is for this AI.
-            let runs = if s.cancel.is_cancelled() { VecDeque::new() } else { st.take_harness_runs(&id) };
-            let tried = matches!(outcome, AnswerOutcome::Failed(_) | AnswerOutcome::HarnessFailed);
+            // What another AI may take over never includes a request reserved for this AI.
+            let runs = if s.cancel.is_cancelled() { VecDeque::new() } else { st.take_individual_requests(&id) };
+            let tried = matches!(outcome, AnswerOutcome::Failed(_) | AnswerOutcome::IndividualFailed);
             let owes = st.dispatches.contains_key(&id) || st.answered.get(&id).copied().unwrap_or(0) < budget;
             let stand_in = if matches!(outcome, AnswerOutcome::Failed(_) | AnswerOutcome::Unavailable)
                 && (runs.is_empty() || owes) && !s.host.cloud_review_only() && !crate::red_team::specialist(&id)
@@ -1748,6 +1751,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
                 let here = !st.stopped.contains(&id) && !crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id);
                 carry_on = here && tried && !st.policy_blocked.contains(&id) && s.bench.until(&id, now_ms()).is_none();
                 not_run = here && !carry_on;
+                card_waiting = runs.iter().any(|request| !request.is_harness());
                 if carry_on {
                     // A stand-in has already taken any work it can. Do not retry the
                     // failed question here or lose later messages mixed with the runs.
@@ -1763,7 +1767,9 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             }
             stand_in
         };
-        if not_run {
+        if not_run && card_waiting {
+            note_as(&s, CONSILIUM, &format!("{} can't answer now. Its queued card answer was not sent to another AI.", agent.name));
+        } else if not_run {
             note_as(&s, CONSILIUM, &format!("{} can't answer now, so the harness waiting for it did not run. Run it again later or choose another AI.", agent.name));
         }
         match stand_in {
@@ -2857,6 +2863,59 @@ mod tests {
         assert_eq!((times(&host, "claude"), times(&host, "gemini")), (1, 0));
         assert!(times(&host, "gpt") >= 1);
         assert!(!council.shared.state.lock().unwrap().paused, "the run's own question pauses nobody");
+    }
+
+    const CARD_ANSWER: &str = r#"WIDGET-ACTION: {"widget_id":"trip","version":1,"action":"submit","payload":{},"recipient":{"agent":"claude","event":"e1","handle":"@claude","node":""}}"#;
+
+    #[test]
+    fn widget_reply_does_not_restart_a_discussion_on_resume() {
+        let (store, c) = setup();
+        let answer = store.append(&c, "gpt", "message", vec![], "Already answered").unwrap();
+        let card = store.append(&c, "human", "message", ids(&["claude"]), CARD_ANSWER).unwrap();
+        let pending = crate::resume::Pending::for_event(&c, card.to.clone(), 1, &card);
+        store.append_answer_with_trigger(&c, "claude", vec![], "Thanks", None, vec![], Some(card.id)).unwrap();
+        let events = store.load(&c).unwrap();
+        let saved = progress(&events);
+        assert_eq!(saved.answered, HashMap::from([("gpt".into(), 1)]));
+        assert_eq!(saved.last, HashMap::from([("gpt".into(), answer.seq)]));
+        assert_eq!(progress_after(&events, pending.after), Progress::default());
+    }
+
+    #[tokio::test]
+    async fn widget_reply_errors_and_quota_cannot_summon_a_stand_in() {
+        for error in ["the program crashed", "Claude AI usage limit reached|9999999999"] {
+            let (store, c) = setup();
+            let request = store.append(&c, "human", "message", ids(&["claude"]), CARD_ANSWER).unwrap();
+            let dispatch = Dispatch::from(&request);
+            assert!(dispatch.is_individual() && !dispatch.is_harness());
+            let host = Arc::new(fake(move |_, _, _| Err(error.into())));
+            let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude", "gpt"]) };
+            let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(),
+                None, (HashMap::new(), 0), HashMap::from([("claude".into(), VecDeque::from([dispatch]))]), None);
+            tokio::time::timeout(HANG_LIMIT, council.run()).await.unwrap();
+            assert_eq!(*host.asked.lock().unwrap(), [("claude".to_string(), 1)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn widget_reply_keeps_the_discussion_paused_and_other_budgets_intact() {
+        let (store, c) = setup();
+        let host = Arc::new(fake(|_, _, _| Ok("Thanks. @gemini take a look".into())));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 2, members: ids(&["claude", "gpt", "gemini"]) };
+        let council = Council::new(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new());
+        {
+            let mut st = council.shared.state.lock().unwrap();
+            st.paused = true;
+            st.answered.insert("gpt".into(), 1);
+            st.extra.insert("gpt".into(), 2);
+        }
+        let request = store.append(&c, "human", "message", ids(&["claude"]), CARD_ANSWER).unwrap();
+        assert!(council.join(&request, &request.to, &spawn_here));
+        tokio::time::timeout(HANG_LIMIT, council.run()).await.unwrap();
+        assert_eq!(*host.asked.lock().unwrap(), [("claude".to_string(), 1)]);
+        let st = council.shared.state.lock().unwrap();
+        assert!(st.paused);
+        assert_eq!((st.answered["gpt"], st.extra["gpt"]), (1, 2));
     }
 
     #[tokio::test]

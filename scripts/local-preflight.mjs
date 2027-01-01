@@ -51,10 +51,11 @@ function changedSources(root, diffBases) {
 const args = process.argv.slice(2);
 const json = args[0] === "--json";
 const selection = json ? args.slice(1) : args;
-const auto = selection[0] === "--changed";
+const since = selection[0] === "--since";
+const auto = since || selection[0] === "--changed";
 const explicitFiles = [...new Set(selection)];
-if (!selection.length || (auto && selection.length !== 1) || explicitFiles.length > MAX_FILES) {
-  stop("Usage: node scripts/local-preflight.mjs [--json] (--changed | <file> [up to 16 files])");
+if (!selection.length || (auto && selection.length !== (since ? 2 : 1)) || explicitFiles.length > MAX_FILES) {
+  stop("Usage: node scripts/local-preflight.mjs [--json] (--changed | --since <full-commit> | <file> [up to 16 files])");
 }
 
 const rootResult = git(["rev-parse", "--show-toplevel"]);
@@ -65,7 +66,20 @@ const outside = (path) => path === ".." || /^\.\.[\\/]/.test(path) || isAbsolute
 if (outside(relative(root, realpathSync(process.cwd())))) stop("Git selected a worktree outside the current folder.");
 const head = git(["-C", root, "rev-parse", "--verify", "--quiet", "HEAD"]);
 if (head.status !== 0 && head.status !== 1) stop("Git could not inspect HEAD.");
-const diffBases = head.status === 0 ? [["HEAD"]] : [["--cached"], []];
+const checkedHead = head.stdout.trim();
+const baseCommit = since ? selection[1].toLowerCase() : checkedHead;
+if (since) {
+  // Check the task's exact starting point. Branch names can move while the job runs.
+  if (!checkedHead || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseCommit) ||
+      git(["-C", root, "rev-parse", "--verify", "--quiet", `${baseCommit}^{commit}`]).stdout?.trim() !== baseCommit ||
+      git(["-C", root, "merge-base", "--is-ancestor", baseCommit, checkedHead]).status !== 0) {
+    stop("Use the full commit ID where this task began. It must be an ancestor of the current HEAD.");
+  }
+  // An unresolved index can omit paths from the normal changed-file filter.
+  const conflicts = git(["-C", root, "ls-files", "--unmerged", "-z"]);
+  if (conflicts.status !== 0 || conflicts.stdout) stop("Resolve worktree conflicts before checking this task.");
+}
+const diffBases = head.status === 0 ? [[baseCommit]] : [["--cached"], []];
 const files = auto ? changedSources(root, diffBases) : explicitFiles;
 if (files.length > MAX_FILES) {
   stop(`Found ${files.length} changed source files. Pass up to ${MAX_FILES} files from the current task explicitly.`);
@@ -124,10 +138,19 @@ for (const { absolute, path } of paths) {
     syntaxDiagnostics.push({ path, message: (diagnostic ?? "Syntax check failed.").slice(0, 240) });
   }
 }
+if (since) {
+  const finalHead = git(["-C", root, "rev-parse", "--verify", "--quiet", "HEAD"]);
+  if (finalHead.status !== 0 || finalHead.stdout.trim() !== checkedHead) {
+    stop("HEAD changed during preflight. Run the task check again.");
+  }
+}
 const failed = patchDiagnostics.length > 0 || syntaxDiagnostics.length > 0;
 const patchErrors = [...new Set(patchDiagnostics)].slice(0, 6).map((line) => line.slice(0, 240));
 if (json) {
-  console.log(JSON.stringify({ ok: !failed, syntaxChecked: checked, patchErrors, syntaxErrors: syntaxDiagnostics }));
+  console.log(JSON.stringify({
+    ok: !failed, syntaxChecked: checked, patchErrors, syntaxErrors: syntaxDiagnostics,
+    ...(since ? { baseCommit, checkedHead } : {}),
+  }));
 } else {
   if (patchErrors.length) {
     console.error("Patch check failed.");

@@ -112,6 +112,24 @@ fn chat(engine: &Engine, meta: &crate::store::ConversationMeta, events: &[Event]
     })
 }
 
+/// Keep unresolved work visible before the panel and HUD receive their limited list.
+fn select_chats(out: &mut CatchUp) {
+    out.chats.sort_by_key(|chat| {
+        let priority = if chat.failed_total > 0 || !chat.cut_off.is_empty() {
+            0
+        } else if chat.errors > 0 || chat.missions.iter().any(|m| m.state == mission::State::Gaps) {
+            1
+        } else if !chat.missions.is_empty() {
+            2
+        } else {
+            3
+        };
+        (priority, std::cmp::Reverse(chat.latest))
+    });
+    out.more = out.chats.len().saturating_sub(MAX_CHATS);
+    out.chats.truncate(MAX_CHATS);
+}
+
 /// What happened after `since` in every conversation on this computer.
 pub fn since(engine: &Engine, since: u64, now: u64) -> CatchUp {
     let since = since.max(now.saturating_sub(MOST_MS));
@@ -122,12 +140,7 @@ pub fn since(engine: &Engine, since: u64, now: u64) -> CatchUp {
             Err(_) => out.unread += 1,
         }
     }
-    out.chats.sort_by_key(|chat| {
-        let weighty = !chat.missions.is_empty() || chat.failed_total > 0 || !chat.cut_off.is_empty() || chat.errors > 0;
-        (std::cmp::Reverse(weighty), std::cmp::Reverse(chat.latest))
-    });
-    out.more = out.chats.len().saturating_sub(MAX_CHATS);
-    out.chats.truncate(MAX_CHATS);
+    select_chats(&mut out);
     let mut done: Vec<tasks::Task> = tasks::load(engine.store.dir(), "").tasks.into_iter()
         .filter(|task| task.status == tasks::Status::Done && task.updated > since && task.by != "human").collect();
     done.sort_by_key(|task| std::cmp::Reverse(task.updated));

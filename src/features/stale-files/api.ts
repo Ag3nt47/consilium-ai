@@ -14,6 +14,6 @@ const demo: Found = {
     { name: "consilium/update-1c55e8f2", why: "It belongs to “GitHub's checks fail: test (ubuntu-latest)”." },
   ],
 };
-export const markOf = (item: Item) => `${item.project}|${item.name}`;
+export const markOf = (item: Item) => JSON.stringify([item.kind, item.project, item.name, item.at]);
 export const lookForStale = command<object, Found>("stale_files_look", () => demo);
 export const askToClear = command<{ conversation: string; chosen: string[] }, string>("stale_files_ask", () => "demo");

@@ -1,6 +1,6 @@
 [package]
 name = "consilium"
-version = "0.6.16"
+version = "0.6.18"
 description = "A council of minds: several AIs and a human in one conversation"
 license = "MIT"
 edition = "2021"
@@ -28,6 +28,7 @@ tokio = { version = "1", features = ["process", "io-util", "time", "sync", "fs",
 tokio-util = "0.7"
 flate2 = "1"
 uuid = { version = "1", features = ["v4"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 dirs = "7"
 regex = "1"
 semver = "1"
