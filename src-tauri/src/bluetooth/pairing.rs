@@ -206,7 +206,7 @@ impl Snapshot {
             }
             WorkerEvent::Confirming {} if self.status.state == "confirming" => {}
             WorkerEvent::Paired { authenticated: true, remembered: true } => {
-                if !matches!(self.status.state.as_str(), "starting" | "confirming") { return Err(()); }
+                if self.status.state != "confirming" { return Err(()); }
                 self.status.authenticated = true;
                 self.status.remembered = true;
                 self.end("paired", "Windows confirms the computers are paired. Test the selected Bluetooth connection next.");
@@ -407,6 +407,23 @@ mod tests {
             .is_err());
         assert_eq!(state.status.state, "paired");
         assert!(state.status.code.is_none());
+    }
+    #[test]
+    fn paired_event_before_confirmation_cannot_claim_a_bond() {
+        let now = Instant::now();
+        let mut state = snapshot(now);
+        assert!(state
+            .apply(
+                WorkerEvent::Paired {
+                    authenticated: true,
+                    remembered: true
+                },
+                now
+            )
+            .is_err());
+        assert_eq!(state.status.state, "starting");
+        assert!(!state.status.authenticated);
+        assert!(!state.status.remembered);
     }
     #[test]
     fn ipc_rejects_oversized_partial_and_unknown_frames_without_unbounded_allocation() {
