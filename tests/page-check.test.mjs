@@ -16,7 +16,7 @@ function fixture(t) {
   writeFileSync(browser, [
     "#!/bin/bash",
     "printf 'called\\n' >> \"$MARKER\"",
-    "printf '%s' '<!doctype html><html lang="en"><head><title>Fixture</title><meta name="viewport" content="width=device-width"></head><body><h1>Fixture</h1><p>Loaded.</p></body></html>'",
+    "printf '%s' '<!doctype html><html lang=\"en\"><head><title>Fixture</title><meta name=\"viewport\" content=\"width=device-width\"></head><body><h1>Fixture</h1><p>Loaded.</p></body></html>'",
   ].join("\n") + "\n");
   chmodSync(browser, 0o755);
   const env = { ...process.env, PAGE_CHECK_BROWSER: browser, MARKER: marker };
