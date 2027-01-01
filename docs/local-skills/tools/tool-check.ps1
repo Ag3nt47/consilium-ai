@@ -40,6 +40,15 @@ function Get-ToolVersion([string]$Path, [string]$Flag) {
         try { $process.Kill() } catch { }
       }
       [void]$process.WaitForExit(250)
+      # Preserve a bounded first line already emitted before a noisy probe was killed.
+      try {
+        $partial = ""
+        if (Test-Path -LiteralPath $stdoutPath) { $partial += [IO.File]::ReadAllText($stdoutPath) }
+        if (Test-Path -LiteralPath $stderrPath) { $partial += [Environment]::NewLine + [IO.File]::ReadAllText($stderrPath) }
+        foreach ($line in ($partial -split "\r?\n")) {
+          if ($line -and $line -notmatch "^Picked up") { return $line }
+        }
+      } catch { }
       return "<timed out>"
     }
     $output = ""
