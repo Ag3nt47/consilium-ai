@@ -280,11 +280,6 @@ async fn ask_all(engine: &Arc<Engine>, planned: &Planned, now: &mut Progress, st
                 now.skill = task.skill.name().into();
                 tell(now);
                 let left = ((planned.tasks.len() - at) * planned.plan.ways.len() - nth) as u32;
-                if let Some(why) = crate::limits::reached(engine, id) {
-                    now.left_out.insert(id.clone(), why);
-                    now.done += left;
-                    break 'tasks;
-                }
                 match one(engine, agent, task, *way, &now.run, stop).await {
                     Ok(outcome) => {
                         failures = 0;
@@ -296,7 +291,12 @@ async fn ask_all(engine: &Arc<Engine>, planned: &Planned, now: &mut Progress, st
                         }
                     }
                     Err(_) if stop.is_cancelled() => return,
-                    Err(error) => {
+                    Err(TaskError::Limited(why)) => {
+                        now.left_out.insert(id.clone(), why);
+                        now.done += left;
+                        break 'tasks;
+                    }
+                    Err(TaskError::Request(error)) => {
                         failures += 1;
                         let limit = crate::bench::usage_limit(&error, now_ms());
                         if let Some(until) = limit {
@@ -319,8 +319,19 @@ async fn ask_all(engine: &Arc<Engine>, planned: &Planned, now: &mut Progress, st
 /// The AIs left out of each run, so that the reason can still be read when the run is over.
 static LEFT_OUT: LineLog = LineLog::new("evals/left-out.jsonl", 256 * 1024);
 
+// A spending limit ends this AI's run immediately, even partway through a task.
+enum TaskError {
+    Limited(String),
+    Request(String),
+}
+
 /// Asks one AI one task.
-async fn one(engine: &Engine, agent: &'static Agent, task: &Task, way: Way, run: &str, stop: &CancellationToken) -> Result<Outcome, String> {
+async fn one(engine: &Engine, agent: &'static Agent, task: &Task, way: Way, run: &str, stop: &CancellationToken) -> Result<Outcome, TaskError> {
+    let check_limit = || match crate::limits::reached(engine, agent.id) {
+        Some(why) => Err(TaskError::Limited(why)),
+        None => Ok(()),
+    };
+    check_limit()?;
     let events = events(task, agent.id);
     let window = match agents::provider_of(agent) {
         Some(provider) => crate::apiagent::routed_local_window(agent.id, provider).await,
@@ -331,13 +342,16 @@ async fn one(engine: &Engine, agent: &'static Agent, task: &Task, way: Way, run:
     let model = engine.config.model(agent.id);
     let runtime = engine.specialist_runtime();
     let _slot = if agents::is_api(agents::effective_kind(agent)) { None } else {
-        crate::engine::wait_for_agent_slot(runtime.slot_dir, runtime.slot_limit, stop).await?
+        crate::engine::wait_for_agent_slot(runtime.slot_dir, runtime.slot_limit, stop).await.map_err(TaskError::Request)?
     };
     let _busy = crate::auto_power::global().busy(agent.id);
     let files = crate::attach::Files::default();
-    let ask = async |system: &str, prompt: &str| {
+    let ask = async |system: &str, prompt: &str| -> Result<_, TaskError> {
         let work = agents::run_with_files_observed(agent, crate::config::Access::Chat, None, system, prompt, &files, stop, None, Vec::new(), model.as_deref(), window);
-        crate::live_runs::beside(&engine.data, "", agent.id, stop, work).await
+        let reply = crate::live_runs::beside(&engine.data, "", agent.id, stop, work).await.map_err(TaskError::Request)?;
+        // A recall is a separate request. Count this reply even if the next one fails.
+        crate::limits::used(&engine.data, agent.id, reply.usage);
+        Ok(reply)
     };
     let started = Instant::now();
     let first = ask(&system, &transcript).await?;
@@ -346,6 +360,7 @@ async fn one(engine: &Engine, agent: &'static Agent, task: &Task, way: Way, run:
     if way == Way::Lean && !agents::is_local(agent) {
         let recalled = crate::prompt::recalled(&events, agent.id, &transcript, &reply);
         if !recalled.is_empty() {
+            check_limit()?;
             let again = format!("{transcript}\n\nOLDER MESSAGES YOU ASKED FOR{recalled}\n\n[Consilium] Write your whole message for the human now.");
             let second = ask(&system, &again).await?;
             requests += 1;
@@ -355,8 +370,6 @@ async fn one(engine: &Engine, agent: &'static Agent, task: &Task, way: Way, run:
         }
     }
     let ms = started.elapsed().as_millis() as u64;
-    // What a run used counts like any other use of the plan.
-    crate::limits::used(&engine.data, agent.id, usage);
     let counted = usage.as_ref().map(crate::limits::read_and_written);
     Ok(Outcome {
         id: uuid::Uuid::new_v4().to_string(), run: run.into(), ts: now_ms(), agent: agent.id.into(),
