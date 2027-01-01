@@ -515,7 +515,7 @@ Changing from one connection to another when a cable is pulled has only been tes
 - **Tidy.** Split the 958 kB main bundle further and the 3.5 MB outline worker into lazy chunks, and cache the runbook index.
 
 <!-- upgrade-progress:start -->
-The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **39 of 123 items verified**. The 84 remaining include 65 partly verified, 18 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
+The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **40 of 123 items verified**. The 83 remaining include 64 partly verified, 18 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
 
 | Plan | Verified | Remaining | Excluded |
 |---|---:|---:|---:|
@@ -523,7 +523,7 @@ The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **39 of 123 items verifi
 | 2. 2nd consilium update | 39% (7/18) | 11 | 0 |
 | 3. 3rd update | 43% (6/14) | 8 | 0 |
 | 4. Consilium app improvements | 11% (1/9) | 8 | 0 |
-| 5. Off-line AI development | 0% (0/6) | 6 | 0 |
+| 5. Off-line AI development | 17% (1/6) | 5 | 0 |
 | 6. Fourth consilium update (1) | 20% (1/5) | 4 | 0 |
 | 7. Aurelia | 30% (3/10) | 7 | 0 |
 <!-- upgrade-progress:end -->
