@@ -1684,9 +1684,12 @@ fn same_check(command: &str) -> String {
     match words.as_slice() {
         ["npm", ..] => npm_check(&words).unwrap_or_else(|| text.to_string()),
         ["yarn" | "pnpm", "run", "test" | "build" | "lint" | "typecheck", ..] => joined(words[0], 2),
-        ["cargo", "t", ..] => joined("cargo test", 2),
-        ["cargo", "b", ..] => joined("cargo build", 2),
-        ["cargo", "c", ..] => joined("cargo check", 2),
+        // Canonicalize both sides of each alias. Unknown commands (including
+        // page checks with a space in a path) still keep their exact spelling.
+        ["yarn" | "pnpm", "test" | "build" | "lint" | "typecheck", ..] | ["pytest", ..] => words.join(" "),
+        ["cargo", "t" | "test", ..] => joined("cargo test", 2),
+        ["cargo", "b" | "build", ..] => joined("cargo build", 2),
+        ["cargo", "c" | "check", ..] => joined("cargo check", 2),
         ["python" | "python3" | "py", "-m", "pytest", ..] => joined("pytest", 3),
         _ => text.to_string(),
     }
@@ -3168,6 +3171,12 @@ Shall I proceed with these changes?",
             ("npm run test", "npm test"),
             ("npm t -- --watch=false", "npm test -- --watch=false"),
             ("cargo t pager 2>&1 | tail -20", "cargo test pager"),
+            ("cargo  test pager", "cargo test pager"),
+            ("cargo\tbuild  -p ui", "cargo b -p ui"),
+            ("cargo check\t-p core", "cargo c -p core"),
+            ("pytest   tests/unit", "python -m pytest tests/unit"),
+            ("yarn  test  -t match", "yarn run test -t match"),
+            ("pnpm   lint", "pnpm run lint"),
             ("python3 -m pytest tests/test_pager.py", "pytest tests/test_pager.py"),
             ("pnpm run lint", "pnpm lint"),
             ("cargo test pager | tee out.log", "cargo test pager"),
@@ -3175,6 +3184,8 @@ Shall I proceed with these changes?",
             assert_eq!(same_check(a), same_check(b), "{a} / {b}");
         }
         assert_ne!(same_check("cargo test pager"), same_check("cargo test reader"));
+        assert_ne!(same_check("cargo test 'two  spaces'"), same_check("cargo test 'two spaces'"));
+        assert_ne!(same_check("cargo test -p ui"), same_check("cargo test -p api"));
         assert_ne!(same_check("npm test"), same_check("npm run build"));
 
         const FAIL: &str = "test pager::last ... FAILED";
