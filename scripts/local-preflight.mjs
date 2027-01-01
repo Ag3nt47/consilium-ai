@@ -103,6 +103,11 @@ if (files.length > MAX_FILES) {
 const paths = files.map((file) => {
   const absolute = resolve(file);
   const present = existsSync(absolute);
+  // existsSync follows the final link. A missing or cyclic target does not
+  // mean the tracked entry itself was deleted.
+  if (!present && lstatSync(absolute, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    stop("Cannot resolve a symbolic link in the selected scope. Review the link and try again.");
+  }
   const path = relative(root, present ? realpathSync(absolute) : absolute);
   if (!path || outside(path)) {
     stop("Every file must be inside the current Git worktree.");
