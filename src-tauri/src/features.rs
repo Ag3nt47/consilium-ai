@@ -462,7 +462,7 @@ pub const FLAGS: &[Flag] = &[
     Flag {
         id: "update_proposals",
         title: "Propose one update from the evidence",
-        note: "One AI writes a single small change for a failing check or an open entry of your project's list. It is tried in a copy, reviewed by another AI, and comes back as a branch. Every run and every merge asks you first.",
+        note: "When a GitHub check fails, the watchdog drafts a local repair plan instead of asking the council to push a fix. Approve a plan or a project list item to try a change on a separate branch. Merging needs a second approval.",
         pane: "tools",
         needs: "",
         widens_ai: true,

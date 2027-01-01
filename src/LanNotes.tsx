@@ -50,10 +50,13 @@ export function LanNotes({ peers }: { peers: LinkPeer[] }) {
       <p className="muted small">Send a note directly to a linked computer. Notes stay outside council conversations.</p>
       <label className="row gap-sm">
         Recipient
-        <select value={recipient} disabled={sending || eligible.length === 0} onChange={(event) => setRecipient(event.target.value)}>
+        <select value={recipient} disabled={sending || eligible.length === 0} onChange={(event) => {
+          setRecipient(event.target.value);
+          setNotice("");
+        }}>
           <option value="">Choose a computer</option>
           {recipient && !selected && <option value={recipient} disabled>Previous computer is unavailable</option>}
-          {eligible.map(({ node_id, name }) => <option key={node_id} value={node_id}>{name}</option>)}
+          {eligible.map(({ node_id, name }) => <option key={node_id} value={node_id}>{name} · {node_id.slice(0, 10)}</option>)}
         </select>
       </label>
       {eligible.length === 0 && <p className="muted small">Connect a computer with LAN notes support to send.</p>}

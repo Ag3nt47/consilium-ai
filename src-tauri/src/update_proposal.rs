@@ -170,7 +170,11 @@ pub fn approved(engine: &Arc<Engine>, ok: Approved) {
         })
     } else {
         let mind = Arc::new(Council { engine: engine.clone(), conversation: conversation.clone() });
-        begin(engine, &conversation, ok.action(), mind).map(|()| "The proposal is being written. Its panel shows how far it is.".to_owned())
+        let action = ok.action();
+        read_subject(&action["subject"])
+            .and_then(|subject| crate::ci::draft::validate(Path::new(action["project"].as_str().unwrap_or_default()), action["base"].as_str().unwrap_or_default(), &subject))
+            .and_then(|()| begin(engine, &conversation, action, mind))
+            .map(|()| "The proposal is being written. Its panel shows how far it is.".to_owned())
     };
     let _ = engine.note(&conversation, &match said { Ok(text) => text, Err(why) => format!("Nothing was done: {why}") });
 }
@@ -523,9 +527,7 @@ pub fn view(engine: &Arc<Engine>, conversation: Option<&str>) -> Result<View, St
 }
 
 fn subjects(project: &Path) -> Vec<Subject> {
-    let mut all: Vec<Subject> = crate::ci::cached_in(project).into_iter().filter(|status| status.state == "fail" && Path::new(&status.path) == project).map(|status| Subject {
-        title: line(&format!("GitHub's checks fail: {}", status.failed.join(", ")), TITLE), detail: String::new(), source: Source::Checks,
-    }).collect();
+    let mut all: Vec<Subject> = crate::ci::draft::current(project).into_iter().collect();
     all.extend(crate::night_list::open_items(project).into_iter().filter(|item| item.not_alone.is_none()).take(12)
         .map(|item| Subject { title: line(&item.title, TITLE), detail: line(&item.detail, DETAIL), source: Source::List }));
     all
@@ -536,6 +538,7 @@ pub fn ask(engine: &Arc<Engine>, conversation: &str, subject: Subject, writer: &
     let subject = read_subject(&serde_json::to_value(subject).map_err(|e| e.to_string())?)?;
     let project = candidate::project_of(engine, conversation)?;
     let base = git(Path::new(&project), &["rev-parse", "--verify", "HEAD"]).map_err(|_| "This project has no commit yet.")?;
+    crate::ci::draft::validate(Path::new(&project), &base, &subject)?;
     let ready = candidate::ready(engine, conversation);
     if !ready.iter().any(|id| id == writer) {
         return Err(format!("{} cannot answer now.", crate::prompt::label(writer)));

@@ -35,6 +35,23 @@ impl ByMeaning for Told {
 }
 
 #[tokio::test]
+async fn changed_search_rules_retire_cached_passages_and_old_model_hits() {
+    let data = temp("library-exclude-warm");
+    write(&data.0, "notes/one.md", "cobalt certificate");
+    let old = fresh(&data.0).unwrap();
+    let key = passage_key(&folder_key(&data.0), "notes/one.md", &old.files["notes/one.md"].passages[0].print);
+    let model = Told(vec![key]);
+    write(&data.0, ".consilium/ignore", "notes/");
+    assert!(shown(&old, [("notes/one.md".into(), 0, How::Words)], &Question::of("cobalt"), 5).is_empty());
+    assert!(passages_for(&data.0, "cobalt", 1000, Some(&model), PATIENCE).is_empty());
+    let filtered = search_in(&data.0, "cobalt", 5, Some(&model)).await.unwrap();
+    assert_eq!(filtered.files, 0);
+    assert!(filtered.hits.is_empty());
+    write(&data.0, ".consilium/ignore", "");
+    assert_eq!(search_in(&data.0, "cobalt", 5, None).await.unwrap().hits.len(), 1);
+}
+
+#[tokio::test]
 async fn a_result_names_the_file_and_the_lines_its_text_really_stands_on() {
     let data = temp("library-search");
     write(&data.0, "docs/a.md", "# One\n\n## Two\nThe cobalt certificate signs it.\nSecond line.\n");

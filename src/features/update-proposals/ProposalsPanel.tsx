@@ -42,10 +42,15 @@ function One({ one, nameOf, ctx, onClose, onChanged }: { one: Proposal; nameOf: 
 }
 
 function Ask({ view, conversation, nameOf, ctx, onClose }: { view: ProposalsView; conversation: string; nameOf: (id: string) => string; ctx: FeatureContext; onClose: () => void }) {
-  const [picked, setPicked] = useState(view.subjects.length ? 0 : -1), [own, setOwn] = useState(""), [writer, setWriter] = useState(view.ready[0] ?? ""), [error, setError] = useState(""), [asking, setAsking] = useState(false);
+  const [picked, setPicked] = useState<Subject | null>(view.subjects[0] ?? null), [own, setOwn] = useState(""), [writer, setWriter] = useState(view.ready[0] ?? ""), [error, setError] = useState(""), [asking, setAsking] = useState(false);
+  // A watcher refresh can insert or remove the first row while somebody is reading.
+  // Never silently transfer that selection to a different proposal.
+  const selected = view.subjects.find((item) => item.source === picked?.source && item.title === picked.title && item.detail === picked.detail);
+  const stale = picked !== null && !selected;
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    const subject: Subject = view.subjects[picked] ?? { title: own.trim(), detail: "", source: "you" };
+    if (stale) return;
+    const subject: Subject = selected ?? { title: own.trim(), detail: "", source: "you" };
     if (!subject.title) { setError("Say what should be proposed."); return; }
     setAsking(true);
     askProposal({ conversation, subject, writer }).then(() => { ctx.toast("The card is in the chat. Nothing happens before you approve it."); onClose(); }, (reason) => { setError(sentence(reason)); setAsking(false); });
@@ -55,14 +60,20 @@ function Ask({ view, conversation, nameOf, ctx, onClose }: { view: ProposalsView
     <form className="evolve-form" onSubmit={submit}>
       <fieldset className="evolve-whole"><legend>What the update is for</legend>
         <div className="evolve-choice" data-stack>
-          {view.subjects.map((subject, at) => <label key={at}><input type="radio" name="subject" checked={picked === at} onChange={() => setPicked(at)} /><span>{subject.title} <small className="kit-note">{FROM[subject.source]}</small></span></label>)}
-          <label><input type="radio" name="subject" checked={picked === -1} onChange={() => setPicked(-1)} />Something else</label>
+          {view.subjects.map((subject, at) => <label key={at}><input type="radio" name="subject" checked={subject === selected} onChange={() => setPicked(subject)} /><span>{subject.title} <small className="kit-note">{FROM[subject.source]}</small></span></label>)}
+          <label><input type="radio" name="subject" checked={!picked} onChange={() => setPicked(null)} />Something else</label>
         </div></fieldset>
-      {picked === -1 && <label className="evolve-whole">In your words<input data-autofocus maxLength={200} value={own} onChange={(event) => setOwn(event.target.value)} /></label>}
+      {stale && <p role="status" className="evolve-whole kit-note">The selected item changed. Choose a current item to continue.</p>}
+      {selected?.source === "checks" && selected.detail && <div className="evolve-whole">
+        <strong>Watchdog draft</strong>
+        <p>{selected.detail}</p>
+        <p className="kit-note">Based on check names only. This draft stays local until you approve the request in chat.</p>
+      </div>}
+      {!picked && <label className="evolve-whole">In your words<input data-autofocus maxLength={200} value={own} onChange={(event) => setOwn(event.target.value)} /></label>}
       <label>Written by<select value={writer} onChange={(event) => setWriter(event.target.value)}>{view.ready.map((id) => <option key={id} value={id}>{nameOf(id)}</option>)}</select></label>
       <p className="kit-note evolve-whole">{reviewer ? `${nameOf(reviewer)} reviews it.` : "No second AI can answer now, so nobody would review it."} {view.checks.length ? `It has to pass ${view.checks.map((check) => `“${check}”`).join(", ")}.` : "This project has no checks that Consilium knows."}</p>
       {error && <p className="kit-error evolve-whole" role="alert">{error}</p>}
-      <div className="kit-row evolve-whole"><button type="submit" className="btn primary" disabled={asking || !writer}>Ask to start</button><span className="kit-note">You approve what is sent and what runs on a card in the chat.</span></div>
+      <div className="kit-row evolve-whole"><button type="submit" className="btn primary" disabled={asking || stale || !writer}>Ask to start</button><span className="kit-note">You approve what is sent and what runs on a card in the chat.</span></div>
     </form>
   );
 }
@@ -74,11 +85,16 @@ export function ProposalsPanel({ ctx, onClose }: PanelProps) {
   useEffect(() => { void refresh(); }, [on, refresh]);
   const nameOf = (id: string) => agents.find((agent) => agent.id === id)?.name ?? id;
   const list = data?.proposals ?? [];
+  const draft = on && data?.subjects.find((subject) => subject.source === "checks" && subject.detail);
   return (
     <Dialog size="wide" title="Proposed updates" note="One small change at a time, with the evidence for it, tried and reviewed apart from your files." onClose={onClose}
       footer={<button type="button" className="btn primary" onClick={onClose}>Done</button>}>
       <CapabilitySwitch id="update_proposals" />
       {error && <p className="kit-error" role="alert">{error}</p>}
+      {draft && tab === "list" && <div className="kit-row">
+        <span>{draft.title}</span>
+        <button type="button" className="btn" onClick={() => setTab("new")}>Review watchdog draft</button>
+      </div>}
       <Tabs label="Proposals" tabs={[{ id: "list", label: "Proposals", badge: list.length || undefined }, { id: "new", label: "New proposal" }]} value={tab} onChange={setTab}>
         {tab === "new"
           ? !on ? <EmptyState title="It is off.">Turn it on above. Even then nothing is sent or run before you approve it.</EmptyState>

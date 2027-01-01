@@ -876,6 +876,8 @@ export type LinkPeer = {
   last_seen_ms: number | null;
   /** Packets sent but not yet acknowledged; re-sent when the link comes back. */
   queued: number;
+  /** Incoming packets rejected during validation. Older builds omit this counter. */
+  rejected?: number;
   /** What the AIs on that computer are answering right now, e.g. "Claude in Plans". */
   activity: string[];
   /** Structured current activities, including task-plan progress; omitted by older peers. */
@@ -1392,8 +1394,10 @@ const appApi = {
   removeNetworkDisplay: (id: string) => invoke<NetworkDisplay[]>("network_display_remove", { id }),
   checkNetworkDisplay: (id: string) => invoke<NetworkDisplayReach>("network_display_check", { id }),
   networkDisplayHost: () => invoke<NetworkDisplayHost>("network_display_host"),
-  /** Whether the `consilium` terminal command is installed. */
   quickSummonAvailable: () => invoke<boolean>("quick_summon_available"),
+  setFloatingPrompt: (enabled: boolean) => invoke<void>("set_floating_prompt", { enabled }),
+  quickPromptReceived: (id: string) => invoke<void>("quick_prompt_received", { id }),
+  /** Whether the `consilium` terminal command is installed. */
   cliStatus: () => invoke<CliInstall>("cli_status"),
   installCli: () => invoke<CliInstall>("install_cli"),
   /** Asks every council member for a one-word reply, in parallel. Uses a little of each AI's allowance. */
@@ -1722,6 +1726,6 @@ export interface AgentBranch {
 }
 
 
-export function onQuickSummon(fn: () => void): Promise<UnlistenFn> {
-  return listen("consilium://quick-summon", fn);
+export function onQuickSummon(fn: (note: { id: string; text: string } | null) => void): Promise<UnlistenFn> {
+  return listen<{ id: string; text: string } | null>("consilium://quick-summon", (event) => fn(event.payload));
 }

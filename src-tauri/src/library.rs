@@ -189,7 +189,7 @@ pub fn fresh(root: &Path) -> Result<Arc<Folder>, String> {
     let _one = lock(&READING);
     let before = held(root);
     if let Some((folder, age)) = &before {
-        if *age < FRESH {
+        if *age < FRESH && folder.rules_current() {
             return Ok(folder.clone());
         }
     }
@@ -219,7 +219,7 @@ pub fn fresh(root: &Path) -> Result<Arc<Folder>, String> {
 fn at_hand(root: &Path, patience: Duration) -> Option<Arc<Folder>> {
     let before = held(root);
     if let Some((folder, age)) = &before {
-        if *age < Duration::from_secs(20) {
+        if *age < Duration::from_secs(20) && folder.rules_current() {
             return Some(folder.clone());
         }
     }
@@ -270,6 +270,7 @@ pub struct Answer {
 /// The passages at `places` as they are in the files now, in that order and at most `most`. One
 /// whose text is not what was found is left out: its lines would point at something else.
 fn shown(folder: &Folder, places: impl IntoIterator<Item = (String, usize, How)>, question: &Question, most: usize) -> Vec<Hit> {
+    if !folder.rules_current() { return Vec::new(); }
     let mut texts: HashMap<String, Option<Vec<String>>> = HashMap::new();
     let mut out = Vec::new();
     for (path, at, how) in places {
@@ -509,6 +510,7 @@ pub async fn learn(folder: &Arc<Folder>, model: &dyn ByMeaning, stop: &Cancellat
     let own = folder.clone();
     let wanted = crate::ui_request::blocking(move || {
         let mut wanted: Vec<Take> = Vec::new();
+        if !own.rules_current() { return Ok(wanted); }
         // The files changed last first: they are what is being worked on.
         let mut files: Vec<_> = own.files.iter().collect();
         files.sort_by_key(|(_, file)| std::cmp::Reverse(file.modified));

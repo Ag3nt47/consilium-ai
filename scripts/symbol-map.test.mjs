@@ -103,3 +103,37 @@ test("cached outlines keep the row cap and can recover from an unknown function"
   await assert.rejects(outline({ functionName: "missing" }), /Top-level function/);
   assert.deepEqual(await outline({ filter: "value" }), first);
 });
+
+test("successive edits reuse the syntax tree and match a fresh parse, including deletions and Unicode", async () => {
+  const ts = sourceParser();
+  let parses = 0, updates = 0;
+  const outline = createOutlineSession({ ...ts,
+    createSourceFile(...args) { parses++; return ts.createSourceFile(...args); },
+    updateSourceFile(...args) { updates++; return ts.updateSourceFile(...args, true); },
+  });
+  const lines = [
+    "const hello = '🌊';", "export function greet() { return hello; }",
+    "class Greeting { label = greet(); }",
+  ];
+  const initial = lines.join("\n");
+  const check = async (content, name = "sample.ts") => {
+    const file = new File([content], name, { lastModified: 1 });
+    assert.deepEqual(await outline({ file }), outlineSourceText(ts, name, content));
+  };
+  await check(initial);
+  await check(initial);
+  await check(initial.replace("🌊", "🌍"));
+  await check(initial.replace("hello", "there").replace("label", "text"));
+  await check("// prefix\r\n" + initial + "\nexport type Result = string;");
+  await check(lines[1]);
+  await check("");
+  await check(initial);
+  assert.equal(updates, 2);
+  assert.equal(parses, 5);
+  await check(initial, "other.tsx");
+  assert.equal(parses, 6);
+  await assert.rejects(check("const broken = ;", "other.tsx"), /Parse error/);
+  await assert.rejects(outline({}), /Choose a source file/);
+  await check(initial, "other.tsx");
+  assert.equal(parses, 7);
+});

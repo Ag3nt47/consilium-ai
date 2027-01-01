@@ -98,6 +98,15 @@ pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     git_with(repo, None, None, args).map(|out| String::from_utf8_lossy(&out).trim().to_string())
 }
 
+/// Only this fixed listing needs attribute matching. All caller-supplied paths
+/// elsewhere stay literal. Keep NUL separators and leading whitespace intact.
+pub(crate) fn index_paths(repo: &Path) -> Result<Vec<u8>, String> {
+    git_with(repo, None, None, &[
+        "--no-literal-pathspecs", "-c", "core.fsmonitor=false", "ls-files", "-z",
+        "--cached", "--others", "--exclude-standard", "--", ".", ":(exclude,attr:linguist-generated)",
+    ])
+}
+
 /// An index file of our own beside the repository's, removed again when it is dropped.
 struct Index(PathBuf);
 

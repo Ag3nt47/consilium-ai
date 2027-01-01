@@ -2,6 +2,16 @@
 
 Settings → Tools turns it on; Control Room → **Proposed updates** opens it. In the browser demo: `?proposals=1`.
 
+## Review failed checks before work starts
+
+Turn on **Settings → Tools → Propose one update from the evidence**. The GitHub watcher now prepares a local repair plan when an active project's checks fail. It replaces the automatic request for the council to fix and push. Switching this feature off restores that request. Agents that explicitly asked to wait for a check still receive its result.
+
+Choose the failing repository as the conversation's project, then open **Control Room → Proposed updates → Review watchdog draft**. A draft combines guidance for the failed jobs and operating systems. It uses up to 24 job labels, reading at most 256 characters of each. Only recognized categories, fixed guidance and a commit ID appear in the plan. Drafting reads no logs, contacts no AI, runs no project checks and changes no files.
+
+There is one current draft per watched repository. A new result replaces it. **Ask to start** opens an approval card. The app checks the latest local status again at approval. A result older than two minutes, a changed plan or a local checkout at a different revision blocks the request. Let the watcher refresh and review the new draft. A plan suggests where to look. It does not diagnose the cause or create a patch before approval.
+
+## From proposal to branch
+
 One proposal is one small change with its evidence.
 
 1. The subject comes from the project: a check that fails on GitHub, an open entry of its own list, or your own words.
@@ -14,4 +24,4 @@ A change cannot touch the lists of checks and hooks or the scripts of a `package
 
 Pushing and releasing stay yours. With only one AI ready there is no second reader, and the panel says so.
 
-Code: `src-tauri/src/update_proposal.rs`, `src/features/update-proposals/`. Tests: `update_proposal_tests.rs`.
+Code: `src-tauri/src/ci_draft.rs`, `src-tauri/src/update_proposal.rs`, `src/features/update-proposals/`. Tests: `update_proposal_tests.rs`.

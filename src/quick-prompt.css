@@ -1,0 +1,42 @@
+body { margin: 0; }
+.quick-prompt {
+  display: grid;
+  grid-template-rows: auto minmax(60px, 1fr);
+  gap: 10px;
+  height: 100vh;
+  padding: 18px;
+  box-sizing: border-box;
+  font: 15px/1.4 system-ui, sans-serif;
+  color-scheme: dark;
+  background: linear-gradient(145deg, #12242b, #0c1019);
+}
+.quick-prompt label { font-weight: 650; }
+.quick-prompt textarea {
+  resize: none;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #46626a;
+  border-radius: 9px;
+  background: #070e14;
+  color: inherit;
+  font: inherit;
+}
+.quick-prompt :focus-visible { outline: 2px solid #63e4d4; outline-offset: 2px; }
+.quick-prompt p { margin: 0; font-size: 12px; color: #b3c6d0; }
+.quick-prompt [role="alert"] { color: #ffc79e; overflow-wrap: anywhere; }
+.quick-prompt footer { display: flex; justify-content: flex-end; gap: 8px; }
+.quick-prompt button {
+  padding: 7px 14px;
+  border: none;
+  border-radius: 7px;
+  background: #263642;
+  color: inherit;
+  font: 600 14px system-ui, sans-serif;
+  cursor: pointer;
+}
+.quick-prompt button:last-child { background: #69ebd9; color: #002829; }
+.quick-prompt button:disabled { opacity: .55; cursor: default; }
+.quick-prompt button:enabled:hover { filter: brightness(1.14); }
+@media (max-height: 260px) {
+  .quick-prompt { gap: 6px; padding: 10px 14px; }
+}

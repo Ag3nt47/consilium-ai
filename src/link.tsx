@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, IN_APP, buildCompare, buildLabel, type BackupWifiOption, type BackupWifiProfile, type Build, type LinkPeer, type LinkStatus, type PeerTestReport, type ProbeSource, type StressReport } from "./api";
 import { later } from "./later";
 import { LinkTransferTrial } from "./LinkTransferTrial";
-import { LanNotes } from "./LanNotes";
+import { DeviceManager, LanConsole } from "./LinkMonitor";
+import { syncDelayed } from "./link-monitor.mjs";
 import { NativeBluetooth } from "./NativeBluetooth";
 import { NativeBluetoothPairing } from "./NativeBluetoothPairing";
 import { OS } from "./platform";
@@ -77,7 +78,7 @@ export function LinkIndicator({ onConnectedCount, onStatus }: { onConnectedCount
   const enabled = status.enabled;
   const peers = status.peers || [];
   const connectedPeers = peers.filter((p) => p.connected);
-  const syncDelayed = (status.sync_pending ?? 0) > 0 && (status.sync_oldest_ms ?? 0) > 10_000;
+  const delayed = syncDelayed(status);
   const knownEndpoints = new Set(peers.flatMap((peer) => peer.addrs ?? []));
   const candidate = enabled && discoveryAlerts
     ? candidates.find((address) => !knownEndpoints.has(address) && !dismissed.includes(address))
@@ -95,7 +96,7 @@ export function LinkIndicator({ onConnectedCount, onStatus }: { onConnectedCount
     state = "idle";
     label = "Not paired";
     mark = "◌";
-  } else if (syncDelayed) {
+  } else if (delayed) {
     state = "idle";
     label = `Recovering chat sync · ${status.sync_pending}`;
     mark = "●";
@@ -111,7 +112,7 @@ export function LinkIndicator({ onConnectedCount, onStatus }: { onConnectedCount
     mark = "●";
   }
 
-  const tip = syncDelayed
+  const tip = delayed
     ? `${status.sync_pending} received chat packet(s) are waiting for the local conversation worker. Consilium will recover them automatically and restart safely if the worker remains stuck.`
     : !enabled
     ? "Multi-computer sync is turned off. Click to configure."
@@ -248,6 +249,7 @@ function LinkFirewallPermission() {
 /** Full multi-computer sync management: pairing codes, network addresses, connected peers, and failover status. */
 export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "" }: { status?: LinkStatus | null; onRefresh?: () => void; pairAddress?: string }) {
   const [status, setStatus] = useState<LinkStatus | null>(initialStatus ?? null);
+  const scope = useId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<"host" | "join">(pairAddress ? "join" : "host");
@@ -444,7 +446,7 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
   };
 
   const unpair = async (nodeId: string, name: string) => {
-    if (!confirm(`Unpair from ${name}? This removes the shared encryption key.`)) return;
+    if (!confirm(`Unpair from ${name} (${nodeId})? This removes the shared encryption key.`)) return;
     setBusy(true);
     setError(null);
     try {
@@ -544,6 +546,8 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
               </div>
             )}
 
+            <DeviceManager peers={peers} scope={scope} />
+            <LanConsole status={status} />
             <div className="stress-test" style={{ marginTop: "8px" }}>
               {stressPeers.length > 0 && (
                 <label className="row gap-sm small">
@@ -664,7 +668,6 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
             {stressPeers.some((peer) => peer.connected) && (
               <LinkTransferTrial peers={stressPeers} disabled={stressing} />
             )}
-            <LanNotes peers={stressPeers} />
 
             <div style={{ marginTop: "8px" }}>
               <span className="muted small">Local Addresses (reachable on your network):</span>
@@ -694,7 +697,7 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
       {OS === "windows" && <BackupWifiSettings />}
       {status.enabled && (
         <>
-          <div className="section-label" style={{ marginTop: "16px" }}>
+          <div id={scope + "-pair"} tabIndex={-1} className="section-label" style={{ marginTop: "16px" }}>
             Pair Another Computer
           </div>
 
@@ -861,7 +864,7 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
               </div>
             ) : (
               peers.map((peer) => (
-                <PeerCard key={peer.node_id} peer={peer} mine={status.build} onUnpair={() => unpair(peer.node_id, peer.name)} />
+                <PeerCard key={peer.node_id} id={scope + "-peer-" + peer.node_id} peer={peer} mine={status.build} onUnpair={() => unpair(peer.node_id, peer.name)} />
               ))
             )}
           </div>
@@ -931,7 +934,7 @@ function BackupWifiSettings() {
   );
 }
 
-function PeerCard({ peer, mine, onUnpair }: { peer: LinkPeer; mine?: Build; onUnpair: () => void }) {
+function PeerCard({ id, peer, mine, onUnpair }: { id: string; peer: LinkPeer; mine?: Build; onUnpair: () => void }) {
   const [testing, setTesting] = useState(false);
   const [testReport, setTestReport] = useState<PeerTestReport | null>(null);
   const [probeSources, setProbeSources] = useState<ProbeSource[]>([]);
@@ -1040,7 +1043,7 @@ function PeerCard({ peer, mine, onUnpair }: { peer: LinkPeer; mine?: Build; onUn
   };
 
   return (
-    <div className={`peer-card ${statusClass}`}>
+    <div id={id} tabIndex={-1} role="group" aria-label={peer.name} className={`peer-card ${statusClass}`}>
       <div className="row between align-center">
         <div className="row align-center gap-sm">
           <span className={`peer-led ${statusClass}`} title={statusText} />

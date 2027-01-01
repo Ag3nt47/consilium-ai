@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.6
+
+- **Quick summon** — Enable a floating prompt in Settings to add a note to the current draft from another app. The note waits for review in the composer.
+- **Linked computers** — Find a paired device by name, ID or route. The LAN console shows delivery queues, recent connection changes and notes.
+- **Project search** — Project ignore rules and generated-file exclusions now apply before indexing. A changed ignore list invalidates previously cached results.
+- **Source outlines** — Reload a revised JavaScript or TypeScript file to reuse unchanged parts of the syntax tree. Replacements with identical timestamps are checked by content.
+- **Proposed updates** — The optional CI watchdog drafts a local repair plan for failing checks, then validates the revision again before approved work begins.
+- **Linux** — Updated zbus and zbus_macros to 5.19.3 for RUSTSEC-2026-0752.
+
 ## 0.6.5
 
 - **Upgrade planning** — In Settings → App and updates, open a document to see which tasks are already on the shared board. Select the ones to add, individually or together. Verified totals stay separate from board status.

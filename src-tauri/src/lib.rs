@@ -102,6 +102,7 @@ mod process_actions;
 mod process_control_native;
 mod process_policy;
 mod pressure;
+mod quick_prompt;
 mod wifi;
 #[cfg(windows)]
 mod windows_job;
@@ -3726,12 +3727,7 @@ fn register_quick_summon(app: &AppHandle) -> bool {
             if pressed != &shortcut || event.state() != ShortcutState::Pressed {
                 return;
             }
-            if let Some(window) = app.get_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-                let _ = window.emit("consilium://quick-summon", ());
-            }
+            quick_prompt::summon(app);
         })
         .build();
     if app.plugin(plugin).is_err() {
@@ -3933,6 +3929,7 @@ pub fn run() {
             }
             bluetooth::initialize(app.handle().clone());
             process_actions::initialize(app.handle().clone());
+            app.manage(quick_prompt::QuickPrompt::default());
             app.manage(QuickSummon(register_quick_summon(app.handle())));
             #[cfg(windows)]
             let data = data_dir().ok_or("the admitted profile is missing")?;
@@ -4247,6 +4244,7 @@ pub fn run() {
                 } else if window.label() == "main" {
                     // The app quits with its last window, so a page's own windows must not outlive it.
                     web_panes::close_popups(window.app_handle());
+                    quick_prompt::close(window.app_handle());
                 }
             }
         })
@@ -4439,6 +4437,9 @@ pub fn run() {
             self_check,
             unbench,
             quick_summon_available,
+            quick_prompt::set_floating_prompt,
+            quick_prompt::finish_quick_prompt,
+            quick_prompt::quick_prompt_received,
             cli_status,
             install_cli,
             reset_forecast,

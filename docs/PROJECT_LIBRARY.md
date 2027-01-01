@@ -22,7 +22,8 @@ You can narrow a search: `"exact words"`, `path:docs`, and in a vault `tag:proje
 
 ## What is left out
 
-- What Git ignores, folders of installed packages and builds, files that are generated or too large.
+- The index skips Git-ignored files, paths marked `linguist-generated`, build folders, installed packages and oversized files. A failed Git listing skips that repository.
+- Put project-specific patterns in `.consilium/ignore` at the root of the selected folder. For example, `/drafts/` excludes that folder at the root, `*.dump` applies anywhere and `src/**/temp?.rs` matches one character after `temp` at any depth under `src`. The same simple patterns apply to notes outside Git. A changed list invalidates cached results. The separate file-type and secret filters still apply.
 - Files named like ones that hold passwords or keys (`.env`, `*.pem`, `id_rsa` and more). Secrets in other files are masked before anything is shown, indexed or sent.
 - The panel says how many files were left out, and why.
 

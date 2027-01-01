@@ -6,6 +6,9 @@
 //! result, and a Consilium note goes into the conversation when the newest commit's checks finish
 //! (passed or failed), so a failure is noticed straight away.
 
+#[path = "ci_draft.rs"]
+pub(crate) mod draft;
+
 use crate::one_shot::{self, End, Keep, Limits};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -512,6 +515,22 @@ pub fn transition_note(last: Option<&(String, String)>, s: &CiStatus) -> Option<
     })
 }
 
+/// A review-first failure never starts an unsolicited council turn, even if the
+/// revision is malformed. Explicit CI waiters still receive their terminal event.
+fn response(s: &CiStatus, note: String, first_chat: bool, review: bool) -> (String, bool) {
+    if s.state == "fail" && review {
+        let text = match draft::plan(s) {
+            Some(plan) => format!("GitHub checks failed. Local fix draft: {}. Open the project in Control Room → Proposed updates → New proposal to review it. Wait for approval before making changes.", plan.title),
+            None => "GitHub checks failed. No fix was requested because the commit could not be verified.".into(),
+        };
+        (text, false)
+    } else if s.state == "fail" && first_chat {
+        (format!("{note}\n\n{FIX_ASK}"), true)
+    } else {
+        (note, false)
+    }
+}
+
 /// Background watcher: once a minute, checks the projects of every conversation used in the last
 /// day and posts a note in each of them when a commit's checks finish. Nothing is posted for the
 /// state found on the first pass after Consilium starts, so a restart doesn't repeat old news.
@@ -531,6 +550,8 @@ pub async fn watch(engine: std::sync::Arc<crate::engine::Engine>) {
                 }
             }
             let default_ws = e.config.get().default_workspace;
+            let review = crate::features::is_on(&e.data, crate::update_proposal::SWITCH);
+            let mut refresh_drafts = false;
             // Workspace → conversations using it.
             let mut by_ws: HashMap<PathBuf, Vec<String>> = HashMap::new();
             for m in e.store.list() {
@@ -548,6 +569,9 @@ pub async fn watch(engine: std::sync::Arc<crate::engine::Engine>) {
                 }
                 for s in for_workspace(&ws) {
                     let key = PathBuf::from(&s.path);
+                    if review && (s.state == "fail" || snapshot.get(&key).is_some_and(|(_, state)| state == "fail")) {
+                        refresh_drafts = true;
+                    }
                     let Some(commit) = s.commit.clone() else { continue };
                     if s.state != "pass" && s.state != "fail" {
                         continue;
@@ -566,15 +590,14 @@ pub async fn watch(engine: std::sync::Arc<crate::engine::Engine>) {
                             continue;
                         };
                         let announce = changed.is_some();
-                        // On a fresh failure, the most recently used conversation for this
-                        // project also asks its council to fix it. A recovered wait wakes only
-                        // the AI that asked to sleep.
-                        let ask_council = announce && s.state == "fail" && i == 0;
-                        let text = if ask_council { format!("{note}\n\n{FIX_ASK}") } else { note };
+                        let (text, ask_council) = response(&s, note, announce && i == 0, review);
                         let _ = e.note_ci(c, &text, &commit, announce, ask_council);
                     }
                     updates.push((key, (commit, s.state.clone())));
                 }
+            }
+            if refresh_drafts {
+                e.ui.signal(crate::update_proposal::CHANGED, &serde_json::json!({}));
             }
             updates
         })
@@ -643,6 +666,11 @@ mod tests {
         };
         let note = transition_note(None, &s).unwrap();
         assert!(note.contains("failed") && note.contains("windows-latest") && note.contains("@abc1234"));
+        let (draft, ask) = response(&s, note.clone(), true, true);
+        assert!(!ask && draft.contains("Local fix draft") && draft.contains("Rust"));
+        assert!(!draft.contains(FIX_ASK) && !draft.contains("https://x"));
+        assert!(response(&s, note.clone(), true, false).1);
+        assert_eq!(response(&s, note.clone(), false, false), (note, false));
         let last = ("abc1234".to_string(), "fail".to_string());
         assert_eq!(transition_note(Some(&last), &s), None);
         s.commit = Some("def5678".into());
