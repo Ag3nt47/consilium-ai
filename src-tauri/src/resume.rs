@@ -190,9 +190,20 @@ impl Pending {
     /// A Stop can be durable even when retiring the pending turn failed. A target still
     /// needed by another queued request keeps its place in the turn.
     pub(crate) fn prune_peer_receipts(&mut self, stopped: &HashSet<String>, events: &[crate::store::Event]) {
-        // Older builds queued the owner's reports on a mirror as well.
-        self.retain_dispatches(|_, dispatch| !dispatch.is_peer_receipt() || (!stopped.contains(&dispatch.id)
-            && dispatch.signal_origin(events).is_none_or(|root| root.source_event.is_none())));
+        // Older queues can lack the peer flag or trigger. Recheck the saved event by
+        // its local ID, using the same receipt and Signal-origin rules as live delivery.
+        let queued: HashSet<_> = self.dispatches.values().flatten().map(|d| d.id.as_str()).collect();
+        if queued.is_empty() { return; }
+        let passive: HashSet<_> = events.iter()
+            .filter(|event| event.conversation == self.conversation && queued.contains(event.id.as_str())
+                && crate::engine::is_passive_report(event, events))
+            .map(|event| event.id.as_str())
+            .collect();
+        // A flagged receipt can still resolve an imported Signal root through a
+        // source alias even if the original journal entry is no longer available.
+        self.retain_dispatches(|_, dispatch| !passive.contains(dispatch.id.as_str())
+            && (!dispatch.is_peer_receipt() || (!stopped.contains(&dispatch.id)
+                && dispatch.signal_origin(events).is_none_or(|root| root.source_event.is_none()))));
     }
 
     /// The journal can still contain a dispatch that just finished, or have

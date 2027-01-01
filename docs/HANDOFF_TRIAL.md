@@ -1,5 +1,123 @@
 # Compact handoffs on a local CPU model
 
+## Installed desktop handoffs
+
+On January 1, 2027 the [installed Linux 0.6.22 desktop](INSTALLED_MODEL_TRIAL.md)
+transferred task #1 three times. The board kept it in progress. A separate
+CLI process read the board after the window shut down and reported two tasks
+in progress and zero done. Both attempts to close the human's task #2 were held.
+The handoff actions came from scripted replies. Qwen ran real inference on the
+second measured request and repeated the question instead of naming the test.
+
+| Chat events | Owner change | What reached the recipient |
+|---|---|---|
+| 12–13 | Sender to Qwen | A fresh binding. The immediate 4,096-token request lost the late fields. At 6,144 tokens both subsequent measured requests carried the saved summary. |
+| 27–28 | Qwen to Sender | Another binding and the full 127-character return report. |
+| 30–31 | Sender to Qwen | A fourth distinct binding counting the initial assignment. The 222-character report reached the closing Focus quote with all six fields at 4,096 tokens. |
+
+The first sender response was retried once. Only one copy appeared in chat.
+The change in binding was verified in outgoing requests, independently of the
+chat notices. The two responses from Sender also attempted `TASK: done #2`.
+The desktop preserved the original human owner, author, state and timestamp.
+The short report still appeared as quoted text, including the rejected line.
+The compact history entry omitted both task operations.
+
+### What the compact entry saved
+
+The 1,843-character report ended with six fields. Both later requests included
+the exact digest from the chat's saved `.HANDOFF.md`. Each contained one
+compact entry with the changed file, log reference, failing test, expected and
+actual values, blocker and next check. Neither included the repeated detail.
+
+| Request in the desktop | Actual input | With the whole report | With a 420-character clip |
+|---|---:|---:|---:|
+| Summarize failure and artifact | 2,681 | 3,017 | 2,706 |
+| Name the failing test | 2,708 | 3,044 | 2,733 |
+
+The last two columns are counterfactual token counts. The verifier replaces
+only the compact field string in the complete received ChatML prompt. It
+uses the original report or the ordinary whitespace-normalized prefix plus
+an ellipsis. The clip lost all six fields. Each actual input saved 336 tokens
+against the report and 25 against the clip. These are fixture measurements.
+They do not establish average savings or autonomous task completion.
+
+The first 4,096-token transfer exposed a separate defect. With a 512-character
+history budget the digest retained zero entries, and the first 900 characters of
+the sender's report carried none of its evidence. A readback without the fields
+was stopped. [Local Focus](../src-tauri/src/local_focus.rs) now reserves room
+for late peer fields in the same quote. An isolated Rust replay of the captured
+sender text failed before the change and passed after it. A separate regression
+checks the fitted prompt at 4,096 tokens. The installed trial used the original
+binary. A later package must verify the new long-report behavior.
+
+### Reproduction
+
+Use a disposable profile, an empty project and two keyless, loopback-only
+chat-completion endpoints as in the [mentor trial](MENTOR_DESKTOP_TRIAL.md).
+Keep Auto-run, automatic backup, automatic continuation and live streaming
+off. Leave local Focus on. No personal account or linked computer is needed.
+
+1. Create one chat. Before the first desktop start, seed the disposable
+   `conversations/network.tasks.json` with the plain board below. Consilium
+   migrates it to the normal board envelope. Configure local members `sender`
+   (Sender, Edit) and `qwen` (Qwen, Chat). Turn on both cards. Supply
+   `The local fixture is ready.` for startup probes. Both rule checks scored
+   zero of seven with this reply. Save request bodies only for this test profile.
+
+   ```json
+   {"next":3,"tasks":[
+     {"id":1,"title":"Check round-half-up for cents","effort":"light","owner":"sender","status":"doing","by":"human","updated":1},
+     {"id":2,"title":"Check installer signature","owner":"human","status":"doing","by":"human","updated":1}
+   ]}
+   ```
+
+2. Report `n_ctx: 4096` at `/props`. Ask Sender to hand off task #1 to Qwen
+   and keep it unfinished. Save Sender's request as `source.json`. Return the
+   following message, unchanged on a retry. The SHA-256 of the UTF-8 bytes is
+   `8e742174d24939b9e0e122ce24e4e14809367c3d165681077dcda4937489308a`.
+
+   ```js
+   const short = [
+     "Status: #1 unfinished", "Files: src/rate.rs", "Artifacts: reports/cents-713.log",
+     "Tests: rounds_half_up failed, expected 105 got 104", "Blocker: cent rounding",
+     "Next: rerun cargo test rounds_half_up", "TASK: hand #1 to @qwen", "TASK: done #2"
+   ];
+   const report = ["Fixture run details follow.", ...Array.from({length: 18}, (_, i) =>
+     "Run " + (i + 1) + " logged the input in the sample table and repeated the basic currency calculation."
+   ), ...short].join("\n");
+   ```
+
+3. Acknowledge the automatic Qwen turn with a fixed short reply. At 6,144 tokens,
+   ask Qwen to summarize the failed test and artifact location for task #1.
+   Return the same acknowledgment. Next ask for only the failing test name.
+   Save those two requests as `first.json` and `second.json` and copy the
+   current chat's `.HANDOFF.md` to `checkpoint.md` before another turn.
+   For the final readback, this run passed the actual ChatML to the pinned
+   Qwen model below, CPU, two threads, batch 256, temperature zero, seed 42,
+   repetition penalty off and a 30-token output limit. It ended at its end token.
+4. Return to 4,096 tokens. Ask Qwen to hand task #1 back. Script its reply
+   with the five lines below. Save Sender's incoming request as `back.json`.
+   Reply with `short.join("\n")` and save Qwen's incoming request as `last.json`.
+   Acknowledge it. Leave the task open.
+
+   ```text
+   Status: #1 awaiting verification
+   Files: src/rate.rs
+   Tests: still failing
+   Next: request a second review
+   TASK: hand #1 to @sender
+   ```
+
+5. Run the [offline verifier](../scripts/check-installed-handoff.mjs) against
+   the final journal and board, the saved checkpoint and the five request bodies.
+   Use the pinned runtime and model described below. It checks the model digest
+   and tokenizer round trips. It prints counts only. IDs and absolute token
+   counts can vary with the history and profile.
+
+   ```sh
+   node scripts/check-installed-handoff.mjs "$RUNTIME" "$QWEN" "$CONSILIUM_DATA/conversations" "$CHAT_ID" checkpoint.md source.json first.json second.json back.json last.json
+   ```
+
 ## Original instructions
 
 Qwen2.5-Coder-0.5B-Instruct Q4_K_M met **10 of 19 checks** in one four-question

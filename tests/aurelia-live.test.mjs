@@ -1,8 +1,8 @@
 // Consilium's link against Aurelia's real scene bus, over a real socket, and Consilium's cards
 // on Aurelia's real HUD.
 //
-// This needs the Aurelia repository and a Python that has its dependencies (the HUD's too:
-// PySide6, which draws it here without a display), so it is skipped unless both are named:
+// The scene round trips need Aurelia's bus dependencies and Node with WebSocket headers.
+// The card test also needs PySide6 to draw the HUD without a display.
 //
 //   AURELIA_REPO=../Aurelia-HUD---Augmentation-Engine AURELIA_PYTHON=python3 npm test
 import assert from "node:assert/strict";
@@ -24,14 +24,32 @@ const fixture = (name) => readFileSync(new URL(`./fixtures/aurelia-scene/${name}
 // Aurelia's bus with a stand-in HUD plugged in: it prints what the HUD is shown, and answers a
 // storyline that has choices the way a person hovering and clicking would.
 const STAND_IN = `
-import asyncio, json
+import asyncio, json, sys
 from aurelia.spatial.wire_bus import SceneBus, open_peer
+from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidStatus
+
+# The bus also accepts clients with no Origin. Observe what really arrived after
+# Aurelia's own greeting so a client silently dropping the header cannot pass.
+class ObservedBus(SceneBus):
+    async def _greet(self, socket):
+        peer = await super()._greet(socket)
+        if peer and peer.role == "provider":
+            print(json.dumps({"providerOrigins": socket.request.headers.get_all("Origin")}), flush=True)
+        return peer
 
 async def main():
-    bus = await SceneBus().start()
-    hud = await open_peer("hud", "aurelia-hud")
-    print("READY", flush=True)
+    bus = await ObservedBus().start()
     try:
+        # Check the configured development origin before sending any token.
+        try:
+            async with connect(bus.url, origin=sys.argv[1]):
+                raise AssertionError("Aurelia accepted the development origin")
+        except InvalidStatus as error:
+            if error.response.status_code != 403:
+                raise
+        hud = await open_peer("hud", "aurelia-hud")
+        print("READY", flush=True)
         while True:
             frame = await hud.receive()
             print(json.dumps(frame), flush=True)
@@ -45,21 +63,38 @@ async def main():
 asyncio.run(main())
 `;
 
-test("a scene from Consilium reaches Aurelia, and a click there comes back", { skip: !live && "set AURELIA_REPO and AURELIA_PYTHON to run", timeout: 30_000 }, async () => {
+for (const origin of [null, "tauri://localhost", "http://tauri.localhost"]) {
+  test(`a scene from Consilium reaches Aurelia, and a click there comes back (${origin ?? "no Origin"})`,
+    { skip: !live && "set AURELIA_REPO and AURELIA_PYTHON to run", timeout: 30_000 }, () => sceneRoundTrip(origin));
+}
+
+async function sceneRoundTrip(origin) {
+  const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  const devOrigin = new URL(config.build.devUrl).origin;
   const home = mkdtempSync(join(tmpdir(), "aurelia-live-"));
-  const aurelia = spawn(AURELIA_PYTHON, ["-c", STAND_IN], { cwd: AURELIA_REPO, env: { ...process.env, AURELIA_HOME: home, PYTHONPATH: AURELIA_REPO } });
+  const aurelia = spawn(AURELIA_PYTHON, ["-B", "-c", STAND_IN, devOrigin], { cwd: AURELIA_REPO, env: { ...process.env, AURELIA_HOME: home, PYTHONPATH: AURELIA_REPO } });
+  const gone = new Promise((resolve) => aurelia.once("close", resolve));
   const shown = [];
+  const origins = [];
   let ready;
-  const up = new Promise((resolve, reject) => { ready = resolve; aurelia.once("exit", (code) => reject(new Error(`Aurelia's bus stopped (${code}): ${errors}`))); });
   let errors = "";
+  const up = new Promise((resolve, reject) => {
+    ready = resolve;
+    aurelia.once("error", reject);
+    gone.then((code) => reject(new Error(`Aurelia's bus stopped (${code}): ${errors}`)));
+  });
   let buffer = "";
   aurelia.stderr.on("data", (chunk) => { errors += chunk; });
+  aurelia.stdout.setEncoding("utf8");
   aurelia.stdout.on("data", (chunk) => {
     buffer += chunk;
     for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
       const row = buffer.slice(0, end);
       buffer = buffer.slice(end + 1);
-      if (row === "READY") ready(); else shown.push(JSON.parse(row));
+      if (row.trimEnd() === "READY") { ready(); continue; }
+      const frame = JSON.parse(row);
+      if (frame.providerOrigins) origins.push(frame.providerOrigins);
+      else shown.push(frame);
     }
   });
   const until = async (done, what) => {
@@ -71,7 +106,7 @@ test("a scene from Consilium reaches Aurelia, and a click there comes back", { s
   const link = createSceneLink({
     // What the app's `aurelia_scene_bus` command does: read the file Aurelia wrote.
     readBus: async () => { try { const file = JSON.parse(readFileSync(join(home, "scene-bus.json"), "utf8")); return { url: file.url, token: file.token }; } catch { return null; } },
-    openSocket: (url) => new WebSocket(url),
+    openSocket: (url) => origin ? new WebSocket(url, { headers: { Origin: origin } }) : new WebSocket(url),
     onChange: (status) => states.push(`${status.state}${status.hud ? "+hud" : ""}`),
     onMessage: (frame) => back.push(frame),
   });
@@ -87,6 +122,7 @@ test("a scene from Consilium reaches Aurelia, and a click there comes back", { s
     for (const message of parsed.messages) assert.equal(link.send(toWire(message, conversation)), true);
 
     await until(() => shown.length >= 1 && back.length >= 2, "the round trip");
+    assert.deepEqual(origins, [origin ? [origin] : []], "Origin headers seen by Aurelia for the authenticated provider");
     const wireId = wireStoryline(conversation, "story_9042");
     assert.equal(shown[0].type, "SCENE_SPAWN");
     assert.equal(shown[0].storyline_id, wireId);
@@ -112,15 +148,13 @@ test("a scene from Consilium reaches Aurelia, and a click there comes back", { s
     assert.equal(shown.filter((frame) => frame.type === "SCENE_SPAWN").length, 1, "the refused scene was shown to nobody");
   } finally {
     link.stop();
-    aurelia.removeAllListeners("exit");
-    // The next test hosts a bus on the same port, so this one is seen out first.
-    const gone = new Promise((resolve) => aurelia.once("exit", resolve));
-    aurelia.kill();
+    // The next origin reuses this port. Startup can fail before READY.
+    if (aurelia.pid && aurelia.exitCode === null && aurelia.signalCode === null) aurelia.kill();
     await gone;
     rmSync(home, { recursive: true, force: true });
   }
   assert.deepEqual(states.slice(0, 2), ["connecting", "ready+hud"]);
-});
+}
 
 // ---------------------------------------------------------------------------------------------
 // Consilium's own cards on the real HUD.

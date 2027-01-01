@@ -232,14 +232,28 @@ fn save(data: &Path, draft: Draft, origin: &str) -> Result<Skill, String> {
     save_matching(data, draft, origin, None)
 }
 
-fn save_matching(data: &Path, draft: Draft, origin: &str, replaces: Option<u64>) -> Result<Skill, String> {
+enum ProposalTarget<'a> {
+    New,
+    Existing { instance: &'a str, version: u64 },
+}
+
+const STALE_PROPOSAL: &str = "the vault changed since you were asked. Let it be proposed again.";
+
+fn save_matching(data: &Path, draft: Draft, origin: &str, target: Option<ProposalTarget<'_>>) -> Result<Skill, String> {
     let draft = draft.checked()?;
     change(data, |all| {
         let current = all.iter().find(|skill| skill.id == draft.id);
-        // A proposal card names the version it would replace. A second process
-        // can edit the vault while the first one is checking the chat history.
-        if replaces.is_some_and(|version| version != current.map_or(0, |skill| u64::from(skill.version))) {
-            return Err("the vault changed since you were asked. Let it be proposed again.".into());
+        let previous = current.and_then(|skill| text_of(data, skill).ok());
+        // A deleted name can return at the same version. Check its identity and active
+        // version under the write lock, after checking the message in the chat.
+        if let Some(target) = target {
+            match (target, current) {
+                (ProposalTarget::New, None) => {}
+                (ProposalTarget::Existing { instance, version }, Some(skill))
+                    if !skill.retired && skill.instance == instance && u64::from(skill.version) == version
+                        && previous.is_some() => {}
+                _ => return Err(STALE_PROPOSAL.into()),
+            }
         }
         if current.is_none() {
             if all.len() >= MAX_SKILLS {
@@ -251,7 +265,7 @@ fn save_matching(data: &Path, draft: Draft, origin: &str, replaces: Option<u64>)
             });
         }
         let skill = all.iter_mut().find(|skill| skill.id == draft.id).ok_or("The skill could not be saved.")?;
-        if text_of(data, skill).as_deref() != Ok(draft.text.as_str()) {
+        if previous.as_deref() != Some(draft.text.as_str()) {
             keep_text(data, skill, &draft.text)?;
         }
         skill.title = draft.title;
@@ -463,8 +477,16 @@ fn proposed(text: &str) -> Option<Result<Draft, String>> {
 pub fn after_answer(answer: &Answered) -> After {
     let Some(draft) = proposed(&answer.event.text) else { return After::default() };
     let left = draft.and_then(|draft| {
-        let now = list(answer.data).into_iter().find(|skill| skill.id == draft.id).map_or(0, |skill| skill.version);
-        crate::proposals::leave(answer.data, SWITCH, answer.conversation, json!({ "do": "keep", "by": answer.agent.id, "replaces": now, "sha256": sha256(&draft.text), "draft": draft }))
+        let current = list(answer.data).into_iter().find(|skill| skill.id == draft.id);
+        let mut action = json!({ "do": "keep", "by": answer.agent.id, "replaces": 0, "sha256": sha256(&draft.text), "draft": draft });
+        if let Some(skill) = current {
+            if skill.retired {
+                return Err("This skill is retired. Restore it before proposing an edit.".into());
+            }
+            action["replaces"] = json!(skill.version);
+            action["instance"] = json!(skill.instance);
+        }
+        crate::proposals::leave(answer.data, SWITCH, answer.conversation, action)
     });
     After { notes: left.err().map(|why| format!("The skill that {} proposed was not taken up: {why}", answer.agent.name)).into_iter().collect(), later: vec![] }
 }
@@ -524,11 +546,16 @@ fn act(engine: &Arc<Engine>, ok: &Approved) -> Result<Option<String>, String> {
     if !engine.store.load(ok.conversation())?.iter().any(|event| event.sender == by && proposed(&event.text).is_some_and(|found| found.as_ref() == Ok(&draft))) {
         return Err("the message with that text is not in this chat.".into());
     }
-    let replaces = action["replaces"].as_u64().ok_or("the proposal has no version.")?;
+    let target = match action["replaces"].as_u64().ok_or("the proposal has no version.")? {
+        0 => ProposalTarget::New,
+        // An earlier replacement card has no identity. An older vault can have a real
+        // empty identity, so distinguish its explicit empty string from a missing field.
+        version => ProposalTarget::Existing { instance: action["instance"].as_str().ok_or(STALE_PROPOSAL)?, version },
+    };
     if action["sha256"].as_str() != Some(&sha256(&draft.text)) {
-        return Err("the vault changed since you were asked. Let it be proposed again.".into());
+        return Err(STALE_PROPOSAL.into());
     }
-    let kept = save_matching(&engine.data, draft, "proposed", Some(replaces))?;
+    let kept = save_matching(&engine.data, draft, "proposed", Some(target))?;
     Ok(Some(format!("Kept the skill {} as version {} in the vault.", kept.id, kept.version)))
 }
 

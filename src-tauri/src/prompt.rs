@@ -1570,16 +1570,26 @@ fn clipped(text: &str, max: usize) -> String {
 }
 
 /// Preserve the fields of an agent handoff when its surrounding message ages out of context.
-fn compact_handoff(text: &str) -> Option<String> {
+pub(crate) fn compact_handoff(text: &str) -> Option<String> {
     let mut fields = [None; 6];
     let labels = ["Status", "Files", "Artifacts", "Tests", "Blocker", "Next"];
-    let mut fenced = false;
-    for line in text.lines().map(str::trim) {
-        if line.starts_with("```") {
-            fenced = !fenced;
+    let mut fence: Option<(char, usize)> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some((marker, width)) = fence {
+            if line.len() >= width && line.trim_matches(marker).is_empty() {
+                fence = None;
+            }
             continue;
         }
-        if fenced {
+        if raw.starts_with("    ") || raw.starts_with('\t') {
+            continue;
+        }
+        if let Some(marker) = ['`', '~'].into_iter().find(|&ch| line.starts_with(ch)) {
+            let width = line.len() - line.trim_start_matches(marker).len();
+            if width >= 3 {
+                fence = Some((marker, width));
+            }
             continue;
         }
         let Some((label, value)) = line.split_once(':') else { continue };
@@ -1587,6 +1597,10 @@ fn compact_handoff(text: &str) -> Option<String> {
         let value = value.trim_start_matches('*').trim();
         if !value.is_empty() {
             if let Some(index) = labels.iter().position(|candidate| candidate.eq_ignore_ascii_case(label)) {
+                // Separate status reports must never become one task's evidence.
+                if index == 0 && fields[0].is_some() {
+                    return None;
+                }
                 fields[index] = Some(value);
             }
         }
