@@ -5,6 +5,7 @@ import { Badge, DataTable, Drawer, EmptyState, Lamp, Section } from "../kit";
 import type { PanelProps } from "../registry";
 import { hearPeers, rate, summary, time } from "./measure.mjs";
 import { LiveControls } from "./LiveControls";
+import { createMonitorPollers } from "./poll.mjs";
 import { measured, since } from "./store";
 
 const WIDTH = "consilium.live-monitor.width", LEAST = 360, MOST = 900;
@@ -23,7 +24,8 @@ export function MonitorDrawer({ ctx, onClose }: PanelProps) {
   const [link, setLink] = useState<LinkStatus | null>(null);
   const [tools, setTools] = useState<McpView | null>(null);
   const [trips, setTrips] = useState<Record<string, (number | null)[]>>({});
-  const [failed, setFailed] = useState("");
+  const [linkFailed, setLinkFailed] = useState("");
+  const [toolsFailed, setToolsFailed] = useState("");
   const [width, setWidth] = useState(saved);
   const held = useRef<number | null>(null), edge = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => { edge.current?.closest<HTMLElement>(".monitor")?.style.setProperty("--monitor-width", `${width}px`); }, [width]);
@@ -34,19 +36,18 @@ export function MonitorDrawer({ ctx, onClose }: PanelProps) {
     return () => window.clearInterval(timer);
   }, []);
   useEffect(() => {
-    let gone = false, timer = 0;
-    const look = async () => {
-      if (!document.hidden) {
-        try {
-          const [status, view] = await Promise.all([api.linkStatus(), api.mcpServers()]);
-          if (gone) return;
-          setLink(status); setTools(view); setTrips((seen) => hearPeers(seen, status.peers)); setFailed("");
-        } catch (error) { if (!gone) setFailed(String(error)); }
-      }
-      if (!gone) timer = window.setTimeout(look, 5000);
-    };
-    void look();
-    return () => { gone = true; window.clearTimeout(timer); };
+    return createMonitorPollers({ link: api.linkStatus, tools: api.mcpServers }, result => {
+      if (result.source === "link") {
+        if (result.ok) {
+          setLink(result.value);
+          setTrips(seen => hearPeers(seen, result.value.peers));
+          setLinkFailed("");
+        } else setLinkFailed(result.error);
+      } else if (result.ok) {
+        setTools(result.value);
+        setToolsFailed("");
+      } else setToolsFailed(result.error);
+    }, window, 5000, () => !document.hidden);
   }, []);
   const resize = (next: number) => { const value = fit(next); setWidth(value); try { localStorage.setItem(WIDTH, String(value)); } catch { /* It fits again for this visit only. */ } };
 
@@ -89,7 +90,8 @@ export function MonitorDrawer({ ctx, onClose }: PanelProps) {
           <Trace values={trips[peer.node_id] ?? []} label={`Round trips to ${peer.name} while this has been open`} /></li>)}</ul>
           : <p className="muted small">{link ? "No other computer is linked." : "Not read yet."}</p>}
       </Section>
-      {failed && <p role="alert" className="monitor-failed">Could not read the connectors and computers: {failed}</p>}
+      {linkFailed && <p role="alert" className="monitor-failed">Could not read linked computers: {linkFailed}</p>}
+      {toolsFailed && <p role="alert" className="monitor-failed">Could not read connectors: {toolsFailed}</p>}
     </Drawer>
   );
 }
