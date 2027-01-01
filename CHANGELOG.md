@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.26
+
+- Verify real local reply streaming and compact handoffs; keep peer handoff evidence in small context windows.
+- Preserve ordinary linked chat timestamps during first import without trusting remote clocks for command-receipt recovery.
+- Recheck stale passive receipts, preserve shell approval boundaries for quoted data, and bind skill replacement approval to the active vault instance.
+- Prevent held Enter in the floating quick-summon editor from sending the main draft; cover late-created descendants in Freeze Kill without relaxing process identity checks.
+- Record installed Linux checkpoint recovery and phone-launch confirmation, native credential-store acceptance, and synthetic Aurelia disconnect/retry checks. Correct the installed-target lock regression fixture without changing production locking.
+
 ## 0.6.25
 
 - Keep linked search queries and excerpts out of new durable peer queues, while retaining normal chat and replay deduplication; document installed two-desktop recovery and audit results.

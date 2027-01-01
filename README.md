@@ -104,6 +104,13 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.26
+
+- [Live local replies](docs/LIVE_REPLIES.md), [compact handoffs](docs/HANDOFF_TRIAL.md) and [installed worker/night-shift checkpoint recovery](docs/CHECKPOINT_RECOVERY_TRIAL.md).
+- Preserve ordinary linked-message timestamps, recover stale passive receipts, bind skill replacement consent to the active vault instance and distinguish inert quoted shell data from executable commands.
+- Fix held Enter in the floating prompt and cover late-created descendants during Kill; record installed Linux [phone-launch confirmation](docs/MESSAGING_BRIDGE.md#installed-linux-confirmation-trial) and cross-platform native credential-store evidence.
+- Verify Aurelia scene-bus origins and [synthetic HUD disconnect/retry](docs/AURELIA_HUD_DISCONNECT_TRIAL.md). Physical-device and installed HUD trials remain open.
+
 ### New in 0.6.25
 
 - [Installed linked-desktop recovery and audit](docs/LINKED_DESKTOP_TRIAL.md), [portable Linux update](docs/INSTALLED_UPDATE_TRIAL.md), and [offline skill / outline checks](docs/INSTALLED_OFFLINE_TRIAL.md).
@@ -522,15 +529,15 @@ Changing from one connection to another when a cable is pulled has only been tes
 - **Tidy.** Split the 958 kB main bundle further and the 3.5 MB outline worker into lazy chunks, and cache the runbook index.
 
 <!-- upgrade-progress:start -->
-The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **41 of 123 items verified**. The 82 remaining include 63 partly verified, 18 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
+The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **45 of 123 items verified**. The 78 remaining include 59 partly verified, 18 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
 
 | Plan | Verified | Remaining | Excluded |
 |---|---:|---:|---:|
-| 1. Consilium Upgrade Overhaul | 38% (23/61) | 38 | 2 |
+| 1. Consilium Upgrade Overhaul | 39% (24/61) | 37 | 2 |
 | 2. 2nd consilium update | 39% (7/18) | 11 | 0 |
 | 3. 3rd update | 43% (6/14) | 8 | 0 |
-| 4. Consilium app improvements | 11% (1/9) | 8 | 0 |
-| 5. Off-line AI development | 0% (0/6) | 6 | 0 |
+| 4. Consilium app improvements | 22% (2/9) | 7 | 0 |
+| 5. Off-line AI development | 33% (2/6) | 4 | 0 |
 | 6. Fourth consilium update (1) | 20% (1/5) | 4 | 0 |
 | 7. Aurelia | 30% (3/10) | 7 | 0 |
 <!-- upgrade-progress:end -->

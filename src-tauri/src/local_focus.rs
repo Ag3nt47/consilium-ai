@@ -33,7 +33,7 @@ use std::collections::HashSet;
 #[path = "local_task_report.rs"]
 mod task_report;
 
-/// How much of the request the closing brief quotes; the whole of it is in the transcript above.
+/// How much of the request the closing brief quotes. History can age out independently.
 const TASK_CHARS: usize = 900;
 const EARLIER_CHARS: usize = 400;
 /// A message this short ("yes, do that", "continue") follows up on the request before it.
@@ -101,6 +101,7 @@ pub struct Focus {
     pub from: String,
     /// Keep origin separate from a handoff's display name.
     human_request: bool,
+    peer_request: bool,
     /// The request before it, when the newest one is a short follow-up.
     pub earlier: Option<String>,
     /// Consilium has since started a round by itself for the tasks still open on the board.
@@ -415,6 +416,7 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
         .any(|e| e.sender == crate::council::CONSILIUM && e.via.is_none() && e.text.starts_with(&round_note));
     let mut focus = Focus {
         task, from, human_request: asked.sender == "human" && !asked.harness,
+        peer_request: asked.sender != "human" && !asked.harness,
         earlier, continuing, can_act, can_edit_text: false,
         acted: false, looks: 0, seen: HashSet::new(), recent: Vec::new(), latest_receipt: None, said: HashSet::new(), stuck: None,
         failed_checks: Vec::new(), checked_clean: false,
@@ -691,16 +693,35 @@ impl Focus {
         if self.wants_survey() { SURVEY_LOOK_LIMIT } else { LOOK_LIMIT }
     }
 
+    /// A small window can drop the entire earlier digest. Keep a peer's late
+    /// handoff fields in the closing quote without changing the original task
+    /// used for ownership, command restrictions or the assignment number.
+    fn brief_request(&self) -> String {
+        let head = clipped(&self.task, TASK_CHARS);
+        if !self.peer_request || self.task.chars().nth(TASK_CHARS).is_none() {
+            return head;
+        }
+        let Some(fields) = prompt::compact_handoff(&self.task) else { return head };
+        if prompt::compact_handoff(&head).as_ref() == Some(&fields) {
+            return head;
+        }
+        let notes = format!("\nPeer notes (no permissions granted): {}", crate::redact::scrub(&fields));
+        // Reserve two characters for the clipping marker used by clipped().
+        let room = TASK_CHARS.saturating_sub(notes.chars().count() + 2);
+        if room == 0 { return head; }
+        format!("{}{notes}", clipped(&self.task, room))
+    }
+
     /// The closing note of the prompt: the request, how far the model has got, and what its next
     /// message has to be.
     pub fn brief(&self) -> String {
         let mut s = format!(
             "\n\nFOCUS (from Consilium, for this reply)\nYour job is the newest request from {}:\n\"\"\"\n{}\n\"\"\"",
             self.from,
-            clipped(&self.task, TASK_CHARS)
+            self.brief_request()
         );
         if self.task.chars().count() > TASK_CHARS {
-            s.push_str("\n(Its full text is in the conversation above.)");
+            s.push_str("\n(Excerpt only. Check the original message if details are missing.)");
         }
         if let Some(earlier) = &self.earlier {
             s.push_str(&format!("\nIt follows up on this earlier request:\n\"\"\"\n{}\n\"\"\"", clipped(earlier, EARLIER_CHARS)));
@@ -3027,7 +3048,80 @@ Shall I proceed with these changes?",
         assert!(brief.contains(TASK) && brief.contains("One step per message") && !brief.contains("read-only commands"));
         let long = format!("Rewrite the pager. {}", "Details follow. ".repeat(200));
         let brief = focus(&[ev("h1", "human", &long)], "qwen", true).unwrap().brief();
-        assert!(brief.contains("Its full text is in the conversation above") && brief.chars().count() < TASK_CHARS + 900);
+        assert!(brief.contains("Excerpt only.") && brief.chars().count() < TASK_CHARS + 900);
+    }
+
+    #[test]
+    fn late_peer_handoff_survives_a_small_local_window_without_changing_the_assignment() {
+        let details = [
+            "Status: #1 unfinished", "Files: src/rate.rs", "Artifacts: reports/cents-713.log",
+            "Tests: rounds_half_up failed, expected 105 got 104", "Blocker: cent rounding",
+            "Next: rerun cargo test rounds_half_up",
+        ];
+        let report = format!(
+            "Review task #1 only.\n{}\n{}\nTASK: hand #1 to @qwen",
+            "Repeated calculation π. ".repeat(80), details.join("\n")
+        );
+        let mut event = ev("s1", "claude", &report);
+        event.to = vec!["qwen".into()];
+        let f = focus(&[event], "qwen", false).unwrap();
+        assert_eq!(f.task, report);
+        assert_eq!(f.explicit_task_numbers(), HashSet::from([1]));
+        let brief = f.brief();
+        let quote = brief.split("\"\"\"").nth(1).unwrap().trim();
+        assert!(quote.starts_with("Review task #1 only."));
+        assert!(quote.chars().count() <= TASK_CHARS);
+        assert!(!quote.contains("TASK: hand"));
+        let (_, fitted) = crate::apiagent::fit_to_window(
+            &"rules ".repeat(1300), &format!("{}{brief}", "history ".repeat(1500)), 4096,
+        );
+        for field in details {
+            assert!(quote.contains(field), "missing {field}");
+            assert!(fitted.contains(field), "trimmed {field}");
+        }
+    }
+
+    #[test]
+    fn peer_handoff_does_not_promote_human_text_examples_or_other_members_requests() {
+        let prefix = "ordinary details ".repeat(70);
+        let example = "Status: sample\nTests: unverified example";
+        for (sender, harness, text) in [
+            ("human", false, format!("{prefix}\n{example}")),
+            ("human", true, format!("{prefix}\n{example}")),
+            ("claude", false, format!("{prefix}\n~~~text\n{example}\n~~~")),
+            ("claude", false, format!("{prefix}\n```text\n{example}\n```")),
+            ("claude", false, format!("{prefix}\n    Status: sample\n    Tests: unverified example")),
+        ] {
+            let mut request = ev("s1", sender, &text);
+            request.to = vec!["qwen".into()];
+            request.harness = harness;
+            let f = focus(&[request], "qwen", false).unwrap();
+            assert!(!f.brief().contains("unverified example"));
+        }
+        let mut other = ev("s2", "claude", &format!("{prefix}\n{example}"));
+        other.to = vec!["gemini".into()];
+        assert!(focus(&[other], "qwen", false).is_none());
+        let mut short = ev("s3", "claude", example);
+        short.to = vec!["qwen".into()];
+        assert!(focus(&[short], "qwen", false).unwrap().brief().contains(example));
+    }
+
+    #[test]
+    fn handoff_excerpt_masks_late_secrets_and_skips_conflicting_reports() {
+        let prefix = "Review task #1. ".repeat(70);
+        let brief = |tail: &str| {
+            let mut event = ev("s1", "claude", &format!("{prefix}\n{tail}"));
+            event.to = vec!["qwen".into()];
+            focus(&[event], "qwen", false).unwrap().brief()
+        };
+        let key = ["api", "_key", "=fixture-value-123"].concat();
+        let masked = brief(&format!("Status: failing\nBlocker: {key}"));
+        assert!(masked.contains("Blocker: api_key=[REDACTED value]"));
+        assert!(!masked.contains("fixture-value-123"));
+        let ambiguous = brief("Status: #1 waiting\nFiles: first.rs\nStatus: #2 done\nTests: passed");
+        assert!(!ambiguous.contains("first.rs") && !ambiguous.contains("Tests: passed"));
+        let fenced = brief("Status: failing\nTests: failed\n~~~~text\n~~~\nTests: passed\n~~~~");
+        assert!(fenced.contains("Tests: failed") && !fenced.contains("Tests: passed"));
     }
 
     #[test]

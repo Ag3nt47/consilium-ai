@@ -742,7 +742,7 @@ impl Engine {
         via: Option<&str>,
         source_event: Option<&str>,
     ) -> Result<Event, String> {
-        self.send_with_delivery_context(id, text, attachments, targets, rounds, via, source_event, DeliveryContext::default())
+        self.send_with_delivery_context(id, text, attachments, targets, rounds, via, source_event.map(Into::into), DeliveryContext::default())
     }
 
     /// A human request received by the authenticated Signal listener.
@@ -783,7 +783,7 @@ impl Engine {
         targets: Vec<String>,
         rounds: u32,
         via: Option<&str>,
-        source_event: Option<&str>,
+        source_event: Option<store::JournalSource<'_>>,
         context: DeliveryContext,
     ) -> Result<Event, String> {
         self.submit(id, text, attachments, targets, rounds, via, source_event, context, false, None, &[])
@@ -826,7 +826,7 @@ impl Engine {
         targets: Vec<String>,
         rounds: u32,
         via: Option<&str>,
-        source_event: Option<&str>,
+        source_event: Option<store::JournalSource<'_>>,
         context: DeliveryContext,
         use_local_fallback: bool,
         request_key: Option<&str>,
@@ -7473,6 +7473,7 @@ mod tests {
                 let persisted = engine.store.load(&event.conversation).unwrap().into_iter()
                     .find(|saved| saved.id == event.id).unwrap();
                 assert_eq!(persisted.source_event, event.source_event);
+                assert_eq!(persisted.ts, event.ts);
                 self.events.lock().unwrap().push(event.clone());
             }
             fn turn(&self, _turn: TurnState) {}
@@ -7489,7 +7490,12 @@ mod tests {
         let source = "ev:remote-node/remote-human-message";
         let event = engine.send_via_source(&conversation, "A linked reply", vec![], vec![], 1, Some("PC"), Some(source)).unwrap();
         assert_eq!(event.source_event.as_deref(), Some(source));
-        assert_eq!(check.events.lock().unwrap().as_slice(), &[event]);
+        let original = store::JournalSource { id: "ev:remote-node/held-reply", time: Some(1_700_000_000_000) };
+        let held = engine.send_with_delivery_context(
+            &conversation, "Sent earlier", vec![], vec![], 1, Some("PC"), Some(original), DeliveryContext::default(),
+        ).unwrap();
+        assert_eq!(held.ts, original.time.unwrap());
+        assert_eq!(check.events.lock().unwrap().as_slice(), &[event, held]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8410,8 +8416,8 @@ mod tests {
             // positive cancellation record; the second must wait until that record is readable.
             app.store.retract(&conversation, &second.id).unwrap();
             let (suggestion, report) = queued_peer_receipt(&app, &conversation);
-            let append = |source| app.store.append_human_with_context(
-                &conversation, vec!["gpt".into()], &report, vec![], Some("Mac"), Some(source),
+            let append = |source: &str| app.store.append_human_with_context(
+                &conversation, vec!["gpt".into()], &report, vec![], Some("Mac"), Some(source.into()),
                 DeliveryContext { trigger: Some(suggestion.clone()), signal_group: None },
             ).unwrap();
             let canceled = append("ev:peer/canceled-stopped-scan");
@@ -8782,7 +8788,7 @@ mod tests {
         }, false);
         let source = format!("ev:peer/result-{peer_command}");
         let failure = app.send_with_delivery_context(
-            conversation, &report, vec![], targets, 1, Some("Mac"), Some(&source),
+            conversation, &report, vec![], targets, 1, Some("Mac"), Some(source.as_str().into()),
             DeliveryContext { trigger: Some(suggestion.id.clone()), signal_group: None },
         ).unwrap_err();
         let receipt = app.store.load(conversation).unwrap().into_iter()
@@ -9007,7 +9013,7 @@ mod tests {
         let conversation = app.store.create("Stopped receipt after restart").unwrap().id;
         let (suggestion, report) = queued_peer_receipt(&app, &conversation);
         let receipt = app.send_with_delivery_context(
-            &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/saved-stop"),
+            &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/saved-stop".into()),
             DeliveryContext { trigger: Some(suggestion), signal_group: None },
         ).unwrap();
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
@@ -9051,7 +9057,7 @@ mod tests {
         let first = app.send(&conversation, "Keep the live turn open", vec!["gpt".into()], 1).unwrap();
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.unwrap();
         let receipt = app.store.append_human_with_context(
-            &conversation, vec!["gpt".into()], &report, vec![], Some("Mac"), Some("ev:peer/stopped-watch"),
+            &conversation, vec!["gpt".into()], &report, vec![], Some("Mac"), Some("ev:peer/stopped-watch".into()),
             DeliveryContext { trigger: Some(suggestion), signal_group: None },
         ).unwrap();
         app.store.record_stopped_peer_receipts(&conversation, [receipt.id.clone()]).unwrap();
@@ -9080,7 +9086,7 @@ mod tests {
         let lock = holder.store.try_turn_lock(&conversation).unwrap();
         let source = "ev:peer/lock-only-result";
         let failure = app.send_with_delivery_context(
-            &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some(source),
+            &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some(source.into()),
             DeliveryContext { trigger: Some(suggestion), signal_group: None },
         ).unwrap_err();
         assert!(failure.contains("other process"));
@@ -9130,7 +9136,7 @@ mod tests {
         std::fs::create_dir(&turns).unwrap();
         let source = "ev:peer/deferred-live-result";
         let failure = app.send_with_delivery_context(
-            &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some(source),
+            &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some(source.into()),
             DeliveryContext { trigger: Some(suggestion), signal_group: None },
         ).unwrap_err();
         assert!(failure.contains("waiting for durable dispatch"));
@@ -9193,7 +9199,7 @@ mod tests {
         let conversation = app.store.create("Transient Stop record failure").unwrap().id;
         let (suggestion, report) = queued_peer_receipt(&app, &conversation);
         let receipt = app.send_with_delivery_context(
-            &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/stop-retry"),
+            &conversation, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/stop-retry".into()),
             DeliveryContext { trigger: Some(suggestion), signal_group: None },
         ).unwrap();
         let turn_task = tokio::spawn(tasks.try_recv().unwrap());
@@ -9294,7 +9300,7 @@ mod tests {
         let turns_path = dir.join("turns.json");
         std::fs::create_dir(&turns_path).unwrap();
         let failure = first_owner.send_with_delivery_context(
-            &conversation, &report, vec![], targets.clone(), 1, Some("Mac"), Some("ev:peer/result"),
+            &conversation, &report, vec![], targets.clone(), 1, Some("Mac"), Some("ev:peer/result".into()),
             DeliveryContext { trigger: Some(suggestion.id.clone()), signal_group: None },
         ).unwrap_err();
         assert!(failure.contains("couldn't persist the linked Signal receipt dispatch"));
@@ -9870,7 +9876,7 @@ mod tests {
         let conv = app.store.create("stop still recording").unwrap().id;
         let (suggestion, report) = queued_peer_receipt(&app, &conv);
         let receipt = app.send_with_delivery_context(
-            &conv, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/stop-write"),
+            &conv, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/stop-write".into()),
             DeliveryContext { trigger: Some(suggestion), signal_group: None },
         ).unwrap();
         // A folder where the record belongs keeps the stop from being saved until it is removed.
@@ -10358,6 +10364,17 @@ mod tests {
         assert_eq!(mixed.dispatches["gpt"].len(), 1);
         assert_eq!(mixed.dispatches["gpt"][0].id, root.id);
 
+        // A flagged dispatch can still resolve the imported Signal root through
+        // a source alias when the original local event ID is absent.
+        let mut aliased = events.clone();
+        let copy = aliased.iter_mut().find(|event| event.id == receipt.id).unwrap();
+        copy.id = "other".into();
+        copy.source_event = Some(receipt.id.clone());
+        let mut stale = saved.clone();
+        assert!(stale.dispatches["gpt"][0].is_peer_receipt());
+        stale.prune_peer_receipts(&HashSet::new(), &aliased);
+        assert!(stale.targets.is_empty() && stale.dispatches.is_empty());
+
         // The original recipient still handles a genuine peer result before peer sync starts.
         events.iter_mut().find(|e| e.id == root.id).unwrap().source_event = None;
         events.iter_mut().find(|e| e.sender == "gpt").unwrap().trigger = Some(root.id);
@@ -10381,16 +10398,39 @@ mod tests {
             code: Some(0), output: "checked @claude".into(), elapsed: Duration::ZERO, timed_out: false,
         }, false);
         // As a copy of another computer's conversation gets it, now and from an older version.
-        for (source, trigger) in [(Some("ev:peer/copied".to_string()), Some(source.clone())), (None, None)] {
+        for (source, trigger) in [
+            (Some("ev:peer/copied".to_string()), Some(source.clone())),
+            (Some("ev:peer/forwarded".to_string()), None),
+            (None, None),
+        ] {
             let copied = app.store.append_imported_with_trigger(
                 &conv, "human", "message", vec!["gpt".into()], &report, Some("Mac".into()), source, trigger, None,
             ).unwrap();
             app.from_linked(&conv, &copied, &|| panic!("a linked computer's report must not start a turn"));
             assert!(app.pending_for_messages(&conv, std::slice::from_ref(&copied), 1).targets.is_empty());
+
+            // An older version could already have saved this report in the restart queue.
+            let mut events = app.store.load(&conv).unwrap();
+            let saved = Pending::for_event(&conv, vec!["gpt".into(), "claude".into()], 1, &copied);
+            let mut pending = saved.clone();
+            app.recover_dispatches_in(&mut pending, Some(&saved), None, &events, &HashSet::new(), &HashSet::new());
+            assert!(pending.targets.is_empty() && pending.dispatches.is_empty());
+
+            // A different request sharing the same target must keep its place.
+            let mut other = copied.clone();
+            other.id = "other".into();
+            other.text = "Please review the result".into();
+            let mut mixed = saved;
+            mixed.dispatches.get_mut("gpt").unwrap().push_back(Dispatch::from(&other));
+            events.push(other.clone());
+            mixed.prune_peer_receipts(&HashSet::new(), &events);
+            assert_eq!(mixed.targets, ["gpt"]);
+            assert_eq!(mixed.dispatches["gpt"].len(), 1);
+            assert_eq!(mixed.dispatches["gpt"][0].id, other.id);
         }
         // As the computer that has the conversation gets it.
         let relayed = app.send_with_delivery_context(
-            &conv, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/relayed"),
+            &conv, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/relayed".into()),
             DeliveryContext { trigger: Some(suggestion.id.clone()), signal_group: None },
         ).unwrap();
         assert!(!app.busy(&conv) && !term.busy(&conv));
@@ -12700,7 +12740,7 @@ fn is_linked_report(event: &Event) -> bool {
 /// The computer that ran a command carries on with its own AI, so its report is only shown here
 /// and wakes nobody: the AI it names is that computer's, not the one of the same name here. Only
 /// a command asked for over Signal is answered here, by the computer that has the conversation.
-fn is_passive_report(event: &Event, events: &[Event]) -> bool {
+pub(crate) fn is_passive_report(event: &Event, events: &[Event]) -> bool {
     is_linked_report(event) && !Dispatch::from(event).comes_from_local_signal(events)
 }
 

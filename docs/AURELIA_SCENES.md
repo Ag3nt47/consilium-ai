@@ -286,6 +286,28 @@ in both directions and captures a real Mermaid diagram using an in-memory Aureli
 It checks that the PNG decodes, newer versions wait for a click and closing a window
 clears its status.
 
+### Scene bus origin check
+
+On 2027-01-01, Consilium's scene link completed three round trips over loopback against
+[Aurelia's bus at 286a3a8](https://github.com/Ag3nt47/Aurelia-HUD---Augmentation-Engine/blob/286a3a821f503806a8dee16a357f9079b986be06/aurelia/spatial/wire_bus.py).
+The bus observed `tauri://localhost`, `http://tauri.localhost` and a client without an
+`Origin` header in separate sessions. Checking the header after authentication matters
+because the bus also accepts clients that omit it. The development origin from
+`tauri.conf.json` (`http://127.0.0.1:1420`) received HTTP 403 before the greeting.
+
+Each session sent a four-window scene, received focus and a choice from a stand-in HUD,
+checked the author and choice, confirmed rejection of a duplicate window and resolved
+the original scene. The test uses a temporary Aurelia home and synthetic data.
+
+To repeat the bus check without PySide6, leave port 8765 free and run the following
+from Consilium. The Linux run used Node 24.24.0, Python 3.12.16, websockets 16.0 and
+Pydantic 2.13.4. Expect three passes and zero skips.
+
+```sh
+AURELIA_REPO=../Aurelia-HUD---Augmentation-Engine AURELIA_PYTHON=python3 \
+  node --test --test-name-pattern="a scene from Consilium" tests/aurelia-live.test.mjs
+```
+
 ## Limits
 
 - **Port 8765 only.** The app's content policy allows that one local address. If Aurelia is
@@ -327,6 +349,6 @@ app origin also exercised the button, update and answer against that HUD.
 ## Not yet verified
 
 - An installed app with the full HUD on a physical desktop, including how cards look.
-- The installed Windows or macOS client against the bus, including macOS origin checks.
+- The installed Windows or macOS client against the bus. The Node test sets both supported origins explicitly; the actual installed webview header on macOS remains to be observed.
 - An AI writing a scene from the guidance in a live conversation.
 - Replies to cards authored on a linked computer in the installed app.

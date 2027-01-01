@@ -31,3 +31,24 @@ export function promptKey(event) {
   if (event.key === "Escape") return "cancel";
   return event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey ? "add" : null;
 }
+
+// A held Enter can arrive in the newly focused main webview as a fresh keydown.
+// Keep focus here until the same control sees the matching physical release.
+export function quickPromptKeys() {
+  let down = null;
+  function reset() { down = null; }
+  function press(event) {
+    if (event.key === "Enter" && event.repeat && !event.isComposing && event.keyCode !== 229 &&
+        !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) return "hold";
+    const action = promptKey(event);
+    down = action === "add" ? { target: event.target, code: event.code } : null;
+    return down ? "hold" : action;
+  }
+  function release(event) {
+    if (event.key !== "Enter") return false;
+    const start = down;
+    reset();
+    return !!start && event.target === start.target && event.code === start.code && promptKey(event) === "add";
+  }
+  return { press, release, reset };
+}

@@ -131,4 +131,34 @@ Windows looks for the Windows Terminal app alias and the per-user or machine ins
 
 Send each message to a test group, confirm that the phone gets a pending receipt and check that nothing opens until the desktop decision. Dismiss one card, wait out another and restart with a third outstanding. Each must leave the desktop unchanged. Try a file, an unknown action and a second linked device. No launch should be offered from those inputs. A wrong or unavailable application should leave the chat intact. Record the systems and application versions used. Do not publish phone numbers, group IDs or message envelopes.
 
-Parser tests, an isolated native queue and a browser with simulated desktop events covered the controls. A physical phone and installed desktop trial remains open.
+### Installed Linux confirmation trial
+
+On 2027-01-01, Codex checked the desktop half of the Document 2 phone launch task with
+the [published Linux 0.6.22 executable](INSTALLED_MODEL_TRIAL.md#what-ran) on Debian 13
+x86-64. Its SHA-256 matched the recorded installed binary. The receiver, native queue
+and confirmation component were unchanged in [the comparison with 0.6.24 main](https://github.com/Ag3nt47/consilium-ai/compare/v0.6.22...6b89a5a318a773665b959ebd6fb4d6cc1f54bfdf).
+The desktop used its own Rust commands and WebKitGTK window. A loopback stand-in for
+`signal-cli` provided synthetic messages and checked receipts. No phone, user account,
+personal credentials or AI participated.
+
+| Input | Observed result |
+|---|---|
+| A second device, a 91-second-old request, an attachment and an unknown action | The second device received no reply. The other three received one rejection each. No attachment download was requested. |
+| A dashboard request, a duplicate and a competing request | One pending receipt, no duplicate receipt and one rejection. The dashboard question stayed open until Escape. The desktop confirmed dismissal. Replaying the dismissed message produced no new receipt. |
+| A message already 75 seconds old | A pending card blocked a second request. After the original 90-second deadline the chat was visible and a new request was accepted. |
+| Stop and relaunch the desktop with that question still visible | The restarted window showed the chat. A fresh request was accepted before the previous deadline. Only after local approval did the window report that Consilium had been brought forward. The chat log contained only system notices. |
+
+To repeat, use a disposable Linux account with no linked services, an authenticated
+Xvfb display, default theme and scaling, Node 24, xdotool, ImageMagick (`import`)
+and Tesseract with English text recognition. Pass an absolute path to the installed
+executable. The [check](../scripts/check-installed-phone-launch.mjs) creates a private
+profile and a loopback server, sends keys only to the test window, and reads its
+visible text in memory. It approves only the dashboard action. Run from the repository root.
+
+```sh
+xvfb-run -a -s "-screen 0 1460x1100x24" node scripts/check-installed-phone-launch.mjs /path/to/consilium --isolated-x11
+```
+
+**Still open:** delivery and receipts on a physical Signal phone, real terminal and
+VS Code launches, an unavailable application, and installed tests on Windows and macOS.
+Keep the Document 2 row partially verified until the remaining device checks pass.

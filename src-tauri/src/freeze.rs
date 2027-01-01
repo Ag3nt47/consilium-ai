@@ -100,6 +100,18 @@ fn finish_off(family: &[Process]) -> usize {
     left.len()
 }
 
+/// Keep processes found by the initial snapshot and add any still-live descendants found by a
+/// second snapshot. A command can create a child between those snapshots; dropping the first
+/// snapshot would re-open the race this kill path is intended to close.
+fn merge_processes(mut first: Vec<Process>, later: Vec<Process>) -> Vec<Process> {
+    for process in later {
+        if !first.contains(&process) {
+            first.push(process);
+        }
+    }
+    first
+}
+
 /// The runs an action is about: one box, one AI, or everything in a conversation or everywhere.
 fn chosen(data: &std::path::Path, conversation: Option<&str>, agent: Option<&str>, run: Option<u64>) -> Vec<Arc<Run>> {
     live_runs::all().into_iter().filter(|live| live.data == data && !live.ended())
@@ -164,6 +176,16 @@ pub async fn act(engine: &Arc<Engine>, conversation: Option<&str>, agent: Option
     }
     // After the conversations are stopped, so that a worker rests instead of trying again.
     for live in runs.iter().filter(|live| live.what == What::Beside) { live.stop.cancel(); }
+    // Re-read before waiting for the leader to exit, while its descendants are still identifiable.
+    // The first snapshot is retained for children that exit between snapshots; the second catches
+    // a child created just as Kill began without weakening the birth-time guard in `finish_off`.
+    let family = if action == Action::Kill {
+        let late_runs = runs.clone();
+        let original = family.clone();
+        tokio::task::spawn_blocking(move || merge_processes(family, families(&late_runs)))
+            .await
+            .unwrap_or(original)
+    } else { family };
     let ended = gone(&runs, if action == Action::Restart { GONE } else { GRACE }).await;
     if action == Action::Kill {
         done.forced = tokio::task::spawn_blocking(move || finish_off(&family)).await.unwrap_or_default();
