@@ -4,6 +4,21 @@ import { api, type AgentInfo, type LocalPowerReport } from "./api";
 import { localPowerSwitches } from "./council-groups.mjs";
 import { wrappedFocusIndex } from "./feature-request.mjs";
 
+/** Mirrors the priority rule for the Council's local fallback candidates. */
+export function orderLocalAis(agents: AgentInfo[], favorite: string | null, order: string[]): AgentInfo[] {
+  const remaining = new Map(agents.map((agent) => [agent.id, agent]));
+  const prioritized: AgentInfo[] = [];
+  const preferred = favorite ? [favorite, ...order] : order;
+  for (const id of preferred) {
+    const agent = remaining.get(id);
+    if (agent) {
+      prioritized.push(agent);
+      remaining.delete(id);
+    }
+  }
+  return [...prioritized, ...remaining.values()];
+}
+
 /** Whether this AI is a local model on this computer that is switched off (or still starting). */
 export function isLocalOffline(a: AgentInfo): boolean {
   return a.local_power === "off" || a.local_power === "starting";

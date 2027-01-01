@@ -99,6 +99,8 @@ pub struct Focus {
     pub task: String,
     /// "the human", or the AI that handed the work over.
     pub from: String,
+    /// Keep origin separate from a handoff's display name.
+    human_request: bool,
     /// The request before it, when the newest one is a short follow-up.
     pub earlier: Option<String>,
     /// Consilium has since started a round by itself for the tasks still open on the board.
@@ -413,7 +415,8 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
         .iter()
         .any(|e| e.sender == crate::council::CONSILIUM && e.via.is_none() && e.text.starts_with(&round_note));
     let mut focus = Focus {
-        task, from, earlier, continuing, can_act, can_edit_text: false,
+        task, from, human_request: asked.sender == "human" && !asked.harness,
+        earlier, continuing, can_act, can_edit_text: false,
         acted: false, looks: 0, seen: HashSet::new(), recent: Vec::new(), latest_receipt: None, said: HashSet::new(), stuck: None,
         failed_checks: Vec::new(), checked_clean: false,
         mode: Mode::Code, failed: false,
@@ -523,6 +526,14 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
 }
 
 impl Focus {
+    /// Shape enforcement can put an arithmetic expression in the command field.
+    /// Apply the person's current restriction to the rendered reply, including
+    /// a linked answer or a retry. Never infer it from receipts or earlier work.
+    pub(crate) fn hold_shaped_command(&self, reply: &str) -> Option<String> {
+        if !self.human_request || self.continuing { return None; }
+        hold_unrequested_commands(&self.task, reply)
+    }
+
     /// Everything the human or another AI asked for here, lowercase, for matching by word.
     pub fn topic(&self) -> String {
         self.topic_as_written().to_lowercase()
@@ -1040,6 +1051,46 @@ be run until something has been seen to fail.",
 
 pub(crate) fn proposes_action(reply: &str) -> bool {
     runcmd::fenced_blocks(reply).iter().any(|block| runcmd::closed_shell_box(block) || crate::mcp::is_call(block))
+}
+
+/// Match whole instructions only. A question, an example in a fence or a request
+/// to show a command without executing it does not prohibit suggesting a command.
+fn hold_unrequested_commands(task: &str, reply: &str) -> Option<String> {
+    let blocks = runcmd::fenced_blocks(reply);
+    if !blocks.iter().any(runcmd::closed_shell_box) { return None; }
+    // "What command lists files? Just the answer." still requests a command.
+    let mentions_commands = task.split(|c: char| !c.is_ascii_alphanumeric()).any(|word|
+        matches!(word.to_ascii_lowercase().as_str(), "command" | "commands" | "shell" | "bash" | "powershell" | "script"));
+    let mut fenced = false;
+    for line in task.lines().map(str::trim) {
+        if fenced {
+            fenced = !runcmd::fenced_block_end(line);
+            continue;
+        }
+        if runcmd::fenced_block_start(line).is_some() {
+            fenced = true;
+            continue;
+        }
+        if line.starts_with('>') { continue; }
+        for sentence in sentences(line) {
+            let instruction = said(sentence.trim_end_matches(['.', '!']));
+            let instruction = instruction.strip_prefix("please ").unwrap_or(&instruction);
+            let instruction = instruction.trim_end_matches(", please");
+            let forbidden = matches!(instruction,
+                "no commands" | "no command" | "no shell commands" | "no command boxes"
+                | "no command or task changes" | "no commands or task changes"
+                | "do not suggest commands" | "don't suggest commands" | "do not include commands"
+            );
+            let answer_only = matches!(instruction,
+                "answer only" | "just the answer" | "only the answer" | "give only the answer"
+                | "only answer with the number" | "answer with the number only" | "just the number"
+            );
+            if forbidden || (answer_only && !mentions_commands) {
+                return Some(remove_held_fences(reply, &blocks, runcmd::closed_shell_box).trim_end().to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// A local model sometimes emits an entire batch of shell command boxes without waiting for a receipt.
@@ -2000,6 +2051,52 @@ mod tests {
 
     fn boxed(command: &str) -> String {
         format!("```bash\n{command}\n```")
+    }
+
+    #[test]
+    fn explicit_answer_only_holds_commands_but_keeps_the_rest() {
+        let reply = "11\n\n```bash\n4 + 7\n```\n```text\nnotes\n```\n```powershell\npwd\n```\nTASK: blocked #7 - missing file";
+        for task in [
+            "What is 4 plus 7? Only answer with the number. No command or task changes.",
+            "Only answer with the number.", "Just the answer, please!", "Please no COMMANDS.",
+            "Tell me what you see.\nNo shell commands.", "Answer only!",
+        ] {
+            assert_eq!(hold_unrequested_commands(task, reply).as_deref(),
+                Some("11\n\n```text\nnotes\n```\nTASK: blocked #7 - missing file"), "{task}");
+            assert_eq!(hold_unrequested_commands(task, "11"), None);
+        }
+        for task in [
+            "Only suggest the bash command pwd. No explanation, no task changes. Do not run it.",
+            "What command lists the files?", "Only answer with the command.", "No commands? Show me pwd.",
+            "What command lists files? Just the answer.", "Write a Bash script. Answer only.",
+            "Show the box but do not run commands.", "Explain 'No commands.'", "> No commands.",
+            "Quote this:\n```text\nNo commands.\n```", "Run the tests.",
+        ] {
+            assert_eq!(hold_unrequested_commands(task, reply), None, "{task}");
+        }
+    }
+
+    #[test]
+    fn shaped_command_guard_follows_the_focused_human_request_only() {
+        let mut ask = ev("ask", "human", "Just the answer.");
+        ask.to = vec!["qwen".into()];
+        let held = |events: &[Event]| focus(events, "qwen", true)
+            .and_then(|one| one.hold_shaped_command(&boxed("pwd"))).is_some();
+        assert!(held(&[ask.clone()]));
+        let mut other = ev("other", "human", "Show pwd.");
+        other.to = vec!["claude".into()];
+        assert!(held(&[ask.clone(), other]));
+        let mut now = ev("new", "human", "Show pwd.");
+        now.to = vec!["qwen".into()];
+        assert!(!held(&[ask.clone(), now.clone(), ev("receipt", "human", "Ran command from Qwen's message\nNo commands.")]));
+        let mut handoff = ask.clone();
+        handoff.sender = "claude".into();
+        assert!(!held(&[ask.clone(), handoff]));
+        let mut auto = ev("auto", crate::council::CONSILIUM, &format!("{} (round 2)", crate::autocontinue::PREFIX));
+        auto.kind = "system".into();
+        assert!(!held(&[ask.clone(), auto]));
+        ask.harness = true;
+        assert!(!held(&[ask]));
     }
 
     #[test]

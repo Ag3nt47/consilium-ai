@@ -8,21 +8,6 @@ import { isLocalOffline } from "./localpower";
 
 const LocalWorkLog = later(() => import("./LocalWorkLog").then((module) => module.LocalWorkLog));
 
-/** Mirrors the priority rule for the Council's local fallback candidates. */
-export function orderLocalAis(agents: AgentInfo[], favorite: string | null, order: string[]): AgentInfo[] {
-  const remaining = new Map(agents.map((agent) => [agent.id, agent]));
-  const prioritized: AgentInfo[] = [];
-  const preferred = favorite ? [favorite, ...order] : order;
-  for (const id of preferred) {
-    const agent = remaining.get(id);
-    if (agent) {
-      prioritized.push(agent);
-      remaining.delete(id);
-    }
-  }
-  return [...prioritized, ...remaining.values()];
-}
-
 const FIT_LABEL: Record<ScoutCandidate["fit"], string> = {
   comfortable: "Fits well",
   tight: "Fits, tight",

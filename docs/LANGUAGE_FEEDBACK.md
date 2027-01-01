@@ -1,5 +1,17 @@
 # Offline TypeScript feedback
 
+## Check drafts in Settings
+
+Open **Settings → Tools → Offline skills → JavaScript and TypeScript diagnostics**. Choose up to 16 JavaScript or TypeScript files from one folder, up to 1 MiB combined. Include sibling files that supply imports. Each file opens as an editable draft in memory. The checker never runs your code or saves your changes to disk.
+
+- Choose **Check files** for one check. Select an issue to open its draft and highlight the affected text. **Copy diagnostics** copies the report.
+- Turn on **Check as I type** to check the selection immediately and again after a 600 ms pause in typing. A change in one file can affect another, so each pass checks all selected drafts. You can keep typing during a check. The previous report disappears on the first edit and only the latest result appears.
+- Uncheck the option, choose **Cancel** or collapse the panel to stop live checks. **Clear drafts** also removes the selected text. Live checks start off whenever you reopen the panel.
+
+The local worker uses bundled browser types, ignores project configuration and stops a check after 30 seconds. It shows up to 40 issues. Its parser is released after 90 seconds of inactivity. Unselected imports can appear as missing.
+
+## Run the command-line helper
+
 Open **Settings → Tools → Offline skills** and expand **Find JavaScript and TypeScript errors separately from IDE hints**. The skill ID is `typescript-feedback`. Run the helper on demand from a trusted Consilium checkout with its development dependencies installed.
 
 ```sh
@@ -17,7 +29,7 @@ The helper uses the TypeScript language service installed with Consilium. It che
 | 1 | Syntax or semantic errors |
 | 2 | Invalid selection or incomplete check |
 
-## Scope and limits
+### Command-line scope and limits
 
 The check uses strict ES2021 settings, standard library types, bundler-style imports and JavaScript checking. It uses only the files named and the compiler’s bundled libraries. It does not run the selected code, install dependencies, load project plugins, read a project configuration or start a persistent server. It checks both application code and explicitly selected declaration files.
 

@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "./api";
 import type { WaitingItem } from "./approval-inbox.mjs";
-import { commandIsCurrent, patchIsComplete, verifyMerge, type Changes } from "./approval-review.mjs";
+import { commandIsCurrent, toolIsCurrent, patchIsComplete, verifyMerge, type Changes } from "./approval-review.mjs";
 import { needsAdmin, shellName } from "./commands";
 import { clockNow, folderText, jobStatus, type NightJob } from "./night-shift.mjs";
 import { SideBySide } from "./SideBySide";
@@ -9,7 +9,7 @@ import "./approval-review.css";
 
 // The native dialog keeps keyboard focus inside this review and restores it to the opener.
 // Escape only closes the review. A late check cannot act after dismissal or invalidation.
-function ReviewDialog({ title, children, current, approve, check, onDecide, onClose, deny }: {
+function ReviewDialog({ title, children, current, approve, check, onDecide, onClose, onShow, deny }: {
   title: string;
   children: ReactNode;
   current: boolean;
@@ -17,6 +17,7 @@ function ReviewDialog({ title, children, current, approve, check, onDecide, onCl
   check: () => Promise<boolean>;
   onDecide: (approved: boolean) => void;
   onClose: () => void;
+  onShow?: () => void;
   deny?: boolean;
 }) {
   const titleId = useId();
@@ -64,6 +65,7 @@ function ReviewDialog({ title, children, current, approve, check, onDecide, onCl
       {(stale || error) && <p className="error-text" role="alert">{error || "This item changed or could not be verified. Reopen it from the list."}</p>}
       <div className="approval-review-actions">
         <button type="button" className="btn ghost" onClick={onClose}>Back</button>
+        {onShow && <button type="button" className="btn" disabled={checking} onClick={onShow}>Show in chat</button>}
         {checking && <span role="status" className="muted small">Checking for changes…</span>}
         {deny && <button type="button" className="btn deny" disabled={disabled} onClick={() => void submit(false)}>Deny</button>}
         {approve && <button type="button" className="btn primary" disabled={disabled} onClick={() => void submit(true)}>{approve}</button>}
@@ -87,6 +89,27 @@ export function CommandReview({ conversation, title, sender, item, current, onDe
       {item.risk && <p className="approval-risk">{item.risk}</p>}
       <pre tabIndex={0} aria-label="Command to run"><code>{item.text}</code></pre>
       <p className="muted small">The result goes back to the conversation. Run once leaves automatic approvals unchanged.</p>
+    </ReviewDialog>
+  );
+}
+
+export function ToolReview({ conversation, title, sender, item, current, onDecide, onClose, onShow }: {
+  conversation: string; title: string; sender: string; item: WaitingItem; current: boolean;
+  onDecide: (approved: boolean) => void; onClose: () => void; onShow: () => void;
+}) {
+  return (
+    <ReviewDialog title="Review tool call" approve="Run once" deny current={current}
+      check={async () => toolIsCurrent(await api.waitingApprovals(), conversation, item)}
+      onDecide={onDecide} onClose={onClose} onShow={onShow}>
+      <strong>{title}</strong>
+      <p className="muted small">{sender} · Message {item.event} · Box {item.index + 1}</p>
+      <p>Server / tool · <code>{item.label}</code></p>
+      {item.risk && <p className="approval-risk">{item.risk}</p>}
+      <pre tabIndex={0} aria-label="Tool arguments"><code>{item.text}</code></pre>
+      <p>{item.label === "aurelia / gods_eye_view"
+        ? "Run once sends this query to Aurelia. Its reply will be saved in the chat and shared with the requesting AI."
+        : "Run once sends these arguments to the MCP server. The result is saved in the chat and shared with the requesting AI."}</p>
+      <p className="muted small">Deny tells the AI the call was refused. Neither choice changes automatic approvals.</p>
     </ReviewDialog>
   );
 }

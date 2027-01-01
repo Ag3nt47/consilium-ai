@@ -12,6 +12,11 @@ command palette opens it too.
   specific command. If a refresh replaces the text or the warning, return to the inbox and review
   the new version. Consilium checks the waiting list again when you decide. Escape closes
   the window without answering. Running once leaves automatic approval settings unchanged.
+- **Review tool call** shows the MCP server, tool, full arguments and who receives the result.
+  Choose **Show in chat** to read the original message without deciding. **Run once** or
+  **Deny** checks the waiting list again. A changed, missing or unreadable call needs a
+  fresh review. If the list could not be read, choose **Retry**. An enabled server coming
+  online can make a call appear on the next refresh without a new message.
 - **Approve, Run and Deny do what the item's own card does.** The rules for what needs approval
   are unchanged. Consilium reads the stored message again and refuses anything that was already
   answered or started.

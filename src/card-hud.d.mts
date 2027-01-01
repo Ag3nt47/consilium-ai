@@ -7,7 +7,7 @@ export interface CardHudStatus { on: boolean; version: number; note: string; sna
 
 export interface CardHud {
   show(conversation: string, card: Widget): { ok: true } | { ok: false; reason: string };
-  showSnapshot(conversation: string, card: Extract<Widget, { type: "diagram" }>, png: string): CardDispatch;
+  showSnapshot(conversation: string, card: Extract<Widget, { type: "diagram" | "model" }>, png: string): CardDispatch;
   sync(conversation: string, index: Pick<WidgetIndex, "latest" | "sources">): void;
   subscribeFocus(listener: () => void): () => void;
   focused(conversation: string, id: string, version: number): string | null;

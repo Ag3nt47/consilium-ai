@@ -4959,21 +4959,25 @@ checking what it would remove (list the folder first), so everything else still 
                     if let Some(text) = crate::local_focus::hand_over(
                         &reply.text, agent.id, &board, cloud.as_deref(), continuing, check_handoff.as_ref(),
                     ) {
-                        work_log.handed_over(cloud.as_deref(), &crate::local_focus::beyond_reason(&reply.text).unwrap_or_default());
+                        // An unchanged reply with a helper available means the model already
+                        // moved or blocked the task itself. Never credit or pair that helper.
+                        let target = cloud.as_deref().filter(|_| text != reply.text.trim_end());
+                        let reason = crate::local_focus::beyond_reason(&reply.text).unwrap_or_default();
+                        if target.is_some() || cloud.is_none() {
+                            work_log.handed_over(target, &reason);
+                        }
                         if let Some(request) = handover_request.as_deref() {
-                            // An unchanged reply means the model already moved or blocked
-                            // the task itself. Do not credit our fallback with that decision.
-                            if let Some(target) = cloud.as_deref().filter(|_| text != reply.text.trim_end()) {
+                            if let Some(target) = target {
                                 crate::decisions::picked(&data, workload_host.ui.as_ref(), &workload_host.conversation, target, crate::decisions::Pick::Handover);
                             }
-                            crate::handover_log::record(&data, &crate::handover_log::Handover {
+                            crate::handover_log::record(&data, settings.handover_log_session.as_deref(), &crate::handover_log::Handover {
                                 conversation: &workload_host.conversation,
                                 agent: agent.name,
                                 model: handover_model.as_deref().unwrap_or(agent.name),
                                 request,
                                 attempt: &reply.text,
-                                reason: &crate::local_focus::beyond_reason(&reply.text).unwrap_or_default(),
-                                handed_to: cloud.as_deref(),
+                                reason: &reason,
+                                handed_to: target,
                             });
                         }
                         reply.text = text;
@@ -5009,6 +5013,13 @@ checking what it would remove (list the folder first), so everything else still 
                     if let Ok(Some(text)) = tokio::task::spawn_blocking(move || crate::work_check::hold_done_for_handoff(&text, host.store.dir())).await {
                         answer.text = text;
                     }
+                }
+                let shaped_request = focus.as_ref().filter(|_| settings.local_shaped_replies
+                    && !reviewing && !workload_host.harness_turn && crate::local_reply::shell_of(&system).is_some());
+                if let Some(text) = shaped_request.and_then(|request| request.hold_shaped_command(&answer.text)) {
+                    answer.text = text;
+                    held.push(format!("Consilium left out a command from {} because you asked for an answer without commands.", agent.name));
+                    work_log.held("answer_only", held.last().map_or("", String::as_str));
                 }
                 if let Some((text, count)) = crate::local_focus::hold_local_command_batch(local, &answer.text) {
                     answer.text = text;
@@ -6008,6 +6019,17 @@ mod tests {
         let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
         assert_eq!(shape(&prompts[0].0), Some(shell), "{}", prompts[0].0);
         assert_eq!(reply.text, PLAIN.replace("```bash", &format!("```{shell}")));
+
+        // A real grammar-constrained small model returned this extra command.
+        engine.config.set_super_harness(false).unwrap(); // Exercise the model, not the built-in calculator.
+        let arithmetic = engine.store.create("Short answer").unwrap().id;
+        engine.store.set_workspace(&arithmetic, Some(project.to_str().unwrap())).unwrap();
+        engine.store.append(&arithmetic, "human", "message", vec![], "What is 4 plus 7? Only answer with the number. No command or task changes.").unwrap();
+        let raw = r#"{"answer": "11", "beyond": "", "command": "4 + 7", "tasks": []}"#;
+        let (reply, prompts) = ask_local_model(&engine, &arithmetic, "ShapeF", vec![raw]).await;
+        assert_eq!(shape(&prompts[0].0), Some(shell));
+        assert_eq!(reply.text, "11");
+        engine.config.set_super_harness(true).unwrap();
 
         // The checks on a local model's reply read the same text: a survey is still sent back.
         let survey = r#"{"answer":"","beyond":"","command":"ls -R","tasks":[]}"#;

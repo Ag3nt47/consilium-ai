@@ -205,6 +205,46 @@ fn a_lesson_is_found_by_its_words_and_only_a_local_model_is_shown_it() {
 }
 
 #[test]
+fn direct_prohibitions_suppress_mentor_suggestions_before_word_or_meaning_matching() {
+    let bench = crate::test_support::temp_engine("");
+    let data = &bench.engine.data;
+    let settings = bench.engine.config.get();
+    let text = "Send the password reset email once.";
+    FILE.change(data, |state| {
+        state.lessons.push(Lesson { id: "1".into(), ts: 1, check: CHECK.into(), text: text.into(), words: words_of(text) });
+        Ok(())
+    }).unwrap();
+    let shown = |requests: &[&str]| {
+        let events: Vec<Event> = requests.iter().enumerate().map(|(i, text)| serde_json::from_value(json!({
+            "id": i.to_string(), "seq": i + 1, "ts": 1, "conversation": "c", "sender": "human", "kind": "message", "text": text,
+        })).unwrap()).collect();
+        for_prompt(&crate::prompt_sections::Ask {
+            data, conversation: "c", agent: crate::agents::by_id("claude").unwrap(), local: true, reviewing: false, workspace: None,
+            access: crate::config::Access::Chat, settings: &settings, events: &events, topic: None,
+        })
+    };
+    for request in [
+        "Do not send a password reset email to the user.", "PLEASE DON'T send the reset email.",
+        "@claude please don’t send the reset email.", "Draft a reply but do not send the reset email.",
+        "First check the address.\n- Never send the reset email.", "You must not send the reset email.",
+        "Don't forget to draft it, and don't send the reset email.",
+    ] {
+        assert!(shown(&[request]).is_empty(), "{request}");
+    }
+    for request in [
+        "Send the password reset email.", "Please send the reset notification email.",
+        "Don't forget to send the reset email.", "I do not know why the reset email failed.",
+        "Explain the do_not_send setting for reset email.", "Find “do not send” in the reset email.",
+    ] {
+        assert!(shown(&[request]).contains(text), "{request}");
+    }
+    let no = "Do not send a password reset email.";
+    let yes = "Send a password reset email.";
+    assert!(shown(&[yes, no, "Ran command from claude: password reset"]).is_empty());
+    assert!(shown(&[no, yes]).contains(text), "a newer direct request takes precedence");
+}
+
+#[test]
 fn the_longest_report_still_fits_on_the_card() {
     let long = report(&"c".repeat(500), 5, &"evidence ".repeat(400), Some(&"try ".repeat(300)));
     assert!(long.chars().count() <= REPORT_CHARS);

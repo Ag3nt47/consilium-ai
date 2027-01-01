@@ -1,7 +1,15 @@
 // Re-read the same approval, including its exact content, before using the existing card action.
 // A list position alone is unsafe because the inbox refreshes while the dialog is open.
 export function commandIsCurrent(waiting, conversation, item) {
-  if (!waiting || item.kind !== "command" || item.linked) return false;
+  return item.kind === "command" && sameLocalBox(waiting, conversation, item);
+}
+
+export function toolIsCurrent(waiting, conversation, item) {
+  return item.kind === "tool" && !!item.label && !!item.text && sameLocalBox(waiting, conversation, item);
+}
+
+function sameLocalBox(waiting, conversation, item) {
+  if (!waiting || item.linked !== false) return false;
   const groups = waiting.groups.filter((group) => group.conversation === conversation);
   if (groups.length !== 1) return false;
   const matches = groups[0].items.filter((entry) =>

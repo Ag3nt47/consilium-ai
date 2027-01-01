@@ -782,6 +782,16 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   const onHud = conversation && !replaced ? cardHud.status(conversation, widget.id) : OFF_HUD;
   const canSend = !away && !replaced && !elsewhere && !cell && aureliaLink.ready();
   const offerHud = conversation && canSend && (!onHud.on || onHud.snapshot) && cardWindow(widget).ok;
+  const sendModelSnapshot = widget.type === "model" && conversation && canSend && !locked && !recording
+    && !(onHud.snapshot && onHud.version === widget.version)
+    && index.sources.get(`${widget.id}@${widget.version}`)?.trim() === source.trim()
+    ? (png: string) => {
+      if (conversation !== hubConversation || index !== hubIndex || !aureliaLink.ready()) {
+        throw new Error("Check the current model and the Aurelia connection before sending.");
+      }
+      const sent = cardHud.showSnapshot(conversation, widget, png);
+      if (!sent.ok) throw new Error(sent.reason);
+    } : undefined;
   const minimized = !staged && !cell && sentBack.has(`${widget.id}@${widget.version}`);
   const closed = !staged && (elsewhere || (minimized ? !(kept || hover) : collapsed));
   const interactive = ["poll", "form", "diff", "approval"].includes(widget.type);
@@ -849,7 +859,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
                   widget={widget} conversation={canSend && !locked && !(onHud.snapshot && onHud.version === widget.version) ? conversation : null} />}
                 {widget.type === "model" && (cell?.holdModel
                   ? <ModelOnHold draw={cell.drawModel} />
-                  : <Suspense fallback={loading}><WidgetModel data={widget.data} remember={staged ? widget.id : undefined} exports={model} saveFile={exportBytes} /></Suspense>)}
+                  : <Suspense fallback={loading}><WidgetModel data={widget.data} remember={staged ? widget.id : undefined} exports={model} saveFile={exportBytes} sendSnapshot={sendModelSnapshot} /></Suspense>)}
                 {widget.type === "film" && (cell?.holdModel
                   ? <ModelOnHold draw={cell.drawModel} />
                   : <Suspense fallback={loading}><WidgetFilm data={widget.data} members={filmCast(widget.data, index)} exports={film} /></Suspense>)}

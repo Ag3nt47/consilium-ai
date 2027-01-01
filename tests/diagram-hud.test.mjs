@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createCardHud } from "../src/card-hud.mjs";
 import { cardStoryline, cardWindow } from "../src/card-scene.mjs";
-import { diagramPng, snapshotScene } from "../src/diagram-hud.mjs";
+import { diagramPng, modelPng, snapshotScene } from "../src/diagram-hud.mjs";
 import { parseWidget } from "../src/genui.mjs";
 import { parseScene, wireStoryline } from "../src/scene.mjs";
 
@@ -89,4 +89,66 @@ test("offline sends, refusals and disconnects leave no snapshot to replay", () =
   hud.showSnapshot("trip", widget, pixel);
   hud.reset();
   assert.equal(hud.status("trip", widget.id).on, false);
+});
+
+test("a model snapshot carries only a quiet PNG and identifiers, with no model or live actions", () => {
+  const parsed = parseWidget(JSON.stringify({
+    widget_id: "globe", type: "model", title: "World", lifecycle_state: "ready", version: 2, source_run_id: "private-task",
+    data: { parts: [{ name: "private part", shape: "sphere", radius: 1 }], note: "private note" },
+  }));
+  assert.ok(parsed.ok, parsed.error);
+  const card = parsed.widget;
+  assert.equal(cardWindow(card).ok, false, "the live card contract stays unchanged");
+  const sent = [];
+  const hud = createCardHud({ send: (frame) => !!sent.push(frame), dispatch: assert.fail });
+  for (const invalid of [{ state: "stale" }, { state: "loading" }, { state: "error" }, { data: null }, { data: { parts: [] } }, { type: "film" }]) {
+    assert.equal(hud.showSnapshot("trip", { ...card, ...invalid }, pixel).ok, false);
+  }
+  assert.equal(hud.showSnapshot("trip", card, "https://example.org/frame.png").ok, false);
+  assert.equal(hud.showSnapshot("trip", card, pixel + "A".repeat(2_796_204)).ok, false);
+  assert.equal(sent.length, 0);
+  assert.equal(hud.showSnapshot("trip", card, pixel).ok, true);
+  const storyline_id = wireStoryline("trip", cardStoryline(card.id));
+  assert.deepEqual(sent[0], {
+    type: "SCENE_SPAWN", storyline_id, ttl_seconds: null, briefing: { voice: "off" },
+    windows: [{
+      id: "globe", title: "World", version: 2, component: "image_canvas", severity: "info",
+      payload: { image: pixel, alt: "World", caption: "Model snapshot · v2" },
+    }],
+  });
+  assert.ok(parseScene(JSON.stringify(sent[0])).ok);
+  hud.sync("trip", { latest: new Map([[card.id, { version: 3 }]]), sources: new Map() });
+  assert.equal(hud.point("trip", card.id, 2, "part", true), false);
+  assert.equal(hud.showSnapshot("trip", { ...card, version: 1 }, pixel).ok, false);
+  assert.equal(sent.length, 1);
+});
+
+test("model capture scales the rendered canvas down before encoding and retries oversized PNGs", () => {
+  const frame = { width: 16_384, height: 1024 };
+  const draws = [];
+  const pen = {
+    fillRect() {},
+    drawImage(source, x, y, width, height) {
+      assert.equal(source, frame);
+      assert.equal(this.fillStyle, "#203040");
+      draws.push([x, y, width, height]);
+    },
+  };
+  const canvas = {
+    getContext: () => pen,
+    toDataURL: () => draws.length === 1 ? pixel + "A".repeat(2_796_204) : pixel,
+  };
+  assert.throws(() => modelPng({ width: 0, height: 80 }, "#203040"), /drawing area/);
+  const before = globalThis.document;
+  try {
+    globalThis.document = { createElement: (kind) => { assert.equal(kind, "canvas"); return canvas; } };
+    assert.equal(modelPng(frame, "#203040"), pixel);
+    assert.deepEqual(draws, [[0, 0, 4096, 256], [0, 0, 2867, 179]]);
+    assert.equal(frame.width, 16_384, "the live WebGL canvas keeps its resolution");
+    canvas.toDataURL = () => "data:,";
+    assert.throws(() => modelPng(frame, "#203040"), /too large/);
+  } finally {
+    if (before === undefined) delete globalThis.document;
+    else globalThis.document = before;
+  }
 });

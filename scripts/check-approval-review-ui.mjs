@@ -60,7 +60,8 @@ try {
       nightJob: async (id, action) => calls.push([id, action]),
     });
     const common = { agents: [], failed: "", onRefresh: async () => {}, onClose: () => calls.push(["closed"]) };
-    window.commands = () => fixture.inbox({ ...common, waiting: structuredClone(inbox),
+    window.commands = (failed = "") => fixture.inbox({ ...common, failed, waiting: structuredClone(inbox),
+      onShow: (conversation, event) => calls.push(["show", conversation, event]),
       onDecide: async (conversation, item, approved) => calls.push([conversation, item.event, item.index, approved]) });
     window.diffs = () => fixture.night({ ...common, conversation: null, workspace: null, view: structuredClone(view) });
     commands();
@@ -120,8 +121,51 @@ try {
   await page.evaluate(() => { job.state = "merged"; diffs(); });
   await visible("This item changed");
   assert.ok(await button("Merge reviewed changes").isDisabled());
+  // The inbox can navigate to an MCP call or review it here, without granting the server anything.
+  await page.evaluate(() => {
+    window.calls = [];
+    window.tool = {
+      ...command, kind: "tool", event: "map-query", index: 3, label: "aurelia / gods_eye_view",
+      text: JSON.stringify({ query: "Find the station" }, null, 2), risk: null,
+    };
+    window.inbox = { groups: [{ conversation: "travel", title: "Travel", items: [tool], auto_run: false }], total: 1, unread: 0 };
+    fixture.api.waitingApprovals = async () => structuredClone(inbox);
+    commands();
+  });
+  await click("Review tool call");
+  const review = page.getByRole("dialog", { name: "Review tool call" });
+  await review.getByText(/sends this query to Aurelia/).waitFor();
+  assert.equal(await review.getByLabel("Tool arguments").textContent(), await page.evaluate(() => tool.text));
+  await review.getByRole("button", { name: "Show in chat" }).click();
+  assert.deepEqual(await calls(), [["show", "travel", "map-query"]]);
+
+  await click("Review tool call");
+  await page.evaluate(() => { tool.text = JSON.stringify({ query: "Different query" }); });
+  await click("Run once");
+  await visible("This item changed");
+  assert.ok(await button("Deny").isDisabled());
+  await click("Back");
+  await page.evaluate(() => commands());
+  await click("Review tool call");
+  await page.evaluate(() => commands("Offline"));
+  await visible("This item changed");
+  await page.evaluate(() => commands());
+  assert.ok(await button("Run once").isDisabled(), "a failed refresh invalidates the open review");
+  await click("Back");
+  assert.deepEqual(await calls(), [["show", "travel", "map-query"]]);
+  for (const answer of ["Run once", "Deny"]) {
+    await click("Review tool call");
+    await click(answer);
+    await review.waitFor({ state: "detached" });
+  }
+  assert.deepEqual(await calls(), [["show", "travel", "map-query"], ["travel", "map-query", 3, true], ["travel", "map-query", 3, false]]);
+  await click("Review tool call");
+  await page.evaluate(() => { inbox.groups = []; inbox.total = 0; commands(); });
+  await visible("This item changed");
+  assert.ok(await button("Run once").isDisabled());
+  assert.ok(await button("Deny").isDisabled());
   assert.deepEqual(errors, []);
-  console.log("Command and diff review controls passed.");
+  console.log("Command, tool call and diff review controls passed.");
 } finally {
   await browser?.close();
   await server.close();

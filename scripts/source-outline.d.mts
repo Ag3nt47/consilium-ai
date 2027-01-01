@@ -6,4 +6,5 @@ export type EditRequest = { action: "select"; name: string } | { action: "previe
 export type Declaration = { original: string; kind: string; revision: number; start: number; end: number };
 export type OutlineRequest = { edit: EditRequest } | { file?: File; functionName?: string; filter?: string };
 export type OutlineResult = SourceOutline | Declaration | { replacement: string } | { copy: string };
-export function createOutlineSession(parser: typeof import("typescript-ast")): (request: OutlineRequest) => Promise<OutlineResult>;
+type Parser = typeof import("typescript-ast");
+export function createOutlineSession(parser: Parser | (() => Promise<Parser>)): (request: OutlineRequest) => Promise<OutlineResult>;

@@ -36,6 +36,17 @@ also be used to curate and evaluate a separate dataset.
    in its data folder. Keys and tokens are masked and your home folder is shortened before
    anything is written. Nothing is uploaded.
 
+   A pending hand-over survives restart while logging stays on. Only the latest hand-over
+   to the same cloud AI in the same conversation can receive its next nonempty reply.
+   Switching logging off ends the pairing, including for a local attempt still in progress.
+   Switching it back on starts a new opt-in period. The app uses a random identifier to
+   separate these periods and keeps no second copy of the messages for recovery.
+
+   Turning logging off leaves existing records in place. To clear them, turn logging off,
+   close Consilium and remove both `logs/handovers.jsonl` and `logs/handovers.1.jsonl`
+   from its data folder. Only the active file is used for recovery. It rotates near 20 MiB.
+   Review examples before sharing or training. Masking cannot catch every private detail.
+
 2. **Curate.** Outside the app:
 
    ```bash

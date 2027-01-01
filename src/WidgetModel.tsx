@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { FACE_MOODS, type FaceMood, type ModelClip, type ModelData } from "./genui.mjs";
+import { modelPng } from "./diagram-hud.mjs";
 import { RESTING } from "./anime-face";
 import { blinkAt } from "./film-plan.mjs";
 import { eventsBetween, musicSeconds, musicWav, scheduleMusic, scheduleSound, soundWav } from "./model-audio.mjs";
@@ -25,6 +26,7 @@ const SHOW_SECONDS = 4;
 const VIDEO_LIMIT_SECONDS = 90;
 
 interface Rig {
+  snapshot(current: ModelData): string;
   play(clip: string | null): void;
   setPaused(paused: boolean): void;
   setSpeed(speed: number): void;
@@ -68,8 +70,9 @@ const listening = new Map<string, { sound: boolean; music: boolean }>();
  * the card is on screen, so a long chat with many models never holds more than a few graphics
  * contexts, and it is drawn again only while something moves.
  */
-export default function WidgetModel({ data, remember, exports, saveFile }: {
+export default function WidgetModel({ data, remember, exports, saveFile, sendSnapshot }: {
   data: ModelData;
+  sendSnapshot?: (png: string) => void;
   /** A pinned card's id: its Sound and Music switches are kept when a newer version takes its place. */
   remember?: string;
   exports: MutableRefObject<ModelExports | null>;
@@ -82,6 +85,7 @@ export default function WidgetModel({ data, remember, exports, saveFile }: {
   const inView = useRef(false);
   const filmingNow = useRef(false);
   const [error, setError] = useState<string | null>(null);
+  const [snapshotError, setSnapshotError] = useState("");
   const [triangles, setTriangles] = useState(0);
   const [clip, setClip] = useState<string | null>(data.animations[0]?.id ?? null);
   const [paused, setPaused] = useState(false);
@@ -408,7 +412,19 @@ export default function WidgetModel({ data, remember, exports, saveFile }: {
         cleanups.push(() => sized.disconnect());
         resize();
 
+        let exporting = 0;
         rig.current = {
+          snapshot: (current) => {
+            if (disposed || data !== current || !element.isConnected || !element.clientWidth || !element.clientHeight || renderer.getContext().isContextLost()) {
+              throw new Error("Wait for the current model to render before sending a snapshot.");
+            }
+            if (skin.current || skins.length) throw new Error("Remove the skin image before sending a snapshot.");
+            if (filmingNow.current || exporting) throw new Error("Wait for the export to finish before sending a snapshot.");
+            const background = paperOf(element);
+            // Capture this pose and camera without stepping the animation or recording audio.
+            draw();
+            return modelPng(renderer.domElement, background);
+          },
           play,
           setPaused: (on) => { if (action) action.paused = on; wake(); },
           setSpeed: (value) => { mixer.timeScale = value; },
@@ -597,7 +613,9 @@ export default function WidgetModel({ data, remember, exports, saveFile }: {
           for (const { object } of apart) object.removeFromParent();
           rig.current?.setCartoon(false);
           group.updateMatrixWorld(true);
+          exporting++;
           try { return await make(); } finally {
+            exporting--;
             for (const { object, parent } of apart) parent.add(object);
             rig.current?.setCartoon(wanted.current.cartoon);
             if (was && at) { was.play(); was.time = at.time; was.paused = at.paused; wake(); }
@@ -624,6 +642,17 @@ export default function WidgetModel({ data, remember, exports, saveFile }: {
       for (const cleanup of cleanups.splice(0).reverse()) cleanup();
     };
   }, [data, exports, visible]);
+
+  const snapshot = () => {
+    if (!sendSnapshot) return;
+    try {
+      if (!rig.current) throw new Error("Wait for the model to render before sending a snapshot.");
+      sendSnapshot(rig.current.snapshot(data));
+      setSnapshotError("");
+    } catch (reason) {
+      setSnapshotError(reason instanceof Error ? reason.message : "Could not prepare the snapshot.");
+    }
+  };
 
   const saveWav = async (name: string, make: () => Promise<Uint8Array>) => {
     try {
@@ -694,10 +723,16 @@ export default function WidgetModel({ data, remember, exports, saveFile }: {
             </button>
           </>
         )}
+        {sendSnapshot && visible && !error && triangles > 0 && (
+          skinName ? <small>Remove the skin image to send a HUD snapshot.</small> :
+            <button type="button" className="btn small-btn" onClick={snapshot}
+              data-chat-hint="Send a still PNG of this view and the model title to Aurelia. The model file and sounds stay here.">Send snapshot to HUD</button>
+        )}
         <span className="genui-model-facts">
           {triangles.toLocaleString()} triangles · {data.parts.length} parts{count ? ` · ${count} animation${count === 1 ? "" : "s"}` : ""}
         </span>
       </div>
+      {sendSnapshot && snapshotError && <small role="status">{snapshotError}</small>}
       {(data.sounds.length > 0 || data.music) && (
         <details className="genui-model-sounds">
           <summary>Sounds{data.sounds.length ? ` (${data.sounds.length})` : ""}{data.music ? " and music" : ""}</summary>

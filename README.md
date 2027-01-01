@@ -104,6 +104,16 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.13
+
+- Check the exact arguments before deciding on an MCP tool call in the [approval inbox](docs/APPROVAL_INBOX.md). A changed or missing call requires a fresh review.
+- Suppress command boxes from [structured local replies](docs/SHAPED_REPLY_TRIAL.md) for explicit answer-only requests.
+- Send a still image of a 3D model to [Aurelia](docs/AURELIA_SCENES.md) with one click. Models with a personal skin stay local. A changed card needs a new click.
+- Keep the last working [repository copy](docs/DECONSTRUCT.md) available while a replacement downloads. A failed fetch leaves the previous copy in place.
+- Withhold [mentor suggestions](docs/MENTOR_EMBEDDING_TRIAL.md) when a direct English instruction rules out an action. Both local models tested had mistaken the same topic for the same intent.
+- Review drafts after a pause in typing with the optional local check. Five panels now load when opened.
+- Compare the [planning trial](docs/TEMPLATE_TRIAL.md) and [structured reply trial](docs/SHAPED_REPLY_TRIAL.md) with the saved prompts and token counts.
+
 ### New in 0.6.12
 
 - Spending limits show how much of the next reply estimate has a known price. Unpriced usage stays visible, and saving a money limit requires at least one price.
@@ -118,6 +128,9 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - [Reviewed mentor lessons](docs/WORK_CHECKS.md) can match by meaning using messages already indexed on this computer.
 - Generate edge cases from wide tables without padding each short row. Review the copied field names before sharing results.
 - [Deployment checks](docs/DEPLOYMENT_GATES.md) now flag skipped and missing Node tests even when the test process exits successfully.
+- Turn on [Check as I type](docs/LANGUAGE_FEEDBACK.md) for local JavaScript and TypeScript drafts. [Source outlines](docs/SOURCE_OUTLINE.md) load the compiler only when needed.
+- Use [project rules](docs/CHANGE_REVIEW.md) to flag related changes across nearby lines.
+- Clearing the [hand-over log](docs/local-ai-training/README.md) or switching it off prevents future replies from being matched to earlier entries.
 
 ### New in 0.6.10
 
@@ -430,17 +443,19 @@ Changing from one connection to another when a cable is pulled has only been tes
 - **Fix.** With a card pinned or the workspace open, the buttons of a command box or a material card are squeezed in the narrow chat column. A Node project's check run has no clean baseline; list the checks that count in `.consilium/checks.txt`.
 - **Tidy.** Split the 958 kB main bundle further and the 3.5 MB outline worker into lazy chunks, and cache the runbook index.
 
-Progress against the planning documents, from `node scripts/upgrade-progress.mjs` on 2026-12-30. “In progress” includes what is built and still waits for a real account, device or installed app:
+<!-- upgrade-progress:start -->
+The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **35 of 123 items verified**. The 88 remaining include 66 partly verified, 21 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
 
-| Document | Verified complete | In progress |
-|---|---:|---:|
-| 1. Consilium Upgrade Overhaul | 30% (18/61) | 70% (43/61) |
-| 2. Second update | 50% (9/18) | 50% (9/18) |
-| 3. Third update | 43% (6/14) | 57% (8/14) |
-| 4. App improvements | 0% (0/9) | 100% (9/9) |
-| 5. Offline AI development | 0% (0/6) | 100% (6/6) |
-| 6. Fourth update | 0% (0/5) | 100% (5/5) |
-| 7. Aurelia | 30% (3/10) | 60% (6/10) |
+| Plan | Verified | Remaining | Excluded |
+|---|---:|---:|---:|
+| 1. Consilium Upgrade Overhaul | 31% (19/61) | 42 | 2 |
+| 2. 2nd consilium update | 39% (7/18) | 11 | 0 |
+| 3. 3rd update | 43% (6/14) | 8 | 0 |
+| 4. Consilium app improvements | 0% (0/9) | 9 | 0 |
+| 5. Off-line AI development | 0% (0/6) | 6 | 0 |
+| 6. Fourth consilium update (1) | 0% (0/5) | 5 | 0 |
+| 7. Aurelia | 30% (3/10) | 7 | 0 |
+<!-- upgrade-progress:end -->
 
 ### Aurelia
 
