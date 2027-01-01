@@ -104,18 +104,21 @@ jobs:
     if: needs.prepare.outputs.id != '' || needs.prepare.outputs.preview == 'true'
     permissions:
       contents: write # to create the draft release
+    # Only the Mac entry emits these values. Other matrix jobs leave them unset.
+    outputs:
+      mac_artifact: ${{ steps.mac.outputs.artifact }}
+      mac_sha256: ${{ steps.mac.outputs.sha256 }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-26-intel
+          - platform: macos-26
             args: --target universal-apple-darwin
           - platform: windows-latest
             args: ""
           - platform: ubuntu-22.04
             args: ""
-    # If GitHub cannot allocate Intel hardware, a rerun uses the Apple Silicon pool.
-    runs-on: ${{ matrix.platform == 'macos-26-intel' && github.run_attempt > 1 && 'macos-26' || matrix.platform }}
+    runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -230,59 +233,35 @@ jobs:
           } finally {
             if (-not $app.HasExited) { Stop-Process -Id $app.Id }
           }
-      - name: Verify macOS preview installation
-        if: needs.prepare.outputs.preview == 'true' && runner.os == 'macOS'
+      - name: Verify universal macOS installer on Apple silicon
+        if: runner.os == 'macOS'
+        id: mac
+        timeout-minutes: 10
         shell: bash
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          PREVIEW: ${{ needs.prepare.outputs.preview }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          staging="$(mktemp -d)"
-          mount="$staging/mount"
-          mkdir "$mount"
-          hdiutil attach oneclick/Consilium-macOS.dmg -readonly -nobrowse -mountpoint "$mount"
-          trap 'hdiutil detach "$mount"' EXIT
-          ditto "$mount/Consilium.app" "$staging/Consilium.app"
-          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$staging/Consilium.app/Contents/Info.plist")"
-          binary="$staging/Consilium.app/Contents/MacOS/$executable"
-          lipo "$binary" -verify_arch arm64 x86_64
-          expected="$(node -p 'require("./package.json").version')"
-          actual="$("$binary" --version)"
-          if [[ "$actual" != "consilium $expected" ]]; then
-            echo "::error::Expected Consilium $expected, found $actual."
-            exit 1
-          fi
-          echo "Verified macOS preview bundle installation of Consilium $expected."
-          export CONSILIUM_DATA="$staging/profile"
-          mkdir -p "$CONSILIUM_DATA"
-          printf '%s\n' '{"auto_install_updates":false,"members":[]}' > "$CONSILIUM_DATA/council.json"
-          cat > "$staging/window.swift" <<'SWIFT'
-          import CoreGraphics
-          import Darwin
-          import Foundation
-
-          guard CommandLine.arguments.count == 2,
-                let pid = Int(CommandLine.arguments[1]) else { exit(2) }
-          for _ in 0..<60 {
-              guard kill(pid_t(pid), 0) == 0 else { exit(1) }
-              let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
-                  as? [[String: Any]] ?? []
-              if windows.contains(where: {
-                  ($0[kCGWindowOwnerPID as String] as? Int) == pid &&
-                  ($0[kCGWindowLayer as String] as? Int) == 0
-              }) { exit(0) }
-              Thread.sleep(forTimeInterval: 0.5)
-          }
-          exit(1)
-          SWIFT
-          swiftc "$staging/window.swift" -o "$staging/check-window"
-          "$binary" > "$staging/desktop.log" 2>&1 &
-          app=$!
-          trap 'kill "$app" 2>/dev/null || true; wait "$app" 2>/dev/null || true; hdiutil detach "$mount"' EXIT
-          if ! "$staging/check-window" "$app"; then
-            cat "$staging/desktop.log"
-            echo "::error::The staged Consilium bundle did not open an onscreen window within 30 seconds."
-            exit 1
-          fi
-          echo "Verified the staged Consilium bundle opened an onscreen macOS window."
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$SHA" ]]
+          dmg=oneclick/Consilium-macOS.dmg
+          digest="$(shasum -a 256 < "$dmg")"
+          digest="${digest%% *}"
+          bash scripts/verify-macos-installer.sh "$dmg" arm64 "$digest"
+          # A retry of only the Intel job needs the producing attempt's artifact.
+          artifact="Consilium-macOS-check-$SHA-$GITHUB_RUN_ATTEMPT"
+          if [ "$PREVIEW" = "true" ]; then artifact="Consilium-preview-$PLATFORM-$GITHUB_RUN_ATTEMPT"; fi
+          { echo "artifact=$artifact"; echo "sha256=$digest"; } >> "$GITHUB_OUTPUT"
+      - name: Stage the release DMG for Intel verification
+        if: runner.os == 'macOS' && needs.prepare.outputs.preview != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.mac.outputs.artifact }}
+          path: oneclick/Consilium-macOS.dmg
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
       - name: Verify Linux DEB preview installation
         if: needs.prepare.outputs.preview == 'true' && runner.os == 'Linux'
         shell: bash
@@ -423,8 +402,44 @@ jobs:
           path: oneclick/
           if-no-files-found: error
 
-  publish:
+  verify-intel:
     needs: [prepare, build]
+    if: needs.prepare.outputs.id != '' || needs.prepare.outputs.preview == 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      mac_sha256: ${{ steps.launch.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: Download this run's macOS installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          ARTIFACT: ${{ needs.build.outputs.mac_artifact }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$SHA" ]]
+          test -n "$ARTIFACT"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/mac-installer"
+      - name: Verify universal macOS installer on Intel
+        id: launch
+        shell: bash
+        env:
+          DIGEST: ${{ needs.build.outputs.mac_sha256 }}
+        run: |
+          set -euo pipefail
+          bash scripts/verify-macos-installer.sh "$RUNNER_TEMP/mac-installer/Consilium-macOS.dmg" x86_64 "$DIGEST"
+          echo "sha256=$DIGEST" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: [prepare, build, verify-intel]
     if: needs.prepare.outputs.id != '' && (github.event_name != 'workflow_dispatch' || !inputs.draft_only)
     runs-on: ubuntu-latest
     permissions:
@@ -434,9 +449,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
           SHA: ${{ needs.prepare.outputs.sha }}
+          MAC_SHA256: ${{ needs.build.outputs.mac_sha256 }}
+          INTEL_SHA256: ${{ needs.verify-intel.outputs.mac_sha256 }}
         run: |
           set -euo pipefail
           assets="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets)"
+          # A retried job or another draft upload must not substitute an untested DMG.
+          if [[ ! "$MAC_SHA256" =~ ^[0-9a-f]{64}$ || "$MAC_SHA256" != "$INTEL_SHA256" ]] ||
+            ! jq -e --arg digest "sha256:$MAC_SHA256" '
+              [.assets[] | select(.name == "Consilium-macOS.dmg") | .digest] == [$digest]
+            ' <<< "$assets" > /dev/null; then
+            echo "::error::The macOS release asset must match the disk image launched on both Macs."
+            exit 1
+          fi
           for name in Consilium-Windows-Setup.exe Consilium-macOS.dmg Consilium-Linux-x86_64.AppImage Consilium-Linux-amd64.deb Consilium-Linux-x86_64.rpm; do
             if ! jq -e --arg name "$name" '
               [.assets[] | select(.name == $name)] |
