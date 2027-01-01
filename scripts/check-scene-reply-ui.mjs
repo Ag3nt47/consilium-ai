@@ -40,6 +40,7 @@ const server = await createServer({
       };
       window.choose=(windowId="deck")=> send({type:"USER_ACTION",storyline_id:window.hud[0].storyline_id,source_window:windowId,action_id:"go"});
       window.closeDeck=()=>send({type:"WINDOW_CLOSED",storyline_id:window.hud[0].storyline_id,window_id:"second"});
+      window.dropHud=()=>{window.dropped=window.bus;window.bus.close();};
       function Fixture({away}){
         useAureliaScenes(away?[]:events,away?"away":"home",false,async(c,choice,stillOpen)=>{
           const reply=await sceneReply(client,c,choice,["gpt","claude"]);
@@ -71,12 +72,12 @@ try{
   const [entry]=await page.evaluate(()=>window.deliveries);
   assert.equal(entry.c,"home");assert.deepEqual(entry.to,["gpt"]);
   assert.deepEqual(entry.line.match(/@[\w-]+/g),["@gpt"]);
-  await page.evaluate(()=>{window.choose();window.delay=true;window.choose("second");});
+  // A live HUD loss must revoke stale scene ownership before a reconnect.\n  await page.evaluate(()=>window.dropHud());\n  await page.getByRole("status").filter({hasText:/Aurelia is not running/}).waitFor();\n  const beforeDisconnect = await page.evaluate(()=>window.deliveries.length);\n  await page.evaluate(()=>window.choose());\n  await page.waitForTimeout(50);\n  assert.equal(await page.evaluate(()=>window.deliveries.length), beforeDisconnect);\n  await page.waitForFunction(()=>window.bus !== window.dropped, null, {timeout:10_000});\n  await page.getByRole("button",{name:"Show in Aurelia"}).click();\n  await page.waitForFunction(()=>window.hud.length===3);\n  await page.evaluate(()=>{window.choose();window.delay=true;window.choose("second");});
   await page.waitForFunction(()=>!!window.release);
   await page.evaluate(()=>{window.closeDeck();window.release();});
   await page.getByRole("status").filter({hasText:/window closed/}).waitFor();
   assert.equal(await page.evaluate(()=>window.deliveries.length),1);
-  console.log("Browser passed switched-off author, two mixed-author decks, retry across chat change, duplicate prevention and closed-during-load denial.");
+  console.log("Browser passed switched-off author, HUD disconnect/reconnect ownership reset, retry, mixed-author routing, duplicate prevention and closed-during-load denial.");
 } finally {
   await browser?.close(); await server.close(); await rm(cacheDir,{recursive:true,force:true});
 }
