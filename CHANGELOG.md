@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.12
+
+- Spending limits show how much of the next reply estimate has a known price. Unpriced usage stays visible, and saving a money limit requires at least one price.
+- Compare a local npm audit report with a verified [evidence pack](docs/EVIDENCE_PACK.md). Add the matching lock file to check exact versions. The report and lock file stay on this computer.
+- [Trial and measurement](docs/EVOLVE.md) flags editable checks, restores the trial copy between measurements and rejects invalid final scores.
+
 ## 0.6.11
 
 - Hold incomplete local handoffs for review. A formatting retry cannot close unchecked work or introduce a command.

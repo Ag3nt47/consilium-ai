@@ -23,6 +23,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[path = "evidence_inventory.rs"]
+mod inventory;
+
 pub const SWITCH: &str = "evidence_pack";
 pub const CHANGED: &str = "evidence_pack/changed";
 const FOLDER: &str = "evidence";
@@ -228,7 +231,7 @@ fn report(statement: &Value, review: &Review, controls: &[Value], changes: &[Val
 <h1>Evidence for {name}</h1><p>Made {when} by Consilium {app}. Commit <code>{commit}</code>{dirty}.</p><p>This page is one file of a signed pack. To check that nothing was changed, run <code>python3 verify.py</code> in its folder.</p>\
 <h2>Review of the whole project</h2><p>{files} files and {lines} lines were read with {rules} rules.</p>{problems}{findings}\
 <h2>Requirements</h2>{controls}<h2>Reviews of single changes</h2>{changed}<h2>Practised attacks</h2><p>{drill_note}</p>{drills}\
-<h2>Packages</h2><p>{components} packages from {locks}. They are listed in components.cdx.json. Whether one of them has a known weakness was not looked up, because that needs a network.</p>{lock_problems}\
+<h2>Packages</h2><p>{components} packages from {locks}. They are listed in components.cdx.json. This pack contains no advisory lookup. On the computer that made it, compare a saved npm audit report in Evidence packs.</p>{lock_problems}\
 <h2>What this does not show</h2><p>The rules look for known patterns; no finding does not mean no fault. The pack is signed with a key of the computer that made it, so it is the word of whoever has that computer. The time is that computer's clock. It is not a certificate for any standard.</p></body></html>\n",
         name = text(&statement["project"]), when = text(&statement["created"]), app = text(&statement["consilium"]), commit = text(&statement["commit"]),
         dirty = if statement["open_work"] == true { ", with work that was not committed" } else { "" },
@@ -402,6 +405,13 @@ pub async fn evidence_pack_check(state: tauri::State<'_, crate::AppState>, id: O
         let path = match (id, folder) { (Some(id), _) => pack(&engine.data, &id)?, (None, Some(folder)) => PathBuf::from(folder), _ => return Err("Choose a pack first.".into()) };
         check(&path, fingerprint(&engine.data).as_deref())
     }).await
+}
+
+/// The webview keeps the separate audit and lock files. Only a local pack id crosses IPC.
+#[tauri::command]
+pub async fn evidence_pack_npm_inventory(state: tauri::State<'_, crate::AppState>, id: String) -> Result<inventory::Inventory, String> {
+    let engine = state.engine.clone();
+    crate::ui_request::blocking(move || inventory::load(&engine.data, &id)).await
 }
 
 #[tauri::command]

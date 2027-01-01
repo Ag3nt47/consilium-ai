@@ -12,7 +12,33 @@ File names and short lines of code with findings are in it, so choose who gets o
 Packages are read from `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `poetry.lock`,
 `uv.lock`, `go.sum` and pinned lines of `requirements.txt`; how many of its lines have no exact version
 is said. Other lock files are named as missing.
-Known weaknesses of packages are not looked up, because that needs a network.
+Consilium makes no online package lookups.
+
+## Compare an npm audit offline
+
+In **Evidence packs**, under **Compare an npm audit offline**, choose a pack made on
+this computer. Choose a previously saved npm audit JSON report (report format 2,
+up to 8 MiB). For version matching, also choose the `package-lock.json` or
+`npm-shrinkwrap.json` used for that audit (lock format 2 or 3, up to 20 MiB).
+Choose **Compare locally**. Changing the selected pack clears both file selections.
+
+Consilium checks the pack and its local signer before using its npm list. It
+accepts a CycloneDX 1.5 list up to 16 MiB and 50,000 components. The report can
+contain up to 20,000 package records and 50,000 installation paths. The comparison
+runs in the window. It never runs npm, opens paths named inside the report,
+uploads the files, or saves them in the pack. The signature covers the pack alone.
+
+Each flagged installation path is matched against the supplied lock file. A
+matching package name and version in the pack is a reason to review that package.
+Different versions can indicate stale files or another project. Without the
+matching lock file, only names can be compared. Missing paths, links, aliases and
+unreadable entries leave gaps. For names with many versions, an ellipsis marks
+a shortened list. Exact comparisons use all the listed versions.
+
+Check that the report and lock file belong together and are current. Consilium
+cannot establish that from either file. A pack may combine several lock files.
+An empty report or no matching versions gives no assurance about unlisted
+packages, other package managers, or how much the audit covered.
 
 ## Checking one
 

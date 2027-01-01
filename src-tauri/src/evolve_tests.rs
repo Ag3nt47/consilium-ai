@@ -207,3 +207,15 @@ async fn a_project_whose_checks_fail_already_is_not_varied() {
     assert_eq!((run.state, run.candidates.len()), (State::Failed, 0));
     assert!(run.why.unwrap().contains("fails on the project as it is"));
 }
+
+#[test]
+fn invalid_final_measurements_cannot_reuse_a_warmup_or_produce_infinite_spread() {
+    for output in ["SCORE: 4\nscore: NaN", "SCORE: 7\nSCORE: ???\n3", "score: 1\nSCORE:", "SCORE: 1e500"] {
+        assert_eq!(printed_score(output), None, "{output}");
+    }
+    assert_eq!(printed_score("SCORE: 7\nscore: 8.25 ms\nlog ended"), Some(8.25));
+    assert_eq!(printed_score("first\n-4\n"), Some(-4.0));
+    assert!(middle(vec![-f64::MAX, 1.0, f64::MAX]).is_none());
+    assert!(middle(vec![f64::NAN]).is_none());
+    assert!(middle(vec![]).is_none());
+}

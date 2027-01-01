@@ -5121,6 +5121,10 @@ fn valid_model_capability(capability: &crate::customai::ModelCapability) -> bool
 }
 
 #[cfg(test)]
+#[path = "moved_answer_tests.rs"]
+mod moved_answer_tests;
+
+#[cfg(test)]
 #[path = "peer_sync_save_cost_tests.rs"]
 mod save_cost_tests;
 

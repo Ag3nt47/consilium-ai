@@ -128,3 +128,23 @@ async fn each_switch_gives_only_its_own_word() {
     std::fs::write(engine.data.join(FILE), b"{\"battery_below\":").unwrap();
     assert_eq!(settings(&engine.data), Settings::default());
 }
+
+/// Only the sensor reading is synthetic. Publish the engine's actual switches and
+/// let the receiver recheck them when it decides whether to take an answer.
+pub(crate) fn for_paired_answer(engine: &Arc<Engine>, lending: bool) {
+    let switch = if lending { LEND } else { ROUTE };
+    crate::features::set(&engine.data, switch, true).unwrap();
+    let heat = if lending { Heat::Normal } else { Heat::Hot };
+    state().reading = Some((reading(Some(false), None, heat), Instant::now()));
+    step(engine, true);
+}
+
+pub(crate) fn check_moves(node: &str) {
+    let state = state();
+    let moves: Vec<_> = state.moves.iter().rev().map(|m| {
+        assert_eq!(m.node, node);
+        assert_eq!(m.why, Why::Heat);
+        m.worked
+    }).collect();
+    assert_eq!(moves, [Some(true), Some(false), Some(false)]);
+}

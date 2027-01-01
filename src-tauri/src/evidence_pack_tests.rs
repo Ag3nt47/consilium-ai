@@ -46,6 +46,24 @@ fn a_pack_says_what_was_found_and_nothing_private() {
 }
 
 #[test]
+fn npm_upkeep_only_reads_an_intact_pack_signed_here() {
+    let (data, repo) = (temp("evidence"), project());
+    put(&repo.0, "package-lock.json", r#"{"lockfileVersion":3,"packages":{"node_modules/fixture":{"version":"1.2.3"}}}"#);
+    commit(&repo.0, "Add a lock file");
+    let path = made(&data.0, &repo.0);
+    let id = path.file_name().unwrap().to_str().unwrap();
+    assert_eq!(inventory::load(&data.0, id).unwrap().packages, [("fixture".to_string(), "1.2.3".to_string())]);
+    assert!(inventory::load(&data.0, &format!("../evidence/{id}")).is_err());
+    std::fs::write(path.join("report.html"), "changed").unwrap();
+    assert!(inventory::load(&data.0, id).is_err());
+    let path = made(&data.0, &repo.0);
+    let id = path.file_name().unwrap().to_str().unwrap();
+    std::fs::remove_file(data.0.join(KEY)).unwrap();
+    assert!(inventory::load(&data.0, id).is_err());
+    assert!(!data.0.join(KEY).exists());
+}
+
+#[test]
 fn every_kind_of_change_is_found() {
     let folder = temp("evidence");
     let tried = drill(&folder.0).unwrap();

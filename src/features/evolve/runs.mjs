@@ -49,3 +49,22 @@ export function planProblem(plan) {
   if (/[\r\n]/.test(plan.measure.trim())) return "The measurement has to be one line.";
   return plan.agents.length ? "" : "Choose at least one AI.";
 }
+
+// A review hint, not a shell parser. Warn when a selected file appears to
+// define the checks or the measurement itself. Never infer safety from absence.
+export function trialInputs(files, measure, checks) {
+  const normal = (text) => text.replaceAll("\\", "/").toLowerCase();
+  const commands = [measure, ...checks].map(normal);
+  return files.filter((file) => {
+    const path = normal(file).replace(/^\.\//, "");
+    const name = path.split("/").at(-1);
+    if (!name) return false;
+    if (/(^|\/)(__tests__|tests?|specs?|bench(?:es)?|benchmarks?)(\/|$)/.test(path) ||
+        /(^|[_.-])(tests?|spec|bench|benchmark)([_.-]|$)/.test(name) ||
+        /^(package\.json|cargo\.toml|makefile|pyproject\.toml)$/.test(name)) return true;
+    // Include paths with spaces, quoted arguments and Windows separators.
+    const literal = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const token = new RegExp(`(?:^|[\\s"'/=])${literal}(?:$|[\\s"';|&)])`);
+    return commands.some((line) => token.test(line));
+  });
+}

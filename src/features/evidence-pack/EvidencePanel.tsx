@@ -5,6 +5,7 @@ import { useCapability } from "../capabilities";
 import { Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Section, type Column } from "../kit";
 import { Question } from "../change-review/Question";
 import type { PanelProps } from "../registry";
+import { NpmUpkeep } from "./NpmUpkeep";
 import { checkPack, copyPack, makePack, packView, pickFolder, removePack } from "./api";
 import { checkedText, findingsText, grouped, type Checked, type Pack } from "./packs.mjs";
 
@@ -53,6 +54,7 @@ export function EvidencePanel({ ctx, onClose }: PanelProps) {
         <DataTable caption="Evidence packs" columns={columns} rows={data?.packs ?? []} rowKey={(pack) => pack.id} height="40vh"
           empty={data ? <EmptyState title="No pack yet.">A pack holds the review of the whole project, the reviews of its changes, the rules and what they stand for, the last drills, the packages, and a report.</EmptyState> : "Reading…"} />
       </Section>
+      {data && <NpmUpkeep packs={data.packs} />}
       {data?.fingerprint && <Section title="This computer's key" note="Give this to whoever checks a pack, in another way than the pack itself."><code className="guard-code">{grouped(data.fingerprint)}</code></Section>}
       <p className="kit-note">The rules look for known patterns, so no finding does not mean no fault. A pack is your computer's word, not a certificate for a standard.</p>
     </Dialog>
