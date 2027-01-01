@@ -14,7 +14,7 @@ function project(t) {
   const write = (file, value) => {
     const path = join(root, file);
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, JSON.stringify(value));
+    writeFileSync(path, Buffer.isBuffer(value) ? value : JSON.stringify(value));
   };
   const audit = (env = { ...process.env, PATH: root }) => execFileSync(process.execPath, [script], {
     cwd: root, encoding: "utf8", timeout: 10_000,
@@ -47,6 +47,31 @@ test("missing lockfiles leave the local inventory visible without claiming a mis
   assert.match(output, /Dependency absent: missing locally/);
   assert.match(output, /No supported npm lockfile/);
   assert.doesNotMatch(output, /lockfile mismatch/);
+});
+
+test("malformed UTF-8 cannot turn into matching dependency metadata", t => {
+  const { write, audit } = project(t);
+  const dependencies = { sample: "file:./\uFFFD" };
+  const lock = { packages: { "": { dependencies }, "node_modules/sample": { version: "1.2.3" } } };
+  const local = { version: "1.2.3", description: "café" };
+  write("package.json", { dependencies });
+  write("node_modules/sample/package.json", local);
+  // A lone 0xff used to decode as the valid replacement character in the request.
+  const corrupt = value => Buffer.from(JSON.stringify(value).replace(/[\uFFFDé]/, "\xff"), "latin1");
+  write("package-lock.json", corrupt(lock));
+  const unreadable = audit();
+  assert.match(unreadable, /No supported npm lockfile was readable/);
+  assert.match(unreadable, /^Dependency sample: installed 1\.2\.3$/m);
+
+  write("package-lock.json", lock);
+  const valid = audit();
+  assert.match(valid, /^Dependency sample: installed 1\.2\.3$/m);
+  assert.doesNotMatch(valid, /No supported npm lockfile/);
+
+  write("node_modules/sample/package.json", corrupt(local));
+  assert.match(audit(), /Dependency sample: installed version unavailable, lockfile 1\.2\.3/);
+  write("package.json", corrupt({ dependencies }));
+  assert.match(audit(), /no readable npm package manifest/);
 });
 
 test("invalid installed and locked versions cannot appear to agree", t => {

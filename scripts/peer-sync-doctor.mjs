@@ -105,11 +105,23 @@ function parseJsonBytes(bytes) {
   return JSON.parse(bytes.toString("utf8"));
 }
 
+// Opening a FIFO for reading can wait forever for a writer. Check the same
+// descriptor we read so a file replacement cannot bypass the regular-file check.
+function readStateFile(file) {
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("Expected a regular file");
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function jsonFile(file, fallback, required = false) {
   try {
-    return { value: parseJsonBytes(readFileSync(file)), error: null };
+    return { value: parseJsonBytes(readStateFile(file)), error: null };
   } catch (error) {
-    if (!existsSync(file)) {
+    if (error.code === "ENOENT") {
       return { value: fallback, error: required ? `missing ${path.basename(file)}` : null };
     }
     return { value: fallback, error: `${path.basename(file)} is not valid JSON or could not be read` };
@@ -286,7 +298,17 @@ export function inspectDurableState(dataDir) {
   }
 
   const inboxPath = path.join(linkDir, "inbox.jsonl");
-  const inbox = inspectInbox(existsSync(inboxPath) ? readFileSync(inboxPath) : Buffer.alloc(0), problems, warnings);
+  let inbox;
+  try {
+    inbox = inspectInbox(readStateFile(inboxPath), problems, warnings);
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      inbox = inspectInbox(Buffer.alloc(0), problems, warnings);
+    } else {
+      problems.push("inbox.jsonl could not be read. Preserve the file and check again.");
+      inbox = { inboxRecords: null, invalidInboxRecords: null, interruptedInboxTail: null };
+    }
+  }
   const map = mirrors.value?.map;
   const mirrorCount = map && typeof map === "object" && !Array.isArray(map) ? Object.keys(map).length : 0;
   const pendingFilingMarkers = mirrors.error ? null : countPendingFilings(linkDir, mirrors.value);
@@ -308,6 +330,7 @@ export function inspectDurableState(dataDir) {
     queued,
     queueHealth,
     ...inbox,
+    stateReadFailed: Boolean(config.error || outbox.error || mirrors.error || inbox.inboxRecords === null),
     mirrorCount,
     pendingFilingMarkers,
     recentFilingStall: recentFilingStall(dataDir, warnings),
@@ -388,6 +411,9 @@ export async function startIfNeeded(report, { platform = process.platform, env =
   const state = await probeListener(port);
   if (state === "peerlink") return { attempted: false, started: true, detail: "PeerLink listener is already running" };
   if (state !== "closed") return { attempted: false, started: false, detail: probeProblem(state) };
+  if (report.stateReadFailed) {
+    return { attempted: false, started: false, detail: "Saved sync state could not be read. Check the reported files before starting Consilium." };
+  }
   if (!report.enabled || report.peerCount === 0) {
     return { attempted: false, started: false, detail: "Sync is not enabled with a saved peer, so no app was started" };
   }
