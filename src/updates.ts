@@ -391,9 +391,15 @@ async function askGitHub(s: Source, force: boolean, current: string, cache: Cach
   if (s !== source) return null;
   const mainCooldown = rateLimitRemaining(readCache(s));
   if (mainCooldown && force) throw rateLimitError(mainCooldown);
-  const pending = main && compareVersions(main, current) > 0 &&
+  if (main === null) {
+    // Settings treats a null result as "up to date". Keep any previous expectation
+    // until we can verify the source version again.
+    if (force) throw new Error("Could not verify the version in package.json on main. Try again later.");
+    return null;
+  }
+  const pending = compareVersions(main, current) > 0 &&
     (!c.latest || compareVersions(main, c.latest.latest) > 0) ? main : undefined;
-  if (main !== null) writeCache(s, { ...readCache(s), ...recordExpected(pending) });
+  writeCache(s, { ...readCache(s), ...recordExpected(pending) });
   if (!force || !pending) return null;
   return { current, latest: pending, url: s.releases, notes: "", publishedAt: "", unreleased: true };
 }

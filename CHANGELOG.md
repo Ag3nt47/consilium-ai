@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.21
+
+- Review waiting tool calls above the message box. Signal shows how many need desktop review. Busy chats no longer crowd older requests out of the inbox.
+- Download a separate text copy of a reviewed source edit. Consilium rechecks the original before preparing the copy.
+- Preflight catches unresolved Git conflicts even when the conflict markers are gone.
+- Local AI practice runs check the original item list, one final total, and the model’s command and check results before awarding a pass.
+- Compare free-form replies, withdrawals and mixed-case decisions in [audit receipts](docs/AUDIT_RECEIPTS.md). Both computers need the update to read new receipts.
+
+## 0.6.20
+
+- Manual update checks tell you when GitHub’s version could not be verified.
+- Release the handoff log lock as soon as a write finishes, even if a starting process still has a copy of the file handle.
+- Check Aurelia appointment routing, approved content and reconnect behavior in the local test suite.
+
 ## 0.6.19
 
 - Check a queued local harness against the project, pilot and access reviewed at launch, including after a restart.

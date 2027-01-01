@@ -1,6 +1,6 @@
 // Compare a snapshot of a shared chat in memory. A pasted receipt is untrusted data.
 // It is never written to the journal, passed to an AI or used as approval evidence.
-const VERSION = 2;
+const VERSION = 3;
 const NODE = /^[A-Za-z0-9._-]{1,64}$/;
 const ID = /^[A-Za-z0-9._-]{1,128}$/;
 const HEX = /^[a-f0-9]{64}$/;
@@ -15,12 +15,40 @@ async function fingerprint(...fields) {
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", data)));
 }
 
+// Mirror autocontinue.rs's decision prefixes and withdrawal lines for display only.
+// Show the request, keeping the free-form answer out of the log and playback.
+export function auditRequestEntries(event) {
+  if (event.kind !== "message") return [];
+  if (event.sender === "human") {
+    const first = event.text.trimStart().split("\n", 1)[0];
+    const prefix = /^(approved|denied|response to request):/i.exec(first);
+    if (!prefix) return [];
+    const text = first.slice(prefix[0].length).trim();
+    const decision = prefix[1].toLowerCase();
+    return text ? [{ kind: decision === "response to request" ? "response" : decision, text }] : [];
+  }
+  // Preserve order even when a request is withdrawn and repeated in one reply.
+  if (!/(?:request|withdraw):/i.test(event.text)) return [];
+  const entries = [];
+  for (const line of event.text.split("\n")) {
+    const trimmed = line.trim();
+    const prefix = /^(request|withdraw):/i.exec(trimmed);
+    if (!prefix) continue;
+    const text = trimmed.slice(prefix[0].length).trim();
+    if (text) entries.push({ kind: prefix[1].toLowerCase() === "request" ? "request" : "withdrawn", text });
+  }
+  return entries;
+}
+
 // Imported messages omit some executable directives, so use the shared text on both sides.
 // Proof notes are deliberately rewritten on import. Compare their shared fields below.
-function recordType(event, received) {
+function recordType(event, received, version) {
   if (event.kind === "message") {
-    const audit = (event.sender === "human" && /^(Approved|Denied):/.test(event.text.trimStart()))
-      || /^\s*(?:REQUEST|ADD_AI):[ \t]*\S/im.test(event.text);
+    // Earlier receipts used ID-only anchors for answers, withdrawals and mixed case.
+    // Preserve that classification when reading them to avoid false changes.
+    const requestEntry = version >= 3 ? auditRequestEntries(event).length > 0
+      : event.sender === "human" && /^(Approved|Denied):/.test(event.text.trimStart());
+    const audit = requestEntry || /^\s*(?:REQUEST|ADD_AI):[ \t]*\S/im.test(event.text);
     return audit ? "message" : "anchor";
   }
   if (event.kind !== "system" || event.sender !== "consilium") return null;
@@ -35,14 +63,14 @@ function recordType(event, received) {
   return null;
 }
 
-function records({ events, conversation, local, peer }, received) {
+function records({ events, conversation, local, peer }, received, version) {
   if (!conversation || !NODE.test(local) || !NODE.test(peer) || peer === local) throw new Error("Select a linked computer.");
   const prefix = `ev:${peer}/`;
   const found = new Map();
   for (const event of events) {
     if (event.conversation !== conversation) continue;
     if (received ? !event.via || !event.source_event?.startsWith(prefix) : event.source_event != null) continue;
-    const type = recordType(event, received);
+    const type = recordType(event, received, version);
     if (!type) continue;
     const id = received ? event.source_event.slice(prefix.length) : event.id;
     if (!ID.test(id) || found.has(id)) throw new Error("A source event has an invalid or repeated identity.");
@@ -88,8 +116,9 @@ function proofFields(type, event, received, origin) {
 
 async function snapshot(scope, received, salt, version = VERSION) {
   const { local, peer } = scope;
-  const rows = records(scope, received);
-  const pair = await fingerprint(salt, version === 1 ? "direction" : "direction-v2", received ? peer : local, received ? local : peer);
+  const rows = records(scope, received, version);
+  const direction = version === 1 ? "direction" : `direction-v${version}`;
+  const pair = await fingerprint(salt, direction, received ? peer : local, received ? local : peer);
   const result = [];
   for (let start = 0; start < rows.length; start += 32) {
     result.push(...await Promise.all(rows.slice(start, start + 32).map(async ({ id, type, event }) => ({
@@ -117,7 +146,7 @@ function parseReceipt(text) {
   let data;
   try { data = JSON.parse(text); } catch { throw invalid(); }
   const digest = value => typeof value === "string" && HEX.test(value);
-  if (![1, VERSION].includes(data?.version) || !digest(data.salt) || !digest(data.pair) || !Array.isArray(data.rows)
+  if (![1, 2, VERSION].includes(data?.version) || !digest(data.salt) || !digest(data.pair) || !Array.isArray(data.rows)
       || data.rows.length < 1 || data.rows.length > MAX_EVENTS || Object.keys(data).length !== 4) throw invalid();
   const rows = new Map();
   for (const row of data.rows) {
@@ -133,7 +162,7 @@ export async function compareAuditReceipt(scope, text) {
   if (pair !== remote.pair) throw new Error("This receipt is for a different pair or direction.");
   // Mirror-local conversation IDs differ. Require at least one shared source identity.
   if (!result.some(row => remote.rows.has(row.key))) throw new Error("No source IDs overlap. Check the two chats and loaded history.");
-  const report = { matching: 0, proofIds: 0, proofDetails: 0, changed: [], missing: [], onlyThere: 0 };
+  const report = { version: remote.version, matching: 0, proofIds: 0, proofDetails: 0, changed: [], missing: [], onlyThere: 0 };
   for (const { key, value, seq, type } of result) {
     const other = remote.rows.get(key);
     remote.rows.delete(key);

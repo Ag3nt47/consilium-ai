@@ -3,11 +3,10 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 
-if (process.argv.length !== 3) throw new Error("Pass the path to a Consilium executable.");
-const bin = resolve(process.argv[2]);
 const fixture = async name => JSON.parse(await readFile(new URL(
   "../src-tauri/tests/fixtures/aurelia_wire/context-share-" + name + ".json", import.meta.url), "utf8"));
 const templates = { request: await fixture("request"), decision: await fixture("approved"), delivery: await fixture("delivery") };
@@ -27,7 +26,7 @@ function exchange(instance, ageMs = 0) {
   return { request, decision, delivery };
 }
 
-async function session(run) {
+async function session(bin, run) {
   const child = spawn(bin, ["--aurelia-provider-stdio"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   const timer = setTimeout(() => child.kill(), 15_000);
   const done = once(child, "close");
@@ -60,31 +59,64 @@ async function session(run) {
   }
 }
 
-let prior;
-await session(async (id, send) => {
-  prior = exchange(id);
-  const denied = structuredClone(prior);
-  denied.decision.payload.decision = "denied";
-  assert.equal(await send(denied), null);
-  assert.equal(await send(exchange(id, 150_000)), null);
-  for (const kind of ["semantic-target", "selection"]) {
-    const wrong = structuredClone(prior);
-    wrong.request.payload.descriptor.content_kind = kind;
-    assert.equal(await send(wrong), null);
+function checkResult(reply, { request, decision, delivery }) {
+  assert.equal(reply?.wire_version, "1.0");
+  assert.equal(reply.message_type, "aurelia.context.result");
+  assert.equal(reply.correlation_id, request.correlation_id);
+  assert.equal(reply.causation_id, delivery.message_id);
+  assert.deepEqual(reply.source, delivery.destination);
+  assert.deepEqual(reply.destination, request.source);
+
+  const { payload } = reply;
+  assert.equal(payload?.status, "complete");
+  assert.equal(payload.request_message_id, request.message_id);
+  for (const field of ["grant_id", "context_id", "context_revision", "context_sha256"]) {
+    assert.equal(payload[field], decision.payload[field], field);
   }
-  const changed = structuredClone(prior);
-  changed.delivery.payload.content.data.entities[0].place = "Another place";
-  assert.equal(await send(changed), null);
-  const ok = await send(prior);
-  assert.equal(ok?.message_type, "aurelia.context.result");
-  assert.equal(ok.causation_id, prior.delivery.message_id);
-  assert.equal(ok.source.instance_id, id);
-  assert.deepEqual(ok.payload.result.cards.map(card => card.kind), ["calendar", "map", "contact"]);
-  assert.deepEqual(await send(prior), ok, "A retry should return the exact result.");
-});
-await session(async (id, send) => {
-  assert.notEqual(id, prior.delivery.destination.instance_id);
-  assert.equal(await send(prior), null, "An old decision cannot be replayed on reconnect.");
-  assert.equal((await send(exchange(id)))?.payload.status, "complete");
-});
-console.log("Passed synthetic appointment denial, expiry, edits, three cards, retry, EOF and reconnect.");
+
+  const { result } = payload;
+  assert.equal(result?.schema_id, "aurelia.result.cards.v1");
+  assert.deepEqual(result.proposals, []);
+  const [{ starts_at, place, person }] = delivery.payload.content.data.entities;
+  assert.ok(Array.isArray(result.cards));
+  assert.deepEqual(result.cards.map(({ kind, data }) => ({ kind, data })), [
+    { kind: "calendar", data: { starts_at } },
+    { kind: "map", data: { search_text: place } },
+    { kind: "contact", data: { display_name: person } },
+  ]);
+}
+
+export async function checkProvider(runSession) {
+  let prior;
+  await runSession(async (id, send) => {
+    prior = exchange(id);
+    const denied = structuredClone(prior);
+    denied.decision.payload.decision = "denied";
+    assert.equal(await send(denied), null);
+    assert.equal(await send(exchange(id, 150_000)), null);
+    for (const kind of ["semantic-target", "selection"]) {
+      const wrong = structuredClone(prior);
+      wrong.request.payload.descriptor.content_kind = kind;
+      assert.equal(await send(wrong), null);
+    }
+    const changed = structuredClone(prior);
+    changed.delivery.payload.content.data.entities[0].place = "Another place";
+    assert.equal(await send(changed), null);
+    const ok = await send(prior);
+    checkResult(ok, prior);
+    assert.deepEqual(await send(prior), ok, "A retry should return the exact result.");
+  });
+  await runSession(async (id, send) => {
+    assert.notEqual(id, prior.delivery.destination.instance_id);
+    assert.equal(await send(prior), null, "An old decision cannot be replayed on reconnect.");
+    const fresh = exchange(id);
+    checkResult(await send(fresh), fresh);
+  });
+}
+
+if (import.meta.main ?? (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))) {
+  if (process.argv.length !== 3) throw new Error("Pass the path to a Consilium executable.");
+  const bin = resolve(process.argv[2]);
+  await checkProvider(run => session(bin, run));
+  console.log("Passed synthetic appointment denial, expiry, edits, three cards, retry, EOF and reconnect.");
+}

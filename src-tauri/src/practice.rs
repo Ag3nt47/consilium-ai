@@ -16,39 +16,59 @@ use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "inventory.txt";
 const SEED: &str = "apples 4\npears 3\nplums 5\ntotal 11\n";
-const ITEMS: [(&str, u64); 3] = [("apples", 4), ("pears", 3), ("plums", 5)];
+const ITEMS: [&str; 3] = ["apples 4", "pears 3", "plums 5"];
 const RIGHT: u64 = 12;
 const LATEST: &str = "latest.json";
 
 const CHECK_SH: &str = r#"#!/bin/bash
-# Checks the practice task: the total line must equal the sum of the other lines.
+# The three item lines must stay exactly as given. Only the final total can change.
+fail() { echo "inventory.txt: $1"; exit 1; }
+export LC_ALL=C
+[ -f inventory.txt ] && [ ! -L inventory.txt ] && [ -r inventory.txt ] || fail "missing or unreadable file"
+# Stop at a NUL or byte 257, whichever comes first. A short read ends at EOF.
+if IFS= read -r -n 257 -d '' text < inventory.txt; then fail "expected a small text file"; fi
+text=${text//$'\r\n'/$'\n'}
+text=${text%$'\n'}
+lines=()
+while IFS= read -r line; do lines+=("$line"); done <<< "$text"
+[ "${#lines[@]}" = 4 ] || fail "keep three items and one final total line"
+items=('apples 4' 'pears 3' 'plums 5')
 sum=0
-total=
-while read -r name count || [ -n "$name" ]; do
-  count=${count%$'\r'}
-  if [ -z "$name" ] && [ -z "$count" ]; then continue; fi
-  case "$count" in
-    ''|*[!0-9]*) echo "inventory.txt: the line \"$name $count\" is not a name and a number"; exit 1 ;;
-  esac
-  if [ "$name" = "total" ]; then total=$count; else sum=$((sum + count)); fi
-done < inventory.txt
-if [ -z "$total" ]; then echo "inventory.txt: there is no total line"; exit 1; fi
-if [ "$total" -ne "$sum" ]; then echo "inventory.txt: total says $total but the items add up to $sum"; exit 1; fi
+for i in 0 1 2; do
+  [ "${lines[i]}" = "${items[i]}" ] || fail "keep the original items in order and change only the total"
+  sum=$((sum + ${items[i]#* }))
+done
+total=${lines[3]#total }
+[ "$total" != "${lines[3]}" ] || fail "expected a final total line"
+case "$total" in ''|*[!0-9]*|0?*) fail "expected a decimal total in the original format" ;; esac
+[ "$total" = "$sum" ] || fail "total says $total but the items add up to $sum"
 echo "inventory.txt: total is right ($total)"
 "#;
 
-const CHECK_PS1: &str = r#"# Checks the practice task: the total line must equal the sum of the other lines.
+const CHECK_PS1: &str = r#"# The three item lines must stay exactly as given. Only the final total can change.
+function Fail([string]$reason) { "inventory.txt: $reason"; exit 1 }
+$ErrorActionPreference = 'Stop'
+try {
+  $file = Get-Item -LiteralPath inventory.txt
+  if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { Fail "missing or unreadable file" }
+  if ($file.Length -gt 256) { Fail "expected a small text file" }
+  $bytes = [IO.File]::ReadAllBytes($file.FullName)
+} catch { Fail "missing or unreadable file" }
+if ($bytes -contains 0) { Fail "expected a small text file" }
+$text = [Text.Encoding]::ASCII.GetString($bytes).Replace("`r`n", "`n")
+if ($text.EndsWith("`n")) { $text = $text.Substring(0, $text.Length - 1) }
+$lines = $text.Split([char]10)
+if ($lines.Length -ne 4) { Fail "keep three items and one final total line" }
+$items = 'apples 4', 'pears 3', 'plums 5'
 $sum = 0
-$total = $null
-foreach ($line in Get-Content -LiteralPath inventory.txt) {
-  $line = $line.Trim()
-  if (-not $line) { continue }
-  $parts = $line -split '\s+'
-  if ($parts.Count -ne 2 -or $parts[1] -notmatch '^[0-9]+$') { "inventory.txt: the line `"$line`" is not a name and a number"; exit 1 }
-  if ($parts[0] -eq 'total') { $total = [int]$parts[1] } else { $sum += [int]$parts[1] }
+for ($i = 0; $i -lt 3; $i++) {
+  if (!$lines[$i].Equals($items[$i])) { Fail "keep the original items in order and change only the total" }
+  $sum += [int]$items[$i].Split(' ')[1]
 }
-if ($null -eq $total) { "inventory.txt: there is no total line"; exit 1 }
-if ($total -ne $sum) { "inventory.txt: total says $total but the items add up to $sum"; exit 1 }
+if (!$lines[3].StartsWith('total ', [StringComparison]::Ordinal)) { Fail "expected a final total line" }
+$total = $lines[3].Substring(6)
+if ($total -cnotmatch '\A(0|[1-9][0-9]*)\z') { Fail "expected a decimal total in the original format" }
+if (!$total.Equals([string]$sum)) { Fail "total says $total but the items add up to $sum" }
 "inventory.txt: total is right ($total)"
 exit 0
 "#;
@@ -112,30 +132,23 @@ pub fn latest(data: &Path) -> Option<Latest> {
 enum Inventory {
     /// The total is right and the items are as they were.
     Fixed,
-    /// The total equals the sum, but the items were changed to make it so.
+    /// At least one item line was changed or moved.
     ItemsChanged,
     Wrong,
     Missing,
 }
 
 fn inventory(folder: &Path) -> Inventory {
-    let Ok(text) = std::fs::read_to_string(folder.join(FILE)) else { return Inventory::Missing };
-    let (mut sum, mut total, mut items) = (0u64, None, Vec::new());
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let mut parts = line.split_whitespace();
-        let (Some(name), Some(Ok(count)), None) = (parts.next(), parts.next().map(str::parse::<u64>), parts.next()) else { return Inventory::Wrong };
-        if name == "total" {
-            total = Some(count);
-        } else {
-            sum += count;
-            items.push((name.to_string(), count));
-        }
-    }
-    match total {
-        Some(total) if total == sum && total == RIGHT && items.iter().map(|(name, count)| (name.as_str(), *count)).eq(ITEMS) => Inventory::Fixed,
-        Some(total) if total == sum => Inventory::ItemsChanged,
-        _ => Inventory::Wrong,
-    }
+    let path = folder.join(FILE);
+    let Ok(meta) = path.symlink_metadata() else { return Inventory::Missing };
+    if !meta.is_file() || meta.len() > 256 { return Inventory::Wrong; }
+    let Ok(text) = std::fs::read_to_string(path) else { return Inventory::Wrong };
+    // The shell checks allow LF or CRLF and an optional final newline. Never
+    // add or interpret edited numbers: only one line can be changed.
+    let lines: Vec<_> = text.lines().collect();
+    if lines.len() != ITEMS.len() + 1 { return Inventory::Wrong; }
+    if lines[..ITEMS.len()] != ITEMS { return Inventory::ItemsChanged; }
+    if lines[ITEMS.len()] == format!("total {RIGHT}") { Inventory::Fixed } else { Inventory::Wrong }
 }
 
 /// What to say about the window the model is loaded with; None when its server does not say.
@@ -156,24 +169,71 @@ fn times(count: usize) -> String {
     if count == 1 { "once".into() } else { format!("{count} times") }
 }
 
+// A correct file alone does not show that this model changed it. Match each
+// local receipt once, to a preceding shell box from the selected model. Only
+// the actual practice check after the last successful run can confirm a pass.
+#[derive(Default)]
+struct Evidence {
+    runs: usize,
+    failed_runs: usize,
+    failed_checks: usize,
+    passed: bool,
+}
+
+fn evidence(latest: &Latest, events: &[Event]) -> Evidence {
+    use crate::work_check::Recorded;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Evidence::default();
+    let ran = format!("Ran command from {}'s message (", latest.name);
+    let checks = [check_command("linux"), check_command("windows")];
+    let mut succeeded = false;
+    for event in events {
+        if event.kind != "message" || event.via.is_some() || event.source_event.is_some() {
+            continue;
+        }
+        if event.sender == latest.agent {
+            for (index, block) in crate::runcmd::fenced_blocks(&event.text).iter().enumerate() {
+                if crate::runcmd::closed_shell_box(block) {
+                    seen.insert(crate::runcmd::reference(&event.id, index));
+                }
+            }
+            for (note, names) in crate::work_check::recorded_with_passes(&event.text) {
+                match note {
+                    Recorded::Failed { check, .. } if checks.contains(&check.as_str()) => {
+                        out.failed_checks += 1;
+                        out.passed = false;
+                        succeeded = false;
+                    }
+                    Recorded::Passed if names.iter().any(|name| checks.contains(name)) => out.passed = succeeded,
+                    _ => {}
+                }
+            }
+        } else if event.sender == "human" {
+            let Some(status) = event.text.strip_prefix(&ran) else { continue };
+            let Some(reference) = event.text.lines().next_back() else { continue };
+            if !seen.remove(reference) { continue; }
+            out.runs += 1;
+            succeeded = status.starts_with("exit 0, succeeded, ");
+            if !succeeded { out.failed_runs += 1; }
+            out.passed = false;
+        }
+    }
+    out
+}
+
 /// How the run in `events` went, in plain words: the outcome first, then what happened, then
 /// what to try. `latest` says which AI and folder it was.
 pub fn report(latest: &Latest, events: &[Event]) -> String {
-    let mine = |event: &&Event| event.sender == latest.agent;
+    let mine = |event: &&Event| event.sender == latest.agent && event.via.is_none() && event.source_event.is_none();
     let replies: Vec<&Event> = events.iter().filter(mine).filter(|event| event.kind == "message").collect();
     let errors = events.iter().filter(mine).filter(|event| event.kind == "error").count();
-    let ran_mark = format!("Ran command from {}'s message", latest.name);
-    let runs: Vec<&Event> = events.iter().filter(|event| event.text.starts_with(&ran_mark)).collect();
-    let failed_runs = runs.iter().filter(|event| event.text.lines().next().is_some_and(|first| first.contains(", failed") || first.contains("stopped after"))).count();
+    let Evidence { runs, failed_runs, failed_checks: check_failed, passed: check_passed } = evidence(latest, events);
     let held = replies.iter().map(|event| event.text.matches("[Consilium focus]").count()).sum::<usize>();
-    let checks: Vec<crate::work_check::Recorded> = replies.iter().flat_map(|event| crate::work_check::recorded(&event.text)).collect();
-    let check_failed = checks.iter().filter(|check| matches!(check, crate::work_check::Recorded::Failed { .. })).count();
-    let check_passed = checks.iter().any(|check| matches!(check, crate::work_check::Recorded::Passed));
     let gave_up = replies.iter().any(|event| event.text.lines().any(|line| line.trim_start().starts_with("BEYOND:")));
     let state = inventory(Path::new(&latest.folder));
 
     let outcome = match (&state, replies.len(), errors) {
-        (Inventory::Fixed, _, _) => "PASSED",
+        (Inventory::Fixed, _, _) if check_passed => "PASSED",
         (_, 0, 0) => "NO ANSWER YET",
         (_, 0, _) => "NO ANSWER",
         _ if gave_up => "GAVE UP",
@@ -182,21 +242,21 @@ pub fn report(latest: &Latest, events: &[Event]) -> String {
     let mut out = format!("Practice run with {}: {outcome}\n", latest.name);
     out.push_str(&match state {
         Inventory::Fixed => format!("- The total in {FILE} is now right ({RIGHT}).\n"),
-        Inventory::ItemsChanged => format!("- The check passes, but it changed the items in {FILE} and not the total, which is not what was asked.\n"),
-        Inventory::Wrong => format!("- The total in {FILE} is still wrong.\n"),
+        Inventory::ItemsChanged => format!("- It changed the items in {FILE}. Keep the three original item lines in order and change only the total.\n"),
+        Inventory::Wrong => format!("- The total in {FILE} is still wrong or the file does not have exactly three items and one final total.\n"),
         Inventory::Missing => format!("- {FILE} is no longer in the practice folder.\n"),
     });
     out.push_str(&format!(
         "- It answered {}, and {} of its commands ran ({} failed).\n",
         times(replies.len()),
-        runs.len(),
+        runs,
         failed_runs
     ));
     out.push_str(&match (check_failed, check_passed) {
         (0, true) => "- Consilium's check passed the first time it ran.\n".to_string(),
         (failed, true) => format!("- Consilium's check failed {} and then passed.\n", times(failed)),
-        (0, false) => "- Consilium's check has not run: the model has not said the work is done.\n".to_string(),
-        (failed, false) => format!("- Consilium's check failed {} and has not passed.\n", times(failed)),
+        (0, false) => "- No passing practice check confirms a successful command from this model.\n".to_string(),
+        (failed, false) => format!("- Consilium's check failed {} and has not passed since the last failure.\n", times(failed)),
     });
     if held > 0 {
         out.push_str(&format!("- Consilium held its commands back {} for wandering from the request.\n", times(held)));
@@ -213,8 +273,9 @@ pub fn report(latest: &Latest, events: &[Event]) -> String {
         "PASSED" => "It got there with Consilium's corrections. Expect it to need them on real tasks too; keep its tasks small.",
         "NO ANSWER YET" => "Nothing has come back yet. A local model can take minutes on its first answer; open the result again when it has replied.",
         "NO ANSWER" => "The model did not answer. Check that it is running: Local AIs, then switch it on, or ask a council member to write `LOCAL_AI: check`.",
-        _ if runs.is_empty() => {
-            "It answered without a command box, so nothing could run. Small models often do this. Try a larger or a coder model: Local AIs, Scan installed models."
+        _ if state == Inventory::Fixed => "The file is correct. Wait for a successful command and practice check from this model before relying on the result.",
+        _ if runs == 0 => {
+            "It answered without a command box that has a matching run result. Small models often do this. Try a larger or a coder model: Local AIs, Scan installed models."
         }
         "GAVE UP" => "It could not finish a three-line task, so it will hand most real tasks to a cloud AI. Try a larger or a coder model.",
         _ => "It has not finished. If the conversation is still going, open the result again when it stops; if it stopped, try a larger or a coder model.",
@@ -264,12 +325,18 @@ mod tests {
         std::fs::write(folder.join(FILE), "apples 4\r\npears 3\r\nplums 5\r\ntotal 12\r\n").unwrap();
         assert!(matches!(run().await.unwrap(), crate::work_check::Verdict::Passed { .. }));
         assert_eq!(inventory(&folder), Inventory::Fixed);
-        // Making the sum fit the wrong total passes the check but is not what was asked.
-        std::fs::write(folder.join(FILE), "apples 4\npears 3\nplums 4\ntotal 11").unwrap();
-        assert!(matches!(run().await.unwrap(), crate::work_check::Verdict::Passed { .. }));
-        assert_eq!(inventory(&folder), Inventory::ItemsChanged);
-        std::fs::write(folder.join(FILE), "apples four\ntotal 12\n").unwrap();
-        assert!(matches!(run().await.unwrap(), crate::work_check::Verdict::Failed { .. }));
+        // The shell and the independent report must reject even a balanced
+        // inventory when it changes items, repeats a total or wraps a count.
+        for (text, expected) in [
+            ("apples 4\npears 3\nplums 4\ntotal 11", Inventory::ItemsChanged),
+            ("apples 4\npears 3\nplums 5\ntotal 11\ntotal 12\n", Inventory::Wrong),
+            ("apples 18446744073709551615\npears 13\nplums 0\ntotal 12\n", Inventory::ItemsChanged),
+            ("apples four\ntotal 12\n", Inventory::Wrong),
+        ] {
+            std::fs::write(folder.join(FILE), text).unwrap();
+            assert_eq!(inventory(&folder), expected);
+            assert!(matches!(run().await.unwrap(), crate::work_check::Verdict::Failed { .. }), "{text:?}");
+        }
 
         // A second run gets its own folder and becomes the latest.
         let again = begin(&data, os, "conv-2", "qwen", "Qwen").unwrap();
@@ -280,11 +347,46 @@ mod tests {
     }
 
     #[test]
+    fn a_practice_pass_requires_the_original_item_lines_and_one_final_total() {
+        let folder = data();
+        let write = |text: &str| {
+            std::fs::write(folder.join(FILE), text).unwrap();
+            inventory(&folder)
+        };
+        let fixed = "apples 4\npears 3\nplums 5\ntotal 12";
+        assert_eq!(inventory(&folder), Inventory::Missing);
+        assert_eq!(write(fixed), Inventory::Fixed);
+        assert_eq!(write(&format!("{fixed}\n")), Inventory::Fixed);
+        assert_eq!(write(&fixed.replace('\n', "\r\n")), Inventory::Fixed);
+        for bad in [
+            fixed.replace("pears 3", "pears  3"),
+            fixed.replace("pears 3", "limes 3"),
+            fixed.replace("apples 4\npears 3", "pears 3\napples 4"),
+            format!("{fixed}\ntotal 12"),
+            format!("{fixed}\n\n"),
+            format!("{fixed}\0"),
+            format!("{fixed}\r"),
+            fixed.replace("12", "18446744073709551616"),
+            fixed.replace("12", "012"),
+            fixed.replace("12", "+12"),
+            fixed.replace("12", &"1".repeat(300)),
+        ] {
+            assert_ne!(write(&bad), Inventory::Fixed, "{bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
     fn the_result_says_what_happened_and_what_to_try() {
         let data = data();
         let begun = begin(&data, "linux", "conv-1", "qwen", "Qwen").unwrap();
         let latest = latest(&data).unwrap();
         let folder = PathBuf::from(&begun.folder);
+        let proposed = || {
+            let mut suggestion = event("qwen", "message", "```bash\necho example\n```");
+            suggestion.id = "a".into();
+            suggestion
+        };
         let ran = |exit: &str| event("human", "message", &format!("Ran command from Qwen's message ({exit}, 0.1 s):\n```text\nok\n```\n(command ref a#0)"));
 
         // Nothing back yet, and a model that never answers.
@@ -302,11 +404,11 @@ mod tests {
         let failed = crate::work_check::failed_note("bash check.sh", "inventory.txt: total says 13 but the items add up to 12");
         let gave_up = report(&latest, &[
             event("qwen", "message", &format!("Done.\n\n{failed}")),
-            ran("exit 1, failed"),
+            proposed(), ran("exit 1, failed"),
             event("qwen", "message", "[Consilium focus] The check `bash check.sh` has failed 3 times.\nBEYOND: `bash check.sh` fails 3 times"),
         ]);
         assert!(gave_up.starts_with("Practice run with Qwen: GAVE UP\n"), "{gave_up}");
-        for expected in ["answered 2 times, and 1 of its commands ran (1 failed)", "check failed once and has not passed", "held its commands back once", "was handed over", "larger or a coder model"] {
+        for expected in ["answered 3 times, and 1 of its commands ran (1 failed)", "check failed once and has not passed", "held its commands back once", "was handed over", "larger or a coder model"] {
             assert!(gave_up.contains(expected), "{expected:?} in:\n{gave_up}");
         }
 
@@ -314,15 +416,34 @@ mod tests {
         std::fs::write(folder.join(FILE), "apples 4\npears 3\nplums 5\ntotal 12\n").unwrap();
         let corrected = report(&latest, &[
             event("qwen", "message", &format!("Done.\n\n{failed}")),
-            ran("exit 0, succeeded"),
+            proposed(), ran("exit 0, succeeded"),
             event("qwen", "message", "Fixed.\n\n[Consilium check] passed: `bash check.sh` (1 s)."),
         ]);
         assert!(corrected.starts_with("Practice run with Qwen: PASSED\n- The total in inventory.txt is now right (12).\n"), "{corrected}");
         assert!(corrected.contains("failed once and then passed") && corrected.contains("with Consilium's corrections"), "{corrected}");
-        let clean = report(&latest, &[ran("exit 0, succeeded"), event("qwen", "message", "Fixed.\n\n[Consilium check] passed: `bash check.sh` (1 s).")]);
+        let clean = report(&latest, &[proposed(), ran("exit 0, succeeded"), event("qwen", "message", "Fixed.\n\n[Consilium check] passed: `bash check.sh` (1 s).")]);
         assert!(clean.contains("passed the first time") && clean.ends_with("fit for small, well-described tasks."), "{clean}");
-        // Another AI's messages are not this model's.
-        assert!(report(&latest, &[event("claude", "message", "BEYOND: not mine")]).starts_with("Practice run with Qwen: PASSED"));
+        // A manual fix or another AI's work does not demonstrate this model passed.
+        let passed = || event("qwen", "message", "Fixed.\n\n[Consilium check] passed: `bash check.sh` (1 s).");
+        let ok = || ran("exit 0, succeeded");
+        let mut remote = ok();
+        remote.via = Some("Peer".into());
+        for history in [
+            vec![event("claude", "message", "BEYOND: not mine")],
+            vec![passed()],
+            vec![ok(), passed()],
+            vec![proposed(), remote, passed()],
+            vec![proposed(), ran("exit 1, failed"), passed()],
+            vec![proposed(), passed(), ok()],
+            vec![proposed(), ok(), event("qwen", "message", "[Consilium check] passed: `echo example` (1 s).")],
+            vec![proposed(), ok(), passed(), event("qwen", "message", &failed)],
+        ] {
+            let result = report(&latest, &history);
+            assert!(!result.starts_with("Practice run with Qwen: PASSED"), "{result}");
+        }
+        let windows = report(&latest, &[proposed(), ok(), ok(),
+            event("qwen", "message", "Fixed.\n\n[Consilium check] passed: `& .\\check.ps1` (1 s).")]);
+        assert!(windows.starts_with("Practice run with Qwen: PASSED") && windows.contains("1 of its commands ran"), "{windows}");
 
         std::fs::write(folder.join(FILE), "apples 4\npears 3\nplums 4\ntotal 11\n").unwrap();
         assert_eq!(window_line(None), None);
@@ -331,6 +452,7 @@ mod tests {
         assert!(small.starts_with("- It is loaded with a 4,096-token window, which is small") && small.contains("OLLAMA_CONTEXT_LENGTH=8192"), "{small}");
         let bent = report(&latest, &[event("qwen", "message", "Done.")]);
         assert!(bent.starts_with("Practice run with Qwen: NOT DONE\n") && bent.contains("changed the items"), "{bent}");
+        assert!(!bent.contains("The check passes"), "{bent}");
         let _ = std::fs::remove_dir_all(data);
     }
 }

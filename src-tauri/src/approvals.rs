@@ -57,6 +57,9 @@ pub struct Group {
 pub struct Waiting {
     pub groups: Vec<Group>,
     pub total: usize,
+    /// Counts before the display cap. Signal only receives numbers, never the items.
+    pub conversations: usize,
+    pub tool_calls: usize,
     /// Conversations that could not be read, so an empty list is never mistaken for "nothing".
     pub unread: usize,
 }
@@ -187,7 +190,6 @@ pub fn waiting(engine: &Engine, now: u64) -> Waiting {
             QUIET.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(log, length);
         }
         if !items.is_empty() {
-            out.total += items.len();
             out.groups.push(Group {
                 auto_run: crate::auto_run::is_on(engine.store.dir(), &meta.id),
                 conversation: meta.id,
@@ -196,14 +198,39 @@ pub fn waiting(engine: &Engine, now: u64) -> Waiting {
             });
         }
     }
+    finish_list(&mut out);
+    out
+}
+
+// Cap the items, not the conversations. A recent burst in the oldest chat must not hide
+// an older request elsewhere. Keep at most MAX_ITEMS positions, without copying arguments.
+fn finish_list(out: &mut Waiting) {
+    out.conversations = out.groups.len();
+    out.total = out.groups.iter().map(|group| group.items.len()).sum();
+    out.tool_calls = out.groups.iter().flat_map(|group| &group.items).filter(|item| item.kind == Kind::Tool).count();
     out.groups.sort_by_key(|group| group.items[0].ts);
-    let mut room = MAX_ITEMS;
-    for group in &mut out.groups {
-        group.items.truncate(room);
-        room -= group.items.len();
+    if out.total <= MAX_ITEMS {
+        return;
+    }
+    let mut oldest = std::collections::BinaryHeap::with_capacity(MAX_ITEMS + 1);
+    for (g, group) in out.groups.iter().enumerate() {
+        for (i, item) in group.items.iter().enumerate() {
+            oldest.push((item.ts, g, i));
+            if oldest.len() > MAX_ITEMS {
+                oldest.pop();
+            }
+        }
+    }
+    let Some(&cutoff) = oldest.peek() else { return };
+    for (g, group) in out.groups.iter_mut().enumerate() {
+        let mut i = 0;
+        group.items.retain(|item| {
+            let keep = (item.ts, g, i) <= cutoff;
+            i += 1;
+            keep
+        });
     }
     out.groups.retain(|group| !group.items.is_empty());
-    out
 }
 
 #[cfg(test)]

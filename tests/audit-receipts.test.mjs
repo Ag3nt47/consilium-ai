@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAuditReceipt, compareAuditReceipt, MAX_RECEIPT_CHARS } from "../src/audit-receipts.mjs";
+import { auditRequestEntries, createAuditReceipt, compareAuditReceipt, MAX_RECEIPT_CHARS } from "../src/audit-receipts.mjs";
 
 const here = events => ({ local: "workstation", peer: "laptop", conversation: "original", events });
 const there = events => ({ local: "laptop", peer: "workstation", conversation: "mirror", events });
@@ -39,7 +39,7 @@ test("a receipt compares the selected source by original identity across mirror 
   assert.doesNotMatch(receipt, /laptop|workstation|mirror|event-|human|assistant|REQUEST|private|draft|Approved|Denied/);
   assert.notEqual(receipt, await createAuditReceipt(remote), "each export gets fresh fingerprints");
   const local = here(events.slice(0, 8));
-  const report = { matching: 2, changed: [3], missing: [4], proofIds: 0, proofDetails: 0, onlyThere: 1 };
+  const report = { version: 3, matching: 2, changed: [3], missing: [4], proofIds: 0, proofDetails: 0, onlyThere: 1 };
   assert.deepEqual(await compareAuditReceipt(local, receipt), report);
   assert.deepEqual(await compareAuditReceipt(local, receipt), report, "comparing again is inert");
 });
@@ -48,9 +48,54 @@ test("ordinary messages establish overlap but are never counted as audit finding
   const anchor = message(1, "Project discussion");
   const receipt = await createAuditReceipt(there([received(anchor)]));
   const report = await compareAuditReceipt(here([anchor, message(2, "Approved: waiting")]), receipt);
-  assert.deepEqual(report, { matching: 0, changed: [], missing: [2], proofIds: 0, proofDetails: 0, onlyThere: 0 });
+  assert.deepEqual(report, { version: 3, matching: 0, changed: [], missing: [2], proofIds: 0, proofDetails: 0, onlyThere: 0 });
   const modified = await compareAuditReceipt(here([{ ...anchor, text: "REQUEST: later edit" }]), receipt);
   assert.deepEqual(modified.changed, [1]);
+});
+
+test("a changed decision, answer body or withdrawal is visible once per source message", async () => {
+  const events = [
+    message(1, "approved: export draft"),
+    message(2, "Response to request: Where?\nOn the desktop."),
+    message(3, "Finished.\nWITHDRAW: all", { sender: "assistant" }),
+    message(4, "dENIED: export draft"),
+    message(5, "  Withdraw: one\nwithdraw: two", { sender: "assistant" }),
+    message(6, "response to request: Which copy?\nThe laptop."),
+  ];
+  const imported = events.map(received);
+  const receipt = await createAuditReceipt(there([
+    { ...imported[0], text: "denied: export draft" },
+    { ...imported[1], text: "Response to request: Where?\nOn the laptop." },
+    { ...imported[2], text: "Finished." },
+    ...imported.slice(4),
+    received(message(7, "withdraw: another", { sender: "assistant" })),
+  ]));
+  assert.doesNotMatch(receipt, /export|draft|Where|laptop|Withdraw|another|assistant|event-/i);
+  const before = structuredClone(events);
+  const result = { version: 3, matching: 2, changed: [1, 2, 3], missing: [4], proofIds: 0, proofDetails: 0, onlyThere: 1 };
+  assert.deepEqual(await compareAuditReceipt(here(events), receipt), result);
+  assert.deepEqual(await compareAuditReceipt(here(events), receipt), result);
+  assert.deepEqual(events, before);
+});
+
+test("the log shows the named requests without the response body and ignores unrelated text", async () => {
+  assert.deepEqual(auditRequestEntries(message(1, "\n  aPProved: print?")), [{ kind: "approved", text: "print?" }]);
+  assert.deepEqual(auditRequestEntries(message(2, "DENIED: sign?")), [{ kind: "denied", text: "sign?" }]);
+  assert.deepEqual(auditRequestEntries(message(3, "  RESPONSE TO REQUEST: where?\r\nPrivate answer")),
+    [{ kind: "response", text: "where?" }]);
+  assert.deepEqual(auditRequestEntries(message(4, "Done.\r\n  WITHDRAW: print?  \nwithdraw: all", { sender: "assistant" })),
+    [{ kind: "withdrawn", text: "print?" }, { kind: "withdrawn", text: "all" }]);
+  assert.deepEqual(auditRequestEntries(message(5, "Request: print?\nwithdraw: print?\nREQUEST: print?", { sender: "assistant" })),
+    [{ kind: "request", text: "print?" }, { kind: "withdrawn", text: "print?" }, { kind: "request", text: "print?" }]);
+  const anchors = [
+    message(1, "Discussion\nApproved: example"), message(2, "withdraw: all"),
+    message(3, "Response to request: \nJust text"), message(4, "DENIED:  "),
+    message(5, "Approved: example", { sender: "assistant" }),
+    message(6, "Example WITHDRAW: all\nWITHDRAW: \nJust text", { sender: "assistant" }),
+  ];
+  for (const event of anchors) assert.deepEqual(auditRequestEntries(event), []);
+  const receipt = await createAuditReceipt(there(anchors.map(received)));
+  assert.ok(JSON.parse(receipt).rows.every(([, value]) => value === null));
 });
 
 const system = { kind: "system", sender: "consilium" };
@@ -65,7 +110,7 @@ const importedApproval = refs => ({
   text: "Auto-continue: the peer auto-approved 1 ordinary request(s)\nPeer auto-approval request refs: " + JSON.stringify(refs),
 });
 
-test("receipt 2 compares the actual decision and canonical request references across rewritten notes", async () => {
+test("the receipt compares the actual decision and canonical request references across rewritten notes", async () => {
   const imported = [
     { ...received(review(proof)), text: "Peer cloud review outcome: " + JSON.stringify({
       ...proof, quote: "private quote", item: { ...proof.item, event_id: "ev:workstation/event-7" },
@@ -73,13 +118,13 @@ test("receipt 2 compares the actual decision and canonical request references ac
     importedApproval([["ev:workstation/event-7", 1]]),
   ];
   const receipt = await createAuditReceipt(there(imported));
-  assert.equal(JSON.parse(receipt).version, 2);
+  assert.equal(JSON.parse(receipt).version, 3);
   assert.doesNotMatch(receipt, /private|deny|reviewer|invite|assistant|event-7|workstation|approval/);
   const local = approval([["event-7", 1]]);
   const admitted = review({ ...proof, action: "approve", item: { ...proof.item, kind: "command" } });
   await assert.rejects(compareAuditReceipt(here([admitted]), receipt), /proof details/);
   assert.deepEqual(await compareAuditReceipt(here([review(proof), local]), receipt),
-    { matching: 0, changed: [], missing: [], proofIds: 0, proofDetails: 2, onlyThere: 0 });
+    { version: 3, matching: 0, changed: [], missing: [], proofIds: 0, proofDetails: 2, onlyThere: 0 });
   for (const patch of [
     { action: "approve" }, { reviewer: "other" }, { invitation: "another" },
     { item: { ...proof.item, event_id: "event-8" } }, { item: { ...proof.item, index: 2 } },
@@ -98,6 +143,26 @@ test("incomplete, foreign and malformed approval targets do not compare as match
   await assert.rejects(compareAuditReceipt(here([review({ completed: true, action: "approve" })]), receipt), /proof details/);
 });
 
+test("a real v2 receipt keeps its proof coverage and reports limited decision coverage", async () => {
+  // Generated by v2 for a response, an automatic approval and a human approval.
+  const legacy = {
+    version: 2,
+    salt: "c89b2b963e2c9c2937d61c10f0759c768b399dd83e28f7651c1ed7309dbf8590",
+    pair: "dbe18e0110c71b283d98792c385f7307dcbd89c75acee4d73be61dfa51160e0f",
+    rows: [
+      ["070a15def1003c0795d3ef1de8fdbc8ea1e44aa0f16ed46e1f515d317861ceb3",
+        "f93e6a4a5d9994127469011bd22d5d9db213609746ecd0d211e7f4eabbd425bf"],
+      ["c5cb93386471b027d945aa991d3e488d4110f74e71b9e84527a90fae4cf3e26a", null],
+      ["c97b51ba8eda17bb4f4971e101c3350e94b57bf5df4191bf089142637667ef25",
+        "c4f348bc83953b7639c86058dd7a29bb9d2715bf7da0996fa51eeffedee11b61"],
+    ],
+  };
+  const local = here([message(1, "Response to request: where?\nThis folder."), approval([["event-7", 1]]), message(3, "Approved: same")]);
+  assert.deepEqual(await compareAuditReceipt(local, JSON.stringify(legacy)),
+    { version: 2, matching: 1, changed: [], missing: [], proofIds: 0, proofDetails: 1, onlyThere: 0 });
+  await assert.rejects(compareAuditReceipt(local, JSON.stringify({ ...legacy, version: 3 })), /direction/);
+});
+
 test("old receipts count identity-only matches separately from decision details", async () => {
   // Generated by v1 for an imported approval. Its decision was not fingerprinted.
   const legacy = {
@@ -109,6 +174,7 @@ test("old receipts count identity-only matches separately from decision details"
   };
   const local = here([review(proof)]);
   const result = await compareAuditReceipt(local, JSON.stringify(legacy));
+  assert.equal(result.version, 1);
   assert.equal(result.proofIds, 1);
   assert.equal(result.proofDetails, 0);
   await assert.rejects(compareAuditReceipt(local, JSON.stringify({ ...legacy, version: 2 })), /direction/);
@@ -127,7 +193,7 @@ test("wrong peers, wrong direction, unrelated chats and malformed snapshots fail
   for (const rows of [[], [row, row], [[row[0], "REQUEST: execute"]], [null], [row.slice(1)], Array(4097).fill(row)]) {
     await assert.rejects(compareAuditReceipt(local, JSON.stringify({ ...json, rows })), /complete/);
   }
-  for (const bad of ["", "null", "x".repeat(MAX_RECEIPT_CHARS + 1), JSON.stringify({ ...json, version: 3 }),
+  for (const bad of ["", "null", "x".repeat(MAX_RECEIPT_CHARS + 1), JSON.stringify({ ...json, version: 4 }),
     JSON.stringify({ ...json, command: "approve" })]) await assert.rejects(compareAuditReceipt(local, bad), /complete/);
   await assert.rejects(createAuditReceipt(there([])), /No records/);
   await assert.rejects(createAuditReceipt(there([received(event), received(event)])), /repeated/);

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { extname, isAbsolute, relative, resolve } from "node:path";
+import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { parseSource, readSource, supportedSourceExtensions } from "./parse-source.mjs";
 import { programFault } from "./syntax-programs.mjs";
@@ -16,6 +16,8 @@ const other = (path) => { const language = textLanguage(path); return Boolean(la
 const checkoutVars = new Set([
   "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX",
   "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
+  // Discovery uses an attribute exclusion. Other checks pass literal names.
+  "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
 ]);
 const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !checkoutVars.has(key.toUpperCase())));
 
@@ -31,6 +33,21 @@ function stop(message) {
 function gitPaths(result) {
   if (result.status !== 0) stop("Git could not list the changed files in this worktree.");
   return result.stdout.split("\0").filter(Boolean);
+}
+
+// The index can remain unmerged after all markers disappear from the file.
+// Check automatic scopes before filtering changed paths, and treat explicit
+// names literally so checking item[1].sh does not inspect item1.sh.
+function requireResolved(root, files) {
+  const conflicts = git(["--literal-pathspecs", "-C", root, "ls-files", "--unmerged", "-z", "--", ...files]);
+  if (conflicts.status !== 0) stop("Git could not check the selected scope for unresolved conflicts.");
+  if (conflicts.stdout) stop("Resolve worktree conflicts in the selected scope before checking this task.");
+}
+
+function trackedFile(root, path) {
+  // HEAD:path can also name an entire deleted directory or a submodule.
+  const object = git(["-C", root, "cat-file", "-t", "HEAD:" + path.split(sep).join("/")]);
+  return object.status === 0 && object.stdout.trim() === "blob";
 }
 
 function changedSources(root, diffBases) {
@@ -75,10 +92,8 @@ if (since) {
       git(["-C", root, "merge-base", "--is-ancestor", baseCommit, checkedHead]).status !== 0) {
     stop("Use the full commit ID where this task began. It must be an ancestor of the current HEAD.");
   }
-  // An unresolved index can omit paths from the normal changed-file filter.
-  const conflicts = git(["-C", root, "ls-files", "--unmerged", "-z"]);
-  if (conflicts.status !== 0 || conflicts.stdout) stop("Resolve worktree conflicts before checking this task.");
 }
+if (auto) requireResolved(root, []);
 const diffBases = head.status === 0 ? [[baseCommit]] : [["--cached"], []];
 const files = auto ? changedSources(root, diffBases) : explicitFiles;
 if (files.length > MAX_FILES) {
@@ -86,18 +101,23 @@ if (files.length > MAX_FILES) {
 }
 const paths = files.map((file) => {
   const absolute = resolve(file);
-  const path = relative(root, existsSync(absolute) ? realpathSync(absolute) : absolute);
+  const present = existsSync(absolute);
+  const path = relative(root, present ? realpathSync(absolute) : absolute);
   if (!path || outside(path)) {
     stop("Every file must be inside the current Git worktree.");
   }
-  if (existsSync(absolute) ? !statSync(absolute).isFile() :
-    git(["-C", root, "cat-file", "-e", "HEAD:" + path.split("\\").join("/")]).status !== 0) {
+  if (present ? !statSync(absolute).isFile() : !trackedFile(root, path)) {
     stop(`Expected a worktree file or a tracked deletion: ${JSON.stringify(file)}`);
   }
   return { absolute, path };
 });
 
 const scope = paths.map(({ path }) => path);
+if (!auto) {
+  // An in-tree link can itself have a conflict independent of its target.
+  const requested = paths.map(({ absolute }) => relative(root, absolute)).filter((path) => !outside(path));
+  requireResolved(root, [...new Set([...scope, ...requested])]);
+}
 const patchDiagnostics = [];
 function recordPatchFailure(result) {
   const lines = (result.stdout ?? "").split(/\r?\n/).filter((line) => !line.startsWith("+") && line.trim());

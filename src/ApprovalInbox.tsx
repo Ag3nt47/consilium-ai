@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { senderName, type AgentInfo } from "./api";
 import {
-  inboxSummary, itemKey, kindName, waitedFor, type WaitingApprovals, type WaitingGroup, type WaitingItem,
+  inboxSummary, itemKey, kindName, waitedFor, type InboxReview, type WaitingApprovals, type WaitingGroup, type WaitingItem,
 } from "./approval-inbox.mjs";
 import { CommandReview, ToolReview } from "./ApprovalReview";
 import { commandIsCurrent, toolIsCurrent } from "./approval-review.mjs";
@@ -53,7 +53,8 @@ function Row({ group, item, agents, busy, error, onDecide, onReview, onShow }: {
 }
 
 /** Everything waiting, in one place. Each answer uses the same command as the item's own card. */
-export function ApprovalInbox({ waiting, failed, agents, onDecide, onShow, onRefresh, onClose }: {
+export function ApprovalInbox({ initialReview, waiting, failed, agents, onDecide, onShow, onRefresh, onClose }: {
+  initialReview?: InboxReview | null;
   waiting: WaitingApprovals | null;
   failed: string;
   agents: AgentInfo[];
@@ -64,7 +65,7 @@ export function ApprovalInbox({ waiting, failed, agents, onDecide, onShow, onRef
 }) {
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [review, setReview] = useState<{ group: WaitingGroup; item: WaitingItem } | null>(null);
+  const [review, setReview] = useState<InboxReview | null>(initialReview ?? null);
   const panel = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;

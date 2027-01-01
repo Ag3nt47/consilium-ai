@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -51,18 +51,24 @@ test("preflight checks unstaged new files and accepts clean CRLF", () => {
   }
 });
 
-test("task preflight checks ancestry without loading a parser in a documentation-only project", (t) => {
+function taskFixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), "consilium-task-check-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const runGit = (...args) => spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", // consilium-allow-secret-scan (reserved fixture email)
+    "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" });
   const git = (...args) => {
-    const result = spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", // consilium-allow-secret-scan (reserved fixture email)
-      "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" });
+    const result = runGit(...args);
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
   const write = (name, content) => writeFileSync(join(cwd, name), content);
   const check = (...args) => spawnSync(process.execPath, [script, "--json", ...args], { cwd, encoding: "utf8" });
   git("init", "-q");
+  return { cwd, write, runGit, git, check };
+}
+
+test("task preflight checks ancestry without loading a parser in a documentation-only project", (t) => {
+  const { write, git, check } = taskFixture(t);
   write("README.md", "Before\n");
   git("add", ".");
   git("commit", "-qm", "Base");
@@ -85,4 +91,75 @@ test("task preflight checks ancestry without loading a parser in a documentation
     assert.equal(refused.stdout, "");
     assert.match(refused.stderr, /full commit ID/);
   }
+});
+
+test("a clean-looking merge conflict stops automatic checks and only the affected explicit scope", (t) => {
+  const { write, runGit, git, check } = taskFixture(t);
+  write("item1.sh", "value=base\n");
+  write("item[1].sh", "value=unrelated\n");
+  git("add", ".");
+  git("commit", "-qm", "Base");
+  const base = git("rev-parse", "HEAD");
+  git("checkout", "-qb", "other-edit");
+  write("item1.sh", "value=other\n");
+  git("commit", "-qam", "Other edit");
+  git("checkout", "-qb", "this-edit", base);
+  write("item1.sh", "value=mine\n");
+  git("commit", "-qam", "My edit");
+  assert.equal(runGit("merge", "--no-edit", "other-edit").status, 1);
+  git("checkout", "--ours", "--", "item1.sh");
+  const before = git("ls-files", "--stage");
+  assert.match(git("ls-files", "--unmerged"), /item1\.sh/);
+  for (const args of [["--changed"], ["--since", base], ["item1.sh"], ["item[1].sh", "item1.sh"]]) {
+    const blocked = check(...args);
+    assert.equal(blocked.status, 2, blocked.stderr || blocked.stdout);
+    assert.equal(blocked.stdout, "");
+    assert.match(blocked.stderr, /conflict/i);
+    assert.doesNotMatch(blocked.stderr, /value=|item1\.sh/);
+  }
+  const unrelated = check("item[1].sh");
+  assert.equal(unrelated.status, 0, unrelated.stderr || unrelated.stdout);
+  assert.equal(JSON.parse(unrelated.stdout).syntaxChecked, 1);
+  assert.equal(git("ls-files", "--stage"), before);
+  git("add", "--", "item1.sh");
+  assert.equal(check("--changed").status, 0);
+  assert.equal(check("item1.sh").status, 0);
+});
+
+test("a deleted folder cannot stand in for a single tracked deletion", (t) => {
+  const { cwd, write, git, check } = taskFixture(t);
+  mkdirSync(join(cwd, "nested"));
+  write("nested/note.txt", "tracked\n");
+  git("add", ".");
+  git("commit", "-qm", "Base");
+  rmSync(join(cwd, "nested"), { recursive: true });
+  const before = git("status", "--porcelain=v1");
+  const folder = check("nested");
+  assert.equal(folder.status, 2, folder.stderr || folder.stdout);
+  assert.equal(folder.stdout, "");
+  assert.match(folder.stderr, /tracked deletion/);
+  const file = check(join("nested", "note.txt"));
+  assert.equal(file.status, 0, file.stderr || file.stdout);
+  assert.equal(JSON.parse(file.stdout).syntaxChecked, 0);
+  assert.equal(git("status", "--porcelain=v1"), before);
+});
+
+test("launcher pathspec settings cannot turn generated files into task sources", (t) => {
+  const { cwd, write, git } = taskFixture(t);
+  write(".gitattributes", "generated.css linguist-generated\n");
+  write("generated.css", ".base {}\n");
+  git("add", ".");
+  git("commit", "-qm", "Generated files");
+  const base = git("rev-parse", "HEAD");
+  write("generated.css", ".incomplete {\n");
+  write("ordinary.css", ".valid {}\n");
+  const check = (...args) => spawnSync(process.execPath, [script, "--json", ...args], {
+    cwd, encoding: "utf8", env: { ...process.env, GIT_LITERAL_PATHSPECS: "1" },
+  });
+  for (const args of [["--changed"], ["--since", base]]) {
+    const report = check(...args);
+    assert.equal(report.status, 0, report.stderr || report.stdout);
+    assert.equal(JSON.parse(report.stdout).syntaxChecked, 1);
+  }
+  assert.equal(check("generated.css").status, 1, "the explicit file still gets checked");
 });

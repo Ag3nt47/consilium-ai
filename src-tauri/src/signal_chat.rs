@@ -1056,11 +1056,20 @@ pub(crate) fn status_receipt(engine: &Arc<Engine>) -> String {
 /// How much waits for the person, and in how many chats. Numbers only: titles and commands stay
 /// on the computer, and what can be answered from the phone is unchanged.
 fn waiting_line(waiting: &crate::approvals::Waiting) -> String {
-    match (waiting.total, waiting.groups.len()) {
+    let mut line = match (waiting.total, waiting.conversations) {
         (0, _) => String::new(),
         (total, 1) => format!("\nWaiting for you: {total}, in one conversation."),
         (total, chats) => format!("\nWaiting for you: {total}, in {chats} conversations."),
+    };
+    match waiting.tool_calls {
+        0 => {}
+        1 => line.push_str(" Includes 1 tool call to review on the computer."),
+        n => line.push_str(&format!(" Includes {n} tool calls to review on the computer.")),
     }
+    if waiting.unread > 0 {
+        line.push_str(&format!("\nChats that could not be checked: {}.", waiting.unread));
+    }
+    line
 }
 
 enum ReceiptAi {
@@ -1383,6 +1392,20 @@ fn reply_group<'a>(events: &'a [Event], reply: &'a Event, groups: &'a bridge::Si
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_waiting_summary_only_uses_counts_even_when_the_list_is_cut() {
+        let mut waiting = crate::approvals::Waiting::default();
+        assert!(waiting_line(&waiting).is_empty());
+        waiting.unread = 2;
+        assert_eq!(waiting_line(&waiting), "\nChats that could not be checked: 2.");
+        waiting.total = 141;
+        waiting.conversations = 3;
+        waiting.tool_calls = 1;
+        assert_eq!(waiting_line(&waiting), "\nWaiting for you: 141, in 3 conversations. Includes 1 tool call to review on the computer.\nChats that could not be checked: 2.");
+        waiting.tool_calls = 2;
+        assert!(waiting_line(&waiting).contains("Includes 2 tool calls"));
+    }
 
     #[test]
     fn phone_copy_keeps_prose_and_leaves_stored_commands_and_results_intact() {
