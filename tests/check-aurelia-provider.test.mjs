@@ -7,19 +7,21 @@ import { checkProvider } from "../scripts/check-aurelia-provider.mjs";
 const fixture = new URL("../src-tauri/tests/fixtures/aurelia_wire/context-share-delivery.json", import.meta.url);
 const approvedPlace = JSON.parse(readFileSync(fixture, "utf8")).payload.content.data.entities[0].place;
 
-// Simulate just the two sessions used by the probe. No installed provider or HUD.
-function simulate(change = () => {}) {
+// Simulate the sessions used by the probe. No installed provider or HUD.
+function simulate(change = () => {}, { acceptRedirected = false, observeSession = () => {} } = {}) {
   let session = 0;
-  return checkProvider(async run => {
+  return checkProvider(async (run, { interrupt = false } = {}) => {
     const id = randomUUID();
     session++;
+    observeSession(interrupt);
     const ids = [randomUUID(), randomUUID(), randomUUID()];
     await run(id, async ({ request, decision, delivery }) => {
       const { grant_id, context_id, context_revision, context_sha256, content } = delivery.payload;
       const [appointment] = content.data.entities;
       if (decision.payload.decision !== "approved" || Date.parse(delivery.expires_at) <= Date.now()
           || request.payload.descriptor.content_kind !== "window-entities"
-          || appointment.place !== approvedPlace || delivery.destination.instance_id !== id) return null;
+          || appointment.place !== approvedPlace || delivery.destination.instance_id !== id
+          || (!acceptRedirected && decision.destination.instance_id !== id)) return null;
       const reply = {
         wire_version: "1.0", message_type: "aurelia.context.result",
         correlation_id: request.correlation_id, causation_id: delivery.message_id,
@@ -43,10 +45,10 @@ function simulate(change = () => {}) {
   });
 }
 
-test("synthetic appointment checks accept matching cards on both connections", async () => {
+test("synthetic appointment checks accept matching cards on all connections", async () => {
   const replies = [];
   await simulate((_, session) => replies.push(session));
-  assert.deepEqual(replies, [1, 1, 2]);
+  assert.deepEqual(replies, [1, 1, 2, 3, 3]);
 });
 
 for (const [name, change] of [
@@ -62,3 +64,18 @@ for (const [name, change] of [
     await assert.rejects(simulate(change), assert.AssertionError);
   });
 }
+
+test("the probe exercises provider loss between clean sessions", async () => {
+  const endings = [];
+  const grants = new Map();
+  await simulate((reply, session) => grants.set(session, reply.payload.grant_id),
+    { observeSession: interrupt => endings.push(interrupt) });
+  assert.deepEqual(endings, [false, true, false]);
+  assert.equal(new Set(grants.values()).size, 3, "each connection needs a new synthetic grant");
+});
+
+test("the probe rejects a provider that accepts a redirected delivery after loss", async () => {
+  // This faulty recipient checks only the delivery's destination, not the decision's.
+  await assert.rejects(simulate(() => {}, { acceptRedirected: true }),
+    /retargeted delivery cannot reuse an old decision/);
+});
