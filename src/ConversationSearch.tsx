@@ -27,7 +27,9 @@ export function ConversationSearch({ agents, current, onOpen, onClose }: {
   onClose: () => void;
 }) {
   const [query, setQuery] = useState("");
-  const [outcome, setOutcome] = useState<SearchOutcome | null>(null);
+  const [answer, setAnswer] = useState<{ query: string; outcome: SearchOutcome } | null>(null);
+  // Hide old rows immediately, including during the debounce before a new search.
+  const outcome = answer?.query === query ? answer.outcome : null;
   const [searching, setSearching] = useState(false);
   const [failed, setFailed] = useState("");
   const [index, setIndex] = useState(0);
@@ -43,7 +45,7 @@ export function ConversationSearch({ agents, current, onOpen, onClose }: {
   useEffect(() => {
     setFailed("");
     if (!ready) {
-      setOutcome(null);
+      setAnswer(null);
       setSearching(false);
       return;
     }
@@ -54,12 +56,12 @@ export function ConversationSearch({ agents, current, onOpen, onClose }: {
       api.searchConversations(query)
         .then((found) => {
           if (stale) return;
-          setOutcome(found);
+          setAnswer({ query, outcome: found });
           setIndex(0);
         })
         .catch((error) => {
           if (stale) return;
-          setOutcome(null);
+          setAnswer(null);
           setFailed(String(error));
         })
         .finally(() => { if (!stale) setSearching(false); });
