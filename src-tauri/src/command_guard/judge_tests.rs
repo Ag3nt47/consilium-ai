@@ -48,7 +48,7 @@ fn work_that_can_be_lost_is_looked_at() {
     let codes = [
         "rm -rf build", "rm notes.txt", "find . -name '*.o' -delete", "ls | xargs rm -rf", "rm -rf \"$X\"", "git push --force-with-lease origin feature", "git branch -D old", "git checkout -- .", "git restore src",
         "find . -name '*.o' | xargs rm -f",
- "echo aGk= | base64 -d | sh", "eval \"$(some-tool env)\"", "chmod -R u+w src", "python3 -c \"exec(base64.b64decode('x'))\"", "docker rm web", "rm -rf node_modules/$PKG",
+        "echo aGk= | base64 -d | sh", "eval \"$(some-tool env)\"", "chmod -R u+w src", "python3 -c \"exec(base64.b64decode('x'))\"", "docker rm web", "rm -rf node_modules/$PKG",
     ];
     assert_eq!(wrong(&codes, Some(Level::Look)), Vec::<String>::new());
 }
