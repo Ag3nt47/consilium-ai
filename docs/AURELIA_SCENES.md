@@ -284,6 +284,28 @@ in both directions and captures a real Mermaid diagram using an in-memory Aureli
 It checks that the PNG decodes, newer versions wait for a click and closing a window
 clears its status.
 
+### Scene bus origin check
+
+On 2027-01-01, Consilium's scene link completed three round trips over loopback against
+[Aurelia's bus at 286a3a8](https://github.com/Ag3nt47/Aurelia-HUD---Augmentation-Engine/blob/286a3a821f503806a8dee16a357f9079b986be06/aurelia/spatial/wire_bus.py).
+The bus observed `tauri://localhost`, `http://tauri.localhost` and a client without an
+`Origin` header in separate sessions. Checking the header after authentication matters
+because the bus also accepts clients that omit it. The development origin from
+`tauri.conf.json` (`http://127.0.0.1:1420`) received HTTP 403 before the greeting.
+
+Each session sent a four-window scene, received focus and a choice from a stand-in HUD,
+checked the author and choice, confirmed rejection of a duplicate window and resolved
+the original scene. The test uses a temporary Aurelia home and synthetic data.
+
+To repeat the bus check without PySide6, leave port 8765 free and run the following
+from Consilium. The Linux run used Node 24.24.0, Python 3.12.16, websockets 16.0 and
+Pydantic 2.13.4. Expect three passes and zero skips.
+
+```sh
+AURELIA_REPO=../Aurelia-HUD---Augmentation-Engine AURELIA_PYTHON=python3 \
+  node --test --test-name-pattern="a scene from Consilium" tests/aurelia-live.test.mjs
+```
+
 ## Limits
 
 - **Port 8765 only.** The app's content policy allows that one local address. If Aurelia is
@@ -315,8 +337,8 @@ clears its status.
 - Inside the installed Consilium app with Aurelia on a real Windows or macOS desktop. The
   checks so far: unit tests, the link against Aurelia's real bus over a socket, and the chip
   in a browser at the app's Windows origin against the real HUD drawn without a display.
-- The macOS and Linux app origin (`tauri://localhost`) against the bus. It is on Aurelia's
-  allowed list; only `http://tauri.localhost` was exercised.
+- Which Origin header each installed webview sends on macOS and Linux. The
+  [bus check](#scene-bus-origin-check) sets the header explicitly in Node.
 - An AI writing a scene from the guidance in a live conversation.
 - Cards on the HUD inside the installed app. The checks so far: the translation against
   Aurelia's Python for its 32 example cards; six kinds of card (chart, table, vote, form, diff,
