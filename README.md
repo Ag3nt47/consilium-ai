@@ -85,6 +85,7 @@ waits for your approval. See [setup and the proposed contract](docs/COUNCIL_SKIL
 ### Several computers
 
 - **Pair over your own network.** Linked computers share conversations and task state. [What has been tried between real computers](#systems-and-connections).
+- **Check delayed chats.** In a source checkout, run `npm run sync:check` to see [pending local writes and recent filing stalls](docs/PEER_SYNC_DOCTOR.md).
 - **Control a linked AI from here.** Start and Stop name the exact computer, and a linked computer's process list is shown read-only with a reviewed Stop.
 - **Put older machines to work.** Each computer contributes the AIs its hardware, local models or sign-ins allow.
 
@@ -515,7 +516,7 @@ Changing from one connection to another when a cable is pulled has only been tes
 - **Tidy.** Split the 958 kB main bundle further and the 3.5 MB outline worker into lazy chunks, and cache the runbook index.
 
 <!-- upgrade-progress:start -->
-The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **39 of 123 items verified**. The 84 remaining include 65 partly verified, 18 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
+The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **39 of 123 items verified**. The 84 remaining include 66 partly verified, 17 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
 
 | Plan | Verified | Remaining | Excluded |
 |---|---:|---:|---:|

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   defaultDataDir, probeListener, startIfNeeded, OUTBOX_LIMIT, frameKind, inspectDurableState, inspectQueues, isReconcileFrame,
 } from "../scripts/peer-sync-doctor.mjs";
@@ -118,6 +120,106 @@ test("a missing or empty outbox is healthy, while malformed JSON gets one error"
   const report = inspectDurableState(dir);
   assert.equal(report.problems.length, 1);
   assert.match(report.problems[0], /outbox\.json is not valid JSON/);
+});
+
+function mirrorFixture(t, checkpoint, journal) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sync-doctor-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const link = path.join(dir, "link");
+  mkdirSync(link);
+  writeFileSync(path.join(link, "link.json"), "{}");
+  writeFileSync(path.join(link, "mirrors.json"), JSON.stringify(checkpoint));
+  if (journal !== undefined) writeFileSync(path.join(link, "mirrors.journal.jsonl"), journal);
+  return dir;
+}
+
+const header = '{"journal":1,"generation":"current"}\n';
+const event = "pending-event:private-marker";
+
+test("a durable pending marker is visible even with an empty outbox and a clean inbox", t => {
+  const journal = header + JSON.stringify({ add: { filed: [event] } }) + "\n";
+  const dir = mirrorFixture(t, { map: {}, journal: "current" }, journal);
+  const report = inspectDurableState(dir);
+  assert.equal(report.pendingFilingMarkers, 1);
+  assert.equal(report.queued, 0);
+  assert.deepEqual(report.problems, []);
+  assert.match(report.warnings.join(" "), /1 .*pending.*filing/i);
+  const cli = fileURLToPath(new URL("../scripts/peer-sync-doctor.mjs", import.meta.url));
+  const text = execFileSync(process.execPath, [cli, "--data", dir], { encoding: "utf8" });
+  assert.match(text, /^Peer sync: filing pending/m);
+  assert.doesNotMatch(text + JSON.stringify(report), /private-marker|pending-event:|stalled/i);
+  assert.equal(readFileSync(path.join(dir, "link", "mirrors.journal.jsonl"), "utf8"), journal);
+});
+
+test("checkpoint, replies, legacy writes and settlement follow the mirror set semantics", t => {
+  const reply = "pending-reply:ev:private-marker/one";
+  const base = { map: {}, filed: [event, "pending:older", "ev:ordinary", event], journal: "current" };
+  const add = JSON.stringify({ remove: { filed: ["pending:older"] }, add: { filed: [reply, event] } }) + "\n";
+  const settle = JSON.stringify({ remove: { filed: [event, reply] }, add: { filed: ["done"], chat_relayed: [reply] } });
+  for (const [journal, count] of [[undefined, 2], [header + add + settle, 2], [header + add + settle + "\n", 0]]) {
+    const report = inspectDurableState(mirrorFixture(t, base, journal));
+    assert.equal(report.pendingFilingMarkers, count);
+    assert.deepEqual(report.problems, []);
+    assert.doesNotMatch(JSON.stringify(report), /private-marker/);
+    if (count === 0) assert.deepEqual(report.warnings, []);
+  }
+});
+
+test("a folded checkpoint ignores the previous journal, including its damaged lines", t => {
+  const stale = header + '{"add":{"filed":["pending:stale"]}}\ninvalid\n';
+  for (const checkpoint of [{ map: {} }, { map: {}, journal: "new" }]) {
+    const report = inspectDurableState(mirrorFixture(t, checkpoint, stale));
+    assert.equal(report.pendingFilingMarkers, 0);
+    assert.deepEqual(report.problems, []);
+  }
+});
+
+test("unreadable filing state is unknown and never exposes IDs or a partial count", t => {
+  const base = { map: {}, filed: [event], journal: "current" };
+  for (const [checkpoint, journal] of [
+    [{ ...base, filed: [42] }, header],
+    [base, header.replace('"journal":1', '"journal":2')],
+    [base, header + '{"add":{"unknown":["private-marker"]}}\n'],
+    [base, header + '{"remove":{"filed":"private-marker"}}\n'],
+    [base, header + '{"add":{"filed":["private-marker"]}}\n{\n'],
+    [base, Buffer.concat([Buffer.from(header + '{"add":{"filed":["'), Buffer.from([0xff]), Buffer.from('"]}}\n')])],
+  ]) {
+    const report = inspectDurableState(mirrorFixture(t, checkpoint, journal));
+    assert.equal(report.pendingFilingMarkers, null);
+    assert.match(report.problems.join(" "), /filing state.*mirrors\.json.*mirrors\.journal\.jsonl/i);
+    assert.doesNotMatch(JSON.stringify(report), /private-marker|pending-event:/);
+  }
+});
+
+test("the freeze guard can observe a stall before the worker creates a filing marker", t => {
+  const dir = mirrorFixture(t, { map: {} });
+  const now = Date.now();
+  const file = path.join(dir, "stall.log");
+  const restart = `${now - 4000} peer sync filing worker stalled with 6 durable packet(s) for 61104 ms; restarting Consilium\n`;
+  const cooldown = `${now} peer sync filing worker is stalled with 8 durable packet(s), but Consilium restarted less than 10 min ago\r\n`;
+  writeFileSync(file, restart);
+  const first = inspectDurableState(dir);
+  assert.equal(first.pendingFilingMarkers, 0);
+  assert.deepEqual(first.recentFilingStall, { atMs: now - 4000, packets: 6, action: "restart-requested" });
+  const bytes = restart + cooldown + `${now} peer sync stopped receiving authenticated traffic; redialing private-marker\n` + restart.trim();
+  writeFileSync(file, bytes);
+  const report = inspectDurableState(dir);
+  assert.deepEqual(report.recentFilingStall, { atMs: now, packets: 8, action: "cooldown" });
+  assert.match(report.warnings.join(" "), /cooldown/i);
+  assert.doesNotMatch(JSON.stringify(report), /private-marker|redialing/);
+  assert.equal(readFileSync(file, "utf8"), bytes);
+  assert.deepEqual(report.problems, []);
+});
+
+test("stale, future, incomplete and out-of-window guard log entries do not imply a current stall", t => {
+  const dir = mirrorFixture(t, { map: {} });
+  const now = Date.now();
+  const stamp = at => `${at} peer sync filing worker stalled with 2 durable packet(s) for 61000 ms; restarting Consilium`;
+  const bytes = [stamp(now), "x".repeat(16384), stamp(now - 60000), stamp(now + 60000), stamp(now)].join("\n");
+  writeFileSync(path.join(dir, "stall.log"), bytes);
+  const report = inspectDurableState(dir);
+  assert.equal(report.recentFilingStall, null);
+  assert.deepEqual(report.warnings, []);
 });
 
 function inspectInboxFixture(t, contents) {
