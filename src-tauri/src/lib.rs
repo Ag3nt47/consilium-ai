@@ -4431,6 +4431,7 @@ pub fn run() {
             project_versions,
             project_tree,
             project_workspace_preview,
+            project_workspace::notes::project_memory_note,
             project_workspace_export,
             web_panes::web_pane_place,
             web_panes::web_pane_go,
@@ -4659,6 +4660,7 @@ pub fn run() {
             ai_onboarding::ai_onboarding_view,
             ai_onboarding::ai_onboarding_start,
             ai_onboarding::ai_onboarding_change,
+            ai_onboarding::project::onboarding_project,
             // lane: routing-eval
             prompt_bench::prompt_bench_view,
             prompt_bench::prompt_bench_run,

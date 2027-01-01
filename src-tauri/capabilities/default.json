@@ -17,6 +17,12 @@
           "url": "https://github.com/*/*/actions/*"
         },
         {
+          "url": "https://github.com/Ag3nt47/consilium-ai/tree/main/docs/local-skills"
+        },
+        {
+          "url": "https://github.com/Ag3nt47/consilium-ai/blob/main/docs/local-skills/kit-*.md"
+        },
+        {
           "url": "https://codex-reset.com/"
         },
         {

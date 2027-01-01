@@ -507,6 +507,58 @@ mod tests {
         assert!(index(Path::new("/no/such/consilium/skills")).is_empty());
     }
 
+    #[tokio::test]
+    async fn cloud_toolbox_reaches_only_a_prompt_with_project_tools() {
+        use crate::agents::{Agent, Kind};
+        use crate::config::Access;
+        use crate::council::Host;
+        use crate::test_support::{temp, temp_engine};
+        use tokio_util::sync::CancellationToken;
+
+        let bench = temp_engine("");
+        let engine = &bench.engine;
+        let chat = engine.store.create("Toolbox").unwrap().id;
+        let project = temp("toolbox-project");
+        engine.store.set_workspace(&chat, Some(project.0.to_str().unwrap())).unwrap();
+        engine.store.append(&chat, "human", "message", vec![], "What would you check first?").unwrap();
+
+        // Kind controls the prompt's native tools. An explicit provider routes even
+        // the CLI-shaped fixture to our loopback recorder, never an installed CLI.
+        const KEY: &str = "CONSILIUM_TEST_TOOLBOX_KEY";
+        std::env::set_var(KEY, "test");
+        let (url, sent) = crate::engine::model_server(vec!["The branch."; 4]).await;
+        let provider: &'static _ = Box::leak(Box::new(crate::apiagent::Provider {
+            base_url: Box::leak(url.into_boxed_str()), env_var: KEY, key_page: "", prefer: &["test-model"], family: "", local: false,
+        }));
+        let expected = for_cloud(&engine.skill_library, std::env::consts::OS);
+        assert!(expected.contains("repo-status") && expected.contains("kit-run-tests"));
+        for (kind, access, available, shown) in [
+            (Kind::ClaudeCode, Access::Read, true, true),
+            (Kind::ClaudeCode, Access::Chat, true, false),
+            (Kind::CustomApi, Access::Read, true, false),
+            (Kind::ClaudeCode, Access::Read, false, false),
+        ] {
+            if !available {
+                // Clearing the selection would create a usable temporary chat folder.
+                let missing = temp("removed-project");
+                engine.store.set_workspace(&chat, Some(missing.0.to_str().unwrap())).unwrap();
+                drop(missing);
+            }
+            engine.config.set_default_access(access).unwrap();
+            let agent: &'static Agent = Box::leak(Box::new(Agent {
+                id: "toolboxprompt", name: "ToolboxPrompt", company: "Test", kind, provider: Some(provider),
+            }));
+            let host = crate::engine::trial_host(engine, &chat, agent);
+            let events = engine.store.load(&chat).unwrap();
+            let done = host.ask(agent, 1, 1, events, CancellationToken::new()).await.unwrap();
+            assert_eq!(done.reply.unwrap().text, "The branch.");
+            let request = sent.lock().unwrap().pop().unwrap();
+            let system = request["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(system.matches("CONSILIUM TOOLBOX").count(), usize::from(shown), "{kind:?} {access:?} available={available}");
+            assert_eq!(system.contains(&expected), shown);
+        }
+    }
+
     #[test]
     fn the_toolbox_ships_in_both_shells_and_the_prompt_gives_the_command_for_this_computer() {
         let d = tmp();

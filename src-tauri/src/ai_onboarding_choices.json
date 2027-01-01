@@ -1,0 +1,9 @@
+[
+  { "id": "kit-debug.md", "title": "Debugging", "hint": "Reproduce the fault and isolate its cause before fixing it." },
+  { "id": "kit-run-tests.md", "title": "Testing", "hint": "Start with the smallest relevant test and its first failure." },
+  { "id": "kit-task-handoff.md", "title": "Task handoff", "hint": "Match the task number, owner and checkpoint before resuming." },
+  { "id": "kit-find-code.md", "title": "Finding code", "hint": "Locate the definition first, then read just the relevant lines." },
+  { "id": "repo-status", "title": "Repository status", "hint": "Check the branch and pending changes before Git work." },
+  { "id": "project-check", "title": "Project checks", "hint": "Identify the project's build and test commands." },
+  { "id": "docs-search", "title": "Installed documentation", "hint": "Look up a definition in installed packages." }
+]

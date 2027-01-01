@@ -24,7 +24,7 @@ let openPanels: readonly string[] = [];
 const listeners = new Set<() => void>();
 const tellAll = () => listeners.forEach((tell) => tell());
 
-const actions: Pick<FeatureContext, "open" | "close" | "isOpen" | "run" | "openSettings" | "offerDraft" | "attachFiles" | "send" | "fail" | "toast"> = {
+const actions: Pick<FeatureContext, "open" | "close" | "isOpen" | "run" | "openSettings" | "offerDraft" | "attachFiles" | "send" | "fail" | "toast" | "stopAutomation"> = {
   open(panel) {
     if (openPanels.includes(panel)) return;
     openPanels = [...openPanels, panel];
@@ -48,11 +48,14 @@ const actions: Pick<FeatureContext, "open" | "close" | "isOpen" | "run" | "openS
   offerDraft: (text) => input?.offerDraft(text),
   attachFiles: (files) => (input ? input.attachFiles(files) : Promise.reject(new Error("The window is not ready."))),
   send: (text, to) => (input ? input.send(text, to) : Promise.reject(new Error("The window is not ready."))),
+  stopAutomation: (scope, conversation) => input
+    ? input.stopAutomation(scope, conversation)
+    : Promise.reject(new Error("The window is not ready.")),
   fail: (message) => input?.fail(message),
   toast: (message) => input?.toast(message),
 };
 
-const NO_FACTS: WindowFacts = { waiting: 0, mission: null, night: null, nightRunning: false, catchUp: false, discuss: false, autoRun: false, linkOn: false, linkConnected: 0, linkPaired: 0, workspaceOpen: false, update: null, theme: "" };
+const NO_FACTS: WindowFacts = { waiting: 0, mission: null, night: null, nightRunning: false, catchUp: false, discuss: false, autoRun: false, chatGrant: null, chatCapacity: false, linkOn: false, linkConnected: 0, linkPaired: 0, workspaceOpen: false, update: null, theme: "" };
 let context: FeatureContext = {
   inApp: false, conversation: null, agents: [], members: [], council: null, workspace: null, busy: false, speaking: [], facts: NO_FACTS, ...actions,
 };

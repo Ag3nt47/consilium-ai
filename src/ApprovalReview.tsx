@@ -82,6 +82,7 @@ export function CommandReview({ conversation, title, sender, item, current, onDe
       onDecide={onDecide} onClose={onClose}>
       <strong>{title}</strong>
       <p className="muted small">{sender} · {shellName(item.label) ?? item.label} · This computer</p>
+      <p className="muted small">Message {item.event} · Command {item.index + 1}</p>
       {needsAdmin(item.text) && <p className="approval-risk">This command requests administrator privileges.</p>}
       {item.risk && <p className="approval-risk">{item.risk}</p>}
       <pre tabIndex={0} aria-label="Command to run"><code>{item.text}</code></pre>

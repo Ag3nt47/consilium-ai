@@ -28,7 +28,9 @@ function RunView({ run, nameOf, ctx, onClose, onChanged }: { run: Run; nameOf: N
         {run.state === "running" && <div className="kit-row"><p role="status">{run.doing}</p><button type="button" className="btn" onClick={() => void act(stopEvolve({ id: run.id }))}>Stop</button></div>}
         {run.why && <p>{run.why}</p>}
         {start && best && <p><strong>{measured(best, run.plan.reading)}</strong> where the start measured {measured(start, run.plan.reading)}: {gain(start.value, best.value, run.plan.better)}. Both were measured again, turn about, before this was believed.</p>}
-        {run.commit && <Changes read={() => evolvePatch({ id: run.id })} />}
+        {run.commit && <Changes key={`${run.id}:${run.commit}:${run.state}`} title={run.plan.goal} commit={run.commit}
+          read={() => evolvePatch({ id: run.id })} askMerge={run.state === "ready" ? () => askEvolveMerge({ id: run.id }) : undefined}
+          onRequested={() => { ctx.toast("The card is in the chat."); onClose(); }} />}
         {run.state === "ready" && <div className="kit-row"><button type="button" className="btn primary" onClick={() => void act(askEvolveMerge({ id: run.id }), () => { ctx.toast("The card is in the chat."); onClose(); })}>Ask to merge it</button>
           <span className="kit-note">A card with the exact commits comes to the chat.</span></div>}
         {error && <p className="kit-error" role="alert">{error}</p>}

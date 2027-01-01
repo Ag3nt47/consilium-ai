@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { KINDS, SKILLS, amount, saved, seconds, share, typedMoney, typedNumber } from "../src/features/measuring/figures.mjs";
-import { VOTERS, voteValue } from "../src/features/routing/votes.mjs";
+import { VOTERS, WHAT, selectedForDecision, voteValue } from "../src/features/routing/votes.mjs";
 
 const rust = (file) => readFileSync(new URL(`../src-tauri/src/${file}`, import.meta.url), "utf8");
 
@@ -64,4 +64,17 @@ test("every command the panels call is one the engine has", () => {
     assert.ok(names.length, folder);
     for (const name of names) assert.match(registered, new RegExp(`\\n            \\w+::${name},`), `${folder}: ${name}`);
   }
+});
+
+test("the comparison marks only a recorded automatic choice for its own conversation", () => {
+  const decision = { conversation: "sample", agents: ["gpt"], what: "completion" };
+  for (const what of ["completion", "handover"]) {
+    assert.ok(WHAT[what]);
+    assert.deepEqual(selectedForDecision({ ...decision, what }), ["gpt"]);
+  }
+  const route = { ...decision, what: "routing", ballot: { decided: true, chosen: ["gpt", "claude"] } };
+  assert.deepEqual(selectedForDecision(route), ["gpt", "claude"]);
+  assert.deepEqual(selectedForDecision({ ...route, ballot: { decided: false, chosen: ["gpt"] } }), []);
+  assert.deepEqual(selectedForDecision({ ...decision, conversation: "" }), []);
+  for (const what of ["check", "limit", "preset", "mentor"]) assert.deepEqual(selectedForDecision({ ...decision, what }), []);
 });

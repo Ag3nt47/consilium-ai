@@ -116,6 +116,20 @@ try {
     {
       const { page, panel, shot } = await open(theme, "toolwrappers");
       await turnOn(panel);
+      await panel.getByText("Draft a wrapper from pasted help", { exact: true }).click();
+      const help = panel.getByLabel("Help text", { exact: true });
+      await help.fill("Usage: scout [OPTIONS] COMMAND\nCommands:\n  status  Check it\n  publish  Upload\nOptions:\n  -h, --help  Pasted description\n  --force  Overwrite");
+      await panel.getByRole("button", { name: "Draft choices" }).click();
+      const fresh = panel.getByRole("article", { name: "scout" });
+      assert.equal(await help.inputValue(), "");
+      assert.ok(await fresh.getByRole("button", { name: "Save this wrapper" }).isDisabled());
+      await fresh.getByRole("button", { name: "Preview matching choices" }).click();
+      for (const name of ["status", "--help"]) assert.ok(await fresh.getByRole("checkbox", { name }).isChecked());
+      for (const name of ["publish", "--force"]) assert.ok(!await fresh.getByRole("checkbox", { name }).isChecked());
+      await fresh.getByRole("tab", { name: "What the AIs are told" }).click();
+      assert.doesNotMatch(await fresh.locator("pre").innerText(), /Pasted description|--force|publish/);
+      await fresh.getByText("No wrapper yet").waitFor();
+      await panel.getByRole("button", { name: "Clear draft" }).click();
       const card = panel.getByRole("article", { name: "packer" });
       await card.getByRole("button", { name: "Choose what it passes on" }).click();
       await card.getByRole("checkbox", { name: /--force/ }).check();

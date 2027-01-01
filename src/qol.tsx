@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import { api, type ChatEvent, type LinkStatus } from "./api";
 import { createAuditReceipt, compareAuditReceipt, MAX_RECEIPT_CHARS, type AuditComparison } from "./audit-receipts.mjs";
 import { FEATURES } from "./features/all";
+import { AuditPlayback } from "./AuditPlayback";
 
 export interface Persona {
   id: string;
@@ -150,16 +151,17 @@ const LABELS: Record<AuditKind, string> = {
 };
 
 function ReceiptCheck({ events, conversation, link }: { events: ChatEvent[]; conversation: string; link: LinkStatus }) {
+  const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState(link.peers[0].node_id);
   const peer = link.peers.find(p => p.node_id === selected) ?? link.peers[0];
   return (
-    <details className="small" style={{ padding: "6px 12px", overflowY: "auto", maxHeight: "50%", flexShrink: 0 }}>
+    <details onToggle={event => setOpen(event.currentTarget.open)} className="small" style={{ padding: "6px 12px", overflowY: "auto", maxHeight: "50%", flexShrink: 0 }}>
       <summary>Compare linked audit records</summary>
       <p>Choose the other computer. Create a receipt here for what arrived from it, then paste it there to compare. Reverse the steps to check the other direction.</p>
       <select aria-label="Other linked computer" value={peer.node_id} onChange={e => setSelected(e.target.value)}>
         {link.peers.map(p => <option key={p.node_id} value={p.node_id}>{p.name}</option>)}
       </select>
-      <ReceiptExchange key={peer.node_id} events={events} conversation={conversation} local={link.node_id} peer={peer.node_id} />
+      {open && <ReceiptExchange key={peer.node_id} events={events} conversation={conversation} local={link.node_id} peer={peer.node_id} />}
     </details>
   );
 }
@@ -186,15 +188,15 @@ function ReceiptExchange(scope: { events: ChatEvent[]; conversation: string; loc
   const numbers = (seq: number[]) => seq.slice(0, 10).map(n => `#${n}`).join(", ") + (seq.length > 10 ? "…" : "");
   const report = result?.report;
   return <>
-    <p>Loaded history only, up to 4,096 records. Receipts contain fingerprints of message IDs, audit messages and proof types. Nothing is sent automatically.</p>
+    <p>Loaded history only, up to 4,096 records. Receipts contain fingerprints of message IDs, audit messages and proof types. Share privately. Nothing is sent automatically.</p>
     <button className="btn small" type="button" disabled={busy} onClick={() => void run(true)}>Create receipt</button>
-    <textarea aria-label="Receipt from the other computer" rows={2} style={{ width: "100%" }} placeholder="Paste the other computer’s receipt"
+    <textarea spellCheck={false} autoComplete="off" aria-label="Receipt from the other computer" rows={2} style={{ width: "100%" }} placeholder="Paste the other computer’s receipt"
       value={input} disabled={busy} onChange={e => { setInput(e.target.value.slice(0, MAX_RECEIPT_CHARS + 1)); setResult(null); }} />
     <button className="btn small" type="button" disabled={busy || !input.trim()} onClick={() => void run(false)}>Compare locally</button>
     <div role="status">
       {busy ? "Checking…" : result && result.events !== scope.events ? "The chat changed. Run the check again." : result?.error || (result?.receipt ?
         <label>Copy this receipt to the other computer
-          <textarea readOnly rows={2} style={{ width: "100%" }} value={result.receipt} onFocus={e => e.currentTarget.select()} />
+          <textarea readOnly spellCheck={false} rows={2} style={{ width: "100%" }} value={result.receipt} onFocus={e => e.currentTarget.select()} />
         </label> : report && <>
           <p>Matching messages {report.matching} · Proof IDs and types matched {report.proofIds} · Only there {report.onlyThere}</p>
           <p>Missing there {report.missing.length} {numbers(report.missing)}<br />Changed {report.changed.length} {numbers(report.changed)}</p>
@@ -214,7 +216,7 @@ export function AuditDrawer({ events, names, conversation, link, onClose }: {
     <aside className="audit-drawer" aria-label="Audit log">
       <header>
         <b>Audit log</b>
-        <span className="muted small">{all.length} entries, newest first</span>
+        <span className="muted small">{all.length} loaded entries</span>
         <span className="spacer" />
         <button className="btn small ghost" onClick={onClose} title="Close the audit log">
           ×
@@ -232,17 +234,19 @@ export function AuditDrawer({ events, names, conversation, link, onClose }: {
           </button>
         ))}
       </div>
-      <ol className="audit-list">
-        {shown.map((e) => (
-          <li key={e.id} className={`audit-${e.kind}`}>
-            <span className="audit-kind">{LABELS[e.kind]}</span>
-            <time title={dateAndTime(e.ts)}>{clock(e.ts)}</time>
-            <span className="audit-who">{e.who}{link?.enabled && ` #${e.seq}`}</span>
-            <span className="audit-text">{e.text}</span>
-          </li>
-        ))}
-        {!shown.length && <li className="muted small">Nothing logged yet.</li>}
-      </ol>
+      <AuditPlayback key={JSON.stringify([conversation, filter])} entries={shown} labels={LABELS}>
+        <ol className="audit-list">
+          {shown.map((e) => (
+            <li key={e.id} className={`audit-${e.kind}`}>
+              <span className="audit-kind">{LABELS[e.kind]}</span>
+              <time title={dateAndTime(e.ts)}>{clock(e.ts)}</time>
+              <span className="audit-who">{e.who}{link?.enabled && ` #${e.seq}`}</span>
+              <span className="audit-text">{e.text}</span>
+            </li>
+          ))}
+          {!shown.length && <li className="muted small">Nothing logged yet.</li>}
+        </ol>
+      </AuditPlayback>
     </aside>
   );
 }

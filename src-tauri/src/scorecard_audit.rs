@@ -29,6 +29,11 @@ struct Recent { store: PathBuf, conversation: String, decision: Decision }
 static LAST: Mutex<VecDeque<Recent>> = Mutex::new(VecDeque::new());
 
 impl Decision {
+    /// The optional routing log can name the winning rule without saving the explanation.
+    pub(crate) fn broke_tie(&self) -> bool {
+        self.reason == LEAD
+    }
+
     pub(crate) fn remember(self, store: &Store, conversation: &str) {
         let mut recent = LAST.lock().unwrap_or_else(|e| e.into_inner());
         recent.retain(|entry| entry.store != store.dir() || entry.conversation != conversation);
@@ -110,7 +115,8 @@ fn tasks(store: &Store, project: &str, default: Option<&str>, at: u64) -> Result
     for (_, who, changes) in board {
         for change in changes { scope.board(names.get(&who).map(String::as_str), &change, &names); }
     }
-    Ok(scope.rows())
+    // The automatic rule uses all tasks. Never read board titles or the window's kind filter.
+    Ok(scope.rows(&super::TaskKinds::new()))
 }
 
 pub(crate) fn select(engine: &Engine, conversation: &str, members: &[String], usage: &crate::usage::Snapshot, fallback: &str) -> Option<Decision> {
@@ -195,6 +201,7 @@ mod tests {
         let decision = select_here().unwrap();
         assert_eq!(decision.agent, "gpt");
         assert_eq!(decision.reason, LEAD);
+        assert!(decision.broke_tie());
         decision.remember(store, &here);
         assert!(last(store, &other).is_none());
         assert_eq!(last(store, &here).unwrap().agent, "gpt");
@@ -204,7 +211,9 @@ mod tests {
         assert!(select_here().is_none(), "a stale eligibility list must not restore an AI");
         crate::switched::set(store.dir(), &here, "gpt", true).unwrap();
         note(&here, "The human reopened #6 Six; reopened #7 Seven; reopened #8 Eight; reopened #9 Nine");
-        assert_eq!(select_here().unwrap().reason, OVERLAP);
+        let usual = select_here().unwrap();
+        assert_eq!(usual.reason, OVERLAP);
+        assert!(!usual.broke_tie());
         crate::features::set(&engine.data, SWITCH, false).unwrap();
         assert!(select_here().is_none());
     }

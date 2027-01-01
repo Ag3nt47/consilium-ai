@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import "./diagnostic-cases.mjs";
 import "./docx-cases.mjs";
+import "./language-feedback.test.mjs";
 
 const script = fileURLToPath(new URL("./local-preflight.mjs", import.meta.url));
 

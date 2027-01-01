@@ -248,3 +248,43 @@ fn a_projects_own_tool_is_wrapped_from_its_source() {
 fn locate_runner(name: &str) -> Option<PathBuf> {
     crate::searchpath::dirs().into_iter().flat_map(|dir| [dir.join(name), dir.join(format!("{name}.exe"))]).find(|path| path.is_file())
 }
+
+#[test]
+fn chosen_git_directory_is_one_pair_and_never_substitutes_for_the_command() {
+    let data = temp("wrapper-git-directory");
+    let repo = data.0.join("a project");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = locate_runner("git").expect("Git is required by the project tests");
+    assert!(std::process::Command::new(&git).arg("init").arg("-q").arg(&repo).status().unwrap().success());
+    std::fs::write(repo.join("visible.txt"), "one").unwrap();
+    let mut target = tool(git.to_str().unwrap(), &[]);
+    target.name = "git".into();
+    target.described = describe::help("usage: git [-C <path>] <command>\n\nCommands:\n  status   Show changes\n  diff     Show differences\n");
+    let (options, commands) = write::chosen(&target, &picked(&["-C", "status"])).unwrap();
+    let dir = repo.to_str().unwrap();
+    let mut checked = 0;
+    for (shell, ps) in [("sh", false), ("pwsh", true)] {
+        if !ps && cfg!(windows) { continue; }
+        let Some(exe) = locate_runner(shell).or_else(|| if ps { locate_runner("powershell") } else { None }) else { continue };
+        let script = data.0.join(if ps { "git.ps1" } else { "git.sh" });
+        let run = |args: &[&str]| {
+            let mut command = std::process::Command::new(&exe);
+            if ps { command.args(["-NoProfile", "-NonInteractive", "-File"]); }
+            command.arg(&script).args(args).current_dir(&data.0).output().unwrap()
+        };
+        let render = |allowed: &[&Opt]| {
+            let text = if ps { write::powershell(&target, allowed, &commands) } else { write::posix(&target, allowed, &commands) };
+            std::fs::write(&script, text).unwrap();
+        };
+        render(&options);
+        let output = run(&["-C", dir, "status"]);
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("visible.txt"), "{shell}: {output:?}");
+        for denied in [&["-C", dir, "diff"][..], &["-C", dir], &["-C", dir, "-C", dir, "status"], &["-c", dir, "status"], &["-C", dir, "status", "--short"]] {
+            assert_eq!(run(denied).status.code(), Some(64), "{shell}: {denied:?}");
+        }
+        render(&[]);
+        assert_eq!(run(&["-C", dir, "status"]).status.code(), Some(64));
+        checked += 1;
+    }
+    assert!(checked > 0, "the wrapper must run in a real shell");
+}

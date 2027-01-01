@@ -1786,11 +1786,17 @@ impl Engine {
             Ok(path) => {
                 let name = agents::by_id(&auditor).map_or(auditor.as_str(), |a| a.name);
                 let note = crate::completion_audit::note(&whole, name, &path);
-                let sent = self.note_for_targets(conv, &note, vec![auditor]).is_ok();
-                if sent {
+                let Ok(event) = self.note_for_targets(conv, &note, vec![auditor]) else { return false };
+                if let Some(target) = event.to.first() {
+                    let pick = if measured.as_ref().is_some_and(|decision| decision.broke_tie()) {
+                        crate::decisions::Pick::MeasuredCompletion
+                    } else {
+                        crate::decisions::Pick::Completion
+                    };
                     if let Some(decision) = measured { decision.remember(&self.store, conv); }
+                    crate::decisions::picked(&self.data, self.ui.as_ref(), conv, target, pick);
                 }
-                sent
+                true
             }
             Err(e) => {
                 eprintln!("completion check: could not write the request list: {e}");
@@ -4362,11 +4368,17 @@ impl council::Host for RealHost {
         }
         // The project's memory files: an extract sized to the AI, and how to add to them.
         if let Some(project) = workspace.as_deref().filter(|_| settings.project_memory).map(std::path::Path::new) {
-            if agents::is_local(agent) {
+            let mut project_memory = if local {
                 let model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
-                system.push_str(&crate::memory_bank::for_local(project, model.as_deref().unwrap_or(agent.name)));
+                crate::memory_bank::for_local(project, model.as_deref().unwrap_or(agent.name))
             } else {
-                system.push_str(&crate::memory_bank::for_cloud(project));
+                crate::memory_bank::for_cloud(project)
+            };
+            if !temporary && !self.harness_turn && !reviewing {
+                crate::ai_onboarding::project::orient(&feature_ask, &mut project_memory);
+            }
+            system.push_str(&project_memory);
+            if !local {
                 system.push_str(&crate::work_check::known(project, std::env::consts::OS, &self.skill_library));
             }
         }
@@ -4949,6 +4961,11 @@ checking what it would remove (list the folder first), so everything else still 
                     ) {
                         work_log.handed_over(cloud.as_deref(), &crate::local_focus::beyond_reason(&reply.text).unwrap_or_default());
                         if let Some(request) = handover_request.as_deref() {
+                            // An unchanged reply means the model already moved or blocked
+                            // the task itself. Do not credit our fallback with that decision.
+                            if let Some(target) = cloud.as_deref().filter(|_| text != reply.text.trim_end()) {
+                                crate::decisions::picked(&data, workload_host.ui.as_ref(), &workload_host.conversation, target, crate::decisions::Pick::Handover);
+                            }
                             crate::handover_log::record(&data, &crate::handover_log::Handover {
                                 conversation: &workload_host.conversation,
                                 agent: agent.name,
@@ -5228,7 +5245,7 @@ checking what it would remove (list the folder first), so everything else still 
         let mut notes = crate::scoped_memory::after_reply(&self.data, workspace.as_deref(), agent.id, reply);
         if let Some(workspace) = workspace {
             let public_reply = crate::scoped_memory::strip_directives(reply);
-            if let Some(note) = crate::memory_bank::after_reply(Path::new(&workspace), &public_reply, agent.name, &today()) {
+            if let Some(note) = crate::memory_bank::after_reply(&self.data, Path::new(&workspace), &public_reply, agent.name, &today()) {
                 notes.push(note);
             }
         }

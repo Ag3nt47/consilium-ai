@@ -4,6 +4,7 @@ import { sentence, useEngine } from "../backend";
 import { useCapability } from "../capabilities";
 import { ApprovalRow, Badge, CapabilitySwitch, Dialog, EmptyState, Section, Tabs } from "../kit";
 import type { PanelProps } from "../registry";
+import { draftChoices, draftFromHelp, MAX_HELP, type HelpDraft } from "./help-draft.mjs";
 import { askHelp, forgetWrapper, readProject, saveWrapper, wrapperFiles, wrapperView, type Opt, type Tool, type WrapperView } from "./api";
 
 const FILES = [{ id: "sh", label: "macOS and Linux" }, { id: "ps1", label: "Windows" }, { id: "skill", label: "What the AIs are told" }] as const;
@@ -11,6 +12,7 @@ const FILES = [{ id: "sh", label: "macOS and Linux" }, { id: "ps1", label: "Wind
 export function ToolWrappersPanel({ ctx, onClose }: PanelProps) {
   const { on } = useCapability("tool_wrappers");
   const { data, error, refresh } = useEngine(() => wrapperView(), "tool_wrappers/changed", []);
+  const [draft, setDraft] = useState<HelpDraft | null>(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [said, setSaid] = useState<{ wrong: boolean; text: string } | null>(null);
@@ -24,6 +26,7 @@ export function ToolWrappersPanel({ ctx, onClose }: PanelProps) {
       footer={<button type="button" className="btn primary" onClick={onClose}>Done</button>}>
       <CapabilitySwitch id="tool_wrappers" />
       {error && <p className="kit-error" role="alert">The wrappers could not be read: {error}</p>}
+      {on && <PastedHelp draft={draft} setDraft={setDraft} tools={data?.tools ?? []} />}
       <Section title="A tool on this computer" note="Its help is read by running it with --help and --version. The chat asks you first, with the exact file.">
         <form className="fields" onSubmit={(event) => { event.preventDefault(); void act(async () => { await askHelp({ conversation: ctx.conversation!, name }); return "A request waits in the chat. The tool shows up here once you approve it there."; }); }}>
           <div className="fields-row"><label>Name of the program<input value={name} onChange={(event) => setName(event.target.value)} placeholder="ffmpeg" maxLength={60} spellCheck={false} /></label>
@@ -38,12 +41,46 @@ export function ToolWrappersPanel({ ctx, onClose }: PanelProps) {
         </div>)}
       </Section>}
       {data && !data.tools.length && <EmptyState title="No tool was read yet.">Name one above, or take a project apart first.</EmptyState>}
-      {data?.tools.map((tool) => <ToolCard key={`${tool.id} ${tool.at}`} tool={tool} data={data} on={on} refresh={refresh} />)}
+      {data?.tools.map((tool) => <ToolCard key={`${tool.id} ${tool.at}`} tool={tool} draft={on ? draft : null} data={data} on={on} refresh={refresh} />)}
     </Dialog>
   );
 }
 
-function ToolCard({ tool, data, on, refresh }: { tool: Tool; data: WrapperView; on: boolean; refresh: () => Promise<void> }) {
+function PastedHelp({ draft, setDraft, tools }: { draft: HelpDraft | null; setDraft: (value: HelpDraft | null) => void; tools: Tool[] }) {
+  const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  const make = () => {
+    try {
+      setDraft(draftFromHelp(text));
+      setText("");
+      setError("");
+    } catch (reason) { setError(sentence(reason)); }
+  };
+  return <details className="fields-card">
+    <summary>Draft a wrapper from pasted help</summary>
+    <p className="kit-note">Paste plain --help output including Usage and a Commands or Options table. This stays in the panel. Drafting runs no program and saves nothing.</p>
+    <div className="fields">
+      <label>Help text<textarea rows={5} spellCheck={false} autoComplete="off" maxLength={MAX_HELP} value={text}
+        placeholder={"Usage: scout [OPTIONS] COMMAND\nCommands:\n  status  Show the current state\nOptions:\n  -h, --help  Show help"}
+        onChange={(event) => { setText(event.target.value); setError(""); setDraft(null); }} /></label>
+      <div className="kit-row">
+        <button type="button" className="btn" disabled={!text.trim()} onClick={make}>Draft choices</button>
+        <button type="button" className="btn ghost" disabled={!text && !draft} onClick={() => { setText(""); setError(""); setDraft(null); }}>Clear draft</button>
+      </div>
+      {error && <p role="alert" className="kit-error">{error}</p>}
+      {draft && <div role="status">
+        <p><strong>{draft.name}</strong> · Suggested entries</p>
+        <ul className="fields-list">{draft.entries.map((entry) => <li key={entry}><code>{entry}</code></li>)}</ul>
+        <p className="kit-note">Only a few common commands and flags are suggested. Check what they do before saving.</p>
+        <p className="kit-note">{tools.some((tool) => draftChoices(tool, draft).length)
+          ? "Review the matching entries on the tool below. Start with all boxes clear."
+          : "No matching first wrapper is available. Inspect a trusted program below and approve its exact file in chat. Existing wrappers stay unchanged."}</p>
+      </div>}
+    </div>
+  </details>;
+}
+
+function ToolCard({ tool, draft, data, on, refresh }: { tool: Tool; draft: HelpDraft | null; data: WrapperView; on: boolean; refresh: () => Promise<void> }) {
   const [allowed, setAllowed] = useState<readonly string[]>(tool.allowed);
   const [open, setOpen] = useState(!tool.allowed.length);
   const [file, setFile] = useState<(typeof FILES)[number]["id"]>("sh");
@@ -58,6 +95,12 @@ function ToolCard({ tool, data, on, refresh }: { tool: Tool; data: WrapperView; 
     <input type="checkbox" checked={allowed.includes(item.names[0])} onChange={(event) => setAllowed((now) => (event.target.checked ? [...now, item.names[0]] : now.filter((name) => name !== item.names[0])))} />
     <span><code>{item.names.join(", ")}{item.value && ` <${item.value}>`}</code> {item.does}</span>
   </label>)}</div></div>;
+  const choices = draftChoices(tool, draft);
+  const gitDirectory = !tool.before.length && /^git(?:\.exe)?$/i.test(tool.name) &&
+    /(?:^|[\\/])git(?:\.exe)?$/i.test(tool.program) && allowed.includes("-C");
+  const commandNote = gitDirectory
+    ? "Use the chosen Git command first or after one -C <directory> pair."
+    : "The command has to be the first word, before any option.";
   return <article className="fields-card" aria-label={tool.name}>
     <h5>{tool.name} {tool.version && <Badge>{tool.version}</Badge>} <Badge tone={tool.allowed.length ? "good" : "warn"}>{tool.allowed.length ? `Passes on ${tool.allowed.length}` : "No wrapper yet"}</Badge></h5>
     <p className="kit-note">{[tool.program, ...tool.before].join(" ")}. Read from {tool.read_from}: what its author left out there is missing here too.</p>
@@ -66,9 +109,14 @@ function ToolCard({ tool, data, on, refresh }: { tool: Tool; data: WrapperView; 
       <button type="button" className="btn ghost" onClick={() => setForgetting(true)}>Remove…</button>
     </div>
     {open && <div className="fields">
+      {choices.length > 0 && !allowed.length && <div>
+        <p className="kit-note">Inspected entries matching the draft</p>
+        <p><code>{choices.join(" · ")}</code></p>
+        <button type="button" className="btn" onClick={() => setAllowed(choices)}>Preview matching choices</button>
+      </div>}
       {list("Commands", tool.described.commands)}
       {list("Options", tool.described.options)}
-      {tool.described.commands.length > 0 && <p className="kit-note">{tool.described.commands.some((item) => allowed.includes(item.names[0])) ? "The command has to be the first word, before any option." : "Without a chosen command it passes on options only: every other word is refused, because it could be a command."}</p>}
+      {tool.described.commands.length > 0 && <p className="kit-note">{tool.described.commands.some((item) => allowed.includes(item.names[0])) ? commandNote : "Without a chosen command it passes on options only: every other word is refused, because it could be a command."}</p>}
       {error && <p className="kit-error" role="alert">{error}</p>}
       {files && <Tabs label="Files that will be written" tabs={FILES} value={file} onChange={setFile}>
         <pre className="kit-exact fields-text" tabIndex={0}>{files[file]}</pre>

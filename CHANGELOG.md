@@ -6,6 +6,13 @@
 - **Updates** — Let a running maintenance job finish when an installer is waiting. A newer staged build blocks the next automatic job. Older installers and manual shifts no longer interfere.
 - **App harness** — Read the status, time and expected output of a recognized local app command in its chat card.
 - **Scorecard** — Optionally use a clear lead in the project's completed tasks to break a tie between eligible completion reviewers. Open the Scorecard to see how Consilium picked the reviewer.
+- [Edit project memory](docs/PROJECT_MEMORY.md) and compare a draft with the latest saved revision if a file changes.
+- Review [automation settings](docs/LIVE_MONITOR.md) while the council works. Turn off one policy at a time and keep watching commands already in progress.
+- Step through [audit history](docs/AUDIT_PLAYBACK.md) without running any actions again. Check [branch diffs](docs/APPROVAL_INBOX.md) before requesting a merge.
+- Choose [model-specific suggestions and a project goal](docs/AI_ONBOARDING.md). Search the [15 bundled runbooks](docs/local-skills/README.md) or draft a [tool wrapper](docs/SKILL_VAULT.md) from pasted help.
+- Preview [one declaration change](docs/SOURCE_OUTLINE.md) and check selected files with the [offline TypeScript helper](docs/LANGUAGE_FEEDBACK.md).
+- Open a [scorecard](docs/SCORECARD.md) from logged handovers or completion checks and filter task outcomes by estimated category.
+- Project maps apply ignore rules before building links. Git wrappers allow one selected `-C` directory before an approved command.
 
 ## 0.6.8
 

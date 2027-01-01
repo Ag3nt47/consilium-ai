@@ -30,8 +30,8 @@ export default defineFeature({
     widens_ai: false,
   }],
   tiles: [{
-    id: "ai-onboarding", station: "direct", order: 63, title: "Get to know a new AI", keywords: "onboarding handshake check briefing member join",
-    note: "Asks an AI that joined a few short questions that can be checked, and briefs it within what it can hold.",
+    id: "ai-onboarding", station: "direct", order: 63, title: "Get to know a new AI", keywords: "onboarding handshake check briefing member join preferred skills tools",
+    note: "Check a new member, choose its preferred skills and tools, and brief it within what it can hold.",
     capability: "ai_onboarding", panel: "ai-onboarding",
   }],
   panels: { "ai-onboarding": OnboardingPanel },

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AgentInfo } from "./api";
 import { later } from "./later";
@@ -11,16 +11,20 @@ const Scorecard = later(() => import("./Scorecard").then((module) => module.Scor
  * in. The scorecard is drawn at the top of the page, so the window it was opened from neither
  * clips it nor closes under it.
  */
-export function ScorecardButton({ conversation, members, agents }: {
+export function ScorecardButton({ conversation, members, agents, selected }: {
   conversation: string | null;
-  members: AgentInfo[];
-  agents: AgentInfo[];
+  members: readonly AgentInfo[];
+  agents: readonly AgentInfo[];
+  selected?: readonly string[];
 }) {
+  const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   return (
     <>
       <button
         type="button"
+        ref={button}
+        aria-haspopup="dialog"
         className="btn ghost"
         title="Show what each AI in this council has done on this computer: turns, time to answer, tokens, tasks and command boxes"
         onClick={() => setOpen(true)}
@@ -28,7 +32,7 @@ export function ScorecardButton({ conversation, members, agents }: {
         Scorecard
       </button>
       {open && createPortal(
-        <Scorecard conversation={conversation} members={members} agents={agents} onClose={() => setOpen(false)} />,
+        <Scorecard conversation={conversation} members={members} agents={agents} selected={selected} onClose={() => { setOpen(false); button.current?.focus({ preventScroll: true }); }} />,
         document.body,
       )}
     </>

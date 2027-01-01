@@ -123,19 +123,129 @@ function refreshSource(ts, previous, name, content) {
   return checked(ts, updated);
 }
 
+// Restrict previews to one AST declaration. A successful parse alone would also accept
+// another statement after the replacement, or swallow the next statement into its body.
+const DECLARATION_LIMIT = 64 * 1024;
+const bytes = (value) => new TextEncoder().encode(value).length;
+async function scriptText(file) {
+  if (!file.arrayBuffer) return file.text();
+  // Keep a UTF-8 BOM in the copy and reject decoding that would corrupt unrelated bytes.
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
+}
+
+function declaration(ts, source, name) {
+  const matches = sourceSymbols(ts, source).filter((symbol) => symbol.name === name);
+  if (!matches.length) throw new Error("Use an exact declaration name from the file outline, including its class or namespace.");
+  if (matches.length !== 1) throw new Error("More than one declaration has this name. Choose an unambiguous declaration.");
+  const { from, to, kind } = matches[0];
+  if (to - from > DECLARATION_LIMIT || bytes(source.text.slice(from, to)) > DECLARATION_LIMIT) {
+    throw new Error("Choose a declaration up to 64 KiB.");
+  }
+  const find = (node) => {
+    if (node.pos > from || node.end < to) return;
+    if (ts.isDeclaration(node) && node.getStart(source) === from && node.end === to) return node;
+    return ts.forEachChild(node, find);
+  };
+  const node = find(source);
+  if (!node?.name || ts.isComputedPropertyName(node.name) || ts.isBindingElement(node) ||
+    kind === "import" || kind === "re-export") {
+    throw new Error("Choose a named declaration, simple variable or non-computed member.");
+  }
+  return { name, kind, node, from, to };
+}
+
+// Limit nested names as well. A replacement may change an implementation but cannot
+// introduce a second named function, binding or member inside the selected declaration.
+function nestedNames(ts, source, root) {
+  const names = [];
+  const visit = (node) => {
+    if (ts.isDeclaration(node) && node.name && !ts.isParameter(node) && !ts.isTypeParameterDeclaration(node)
+        && !ts.isPropertyAssignment(node) && !ts.isShorthandPropertyAssignment(node)) {
+      names.push(node.kind + ":" + node.name.getText(source));
+    }
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(root, visit);
+  return names.sort();
+}
+
+function preview(ts, source, selected, fresh) {
+  if (!fresh.trim()) throw new Error("Enter a replacement for the declaration.");
+  if (fresh.length > DECLARATION_LIMIT || bytes(fresh) > DECLARATION_LIMIT) throw new Error("Keep the replacement within 64 KiB.");
+  const { text, fileName } = source;
+  const { from, to, name } = selected;
+  const ends = text.includes("\r\n") ? "\r\n" : "\n";
+  const replacement = fresh.trim().replace(/\r\n?|\n/g, ends);
+  const whole = text.slice(0, from) + replacement + text.slice(to);
+  if (whole === text) throw new Error("This replacement makes no change.");
+  if (bytes(whole) > SOURCE_LIMIT) throw new Error("The edited copy would exceed 1 MiB.");
+  // The incremental path consumes its previous tree. A tentative edit must leave it alone.
+  const candidate = parseSourceText(ts, fileName, whole);
+  if (/\.[cm]?jsx?$/i.test(fileName)) {
+    // TypeScript's parser also accepts type syntax in JS. Ask for JS grammar diagnostics
+    // with a single in-memory input and no project, library, imports or disk access.
+    const host = {
+      getSourceFile: (file) => file === fileName ? candidate : undefined,
+      getCurrentDirectory: () => "", getCanonicalFileName: (file) => file,
+      getDefaultLibFileName: () => "", getNewLine: () => "\n", useCaseSensitiveFileNames: () => true,
+      fileExists: () => false, readFile: () => undefined,
+    };
+    const program = ts.createProgram([fileName], { allowJs: true, noLib: true, noResolve: true, noEmit: true }, host);
+    const diagnostic = program.getSyntacticDiagnostics()[0];
+    if (diagnostic) throw new Error("Invalid JavaScript. " + ts.flattenDiagnosticMessageText(diagnostic.messageText, " "));
+  }
+  const next = declaration(ts, candidate, name);
+  if (next.from !== from || next.to !== from + replacement.length || next.node.kind !== selected.node.kind ||
+      JSON.stringify(nestedNames(ts, source, selected.node)) !== JSON.stringify(nestedNames(ts, candidate, next.node))) {
+    throw new Error("Replace exactly the selected declaration. Keep its kind and nested declarations unchanged.");
+  }
+  return { whole, replacement };
+}
+
 // One selected file per worker. Filter-only requests reuse its parsed source.
 export function createOutlineSession(ts) {
-  let source, text;
-  return async ({ file, functionName, filter }) => {
+  let source, text, input, selected, draft;
+  let revision = 0;
+  return async ({ file, functionName, filter, edit }) => {
+    if (edit) {
+      if (!source || !input || file) throw new Error("Build the JavaScript or TypeScript outline first.");
+      if (edit.action === "select") {
+        selected = draft = undefined;
+        selected = declaration(ts, source, edit.name);
+        const { from, to, kind } = selected;
+        return { original: source.text.slice(from, to), kind, revision: ++revision,
+          start: source.getLineAndCharacterOfPosition(from).line + 1,
+          end: source.getLineAndCharacterOfPosition(to).line + 1 };
+      }
+      if (!selected || edit.revision !== revision) throw new Error("Select the declaration again before editing.");
+      let latest;
+      try { latest = await scriptText(input); } catch { /* The browser can invalidate a changed file. */ }
+      if (latest !== source.text) {
+        selected = draft = undefined;
+        throw new Error("The selected file changed or became unreadable. Select the file again and rebuild its outline.");
+      }
+      if (edit.action === "copy") {
+        if (!draft || draft.fresh !== edit.fresh) throw new Error("Preview this replacement before copying.");
+        return { copy: draft.whole };
+      }
+      draft = undefined;
+      const result = preview(ts, source, selected, edit.fresh);
+      draft = { fresh: edit.fresh, whole: result.whole };
+      return { replacement: result.replacement };
+    }
+    selected = draft = undefined;
     if (file) {
       const previous = source;
-      source = text = undefined;
+      source = text = input = undefined;
       const extension = /\.[^.]+$/.exec(file.name)?.[0]?.toLowerCase() ?? "";
       const other = textLanguage(file.name);
       if (!supportedSourceExtensions.has(extension) && !other) throw new Error("Choose a JavaScript or TypeScript file, or one in another language that is listed here.");
       if (file.size > SOURCE_LIMIT) throw new Error("Choose a source file up to 1 MiB.");
       if (other) text = { name: file.name, content: await file.text() };
-      else source = refreshSource(ts, previous, file.name, await file.text());
+      else {
+        source = refreshSource(ts, previous, file.name, await scriptText(file));
+        input = file;
+      }
     }
     if (text) return outlineText(text.name, text.content, functionName || undefined, filter || undefined);
     if (!source) throw new Error("Choose a source file before building an outline.");

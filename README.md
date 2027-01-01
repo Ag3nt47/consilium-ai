@@ -108,6 +108,12 @@ Small local models wander. Consilium keeps them on the request and checks their 
 
 - [Search selected documents](docs/PROJECT_LIBRARY.md#search-selected-documents) to quote a passage from a PDF or Word file with its source. Readable text is required.
 - [Use the Scorecard](docs/SCORECARD.md) to break ties between eligible reviewers. Idle maintenance gives way to a waiting update after the current job finishes.
+- [Edit project memory](docs/PROJECT_MEMORY.md) and compare a draft with the latest saved revision if a file changes.
+- Review [automation settings](docs/LIVE_MONITOR.md) while the council works. Turn off one policy at a time and keep watching commands already in progress.
+- Step through [audit history](docs/AUDIT_PLAYBACK.md) without running any actions again. Check [branch diffs](docs/APPROVAL_INBOX.md) before requesting a merge.
+- Choose [model-specific suggestions and a project goal](docs/AI_ONBOARDING.md). Search the [15 bundled runbooks](docs/local-skills/README.md) or draft a [tool wrapper](docs/SKILL_VAULT.md) from pasted help.
+- Preview [one declaration change](docs/SOURCE_OUTLINE.md) and check selected files with the [offline TypeScript helper](docs/LANGUAGE_FEEDBACK.md).
+- Open a [scorecard](docs/SCORECARD.md) from logged handovers or completion checks and filter task outcomes by estimated category.
 
 ### New in 0.6.8
 

@@ -32,6 +32,18 @@ Results of the suite are kept for an AI, not for its model: after you choose ano
 run the suite again. **Try a message**
 shows the votes for any text without sending it.
 
+## Compare a recorded choice
+
+When routing is on, **Decisions** also records the AI chosen for a completion check. If the
+hand-over log is enabled, it records the cloud helper Consilium selected for a local model.
+The routing log adds the target ID and a short description of the rule. The question, answer,
+task details and scorecard figures stay out of this entry. When the optional scorecard
+tie-break decides a completion check, the entry names that rule.
+
+Choose **Scorecard** on a decision to [compare the selected AI](SCORECARD.md) with the current
+council. The filters in this view have no effect on the choice. An abstaining ballot, a usage limit or a
+failed check has no selected AI to compare.
+
 ## Spending limits
 
 You set the most tokens for 24 hours, for all cloud AIs or for one, and if you like your own prices
