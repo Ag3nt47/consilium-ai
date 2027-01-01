@@ -449,7 +449,10 @@ export class Listener {
 /** How long a reply stays paused for a possible interruption before reading carries on. */
 export const RESUME_AFTER_MS = 5000;
 
-const words = (t: string) => t.toLowerCase().replace(/[^a-z0-9' ]+/g, " ").split(/\s+/).filter(Boolean);
+// Keep combining marks with their letters and apostrophes inside contractions.
+// Dropping non-ASCII text can make an entire interruption look like silence.
+const words = (text: string): string[] => text.toLowerCase().normalize("NFC").replace(/’/g, "'")
+  .match(/[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}]|'(?=[\p{L}\p{N}]))*/gu) ?? [];
 
 /**
  * Whether `heard` is most likely the microphone picking up the AI's own voice from the speakers:

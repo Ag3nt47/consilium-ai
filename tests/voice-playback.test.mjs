@@ -679,3 +679,24 @@ if (compiled === null) {
     skip: "TypeScript is unavailable before npm ci",
   }, () => {});
 }
+
+playbackTest("spoken interruptions keep words outside the Latin alphabet", () => {
+  const { api } = playback({ voices: [local] });
+  for (const heard of ["Подождите, пожалуйста!", "انتظر لحظة", "ज़रा रुकिए"]) {
+    assert.equal(api.isEcho(heard, "The next step is ready."), false, heard);
+    assert.equal(api.startsInterrupt(heard, "The next step is ready."), true, heard);
+    assert.equal(api.startsInterrupt(heard, heard.toUpperCase()), false, "speaker echo");
+  }
+  assert.equal(api.startsInterrupt("Пауза!", "The next step is ready."), false, "one word");
+  assert.equal(api.startsInterrupt("... ' '", "Reading"), false, "punctuation");
+});
+
+playbackTest("echo detection respects word boundaries, equivalent spellings and the overlap threshold", () => {
+  const { api } = playback({ voices: [local] });
+  assert.equal(api.startsInterrupt("garçon", "Reading"), false, "an accent cannot split one word");
+  assert.equal(api.isEcho("café déjà prêt".normalize("NFD"), "CAFÉ DÉJÀ PRÊT"), true);
+  assert.equal(api.isEcho("don't pause", "Don’t pause."), true);
+  const spoken = "Один два три";
+  assert.equal(api.isEcho("один два три четыре пять", spoken), true);
+  assert.equal(api.startsInterrupt("один два четыре пять", spoken), true);
+});
