@@ -39,6 +39,38 @@ test("a test that is missing, switched off or only a function is no evidence", (
   assert.equal(judge({ gate: "x", measured: { source: "docs/none.md", value: "2", atLeast: "1", what: "" } }, root).met, false);
 });
 
+test("Rust examples in comments and strings cannot open a stage or its dependents", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "consilium rust gates "));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = "safety.rs";
+  const gate = { gate: "proof", tests: [[file, "proof"]] };
+  const declaration = "#[test]\nfn proof() { assert!(safe()); }";
+  for (const example of [
+    "/* outer /* nested */\n" + declaration + "\n*/",
+    'const SAMPLE: &str = r##"\n' + declaration + '\n"##;',
+    'const SAMPLE: &str = "\n' + declaration + '\n";',
+  ]) {
+    writeFileSync(join(dir, file), example);
+    const result = stages({ 2: { gates: [gate] }, 4: { needs: ["2"], gates: [gate] } }, dir);
+    assert.equal(result.get("2").open, false, example);
+    assert.deepEqual(result.get("4").closed, ["2"]);
+    assert.ok(hasTest(example + "\n" + declaration, file, "proof"));
+  }
+});
+
+test("Rust test attributes survive comments and blank lines without losing ignore", () => {
+  const proof = (source) => hasTest(source.replaceAll("\n", "\r\n"), "case.rs", "proof");
+  assert.equal(proof('#[ignore = "needs hardware"]\n\n#[test]\nfn proof() {}'), false);
+  assert.equal(proof("#[ignore] // later\n/* reason */\n#[test]\nfn proof() {}"), false);
+  assert.equal(proof('#[ignore =\n "later"]\n#[test]\nfn proof() {}'), false);
+  assert.equal(proof("#[test] #[ignore]\nfn proof() {}"), false);
+  assert.equal(proof('#[doc = "#[test]"]\nfn proof() {}'), false);
+  assert.equal(proof("#[test] // #[ignore]\n/* explanation */\n\nfn proof() {}"), true);
+  assert.equal(proof('#[tokio::test(flavor = "current_thread")]\n// reason\nasync fn proof() {}'), true);
+  assert.equal(proof("#[test]\nfn other() {}\nfn proof() {}"), false);
+  assert.equal(proof("#[test]\nfn proof() {}\n/* unclosed"), false);
+});
+
 test("disabled and empty stages cannot open or satisfy a dependency", () => {
   const good = gates["2"].gates[0];
   for (const stage of [{}, { gates: [] }, { gates: [{ tests: [] }] }, { disabled: true, gates: [good] },

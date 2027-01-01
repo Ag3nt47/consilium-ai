@@ -29,7 +29,21 @@ prompt rates. The saved comparison remains 5.242639 against 5.737860 generation 
 per second. The checker reads the
 report locally and does not run inference or establish that a hardware trial took place.
 
-Rust entries show declarations only. CI runs the Rust tests. This command does not run installed apps, benchmark computers or simulate a cable outage.
+## Rust evidence for Document 1, Phase 27
+
+The inventory in `scripts/deployment-gates.mjs` uses the source outline reader to
+exclude comments and string literals. A direct `#[ignore]` still disqualifies a
+test when comments or blank lines separate its attributes. CI must establish
+which tests compile and pass on each platform. The inventory does not expand
+macros or evaluate conditional compilation.
+
+Codex reproduced false positives on `61d59c6` and added two regression tests in
+`tests/deployment-gates.test.mjs`. They cover nested comments, ordinary and raw
+strings, ignored tests and the effect on dependent stages. On Linux with Node
+24.24.0, all ten gate tests passed. `--run` found 14 Rust declarations and ran
+all five named Node tests successfully. No installed app or hardware trial ran.
+
+## Stage status
 
 **Stage 2 (safety)** is open. **Stage 3 (skills)** waits for a run of the skills in an installed app on all three systems. **Stage 4 (several computers as one mesh)** is closed. Its hardware gates still need evidence.
 

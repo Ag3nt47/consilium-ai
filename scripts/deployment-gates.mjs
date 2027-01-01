@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { blank, textLanguage } from "./text-outline.mjs";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const read = (root, file) => (existsSync(resolve(root, file)) ? readFileSync(resolve(root, file), "utf8") : null);
@@ -32,10 +33,24 @@ function nodeTestLine(text, name) {
 export function hasTest(text, file, name) {
   if (text === null || !name?.trim()) return false;
   if (!file.endsWith(".rs")) return nodeTestLine(text, name) !== null;
-  const found = new RegExp(`((?:^[ \\t]*(?:#\\[.*\\]|//.*)\\r?\\n)+)[ \\t]*(?:async )?fn ${plain(name)}\\(`, "m").exec(text);
-  if (!found) return false;
-  const attributes = found[1].replace(/^[ \t]*\/\/.*$/gm, "");
-  return /#\[(?:tokio::)?test\b/.test(attributes) && !/#\[ignore\b/.test(attributes);
+  // Use the outline reader so examples in Rust strings and nested comments
+  // cannot supply a test. Blank lines do not detach an ignore attribute.
+  const { code, faults } = blank(text, textLanguage(file));
+  if (faults.length) return false;
+  const declaration = new RegExp(`^(?:async\\s+)?fn\\s+${plain(name)}\\s*\\(`);
+  let test = false, ignored = false;
+  // Read each leading attribute (even across lines), then the rest of the
+  // line. Any intervening item consumes the attributes before it.
+  for (const [line, attribute] of code.matchAll(/#\s*\[([^\]]*)\]|\S.*/g)) {
+    if (attribute !== undefined) {
+      test ||= /^(?:tokio::)?test(?:\s*\(.*\))?$/s.test(attribute.trim());
+      ignored ||= /^\s*ignore\b/.test(attribute);
+      continue;
+    }
+    if (test && !ignored && declaration.test(line)) return true;
+    test = ignored = false;
+  }
+  return false;
 }
 
 const disabled = (item) => item.disabled || item.enabled === false;
