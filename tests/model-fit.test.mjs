@@ -4,11 +4,47 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ggufShardError, modelFit, splitHeadroomText } from "../src/model-fit.mjs";
+import { ggufShardError, modelFit, ollamaPrecisionFit, splitHeadroomText } from "../src/model-fit.mjs";
 
 function customFit(devices, weights) {
   return modelFit(devices, 4, 2, weights).find(({ name }) => name === "Custom model").fit;
 }
+
+test("selected Ollama metadata compares installed bytes with independent precision estimates", () => {
+  const devices = [{ name: "Host", memory: 8 }];
+  const model = { size: 5 * 2 ** 30, details: { parameter_size: "7.61B", quantization_level: "Q4_K_M" } };
+  const { parameters, rows } = ollamaPrecisionFit(model, devices, 2);
+  assert.equal(parameters, "7.61B");
+  assert.deepEqual(rows[0], { name: "Installed (Q4_K_M)", weights: 5, fit: "One device: Host" });
+  assert.deepEqual(rows.slice(1).map(({ weights }) => weights), [7.61e9 * 0.5 * 1.15, 7.61e9 * 1.15, 7.61e9 * 2].map((b) => b / 2 ** 30));
+  assert.equal(rows[1].fit, "One device: Host");
+  assert.match(rows[2].fit, /^Needs /);
+  assert.match(rows[3].fit, /^Needs /);
+  assert.equal(modelFit(devices, 8, 2, 5).at(-1).weights, 5);
+});
+
+test("precision comparison keeps split distribution and reserve, including exhausted peers", () => {
+  const devices = [{ name: "Host", memory: 8 }, { name: "Peer", memory: 4 }];
+  const model = { size: 4 * 2 ** 30, details: { parameter_size: " 600 m ", quantization_level: "unknown\nlabel" } };
+  const { rows, parameters } = ollamaPrecisionFit(model, devices, 2, true, "capacity");
+  assert.equal(parameters, "600M");
+  assert.equal(rows[0].name, "Installed");
+  assert.deepEqual(rows[0].allocation, [{ name: "Host", allocated: 3 }, { name: "Peer", allocated: 1 }]);
+  assert.deepEqual(rows[0].splitHeadroom, [{ name: "Peer", remainingGiB: 1 }, { name: "Host", remainingGiB: 3 }]);
+  assert.equal(rows[3].weights, 600e6 * 2 / 2 ** 30);
+  assert.equal(ollamaPrecisionFit(model, devices, 4, true).rows[0].fit, "Split needs two devices with weight capacity. One device: Host");
+});
+
+test("no precision comparison from missing or ambiguous counts, model names, or invalid sizes", () => {
+  const model = { size: 1000, name: "qwen:7b" };
+  assert.equal(ollamaPrecisionFit(model, [], 0), undefined);
+  for (const parameter_size of ["", "0B", "8x7B", "3B-instruct", "4", "1e6M", "9".repeat(32) + "B", null]) {
+    assert.equal(ollamaPrecisionFit({ ...model, details: { parameter_size } }, [], 0), undefined);
+  }
+  for (const size of [0, -1, NaN, Infinity, 3.2, 2 ** 53]) {
+    assert.equal(ollamaPrecisionFit({ size, details: { parameter_size: "4B" } }, [], 0), undefined);
+  }
+});
 
 test("split estimate reserves runtime memory on each device", () => {
   const windows = { name: "Windows", memory: 10 };

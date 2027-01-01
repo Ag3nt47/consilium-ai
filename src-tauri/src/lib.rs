@@ -2243,6 +2243,12 @@ async fn power_on_local(state: &AppState, id: &str, force: bool, keep_others: bo
     result
 }
 
+/// A private, human-requested diagnosis. No conversation note or council directive.
+#[tauri::command]
+async fn local_model_check(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    local_health::check_on_demand(&id, &state.engine.data).await
+}
+
 /// Turns a local model on: frees memory if needed, starts its server and waits for it.
 /// Each step is posted as a Consilium note in `conversation`.
 #[tauri::command]
@@ -4605,6 +4611,7 @@ pub fn run() {
             azure_speech::azure_speech_region,
             azure_speech::set_azure_speech,
             azure_speech::synthesize_azure_speech,
+            local_model_check,
             local_power_on,
             local_power_off,
             local_power_all_on,

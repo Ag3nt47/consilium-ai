@@ -14,7 +14,15 @@ elif [[ "$target" == *://* ]]; then
   echo "page-check opens this project's own pages only: a file here, or an address that starts with http://localhost"
   exit 2
 elif [ -f "$target" ]; then
-  url="file://$(cd "$(dirname "$target")" && pwd)/$(basename "$target")"
+  # Keep URL delimiters in a file name from selecting another page.
+  case "$target" in
+    /*) url="file://$target" ;;
+    *) url="file://$PWD/$target" ;;
+  esac
+  url=${url//%/%25}
+  url=${url//\#/%23}
+  url=${url//\?/%3F}
+  url=${url//\\/%5C}
   url=${url// /%20}
 else
   echo "No such file: $target"
@@ -36,7 +44,7 @@ if [ -z "$browser" ] || [ ! -x "$browser" ]; then
   echo "Check the page another way, or ask the human with a REQUEST: line to install one."
   exit 2
 fi
-work=$(mktemp -d 2>/dev/null || mktemp -d -t page-check)
+work=$(mktemp -d 2>/dev/null || mktemp -d -t page-check) || { echo "Could not prepare a temporary browser profile."; exit 2; }
 trap 'rm -rf "$work"' EXIT # its own temporary folder
 args=(--headless --disable-gpu --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-component-update --disable-sync --no-pings --user-data-dir="$work/profile" --virtual-time-budget=5000 --enable-logging=stderr --v=0)
 if [ "$(id -u)" = "0" ]; then args+=(--no-sandbox); fi
@@ -56,7 +64,11 @@ if grep -qE 'ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABL
   echo "Nothing answered at $target. Is the project's server running, and on that port?"
   exit 2
 fi
-if [ ! -s "$work/dom.html" ]; then
+if ! wait "$pid"; then
+  echo "The browser failed while checking $target."
+  exit 2
+fi
+if ! grep -Eiq '<html[[:space:]>]' "$work/dom.html"; then
   echo "The browser gave no page for $target."
   grep -v '^$' "$work/log.txt" | tail -n 2 | cut -c1-200
   exit 2

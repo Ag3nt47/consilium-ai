@@ -47,7 +47,7 @@ const MOST_PROJECT_CHECKS: usize = 6;
 /// One check: what it is called in notes, and what runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
-    /// "cheats" and "files" (Consilium's own), "types", "lint", "tests" or "project" (from the
+    /// "cheats" and "files" (Consilium's own), "types", "lint", "tests", "page" or "project" (from the
     /// project's own list).
     pub kind: &'static str,
     /// The command as a person would type it; for `cheat-check`, its name.
@@ -97,6 +97,48 @@ pub fn known(workspace: &Path, os: &str, library: &Path) -> String {
     format!("\nThis project's own checks, as Consilium found them: {}. Run the ones your change touches before you say it is done.\n", checks.join(", "))
 }
 
+const PAGE: &str = "page-check";
+
+/// The project supplies one relative HTML filename, never shell text or a URL.
+/// The bundled tool lives outside the project and may be installed under a path with spaces.
+fn page_command(line: &str, os: &str, library: &Path) -> Check {
+    let target = line[PAGE.len()..].trim();
+    let valid = target.len() <= 400
+        && target.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_.- ".contains(&b))
+        && target.split('/').all(|part| !part.is_empty() && !part.starts_with(['.', '-', ' ']) && !part.ends_with(['.', ' ']))
+        && target.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
+    if !valid {
+        return Check { kind: "page-invalid", shown: PAGE.into(), command: "exit 2".into(), limit: QUICK };
+    }
+    let windows = os == "windows";
+    let script = library.join("tools").join(if windows { "page-check.ps1" } else { "page-check.sh" });
+    let script = script.to_string_lossy();
+    let command = if windows {
+        format!("& '{}' '{}'", script.replace('/', "\\").replace('\'', "''"), target)
+    } else {
+        format!("bash '{}' '{}'", script.replace('\'', "'\\''"), target)
+    };
+    Check { kind: "page", shown: format!("{PAGE} {target}"), command, limit: QUICK }
+}
+
+// A browser error can leave a partial HTML dump. The bundled tool issues its
+// verdict after inspecting the page, never from a line copied out of the page.
+fn page_passed(code: Option<i32>, output: &str) -> bool {
+    code == Some(0) && output.trim_end().lines().next_back() == Some("RESULT: OK")
+}
+
+/// Run after any preceding build command, and check every component again here.
+fn plain_page(workspace: &Path, shown: &str) -> bool {
+    let Some(name) = shown.strip_prefix("page-check ") else { return false };
+    let Ok(mut path) = workspace.canonicalize() else { return false };
+    let mut parts = name.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        if crate::chat_workspace::plain(&path, parts.peek().is_some()).is_err() { return false; }
+    }
+    true
+}
+
 /// The checks for the project in `workspace`, cheapest first. `library` is the skill library,
 /// which holds `cheat-check`. Empty when nothing here is known to check.
 pub fn plan(workspace: &Path, os: &str, library: &Path) -> Vec<Check> {
@@ -116,7 +158,13 @@ pub fn plan(workspace: &Path, os: &str, library: &Path) -> Vec<Check> {
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with('#') && runcmd::risky(line).is_none())
             .take(MOST_PROJECT_CHECKS)
-            .map(|line| Check::new("project", line, TESTS))
+            .map(|line| {
+                if line.split_whitespace().next() == Some(PAGE) {
+                    page_command(line, os, library)
+                } else {
+                    Check::new("project", line, TESTS)
+                }
+            })
             .collect();
         if !own.is_empty() {
             checks.extend(own);
@@ -269,6 +317,10 @@ pub async fn run(
     let (mut ran, mut skipped) = (Vec::new(), Vec::new());
     for check in checks {
         before(check);
+        if check.kind == "page-invalid" || (check.kind == "page" && !plain_page(workspace, &check.shown)) {
+            return Ok(Verdict::Failed { check: check.shown.clone(),
+                evidence: "Use page-check with one regular project HTML file, for example page-check site/index.html. Check the build output and avoid links or shell syntax.".into() });
+        }
         if check.kind == "files" {
             match read_files(workspace, before_work, os).await {
                 Some(faults) if faults.is_empty() => ran.push(check.shown.clone()),
@@ -293,9 +345,13 @@ pub async fn run(
         };
         if outcome.timed_out {
             skipped.push(format!("`{}` ({NOT_FINISHED} {} minutes)", check.shown, check.limit.as_secs() / 60));
+        } else if check.kind == "page" && outcome.code == Some(0) && !page_passed(outcome.code, &outcome.output) {
+            return Ok(Verdict::Failed { check: check.shown.clone(), evidence: "The page checker returned no final verdict. Check the browser and the installed page-check tool.".into() });
         } else if outcome.code == Some(0) {
             ran.push(check.shown.clone());
-        } else if program_missing(outcome.code, &outcome.output) {
+        } else if check.kind == "page" && outcome.code == Some(2) {
+            skipped.push(format!("`{}` (page could not be checked)", check.shown));
+        } else if (check.kind != "page" || outcome.code == Some(127)) && program_missing(outcome.code, &outcome.output) {
             skipped.push(format!("`{}` (its program is not installed)", check.shown));
         } else if check.kind == "cheats" && outcome.code != Some(1) {
             // Exit 2: not a Git project, or nothing to compare with.
@@ -303,7 +359,7 @@ pub async fn run(
         } else {
             let evidence = evidence(&outcome.output);
             // The model is answerable for what its change broke, not for what was broken already.
-            if let Some(base) = before_work.filter(|_| check.kind != "cheats") {
+            if let Some(base) = before_work.filter(|_| !matches!(check.kind, "cheats" | "page")) {
                 if failed_before(check, workspace, base, scratch, os, stop, &evidence).await? {
                     skipped.push(format!("`{}` ({ALREADY_FAILING})", check.shown));
                     continue;
@@ -311,6 +367,11 @@ pub async fn run(
             }
             return Ok(Verdict::Failed { check: check.shown.clone(), evidence });
         }
+    }
+    if checks.iter().any(|check| check.kind == "page")
+        && !ran.iter().any(|name| !is_consiliums_own(name)) {
+        // File and cheat checks alone cannot certify the requested page.
+        return Ok(Verdict::Nothing);
     }
     if ran.is_empty() && !skipped.iter().any(|skipped| skipped.contains(ALREADY_FAILING)) {
         return Ok(Verdict::Nothing);
@@ -359,6 +420,8 @@ fn passed_already(state: &State) -> Option<(Vec<String>, Vec<String>)> {
 
 /// None where it cannot be told (no Git, no commit yet); then the checks simply run.
 async fn state_of(checks: &[Check], workspace: &Path, before_work: Option<&str>) -> Option<State> {
+    // A page can change with external assets, its browser or ignored build output.
+    if checks.iter().any(|c| matches!(c.kind, "page" | "page-invalid")) { return None; }
     let base = before_work.filter(|_| has(workspace, ".git"))?;
     let commits = git(workspace, &["rev-parse", "HEAD", &format!("{base}^{{commit}}")], GIT_QUICK).await.ok()?;
     let folder = workspace.to_path_buf();
@@ -679,6 +742,56 @@ mod tests {
 
     fn shown(checks: &[Check]) -> Vec<(&'static str, String)> {
         checks.iter().map(|check| (check.kind, check.shown.clone())).collect()
+    }
+
+    #[test]
+    fn a_browser_failure_or_missing_verdict_cannot_count_as_a_page_pass() {
+        assert!(page_passed(Some(0), "Advice\r\nRESULT: OK\r\n"));
+        for code in [Some(1), Some(2), None] {
+            assert!(!page_passed(code, "RESULT: OK"));
+        }
+        for output in ["", "RESULT: OK\nfailed", "Title: RESULT: OK", "RESULT: PROBLEMS (1)"] {
+            assert!(!page_passed(Some(0), output));
+        }
+    }
+
+    #[test]
+    fn a_page_check_uses_the_shipped_tool_and_only_an_explicit_html_file() {
+        let folder = scratch("page");
+        let library = folder.join("Lee's tools");
+        std::fs::create_dir_all(folder.join(".consilium")).unwrap();
+        std::fs::write(folder.join(PROJECT_CHECKS), "make site\npage-check site/My Page.html\n").unwrap();
+        for os in ["linux", "macos", "windows"] {
+            let checks = plan(&folder, os, &library);
+            assert_eq!(checks.len(), 2);
+            let page = &checks[1];
+            assert_eq!(page.kind, "page");
+            assert_eq!(page.shown, "page-check site/My Page.html");
+            assert!(page.command.ends_with("' 'site/My Page.html'"));
+            assert!(page.command.contains(if os == "windows" { "page-check.ps1" } else { "page-check.sh" }));
+            assert!(page.command.contains(if os == "windows" { "Lee''s tools" } else { "Lee'\\''s tools" }));
+            assert!(!plain_page(&folder, &page.shown));
+        }
+        std::fs::create_dir(folder.join("site")).unwrap();
+        std::fs::write(folder.join("site/My Page.html"), "ok").unwrap();
+        assert!(plain_page(&folder, "page-check site/My Page.html"));
+        // Check the actual package link used by a temporary worktree, including
+        // junctions on Windows. Neither that folder nor its targets are local HTML.
+        let repo = scratch("page-source");
+        std::fs::create_dir(repo.join("node_modules")).unwrap();
+        std::fs::write(repo.join("node_modules/test.html"), "other project").unwrap();
+        crate::worktree::link_packages(&repo, &folder);
+        assert!(folder.join("node_modules/test.html").is_file());
+        assert!(!plain_page(&folder, "page-check node_modules/test.html"));
+        crate::worktree::unlink_packages(&folder).unwrap();
+        std::fs::remove_dir_all(repo).unwrap();
+        for bad in ["", "../note.html", "/tmp/f.html", "a/.git/f.html", "file:note.html", "https://host/index.html",
+                    "note.html;echo x.html", "a.html && id", "x$(cmd).html", "file.txt", "my*file.html"] {
+            let check = page_command(&format!("page-check {bad}"), "linux", &library);
+            assert_eq!(check.kind, "page-invalid", "{bad}");
+            assert_eq!(check.shown, PAGE);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

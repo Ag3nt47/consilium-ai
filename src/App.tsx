@@ -82,6 +82,7 @@ import {
   type ReconnectSyncStatus,
   type OfflineUpdateStatus,
 } from "./api";
+import { LocalCheck } from "./LocalCheck";
 import { LocalPowerButton, LocalPowerDivider, isLocalOffline, orderLocalAis } from "./localpower";
 import { councilGroups, switchBladeLocalModels } from "./council-groups.mjs";
 import { ArchivedLocals, useModelStorage } from "./ModelStorage";
@@ -1976,6 +1977,8 @@ function AgentDot({
   const card = useRef<HTMLDivElement>(null);
   const state = agentState(agent);
   const localOffline = isLocalOffline(agent);
+  const [showCheck, setShowCheck] = useState(false);
+  const canCheck = IN_APP && agent.local_model && agent.local_power;
   const exhausted = isExhausted(agent);
   const dotClass = isFrozen
     ? "dot-frozen"
@@ -2020,7 +2023,19 @@ function AgentDot({
             <span className="visually-hidden">{localPriority.favorite ? "Favorite. " : ""}Backup position {localPriority.position}. </span>
           </span>
         )}
-        {controls ? <CouncilControlTree name={agent.name} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>{controls}</CouncilControlTree> : agent.name}
+        {controls ? <CouncilControlTree name={agent.name} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>
+          {controls}
+          {canCheck && (
+            <button type="button" className="council-control-action" aria-haspopup="dialog" onClick={() => setShowCheck(true)}>
+              <span className="council-control-icon" aria-hidden="true">✓</span>
+              <span className="council-control-text"><b>Check local AI</b><small>Server, model and memory</small></span>
+            </button>
+          )}
+        </CouncilControlTree> : agent.name}
+        {canCheck && showCheck && <LocalCheck agent={agent} close={() => {
+          setShowCheck(false);
+          card.current?.querySelector<HTMLButtonElement>(".council-name-trigger")?.focus();
+        }} />}
         <TransferMark state={transfer} />
         {exhausted && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">

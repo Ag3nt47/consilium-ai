@@ -480,6 +480,31 @@ fn local_entry(id: &str) -> Result<CustomAi, String> {
     }
 }
 
+/// Only the configured model on this computer can receive the short readiness probe.
+/// Keep a switched-off model off even if its server also serves another AI.
+pub(crate) async fn check_on_demand(id: &str, data: &Path) -> Result<String, String> {
+    let entry = local_entry(id)?;
+    if crate::localpower::loopback_port(&entry.base_url).is_none() {
+        return Err("This check is only available for a model server on this computer.".into());
+    }
+    let on = crate::localpower::state(id) == Some("on");
+    Ok(manual_report(&entry, data, on).await)
+}
+
+async fn manual_report(entry: &CustomAi, data: &Path, on: bool) -> String {
+    let busy = answering(&[], &entry.id);
+    let ask = on && !busy;
+    let _asking = ask.then(|| crate::auto_power::global().busy(&entry.id));
+    let mut found = examine(entry, data, ask).await;
+    found.at_work = busy;
+    let report = found.report(std::env::consts::OS);
+    if on || busy {
+        report
+    } else {
+        format!("This AI is off or still starting. The test question was skipped.\n{report}")
+    }
+}
+
 /// What `cleanup` freed and what it found, as a note.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cleaned {
@@ -966,6 +991,23 @@ mod tests {
         let down = examine(&entry(closed.clone(), "qwen2.5-coder:7b"), &data, true).await;
         assert!(!down.server_answers && down.model_installed.is_none() && down.test.is_none());
         assert!(down.report("linux").contains(&format!("1. Nothing answers at {closed}. Write `LOCAL_AI: start @qwen`")));
+    }
+
+    #[tokio::test]
+    async fn human_checks_only_ask_models_that_are_on_and_idle() {
+        let base = server(r#"{"data":[{"id":"tiny"}]}"#, ("200 OK", r#"{"choices":[{"message":{"content":"ready"}}]}"#)).await;
+        let mut model = entry(base, "tiny");
+        model.id = "manual-health-test".into();
+        let data = std::env::temp_dir();
+        let off = manual_report(&model, &data, false).await;
+        assert!(off.contains("off or still starting") && off.contains("Test question: not asked"), "{off}");
+        let answering = crate::auto_power::global().busy(&model.id);
+        let busy = manual_report(&model, &data, true).await;
+        assert!(busy.contains("Test question: not asked, because it is answering"), "{busy}");
+        drop(answering);
+        let ready = manual_report(&model, &data, true).await;
+        assert!(ready.contains("Test question: answered"), "{ready}");
+        assert!(!crate::auto_power::global().is_busy(&model.id));
     }
 
     #[test]

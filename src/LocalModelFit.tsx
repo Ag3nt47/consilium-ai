@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type LocalModelConfig, type OllamaModel } from "./api";
 
-import { equalSplitMemoryGiB, gib, ggufShardError, modelFit, splitHeadroomText, weightBudgets } from "./model-fit.mjs";
+import { equalSplitMemoryGiB, gib, ggufShardError, modelFit, ollamaPrecisionFit, splitHeadroomText, weightBudgets } from "./model-fit.mjs";
 import { compatibleModelHosts, planWholeModelPlacement, type ModelHostCapacity } from "./model-placement.mjs";
 
 type Device = {
@@ -34,7 +34,7 @@ export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, 
   const [preferSplit, setPreferSplit] = useState(false);
   const [distribution, setDistribution] = useState<"balanced" | "capacity">("balanced");
   const [customWeights, setCustomWeights] = useState("");
-  const [customModelName, setCustomModelName] = useState("");
+  const [selectedOllama, setSelectedOllama] = useState<OllamaModel | null>(null);
   const [fileMessage, setFileMessage] = useState("");
   const [scanning, setScanning] = useState(false);
   const [scanStatus, setScanStatus] = useState("");
@@ -78,7 +78,9 @@ export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, 
   const budgets = [{ name: hostName, memory: host }, ...devices.filter((device) => included.has(device))
     .map(({ name, memory }) => ({ name: name.trim(), memory }))];
   const models = modelFit(budgets, bits, overhead, customWeights, preferSplit, distribution).map((model) =>
-    customModelName && model.name === "Custom model" ? { ...model, name: customModelName } : model);
+    selectedOllama && model.name === "Custom model" ? { ...model, name: selectedOllama.name } : model);
+  // Hypothetical variants are for comparison only, never for split plan export.
+  const comparison = selectedOllama && ollamaPrecisionFit(selectedOllama, budgets, overhead, preferSplit, distribution);
   const splits = models.flatMap(({ name, weights, allocation, splitHeadroom }) => allocation && allocation.length >= 2
     ? [{ name, weights, allocation, splitHeadroom }] : []);
   const exportableSplits = splits.filter(({ allocation }) => allocation.every(({ name }) => !name.includes("=")));
@@ -435,7 +437,7 @@ export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, 
               const model = ollamaModels.find(({ name }) => name === event.target.value);
               if (!model) return;
               setCustomWeights(String(model.size / 2 ** 30));
-              setCustomModelName(model.name);
+              setSelectedOllama(model);
               setFileMessage(`Estimated from the installed size of ${model.name}.`);
             }}>
               <option value="">Choose a model</option>
@@ -449,7 +451,7 @@ export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, 
           Custom model weight file size (GiB)
           <input type="number" min="0" step="any" value={customWeights} onChange={(e) => {
             setCustomWeights(e.target.value);
-            setCustomModelName("");
+            setSelectedOllama(null);
             setFileMessage("");
           }} />
         </label>
@@ -469,12 +471,35 @@ export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, 
               return;
             }
             setCustomWeights(String(files.reduce((total, file) => total + file.size, 0) / 2 ** 30));
-            setCustomModelName("");
+            setSelectedOllama(null);
             setFileMessage(`Estimated from ${files.length} GGUF ${files.length === 1 ? "file" : "files"}.`);
           }} />
         </label>
         {fileMessage && <p className="muted small" role="status">{fileMessage}</p>}
       </div>
+      {selectedOllama && (comparison ? (
+        <details>
+          <summary>Compare weight precision for {selectedOllama.name} ({comparison.parameters} parameters)</summary>
+          <p className="muted small">
+            The installed row uses the size Ollama reported at selection. Other rows estimate weight sizes from the parameter count,
+            with 15% packing overhead at 4 and 8 bits. They use the same runtime allowance and split settings.
+            Actual formats and memory use vary.
+          </p>
+          <table className="usage-table" aria-label="Weight precision comparison">
+            <thead><tr><th scope="col">Format</th><th scope="col">Weights</th><th scope="col">Memory estimate</th></tr></thead>
+            <tbody>
+              {comparison.rows.map(({ name, weights, fit, splitHeadroom }) => (
+                <tr key={name}>
+                  <th scope="row">{name}</th><td>{weights < 0.1 ? "<0.1 GiB" : gib(weights)}</td>
+                  <td>{fit}{splitHeadroom && <div className="small">{splitHeadroomText(splitHeadroom)}</div>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </details>
+      ) : (
+        <p className="muted small">Ollama did not report a usable parameter count. Only the installed size is available for this model.</p>
+      ))}
       <p className="muted">Combined capacity for model weights after runtime allowance: {gib(totalCapacity)}.</p>
       <ul>
         {capacities.map(({ name, capacity }, index) => (

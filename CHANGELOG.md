@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.15
+
+- Choose **Check local AI** in a council member's menu for a private readiness report. Busy or powered-off models skip the test question.
+- Compare a selected Ollama model with estimated 4-, 8- and 16-bit weight sizes. Fix context detection when a loaded model has only a model field or its registry includes a port.
+- Add [page-check](docs/WORK_CHECKS.md) to a project's checks for a specific HTML file. A browser that exits unsuccessfully cannot report a pass.
+- Keep command and material controls visible when the workspace narrows the chat.
+
 ## 0.6.14
 
 - [Signal launch requests](docs/MESSAGING_BRIDGE.md) wait for a one-time decision on the desktop. A request expires after 90 seconds. A physical phone trial remains open.
