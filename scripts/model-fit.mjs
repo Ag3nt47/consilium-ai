@@ -102,14 +102,18 @@ try {
     }
     const installed = values.ollama === undefined ? null : installedModel(values.ollama);
     const files = new Set();
+    const fileIds = new Set();
     let modelBytes = 0;
     for (const entry of values.gguf) {
       const path = realpathSync(entry);
-      const stat = statSync(path);
-      if (!/\.gguf$/i.test(path) || !stat.isFile() || stat.size === 0) throw new Error("--gguf requires a nonempty GGUF file.");
-      if (files.has(path)) throw new Error("List each GGUF shard only once.");
+      const stat = statSync(path, { bigint: true });
+      if (!/\.gguf$/i.test(path) || !stat.isFile() || stat.size === 0n) throw new Error("--gguf requires a nonempty GGUF file.");
+      // Hard links keep distinct real paths. Use exact file IDs when available.
+      const id = stat.ino === 0n ? null : `${stat.dev}:${stat.ino}`;
+      if (files.has(path) || fileIds.has(id)) throw new Error("List each GGUF shard only once.");
+      if (id !== null) fileIds.add(id);
       files.add(path);
-      modelBytes += stat.size;
+      modelBytes += Number(stat.size);
     }
     const shardError = ggufShardError([...files].map((file) => basename(file)));
     if (shardError) throw new Error(shardError);
