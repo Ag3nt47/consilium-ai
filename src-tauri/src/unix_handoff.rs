@@ -543,7 +543,6 @@ fn wait_for_exit_with_generation(
 // A stalled desktop can exit while its profile lock is still observable. Only
 // wait after confirming the original process has gone. The launch path checks
 // ownership again and the new GUI must still acquire its own lifetime lock.
-#[cfg(target_os = "linux")]
 fn wait_for_stalled_profile(
     limit: Duration,
     mut profile_free: impl FnMut() -> Result<bool, String>,
@@ -799,7 +798,6 @@ fn enter_with_limits<T>(
             e
         }
     })?;
-    #[cfg(target_os = "linux")]
     if request.stalled && kind == "restart" {
         wait_for_stalled_profile(
             Duration::from_secs(2),
@@ -908,7 +906,6 @@ mod tests {
         uuid::Uuid::new_v4().simple().to_string()
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn stalled_restart_observes_release_without_taking_a_live_profile() {
         use crate::profile_instance::{Acquisition, ProfileInstance};
@@ -940,7 +937,6 @@ mod tests {
         assert!(probe().unwrap());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn stalled_restart_stops_on_cancellation_or_an_unknown_owner() {
         let result = wait_for_stalled_profile(Duration::ZERO, || panic!("cancelled"), || true);

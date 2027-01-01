@@ -70,10 +70,10 @@ Release the lock after the guard attempts recovery. Check message order and coun
 
 ## Candidate verification and limits
 
-[The Linux helper](../src-tauri/src/unix_handoff.rs) waits up to two seconds for a busy profile
+[The shared Linux and macOS helper](../src-tauri/src/unix_handoff.rs) waits up to two seconds for a busy profile
 after it confirms the previous process exited on a watchdog restart. This applies to other
 watchdog stalls too. It checks cancellation, stops on probe errors and keeps the final ownership
-check. Manual restarts and updates retain their existing path.
+check. Manual restarts, updates and the Windows helper retain their existing paths.
 
 In an isolated Linux harness a controlled child exited while a real profile lock stayed held
 for 300 ms. The handoff on `6b89a5a` returned early. The patched handoff waited and passed.
