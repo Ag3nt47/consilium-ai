@@ -57,3 +57,59 @@ In a separate CPU trial with Qwen2.5-Coder 0.5B Instruct Q4_K_M, a two-task answ
 Ten independent local generations used the CPU runtime, temperature zero and a 64-token output limit. Six prompts asked for exact copies. Four asked for task reports. The model missed one instruction in each group. The tests replayed outputs through the production Rust task parser, focus counter and quotation filter with synthetic conversation records and simulated command receipts. No generated command ran. The trial did not exercise installed desktop dispatch or a live board.
 
 The quotation filter recognizes explicit requests to leave the board unchanged, literal-copy instructions and short numbered claim requests. It does not infer every possible statement of intent.
+
+## Packaged Linux desktop trial
+
+The Linux x86-64 0.6.22 app displayed and saved three answers in a disposable
+chat. The first was just `11`, with a separate notice that Consilium left out
+a command. A refusal on the next request led to one retry without the schema.
+The following question went straight to plain text.
+
+| Human event | Provider requests in order | Saved events |
+|---|---|---|
+| 5 · Number only | 1 · strict schema, replayed arithmetic object | 6 read, 7 omission notice, 8 answer `11` |
+| 13 · Test refusal | 2 · strict schema, HTTP 400, then 3 · plain | 14 read, 15 answer `The retry worked.` |
+| 16 · Check the next request | 4 · plain | 17 read, 18 answer `The next reply is plain.` |
+
+The test used the executable extracted from the Debian package (SHA-256 of the
+executable `4700e2a2b81e2bff6c156e653b76bec48d8a85510e08929818ec661e49629e98`)
+on an isolated Xvfb display. The webview stopped during the trial. After the
+first answer the app was relaunched with the same profile, and the first answer
+and notice were visible in history. The refusal and both plain requests were
+in one uninterrupted app session. Both final answers were visible. Other startup
+attempts also ended early on this host. This trial does not establish stability.
+
+### Repeat the desktop check
+
+Use a fresh project and disposable profile. Configure only a local chat-only
+AI named Qwen with ID `qwen` and model ID `qwen2.5-coder-0.5b-instruct`. Use
+a scripted OpenAI-compatible HTTP endpoint on loopback, with no credentials.
+Enable local focus and fixed replies. Disable the super harness, streaming,
+automatic approval, automatic continuation and backup. Answer the startup
+rule-book quiz separately and exclude it from the trace. The stub did not pass
+that quiz. Use the normal composer to send these prompts in order.
+
+1. “What is 4 plus 7? Only answer with the number. No command or task changes.”
+   Return `{"answer":"11","beyond":"","command":"4 + 7","tasks":[]}` as the
+   assistant's message content. Check the omission notice and answer in chat.
+2. “Please confirm that the retry worked.” Respond with HTTP 400 and the error
+   message `response_format json_schema is unsupported`. Return `The retry worked.`
+   as the assistant content on retry.
+3. “Please confirm the next reply is plain.” Return `The next reply is plain.`
+   Check both plain answers in chat. Keep the app running between steps 2 and 3.
+
+Log one JSON object per chat request. Record the ordinal `n` starting at 1,
+`model`, `stream` (false when absent), `shape` (the response format type or
+null), and the schema's `strict` flag and `required` field list when present.
+Keep private journals local. Run the [read-only checker](../scripts/check-installed-shaped-replies.mjs)
+with the two newline-terminated files.
+
+```sh
+node scripts/check-installed-shaped-replies.mjs "$journal" "$trace"
+```
+
+The checker verified four requests and answer events 8, 15 and 18. Startup
+records can change these numbers. It checks request metadata, message text,
+receipts and reply triggers. The HTTP status and visible results require
+separate observation. This was a scripted replay of the earlier model output.
+Live Ollama and LM Studio, newer packages and other platforms remain open.
