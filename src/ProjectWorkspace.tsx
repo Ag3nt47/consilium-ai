@@ -533,9 +533,15 @@ function PaneCard({
   const maximized = layout.maximized === pane.path;
   const target = workspaceTarget(pane.path);
   const label = pane.title || workspacePaneLabel(pane.path);
-  const [sharing, setSharing] = useState(false);
+  const [transferring, setTransferring] = useState(false);
   const [shareNotice, setShareNotice] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [openedHere, setOpenedHere] = useState<string | null>(null);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const resolve = useCallback((requested: string, resolved: string) => {
     update((current) => resolveWorkspacePane(current, requested, resolved));
   }, [update]);
@@ -563,6 +569,20 @@ function PaneCard({
       setShareNotice(String(reason));
     } finally {
       setExporting(false);
+    }
+  };
+  const copyLinked = async (from: string) => {
+    setTransferring(true);
+    setShareNotice(null);
+    try {
+      const path = await api.projectWorkspaceCopyLinked(conversation, pane.path, from);
+      if (!mounted.current) return;
+      setOpenedHere(path);
+      update((current) => openWorkspacePane(current, path, "human"));
+    } catch (reason) {
+      if (mounted.current) setShareNotice(String(reason));
+    } finally {
+      if (mounted.current) setTransferring(false);
     }
   };
   return (
@@ -600,20 +620,29 @@ function PaneCard({
                 void exportCopy(root);
               }}>{exporting ? "Exporting…" : "Export"}</button>
           )}
+          {IN_APP && root && pane.path.startsWith("@linked/") && (
+            <button type="button" className="link" disabled={transferring}
+              title="Open a verified working copy in a new folder within this project"
+              onClick={(event) => {
+                event.stopPropagation();
+                if (openedHere) update((current) => openWorkspacePane(current, openedHere, "human"));
+                else void copyLinked(root);
+              }}>{transferring ? "Copying…" : openedHere ? "Open project copy" : "Copy to project"}</button>
+          )}
           {root && target.kind === "file" && !pane.path.startsWith("@linked/") && (
-            <button type="button" className="link" disabled={sharing}
+            <button type="button" className="link" disabled={transferring}
               title="Share this bounded file bundle with linked computers"
               aria-label={`Share ${pane.path} with linked computers`}
               onClick={(event) => {
                 event.stopPropagation();
-                setSharing(true);
+                setTransferring(true);
                 setShareNotice(null);
                 void api.projectWorkspaceShare(conversation, pane.path, root).then((count) => {
                   setShareNotice(count > 0
                     ? `Queued for ${count} linked computer${count === 1 ? "" : "s"}`
                     : "No connected computer shares this conversation");
-                }).catch((reason) => setShareNotice(String(reason))).finally(() => setSharing(false));
-              }}>{sharing ? "Sharing…" : "Share"}</button>
+                }).catch((reason) => setShareNotice(String(reason))).finally(() => setTransferring(false));
+              }}>{transferring ? "Sharing…" : "Share"}</button>
           )}
           <button type="button" className="link" title="Move pane left" aria-label={`Move ${pane.path} left`}
             onClick={(event) => { event.stopPropagation(); update((current) => moveWorkspacePane(current, pane.path, -1)); }}>←</button>

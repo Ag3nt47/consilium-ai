@@ -876,8 +876,10 @@ export type LinkPeer = {
   last_seen_ms: number | null;
   /** Packets sent but not yet acknowledged; re-sent when the link comes back. */
   queued: number;
-  /** Incoming packets rejected during validation. Older builds omit this counter. */
+  /** Rejections observed here, and the peer timestamp minus local time at the last one. */
   rejected?: number;
+  last_rejection?: string | null;
+  peer_clock_gap_ms?: number | null;
   /** What the AIs on that computer are answering right now, e.g. "Claude in Plans". */
   activity: string[];
   /** Structured current activities, including task-plan progress; omitted by older peers. */
@@ -1285,6 +1287,8 @@ const appApi = {
     invoke<void>("project_workspace_release_html_draft", { previewToken, draftId }),
   projectWorkspaceShare: (id: string, path: string, expectedWorkspace: string) =>
     invoke<number>("project_workspace_share", { id, path, expectedWorkspace }),
+  projectWorkspaceCopyLinked: (id: string, path: string, expectedWorkspace: string) =>
+    invoke<string>("project_workspace_copy_linked", { id, path, expectedWorkspace }),
   projectWorkspaceShareSite: (id: string, address: string) =>
     invoke<void>("project_workspace_share_site", { id, address }),
   projectWorkspaceModuleGuard: (name: string) =>

@@ -1,18 +1,11 @@
+import { deviceMatches, syncDelayed } from "./device-manager.mjs";
+
 // Match saved endpoints as well as the active one, so offline devices remain searchable.
 export function findDevices(peers, query, filter) {
-  const needle = query.trim().toLowerCase();
-  return peers.filter((peer) => {
-    if (filter === "connected" && !peer.connected) return false;
-    if (filter === "offline" && peer.connected) return false;
-    if (filter === "queued" && !peer.queued) return false;
-    return !needle || [peer.name, peer.node_id, peer.route, peer.local_interface, ...peer.addrs]
-      .some((value) => value?.toLowerCase().includes(needle));
-  });
+  return peers.filter((peer) => deviceMatches(peer, filter, query));
 }
 
-export function syncDelayed(status) {
-  return status.sync_pending > 0 && status.sync_oldest_ms > 10_000;
-}
+export { syncDelayed };
 
 export function deviceRoute(peer) {
   if (!peer.connected) return "Offline";
@@ -21,6 +14,7 @@ export function deviceRoute(peer) {
 
 // Record transitions between observations, never packets, prompts, notes or entire peer objects.
 export function linkHistory(history, before, after, time) {
+  if (!before || before.node_id !== after.node_id || before.enabled === false || after.enabled === false) return [];
   const changes = [];
   function record(message, peer) {
     changes.push({ time, node: peer?.node_id, name: peer?.name, message });
@@ -47,8 +41,8 @@ export function linkHistory(history, before, after, time) {
     if (old.queued !== peer.queued) {
       record("Outbox · " + old.queued + " → " + peer.queued, peer);
     }
-    if (peer.rejected > old.rejected) {
-      record("Rejected packets · " + old.rejected + " → " + peer.rejected, peer);
+    if ((peer.rejected ?? 0) > (old.rejected ?? 0)) {
+      record("Rejected packets · " + (old.rejected ?? 0) + " → " + peer.rejected, peer);
     }
   }
   for (const peer of prior.values()) record("Pairing removed", peer);

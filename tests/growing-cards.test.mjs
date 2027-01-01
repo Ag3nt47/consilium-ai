@@ -34,6 +34,36 @@ test("a long card is closed quickly", () => {
   assert.ok(performance.now() - start < 1500);
 });
 
+test("only the latest fourteen cuts survive, including repeated endings and quoted punctuation", () => {
+  const items = Array.from({ length: 60 }, (_, i) => String(i));
+  const prefix = '{"values":[';
+  const source = prefix + items.join(",") + ',"x[,}]\\u0';
+  assert.deepEqual(closings(source), [
+    prefix + items.join(",") + ',"x[,}]"]}',
+    ...Array.from({ length: 14 }, (_, i) => prefix + items.slice(0, items.length - i).join(",") + "]}"),
+  ]);
+  assert.deepEqual(closings('{"a":[{},['), [
+    '{"a":[{},[]]}', '{"a":[{},[]]}', '{"a":[{}]}', '{"a":[{}]}', '{"a":[{}]}', '{"a":[]}', '{}',
+  ]);
+});
+
+test("a deeply nested draft closes without recursion and mismatched delimiters still reject every cut", () => {
+  const start = '{"data":' + "[".repeat(20_000);
+  const result = closings(start);
+  assert.equal(result.length, 15);
+  assert.equal(result[0], start + "]".repeat(20_000) + "}");
+  assert.deepEqual(closings(start + "}"), []);
+  assert.equal(grownCard('{"type":"table","data":' + "[".repeat(20_000)), null);
+});
+
+test("a table can still fall back to its last permitted row but cannot bypass the row limit", () => {
+  const rows = Array.from({ length: 320 }, (_, i) => [i]);
+  const partial = count => card("table", { columns: ["n"], rows: rows.slice(0, count) });
+  assert.equal(parseWidget(grownCard(partial(300))).widget.data.rows.length, 300);
+  assert.equal(parseWidget(grownCard(partial(301))).widget.data.rows.length, 300);
+  assert.equal(grownCard(partial(320)), null);
+});
+
 test("the cards of a draft are found in order, finished or not", () => {
   const tick = "```";
   assert.deepEqual(cardsBeingWritten(`One\n${tick}widget\n{"a":1}\n${tick}\n${tick}js\nx\n${tick}\n${tick}widget\n{"b"`), ['{"a":1}', '{"b"']);

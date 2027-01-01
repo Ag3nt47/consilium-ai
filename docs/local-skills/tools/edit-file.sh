@@ -10,7 +10,31 @@
 # Nothing after the middle line deletes the text. For a new file use: cat > FILE <<'EOF'
 sep='---- replace with ----'
 file=$1
+expected=$2
+# Generated EDIT boxes also carry the original file's SHA-256. Check it at execution
+# time, including every directory in the path, since approval may have waited.
+verify_target() {
+  [ -n "$expected" ] || return 0
+  local part="$file" actual
+  case "/$part/" in *//*|*/../*|*/./*) return 1 ;; esac
+  while :; do
+    [ ! -L "$part" ] || return 1
+    [[ "$part" == */* ]] || break
+    part=${part%/*}
+  done
+  [ -f "$file" ] || return 1
+  if command -v sha256sum >/dev/null; then
+    actual=$(sha256sum < "$file") || return 1
+  else
+    actual=$(shasum -a 256 < "$file") || return 1
+  fi
+  [ "${actual%% *}" = "$expected" ]
+}
+unchanged_or_stop() {
+  verify_target || { echo "Could not verify the original $file. Read it again. Nothing was changed."; exit 1; }
+}
 if [ -z "$file" ]; then echo "Usage: bash edit-file.sh FILE, then the old text, the line '$sep', and the new text."; exit 2; fi
+unchanged_or_stop
 if [ ! -f "$file" ]; then echo "No such file: $file"; exit 1; fi
 input=$(cat; printf x); input=${input%x}
 nl=$'\n'; cr=$'\r'; crlf=$'\r\n'
@@ -22,7 +46,8 @@ case "$input" in
 esac
 new=${new%"$nl"}
 if [ -z "$old" ]; then echo "There is no text to find above the line '$sep'. Nothing was changed."; exit 2; fi
-content=$(cat "$file"; printf x); content=${content%x}
+content=$(cat < "$file" && printf x) || exit 1
+content=${content%x}
 case "$content" in
   *"$crlf"*) old=${old//"$nl"/$crlf}; new=${new//"$nl"/$crlf}; nl=$crlf ;;
 esac
@@ -45,6 +70,10 @@ before=${content%%"$old"*}
 after=${content#*"$old"}
 # Deleting whole lines takes their line end too.
 if [ -z "$new" ] && [[ $after == "$nl"* ]]; then after=${after#"$nl"}; fi
-printf '%s%s%s' "$before" "$new" "$after" > "$file.edit-file.tmp" && cat "$file.edit-file.tmp" > "$file" && rm -f "$file.edit-file.tmp"
+tmp=$(mktemp "$file.edit-file.XXXXXXXX") || exit 1
+trap 'rm -f -- "$tmp"' EXIT
+printf '%s%s%s' "$before" "$new" "$after" > "$tmp" || exit 1
+unchanged_or_stop
+cat < "$tmp" > "$file" || exit 1
 line=$(printf '%s' "$before" | wc -l | tr -d ' ')
 echo "Changed $file at line $((line + 1)). Check it: git diff -- $file"

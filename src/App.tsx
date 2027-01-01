@@ -6932,7 +6932,7 @@ export default function App() {
           </div>
         </header>
 
-        {auditOpen && <AuditDrawer events={events} names={agentNames} onClose={() => setAuditOpen(false)} />}
+        {auditOpen && <AuditDrawer events={events} names={agentNames} conversation={current} link={linkStatus} onClose={() => setAuditOpen(false)} />}
         {branchesOpen && (
           <BranchesDrawer
             conversation={current}
@@ -7853,6 +7853,10 @@ export default function App() {
               />
               Keep local AIs on the request
             </label>
+            <p className="muted small">
+              With project read access, Consilium can include short excerpts from files named in your request.
+              Proposed edits follow the usual command approval rules.
+            </p>
             <p className="muted small">
               A local model gets short instructions built around your latest request. A reply that only looks around the project,
               repeats a command or hands the work back as questions is sent back to it once; a command that still only looks around is shown but not run.

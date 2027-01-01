@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { emptyWorkspaceLayout, openLinkedCopy, openWorkspacePane } from "../src/workspace-state.mjs";
 import {
   completeScopedWorkspaceSave,
   openScopedWorkspaceFile,
@@ -74,9 +75,9 @@ test("protocol assets validate the persisted project in the bound profile before
 
 test("project preview admission and deletion share the edit lease; reading never renews a stale token", () => {
   const admission = native.slice(native.indexOf("fn admit_preview("), native.indexOf("fn read_admitted_preview("));
-  assert.match(admission, /let _lock = lock_edits\(profile\)\?;[\s\S]*?current_workspace\(\)[\s\S]*?token_for\(profile, conversation, &root\)/);
+  assert.match(admission, /let _lock = lock_edits\(profile\)\?;[\s\S]*?current_workspace\(\)[\s\S]*?project_token_for\(profile, conversation, &root, folder\)/);
   const reading = native.slice(native.indexOf("fn read_admitted_preview("), native.indexOf("const HTML_CSP"));
-  assert.match(reading, /preview_in_root\(&admission\.token, &admission\.root, requested, admission\.linked\)/);
+  assert.match(reading, /preview_in_root\(&admission\.token, &admission\.root, requested, admission\.linked, admission\.copy_folder\.as_deref\(\)\)/);
   const fileRead = native.slice(native.indexOf("fn preview_in_root("), native.indexOf("fn replace_project_file("));
   assert.doesNotMatch(fileRead, /token_for\(/);
   assert.match(nativeApp, /project_workspace::preview_scoped\(\s*&engine\.data, &id,[\s\S]*?\|\| command_workspace\(&engine, &id\)/);
@@ -294,6 +295,30 @@ test("linked workspaces sync only bounded open-file bundles and never overwrite 
   assert.match(native, /if linked \|\| preview_kind\(&file\) != Some\("html"\)/);
   assert.match(panel, /const editable = !linked &&/);
   assert.match(panel, /projectWorkspaceShare\(conversation, pane\.path, root\)/);
+});
+
+test("a received workspace becomes editable through the explicit project copy action", () => {
+  assert.match(panel, /IN_APP && root && pane\.path\.startsWith\("@linked\/"\)/);
+  assert.match(panel, /else void copyLinked\(root\)/);
+  assert.match(panel, /await api\.projectWorkspaceCopyLinked\(conversation, pane\.path, from\)[\s\S]*?if \(!mounted\.current\) return;[\s\S]*?openWorkspacePane\(current, path, "human"\)/);
+  assert.match(nativeApp, /project_workspace_copy_linked,/);
+  assert.match(native, /full_revision\(&files\) != manifest\.revision/);
+  assert.match(native, /crate::store::rename_new\(&staging, &destination\)/);
+});
+
+test("opening a project copy selects it without replacing the mirror or the existing local file", () => {
+  const transfer = "1234567890abcdef".repeat(2);
+  const main = "site/index.html";
+  const mirror = `@linked/${transfer}/${main}`;
+  const copy = `linked-copy-${transfer}/${main}`;
+  const original = openWorkspacePane(emptyWorkspaceLayout(), main, "human");
+  const received = openLinkedCopy(original, mirror, "other-computer");
+  const opened = openWorkspacePane(received, copy, "human");
+  const again = openWorkspacePane(opened, copy, "human");
+  assert.equal(again.selected, copy);
+  assert.deepEqual(again.panes.map(({ path }) => path), [main, mirror, copy]);
+  assert.deepEqual(again.panes[1].owners, ["other-computer"]);
+  assert.deepEqual(again.panes[2].owners, ["human"]);
 });
 
 test("model and Module fetches may read only the confined workspace protocol", () => {

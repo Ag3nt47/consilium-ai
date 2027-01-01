@@ -4,8 +4,10 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, IN_APP, buildCompare, buildLabel, type BackupWifiOption, type BackupWifiProfile, type Build, type LinkPeer, type LinkStatus, type PeerTestReport, type ProbeSource, type StressReport } from "./api";
 import { later } from "./later";
 import { LinkTransferTrial } from "./LinkTransferTrial";
-import { DeviceManager, LanConsole } from "./LinkMonitor";
+import { LanNotes } from "./LanNotes";
+import { LanActivity } from "./LinkMonitor";
 import { syncDelayed } from "./link-monitor.mjs";
+import { DeviceManager, LinkNavigation, type LinkView } from "./DeviceManager";
 import { NativeBluetooth } from "./NativeBluetooth";
 import { NativeBluetoothPairing } from "./NativeBluetoothPairing";
 import { OS } from "./platform";
@@ -252,6 +254,17 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
   const scope = useId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [selectedView, setView] = useState<LinkView | null>(pairAddress ? "setup" : null);
+  const view = selectedView ?? (status?.enabled && status.peers.length ? "devices" : "setup");
+  const openPairing = () => {
+    setView("setup");
+    requestAnimationFrame(() => {
+      const heading = document.getElementById(scope + "-pair");
+      heading?.focus({ preventScroll: true });
+      heading?.scrollIntoView({ block: "start" });
+    });
+  };
+  const [recipient, setRecipient] = useState("");
   const [mode, setMode] = useState<"host" | "join">(pairAddress ? "join" : "host");
   // The communication stress test: running, and its last results (also posted in the chat).
   const [stressing, setStressing] = useState(false);
@@ -390,6 +403,10 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
     try {
       const updated = await api.linkSetEnabled(checked);
       setStatus(updated);
+      if (!updated.enabled) {
+        setView("setup");
+        setRecipient("");
+      }
       onRefresh?.();
     } catch (e) {
       setError(String(e));
@@ -436,6 +453,7 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
     try {
       await api.linkPairJoin(joinAddr.trim(), joinCode.trim());
       setJoinCode("");
+      setView("devices");
       await loadStatus();
       onRefresh?.();
     } catch (e) {
@@ -546,8 +564,12 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
               </div>
             )}
 
-            <DeviceManager peers={peers} scope={scope} />
-            <LanConsole status={status} />
+            <LinkNavigation status={status} view={view} onChange={setView} />
+            <section className="lan-console" hidden={view !== "lan"} aria-label="LAN Console">
+              <LanNotes key={status.node_id} peers={peers} active={view === "lan"} recipient={recipient} setRecipient={setRecipient} />
+              <LanActivity status={status} />
+              <strong>Route diagnostics</strong>
+              <p className="small muted">The stress test switches the live connection between routes and posts results in chat.</p>
             <div className="stress-test" style={{ marginTop: "8px" }}>
               {stressPeers.length > 0 && (
                 <label className="row gap-sm small">
@@ -668,8 +690,9 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
             {stressPeers.some((peer) => peer.connected) && (
               <LinkTransferTrial peers={stressPeers} disabled={stressing} />
             )}
+            </section>
 
-            <div style={{ marginTop: "8px" }}>
+            <div hidden={view !== "setup"} style={{ marginTop: "8px" }}>
               <span className="muted small">Local Addresses (reachable on your network):</span>
               <div className="link-addr-list">
                 {status.addrs.length === 0 ? (
@@ -693,6 +716,7 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
         )}
       </div>
 
+      <div hidden={status.enabled && view !== "setup"}>
       <NativeBluetooth directEnabled={status.enabled} />
       {OS === "windows" && <BackupWifiSettings />}
       {status.enabled && (
@@ -708,9 +732,9 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
                 <li>Open Consilium on both computers and enable the direct link. Connect them to the same trusted network using Ethernet or Wi-Fi.</li>
                 <li>On the first computer, choose <strong>Show Pairing Code</strong>. Generate a code and copy one of its local addresses above.</li>
                 <li>On the second computer, choose <strong>Join Another Computer</strong>. Enter the address and code from the first computer, then pair. Auto-Find on LAN can suggest addresses.</li>
-                <li>On the linked computer card, choose <strong>Test Connection</strong>. Look for an authenticated active session and check each endpoint separately. An amber result means the address answered on TCP but did not confirm the paired computer. If an endpoint fails, verify the address, confirm Consilium is running on that computer, and check that its firewall allows Consilium on the trusted network.</li>
+                <li>In <strong>Device Manager</strong>, find the linked computer and choose <strong>Test Connection</strong>. Look for an authenticated active session and check each endpoint separately. An amber result means the address answered on TCP but did not confirm the paired computer. If an endpoint fails, verify the address, confirm Consilium is running on that computer, and check that its firewall allows Consilium on the trusted network.</li>
                 <li>For a backup path, keep Ethernet connected while joining Wi-Fi. Enable Native Bluetooth in Consilium on both. On Windows, open the Mac’s card and select <strong>Show Bluetooth code</strong>. The Mac announces its Bluetooth route over the existing link.</li>
-                <li>Run <strong>Communication stress test</strong> above and check that authenticated traffic used two distinct local interfaces. With access to both computers, disconnect the active path, check that the alternate interface becomes active, then restore the first path.</li>
+                <li>Run <strong>Communication stress test</strong> in <strong>LAN Console</strong> and check that authenticated traffic used two distinct local interfaces. With access to both computers, disconnect the active path, check that the alternate interface becomes active, then restore the first path.</li>
               </ol>
             </details>
             <details className="small">
@@ -851,24 +875,17 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
               </div>
             )}
           </div>
-
-          <div className="section-label" style={{ marginTop: "16px" }}>
-            Paired Computers ({peers.length})
-          </div>
-          {peers.length > 0 && <LocalModelFit />}
-
-          <div className="link-peers-list">
-            {peers.length === 0 ? (
-              <div className="empty-peers muted small">
-                No computers paired yet. Pair with your Mac or Windows PC to sync chats and council states in real time.
-              </div>
-            ) : (
-              peers.map((peer) => (
-                <PeerCard key={peer.node_id} id={scope + "-peer-" + peer.node_id} peer={peer} mine={status.build} onUnpair={() => unpair(peer.node_id, peer.name)} />
-              ))
-            )}
-          </div>
         </>
+      )}
+      </div>
+      {status.enabled && (
+        <div hidden={view !== "devices"}>
+          <DeviceManager peers={peers} scope={scope} onPair={openPairing} renderPeer={(peer) => (
+            <PeerCard id={scope + "-peer-" + peer.node_id} peer={peer} mine={status.build} onUnpair={() => unpair(peer.node_id, peer.name)}
+              onMessage={() => { setRecipient(peer.node_id); setView("lan"); }} />
+          )} />
+          {peers.length > 0 && <LocalModelFit />}
+        </div>
       )}
     </div>
   );
@@ -934,7 +951,7 @@ function BackupWifiSettings() {
   );
 }
 
-function PeerCard({ id, peer, mine, onUnpair }: { id: string; peer: LinkPeer; mine?: Build; onUnpair: () => void }) {
+function PeerCard({ id, peer, mine, onUnpair, onMessage }: { id: string; peer: LinkPeer; mine?: Build; onUnpair: () => void; onMessage: () => void }) {
   const [testing, setTesting] = useState(false);
   const [testReport, setTestReport] = useState<PeerTestReport | null>(null);
   const [probeSources, setProbeSources] = useState<ProbeSource[]>([]);
@@ -947,6 +964,7 @@ function PeerCard({ id, peer, mine, onUnpair }: { id: string; peer: LinkPeer; mi
   const unavailableSource = !!probeSource && !probeSources.some(({ address }) => address === probeSource);
   const [testingHandshake, setTestingHandshake] = useState(false);
   const [handshakeResult, setHandshakeResult] = useState<string | null>(null);
+  const [routeNotice, setRouteNotice] = useState("");
   const [refreshingRoutes, setRefreshingRoutes] = useState(false);
   const [showAddRoute, setShowAddRoute] = useState(false);
   const [newRouteAddr, setNewRouteAddr] = useState("");
@@ -955,9 +973,10 @@ function PeerCard({ id, peer, mine, onUnpair }: { id: string; peer: LinkPeer; mi
   const refreshRoutes = async () => {
     setRefreshingRoutes(true);
     try {
-      await api.linkRefreshRoutes(peer.node_id);
+      const routes = await api.linkRefreshRoutes(peer.node_id);
+      setRouteNotice(`Refresh requested. Currently saved routes: ${routes.length}.`);
     } catch (e) {
-      console.error(e);
+      setRouteNotice(`Could not refresh routes: ${e}`);
     } finally {
       setRefreshingRoutes(false);
     }
@@ -1054,7 +1073,7 @@ function PeerCard({ id, peer, mine, onUnpair }: { id: string; peer: LinkPeer; mi
                 {routeCount} configured {routeCount === 1 ? "endpoint" : "endpoints"}
               </span>
             </div>
-            <code className="peer-node-id">{peer.node_id.slice(0, 10)}…</code>
+            <code className="peer-node-id" title={peer.node_id}>{peer.node_id.slice(0, 10)}…</code>
           </div>
         </div>
         <div className="row align-center gap-sm">
@@ -1066,6 +1085,8 @@ function PeerCard({ id, peer, mine, onUnpair }: { id: string; peer: LinkPeer; mi
           >
             {testing ? "Testing Link…" : "Test Connection"}
           </button>
+          {peer.connected && peer.supports_lan_notes &&
+            <button type="button" className="btn small" onClick={onMessage}>Write a note</button>}
           <button className="btn small ghost danger-hover" onClick={onUnpair} title="Unpair this computer">
             Unpair
           </button>
@@ -1078,12 +1099,16 @@ function PeerCard({ id, peer, mine, onUnpair }: { id: string; peer: LinkPeer; mi
           <span className={`status-val ${statusClass}`}>{statusText}</span>
         </div>
         <div className="stat-item">
+          <span className="muted small">Last seen:</span>
+          <span>{peer.last_seen_ms ? new Date(peer.last_seen_ms).toLocaleString() : "Unknown"}</span>
+        </div>
+        <div className="stat-item">
           <span className="muted small">Active Route:</span>
-          <span>{peer.route ? `${peer.route} (${routeLabel})` : "None"}</span>
+          <span>{peer.connected && peer.route ? `${peer.route} (${routeLabel})` : "None"}</span>
         </div>
         <div className="stat-item">
           <span className="muted small">Latency:</span>
-          <span>{peer.rtt_ms != null ? `${peer.rtt_ms} ms` : "—"}</span>
+          <span>{peer.connected && peer.rtt_ms != null ? `${peer.rtt_ms} ms` : "—"}</span>
         </div>
         <div className="stat-item">
           <span className="muted small">Outbox:</span>
@@ -1095,7 +1120,7 @@ function PeerCard({ id, peer, mine, onUnpair }: { id: string; peer: LinkPeer; mi
         </div>
         <div className="stat-item">
           <span className="muted small">Project:</span>
-          <span>{peer.git ?? "—"}</span>
+          <span>{peer.connected ? peer.git ?? "—" : "—"}</span>
         </div>
         <div className="stat-item">
           <span className="muted small">Consilium build:</span>
@@ -1113,6 +1138,12 @@ function PeerCard({ id, peer, mine, onUnpair }: { id: string; peer: LinkPeer; mi
         </div>
       </div>
 
+      {!!peer.rejected && (
+        <p className="small link-error">
+          Rejected packets: {peer.rejected}. Last reason: {peer.last_rejection || "Unknown"}.
+          {peer.peer_clock_gap_ms != null && ` Peer timestamp offset at rejection: ${peer.peer_clock_gap_ms} ms.`}
+        </p>
+      )}
       {peer.connected && (
         <div className="handshake-section">
           <div className="row between align-center wrap">
@@ -1172,6 +1203,7 @@ function PeerCard({ id, peer, mine, onUnpair }: { id: string; peer: LinkPeer; mi
           </div>
         </div>
 
+        {routeNotice && <p className="small muted" role="status">{routeNotice}</p>}
         {showAddRoute && (
           <div className="add-route-row row align-center gap-xs">
             <input
@@ -1190,7 +1222,7 @@ function PeerCard({ id, peer, mine, onUnpair }: { id: string; peer: LinkPeer; mi
 
         <div className="failover-routes-chips">
           {(peer.addrs || []).map((addr) => {
-            const isActive = peer.route && peer.route === addr;
+            const isActive = peer.connected && peer.route === addr;
             return (
               <div key={addr} className={`failover-chip ${isActive ? "active" : "standby"}`}>
                 <span className="chip-icon">{isActive ? "🟢" : "⚪"}</span>

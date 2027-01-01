@@ -4226,10 +4226,16 @@ impl council::Host for RealHost {
         // A local model gets the request it is answering worked out for it, short instructions
         // built around that request, and a check on its reply (see `local_focus`).
         let focused = local && settings.local_focus;
+        // Only read files for an ordinary local request with project read access. A command
+        // box can be proposed in Chat too, but reading a file there needs its own approval.
+        // Boxes run in the conversation folder, even when the agent has a separate worktree.
+        let edit_project = workspace.as_deref()
+            .filter(|_| focused && !reviewing && access != Access::Chat)
+            .map(PathBuf::from);
         let focus = focused
             .then(|| crate::local_focus::focus(&events, agent.id, workspace.is_some()))
             .flatten()
-            .map(|focus| focus.in_mode(settings.local_mode));
+            .map(|focus| focus.in_mode(settings.local_mode).with_edits(edit_project.is_some()));
         let continuing = focus.as_ref().is_some_and(crate::local_focus::Focus::continuing);
         // What a hand-over is logged with, when the person turned the log on.
         let handover_request = focus.as_ref().filter(|_| settings.handover_log).map(|focus| focus.task.clone());
@@ -4608,7 +4614,12 @@ checking what it would remove (list the folder first), so everything else still 
                 None => None,
             };
             work_log.window(local_window);
-            let mut brief = focus.as_ref().map(crate::local_focus::Focus::brief).unwrap_or_default();
+            // The files the request names go in as they are now, so a small model can write the
+            // changed lines without first working out how to read them (see `local_edit`).
+            let mut brief = focus.as_ref().map(|focus| {
+                let files = edit_project.as_deref().map(|project| crate::local_edit::material(&focus.topic_as_written(), project, local_window));
+                format!("{}{}", files.unwrap_or_default(), focus.brief())
+            }).unwrap_or_default();
             brief.push_str(&super_hint);
             let transcript = if local {
                 // The live status and the focus brief share the local context window, so budget for them too.
@@ -4769,8 +4780,23 @@ checking what it would remove (list the folder first), so everything else still 
             let cloud_turn = cloud_turn.map(crate::cloud_turn_log::Clock::stop);
             // A local model's reply that left the request goes back to it once, with the reason;
             // what it still gets wrong after that is held, never run.
+            let edit_box = |reply: &mut agents::AgentReply, work_log: &mut crate::local_work_log::Recorder| {
+                match crate::local_edit::convert(&reply.text, edit_project.as_deref()?, &workload_host.skill_library, std::env::consts::OS)? {
+                    Ok(text) => {
+                        work_log.edit_boxed(&text);
+                        reply.text = text;
+                        None
+                    }
+                    Err(why) => {
+                        // Never pass a failed edit's raw body, adjacent command boxes or task
+                        // directives to the final action filters, even if the retry fails.
+                        reply.text = crate::local_edit::refused_note(&why);
+                        Some(crate::local_focus::Drift::Misfit(why))
+                    }
+                }
+            };
             let reply = match (focus.as_ref(), reply) {
-                (Some(focus), Ok(first)) => match focus.review(&first.text) {
+                (Some(focus), Ok(mut first)) => match edit_box(&mut first, &mut work_log).or_else(|| focus.review(&first.text)) {
                     Some(drift) => {
                         work_log.sent_back(&drift);
                         activity(agents::ActivitySignal {
@@ -4794,6 +4820,11 @@ checking what it would remove (list the folder first), so everything else still 
                             local_window,
                         )))
                         .await;
+                        // Apply the same conversion before the retry is checked for mode and limits.
+                        let second = second.map(|mut second| {
+                            let _ = edit_box(&mut second, &mut work_log);
+                            second
+                        });
                         let settled = focus.settle(first, second);
                         work_log.settled(&settled);
                         settled
@@ -4868,7 +4899,11 @@ checking what it would remove (list the folder first), so everything else still 
                                     chosen_model.as_deref(),
                                     local_window,
                                 )))
-                                .await;
+                                .await
+                                .map(|mut second| {
+                                    let _ = edit_box(&mut second, &mut work_log);
+                                    second
+                                });
                                 let settled = focus.settle(first.clone(), second);
                                 work_log.settled(&settled);
                                 // The fix the model answers with is posted under the note; with
@@ -6637,6 +6672,54 @@ mod tests {
         assert_eq!(crate::store::requests_in(&reply.text), vec!["May I run `cargo test` for #4971?"]);
         let notes = engine.store.load(&conv).unwrap();
         assert_eq!(notes.iter().filter(|e| e.sender == council::CONSILIUM && e.text.contains("held 1 REQUEST(s)")).count(), 1);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_local_models_edit_is_checked_and_posted_as_a_command_box() {
+        let dir = std::env::temp_dir().join(format!("consilium-local-edit-turn-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/width.rs"), "struct Box {\n    width: u8,\n}\n").unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Width").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], "Change the width type in src/width.rs to usize").unwrap();
+        let good = "EDIT: src/width.rs\n<<<<<<< SEARCH\n    width: u8,\n=======\n    width: usize,\n>>>>>>> REPLACE";
+        let wrong = "EDIT: src/width.rs\n<<<<<<< SEARCH\n    height: u8,\n=======\n    height: usize,\n>>>>>>> REPLACE";
+        let boxes = |text: &str| crate::runcmd::fenced_blocks(text).iter().filter(|b| crate::runcmd::closed_native_shell_box(b)).count();
+
+        // Chat alone does not grant an automatic read or a way to probe file contents.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "EditA", vec![good]).await;
+        assert!(!prompts[0].1.contains("width: u8") && !prompts[0].0.contains("<<<<<<< SEARCH"));
+        assert_eq!(boxes(&reply.text), 0);
+        engine.config.set_default_access(Access::Edit).unwrap();
+
+        // The file is in the prompt, and the edit is posted as one command box, not run.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "EditA", vec![good]).await;
+        assert!(prompts[0].1.contains("src/width.rs (the whole file)") && prompts[0].1.contains("    width: u8,"), "{}", prompts[0].1);
+        assert!(prompts[0].0.contains("<<<<<<< SEARCH"), "{}", prompts[0].0);
+        assert_eq!((prompts.len(), boxes(&reply.text)), (1, 1), "{}", reply.text);
+        assert!(reply.text.contains("edit-file") && !reply.text.contains("<<<<<<<"), "{}", reply.text);
+        assert!(std::fs::read_to_string(project.join("src/width.rs")).unwrap().contains("u8"));
+
+        // One that doesn't fit goes back once with the reason; a second miss is posted as text.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "EditA", vec![wrong, good]).await;
+        assert!(prompts[1].1.contains("the old lines are not in `src/width.rs`"), "{}", prompts[1].1);
+        assert_eq!((prompts.len(), boxes(&reply.text)), (2, 1), "{}", reply.text);
+        let mixed = "EDIT: src/width.rs\n<<<<<<< SEARCH\nmissing\n=======\nnew\n>>>>>>> REPLACE\n```bash\ngit status\n```\nTASK: done #1";
+        let (reply, prompts) = ask_local_model(&engine, &conv, "EditA", vec![wrong, mixed]).await;
+        assert!(crate::tasks::task_lines(&reply.text).is_empty());
+        assert!(crate::runcmd::fenced_blocks(&reply.text).is_empty());
+        assert_eq!((prompts.len(), boxes(&reply.text)), (2, 0), "{}", reply.text);
+        assert!(reply.text.contains("The EDIT in this message changed nothing"), "{}", reply.text);
+
+        // Plan mode holds an edit like any other change, also on the second try.
+        engine.config.set_local_mode(crate::local_focus::Mode::Plan).unwrap();
+        let (reply, prompts) = ask_local_model(&engine, &conv, "EditA", vec![good, good]).await;
+        assert_eq!((prompts.len(), boxes(&reply.text)), (2, 0), "{}", reply.text);
+        assert!(reply.text.contains("not run: this request is in plan mode"), "{}", reply.text);
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
