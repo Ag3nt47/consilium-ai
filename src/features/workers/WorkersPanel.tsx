@@ -14,7 +14,7 @@ const STATUS: Record<Status, [Tone, string]> = {
 const END: Record<End, string> = { working: "working", done: "answered", failed: "failed", stalled: "hung and was ended", cut_off: "cut off" };
 const seconds = (ms: number | null) => (ms === null ? "Not measured" : `${(ms / 1000).toFixed(1)} s`);
 
-function JobCard({ job, name, act, refresh }: { job: Job; name: string; refresh: () => Promise<void>; act: (job: Job, what: Act, answer?: string) => Promise<void> }) {
+function JobCard({ job, name, act }: { job: Job; name: string; act: (job: Job, what: Act, answer?: string) => Promise<void> }) {
   const checkpoint = workerCheckpoint(job);
   const [draft, setDraft] = useState<{ job: Job; text: string } | null>(null);
   const answer = draft && sameCheckpoint(draft.job, job) ? draft.text : "";
@@ -129,7 +129,7 @@ export function WorkersPanel({ ctx, onClose }: PanelProps) {
       <Section title="Jobs">
         {data && data.damaged > 0 && <p className="kit-error" role="alert">{data.damaged === 1 ? "One job's file is" : `${data.damaged} jobs' files are`} damaged and left as {data.damaged === 1 ? "it is" : "they are"}.</p>}
         {data && !data.jobs.length && <EmptyState title="No jobs yet.">Write the steps below. Each finished step is kept, whatever happens to the next one.</EmptyState>}
-        {data?.jobs.map((job) => <JobCard key={job.id} job={job} name={nameOf(job.agent)} act={act} refresh={refresh} />)}
+        {data?.jobs.map((job) => <JobCard key={job.id} job={job} name={nameOf(job.agent)} act={act} />)}
       </Section>
       <Section title="New job">
         <form className="workers-form" onSubmit={(event) => { event.preventDefault(); if (ready) void begin(); }}>
