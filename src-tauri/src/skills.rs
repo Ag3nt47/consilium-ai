@@ -871,6 +871,15 @@ source "$(dirname "$0")/ci-status.sh"
         for expected in ["Page: Held open", "Text: 3 words. Starts: Held Still here.", "Uncaught ReferenceError: renderApp is not defined", "RESULT: PROBLEMS (1)"] {
             assert!(said.contains(expected), "page-check should say {expected:?}:\n{said}");
         }
+        // A failed process can still leave valid-looking HTML in its output.
+        // Keep the exit status check independent of parsing the DOM.
+        if std::env::consts::OS == "windows" {
+            std::fs::write(&browser, "@echo off\r\ntype \"%~dp0held.html\"\r\nexit /b 7\r\n").unwrap();
+        } else {
+            std::fs::write(&browser, "#!/bin/sh\ncat \"$(dirname \"$0\")/held.html\"\nexit 7\n").unwrap();
+        }
+        let (said, ok) = run_tool_with(&library, &project, "page-check", &["list.html"], "", &[("PAGE_CHECK_BROWSER", &browser)]);
+        assert!(!ok && said.contains("The browser failed while checking list.html.") && !said.contains("RESULT: OK"), "{said}");
         std::fs::remove_file(project.join("list.html")).unwrap();
         std::fs::remove_file(project.join("blank.html")).unwrap();
 

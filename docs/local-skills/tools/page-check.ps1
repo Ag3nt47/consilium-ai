@@ -63,13 +63,21 @@ try {
   $options = @{}
   if ([PlatformID]::Win32NT -eq [Environment]::OSVersion.Platform) { $options.WindowStyle = "Hidden" }
   $run = Start-Process -FilePath $browser -ArgumentList $list -RedirectStandardOutput $dom -RedirectStandardError $log -PassThru -ErrorAction Stop @options
+  # Windows PowerShell can lose ExitCode on redirected processes after
+  # WaitForExit. Acquire the process handle while the browser is running.
+  $null = $run.Handle
   if (-not $run.WaitForExit(45000)) {
     try { $run.Kill() } catch { }
     "The browser did not finish loading $target in 45 seconds."
     exit 2
   }
-  if ($run.ExitCode -ne 0) {
-    "The browser failed while checking $target."
+  $status = $run.ExitCode
+  if ($null -eq $status) {
+    "The browser exit status was unavailable while checking $target."
+    exit 2
+  }
+  if ($status -ne 0) {
+    "The browser failed while checking $target. Exit code $status."
     exit 2
   }
   $page = "$(Read-Output $dom)"
