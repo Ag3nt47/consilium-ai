@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
@@ -110,6 +111,41 @@ function jsonFile(file, fallback, required = false) {
   }
 }
 
+// link.rs inbox_snapshot replays only through the last LF. Check framing and
+// JSON here, leaving packet validation and deduplication to the engine.
+function inspectInbox(bytes, problems, warnings) {
+  let inboxRecords = 0;
+  let malformed = 0;
+  let start = 0;
+  for (;;) {
+    const end = bytes.indexOf(10, start);
+    if (end < 0) break;
+    const line = bytes.subarray(start, end);
+    start = end + 1;
+    if (!isUtf8(line)) {
+      malformed += 1;
+      continue;
+    }
+    const text = line.toString("utf8");
+    if (/^[ \t\r\f]*$/.test(text)) continue;
+    try {
+      JSON.parse(text);
+      inboxRecords += 1;
+    } catch {
+      malformed += 1;
+    }
+  }
+  if (malformed) {
+    problems.push(`${malformed} malformed inbox record(s) prevent compaction. The engine retains the original inbox.`);
+  }
+  const interruptedInboxTail = start < bytes.length;
+  if (interruptedInboxTail) {
+    warnings.push("One interrupted inbox record lacks a final newline. Startup replay skips it. Check again after writes finish.");
+  }
+  // Keep the aggregate count used by existing JSON consumers.
+  return { inboxRecords, invalidInboxRecords: malformed + Number(interruptedInboxTail), interruptedInboxTail };
+}
+
 export function inspectDurableState(dataDir) {
   const linkDir = path.join(dataDir, "link");
   const config = jsonFile(path.join(linkDir, "link.json"), {}, true);
@@ -145,22 +181,8 @@ export function inspectDurableState(dataDir) {
     }
   }
 
-  let inboxRecords = 0;
-  let invalidInboxRecords = 0;
   const inboxPath = path.join(linkDir, "inbox.jsonl");
-  if (existsSync(inboxPath)) {
-    for (const line of readFileSync(inboxPath, "utf8").split(/\r?\n/).filter(Boolean)) {
-      try {
-        JSON.parse(line);
-        inboxRecords += 1;
-      } catch {
-        invalidInboxRecords += 1;
-      }
-    }
-    if (invalidInboxRecords > 0) {
-      warnings.push(`${invalidInboxRecords} interrupted inbox record(s) will be repaired by the engine before the next append`);
-    }
-  }
+  const inbox = inspectInbox(existsSync(inboxPath) ? readFileSync(inboxPath) : Buffer.alloc(0), problems, warnings);
   const map = mirrors.value?.map;
   const mirrorCount = map && typeof map === "object" && !Array.isArray(map) ? Object.keys(map).length : 0;
 
@@ -175,8 +197,7 @@ export function inspectDurableState(dataDir) {
     })),
     queued,
     queueHealth,
-    inboxRecords,
-    invalidInboxRecords,
+    ...inbox,
     mirrorCount,
     problems,
     warnings,
