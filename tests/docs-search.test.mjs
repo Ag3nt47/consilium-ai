@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 
-const root = new URL("../", import.meta.url);
 const bashTool = new URL("../docs/local-skills/tools/docs-search.sh", import.meta.url);
 const powershellTool = new URL("../docs/local-skills/tools/docs-search.ps1", import.meta.url);
 
