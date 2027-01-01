@@ -2,6 +2,7 @@
 # Usage: & "...\tool-check.ps1"
 # A missing executable should not trigger discovery across installed PowerShell modules.
 $PSModuleAutoLoadingPreference = 'None'
+Import-Module Microsoft.PowerShell.Management -ErrorAction Stop
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $missing = @()
 $unchecked = @()
@@ -49,7 +50,7 @@ function Get-ToolVersion([string]$Path, [string]$Flag) {
     }
     return "<no version reported>"
   } catch {
-    return "<failed to read version: $($_.Exception.Message)>"
+    return "<failed to read version>"
   } finally {
     if ($process) { $process.Dispose() }
     Remove-Item -LiteralPath @($stdoutPath, $stderrPath) -Force -ErrorAction SilentlyContinue
