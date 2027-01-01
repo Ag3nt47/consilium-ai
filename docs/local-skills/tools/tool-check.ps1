@@ -62,7 +62,7 @@ function Get-ToolVersion([string]$Path, [string]$Flag) {
     return "<failed to read version>"
   } finally {
     if ($process) { $process.Dispose() }
-    Remove-Item -LiteralPath @($stdoutPath, $stderrPath) -Force -ErrorAction SilentlyContinue
+    foreach ($path in @($stdoutPath, $stderrPath)) { try { if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) } } catch { } }
   }
 }
 foreach ($tool in $tools) {
