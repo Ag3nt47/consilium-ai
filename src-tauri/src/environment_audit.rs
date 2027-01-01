@@ -135,9 +135,10 @@ fn project_dependencies(workspace: &Path) -> (Vec<Dependency>, Option<&'static s
             let relative = format!("node_modules/{name}");
             let locked = packages
                 .and_then(|packages| packages.get(&relative))
-                .and_then(|entry| short_field(&entry["version"]));
+                .and_then(package_version);
             let installed = json_file(&workspace.join(&relative).join("package.json"))
-                .and_then(|value| short_field(&value["version"]));
+                .as_ref()
+                .and_then(package_version);
             let lockfile_matches = packages.map(|packages| {
                 packages
                     .get("")
@@ -164,8 +165,23 @@ fn project_dependencies(workspace: &Path) -> (Vec<Dependency>, Option<&'static s
     (dependencies, note)
 }
 
-fn short_field(value: &Value) -> Option<String> {
-    value.as_str().map(display_field)
+// Check the complete resolved version before display clipping can hide a difference.
+// Keep the source audit's npm numeric bounds and support for v-prefixed tags.
+fn package_version(entry: &Value) -> Option<String> {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    let raw = entry.get("version")?.as_str()?;
+    let version = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
+    if version.len() > 160 {
+        return None;
+    }
+    let parsed = semver::Version::parse(version).ok()?;
+    if [parsed.major, parsed.minor, parsed.patch]
+        .into_iter()
+        .any(|part| part > MAX_SAFE_INTEGER)
+    {
+        return None;
+    }
+    Some(display_field(version))
 }
 
 fn display_field(text: &str) -> String {
@@ -252,6 +268,48 @@ mod tests {
             "https://git@localhost/pkg"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn invalid_versions_cannot_confirm_a_lockfile_match() {
+        let mut cases: std::collections::BTreeMap<String, (Value, Option<String>)> =
+            serde_json::from_str(include_str!(
+                "../../tests/fixtures/environment-versions.json"
+            ))
+            .unwrap();
+        cases.insert(
+            "oversized".into(),
+            (Value::String(format!("1.2.3+{}", "x".repeat(160))), None),
+        );
+        let root = std::env::temp_dir().join(format!("consilium-env-{}", uuid::Uuid::new_v4()));
+        let mut manifest = serde_json::json!({"dependencies": {}});
+        let mut lock = serde_json::json!({"packages": {}});
+        for (name, (version, _)) in &cases {
+            manifest["dependencies"][name] = Value::from("*");
+            let relative = format!("node_modules/{name}");
+            let entry = serde_json::json!({"version": version});
+            fs::create_dir_all(root.join(&relative)).unwrap();
+            fs::write(root.join(&relative).join("package.json"), entry.to_string()).unwrap();
+            lock["packages"][relative] = entry;
+        }
+        lock["packages"][""] = manifest.clone();
+        fs::write(root.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(root.join("package-lock.json"), lock.to_string()).unwrap();
+        let (dependencies, note) = project_dependencies(&root);
+        fs::remove_dir_all(&root).unwrap();
+        assert!(note.is_none());
+        assert_eq!(dependencies.len(), cases.len());
+        for dep in dependencies {
+            let expected = &cases[&dep.name].1;
+            assert_eq!(
+                dep.lockfile_matches,
+                Some(expected.is_some()),
+                "{}",
+                dep.name
+            );
+            assert_eq!(&dep.locked, expected, "{}", dep.name);
+            assert_eq!(&dep.installed, expected, "{}", dep.name);
+        }
     }
 
     #[test]

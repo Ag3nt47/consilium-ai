@@ -1,4 +1,6 @@
 /* The briefing after an absence (CatchUp.tsx). */
+/* Keep the briefing and its close button above an open feature drawer (layer 30). */
+.modal-backdrop:has(> .catch-up) { z-index: 31; }
 .catch-up-offer { display: flex; align-items: center; gap: 4px; }
 .catch-up-offer .btn { flex: 1; border-color: var(--accent); }
 .catch-up { width: min(720px, 94vw); max-height: 86vh; display: flex; flex-direction: column; }

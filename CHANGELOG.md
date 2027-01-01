@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.25
+
+- Keep linked search queries and excerpts out of new durable peer queues, while retaining normal chat and replay deduplication; document installed two-desktop recovery and audit results.
+- Keep the approval inbox above the live terminal drawer; distinguish manual catch-up windows from actual absences and preserve source outline state during WebKit worker imports.
+- Add per-device runtime allowances to local model fit and placement estimates, reject malformed audit versions, and restore exact Windows candidate feature acceptance checks.
+- Document the measured installed Linux update, terminal, approval inbox, Aurelia bus, skill approval and WebKit outline trials; upgrade the base64 dependency.
+- Require producer ownership markers for shared temporary-directory cleanup; keep matching unmarked names and recheck identity/activity before deletion.
+
 ## 0.6.24
 
 - Verify installed Linux semantic conversation search and project retrieval with a real embedding model, and scoped prompts and mentor handoff with a real local model.

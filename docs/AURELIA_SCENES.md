@@ -23,8 +23,8 @@ feature:
 ![The Aurelia HUD showing the same storyline. The 09:10 tick on the chart is lit because the pointer rests on that line in Consilium's chat, and a line labelled CAUSAL SUSPECT runs to the deploy event.](images/aurelia-scene-hud.png)
 
 *Both pictures are from one run: the real Aurelia HUD drawn without a display, its real bus,
-and Consilium's chip in a browser served from the app's Windows origin. Not yet run inside the
-installed Consilium app on a desktop; see **Not yet verified**.*
+and Consilium's chip in a browser served from the app's Windows origin. A separate
+[installed Linux trial](INSTALLED_WORKFLOW_TRIAL.md) used a simulated HUD peer.*
 
 ## What an AI writes
 
@@ -236,8 +236,10 @@ pointer changes and answers from a retired socket cannot reach the replacement s
 
 `node --test tests/aurelia-link.test.mjs tests/card-hud.test.mjs tests/scene.test.mjs`
 checks this behavior with simulated sockets and timers, including a missing close event,
-a failed greeting send and delayed answers after reconnection. The installed desktop
-still needs a disconnect and reconnect trial.
+a failed greeting send and delayed answers after reconnection. In the
+[installed Linux trial](INSTALLED_WORKFLOW_TRIAL.md), Consilium 0.6.22 rejoined the real
+bus after a restart and token change. A scene choice reached the author after reconnecting.
+Repeat this check on the release containing the newer socket recovery changes.
 
 Nothing leaves the computer, and no setting has to be turned on: if Aurelia is not running,
 none of this is active and a scene reads as text.
@@ -310,18 +312,21 @@ clears its status.
   replaced, closed on the HUD or disconnected. Scene v1 focus messages have no version.
   A delayed pointer can still light a key reused in a newer version.
 
+## Installed checks and remaining work
+
+The [installed Linux trial](INSTALLED_WORKFLOW_TRIAL.md) exercised the app origin
+`tauri://localhost` against Aurelia’s real bus with a simulated HUD peer. It also checked
+a poll answered while a different chat was open. The answer reached the poll’s own chat
+once, even when repeated.
+
+The earlier checks compared card translation with Aurelia’s Python for 32 examples.
+Six kinds of card (chart, table, vote, form, diff and approval) reached the real HUD
+drawn without a display, updated in place and accepted clicks. A browser at the Windows
+app origin also exercised the button, update and answer against that HUD.
+
 ## Not yet verified
 
-- Inside the installed Consilium app with Aurelia on a real Windows or macOS desktop. The
-  checks so far: unit tests, the link against Aurelia's real bus over a socket, and the chip
-  in a browser at the app's Windows origin against the real HUD drawn without a display.
-- The macOS and Linux app origin (`tauri://localhost`) against the bus. It is on Aurelia's
-  allowed list; only `http://tauri.localhost` was exercised.
+- An installed app with the full HUD on a physical desktop, including how cards look.
+- The installed Windows or macOS client against the bus, including macOS origin checks.
 - An AI writing a scene from the guidance in a live conversation.
-- Cards on the HUD inside the installed app. The checks so far: the translation against
-  Aurelia's Python for its 32 example cards; six kinds of card (chart, table, vote, form, diff,
-  approval) through the real link and bus to the real HUD drawn without a display, updated in
-  place and answered by clicks in the HUD's own windows; and the button, the update and the
-  answer once in a browser at the app's Windows origin against that HUD. Not seen: how a card
-  looks on a real screen, and an answer for a card whose conversation is not the open one
-  inside the installed app.
+- Replies to cards authored on a linked computer in the installed app.

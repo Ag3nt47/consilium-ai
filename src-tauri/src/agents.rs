@@ -1553,6 +1553,25 @@ pub async fn run_at(
         .map(|reply| reply.text)
 }
 
+// Only mark a directory we just created. The CLI's "empty" working directory
+// stays empty, and an actual project passed to the turn is never marked.
+fn create_agent_work_folder(work: &Path) -> std::io::Result<std::fs::OpenOptions> {
+    let dir = &mut std::fs::DirBuilder::new();
+    let mut files = std::fs::OpenOptions::new();
+    files.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        dir.mode(0o700);
+        files.mode(0o600);
+    }
+    dir.create(work)?;
+    let mut marker = files.open(work.join(".consilium-temp-owner"))?;
+    std::io::Write::write_all(&mut marker, b"io.github.ag3nt47.consilium\n")?;
+    std::fs::create_dir(work.join("empty"))?;
+    Ok(files)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_at_with_usage(
     path: &Path,
@@ -1570,7 +1589,8 @@ async fn run_at_with_usage(
 ) -> Result<AgentReply, String> {
     let work = std::env::temp_dir().join(format!("consilium-{}", uuid::Uuid::new_v4()));
     let empty = work.join("empty");
-    std::fs::create_dir_all(&empty).map_err(|e| format!("couldn't create a work folder: {e}"))?;
+    let private_files = create_agent_work_folder(&work)
+        .map_err(|e| format!("couldn't create a work folder: {e}"))?;
     let (dir, access) = match workspace {
         Some(ws) if access != Access::Chat && ws.is_dir() => (ws.to_path_buf(), access),
         _ => (empty.clone(), Access::Chat),
@@ -1588,14 +1608,7 @@ async fn run_at_with_usage(
         && !crate::isolation::turns_on() && !crate::auto_run::uses_turn_grant(access)).then(|| plan.args.clone());
     let result = async {
         if kind == Kind::ClaudeCode {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(work.join("system-prompt.txt"))
+            let mut file = private_files.open(work.join("system-prompt.txt"))
                 .map_err(|e| format!("couldn't create Claude's system prompt file: {e}"))?;
             std::io::Write::write_all(&mut file, system.as_bytes())
                 .map_err(|e| format!("couldn't write Claude's system prompt file: {e}"))?;
@@ -4120,6 +4133,20 @@ mod drain_tests {
 #[cfg(test)]
 mod plan_tests {
     use super::*;
+
+    #[test]
+    fn temp_marker_is_exclusive_and_outside_the_cli_working_directory() {
+        let work = std::env::temp_dir().join(format!("consilium-{}", uuid::Uuid::new_v4()));
+        let marker = work.join(".consilium-temp-owner");
+        let files = create_agent_work_folder(&work).unwrap();
+        assert_eq!(std::fs::read(&marker).unwrap(), b"io.github.ag3nt47.consilium\n");
+        assert!(std::fs::read_dir(work.join("empty")).unwrap().next().is_none());
+        assert!(files.open(&marker).is_err());
+        std::fs::remove_file(&marker).unwrap();
+        assert!(create_agent_work_folder(&work).is_err());
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(work).unwrap();
+    }
 
     fn args(kind: Kind, access: Access) -> Vec<String> {
         plan(kind, access, Path::new("/ws"), Path::new("/r.txt"), "SYS", "P")

@@ -1,3 +1,5 @@
+import { effectiveReserve } from "./model-fit.mjs";
+
 const normalized = (value) => String(value ?? "").trim().toLowerCase();
 const finitePositive = (value) => {
   const number = Number(value);
@@ -8,11 +10,11 @@ function normalizedSet(values) {
   return new Set((values ?? []).map(normalized).filter(Boolean));
 }
 
-function modelRequirements(model) {
+function modelRequirements(model, host) {
   const weightsGiB = finitePositive(model.weightsGiB);
   return {
     weightsGiB,
-    memoryGiB: weightsGiB ? weightsGiB + finitePositive(model.runtimeMemoryGiB) : 0,
+    memoryGiB: weightsGiB ? weightsGiB + effectiveReserve(host?.runtimeMemoryGiB, model.runtimeMemoryGiB) : 0,
     runners: normalizedSet(model.runners),
     operatingSystems: normalizedSet(model.operatingSystems),
     architectures: normalizedSet(model.architectures),
@@ -23,7 +25,7 @@ function incompatibility(model, host) {
   if (!host.local && host.connected !== true) return "disconnected";
   if (host.enabled === false) return "disabled";
 
-  const required = modelRequirements(model);
+  const required = modelRequirements(model, host);
   if (!required.weightsGiB) return "invalid model size";
   if (finitePositive(host.availableMemoryGiB) < required.memoryGiB) return "not enough memory";
 
@@ -46,8 +48,6 @@ export function compatibleModelHosts(model, hosts, options = {}) {
   const currentHostId = String(options.currentHostId ?? "");
   const preferredHostId = String(options.preferredHostId ?? "");
   const preferLocal = options.preferLocal !== false;
-  const requiredMemoryGiB = modelRequirements(model).memoryGiB;
-
   return hosts
     .filter((host) => incompatibility(model, host) === null)
     .map((host, index) => ({ ...host, index }))
@@ -61,8 +61,8 @@ export function compatibleModelHosts(model, hosts, options = {}) {
         if (local) return local;
       }
       // Tightest fit leaves the roomier host available for a larger model.
-      const headroom = (finitePositive(a.availableMemoryGiB) - requiredMemoryGiB)
-        - (finitePositive(b.availableMemoryGiB) - requiredMemoryGiB);
+      const headroom = (finitePositive(a.availableMemoryGiB) - modelRequirements(model, a).memoryGiB)
+        - (finitePositive(b.availableMemoryGiB) - modelRequirements(model, b).memoryGiB);
       if (headroom) return headroom;
       const byId = String(a.id).localeCompare(String(b.id), "en");
       return byId || a.index - b.index;
@@ -94,7 +94,7 @@ export function planWholeModelPlacement(model, hosts, options = {}) {
       modelId: String(model.id),
       hostId: String(selected.id),
       hostName: selected.name || String(selected.id),
-      requiredMemoryGiB,
+      requiredMemoryGiB: modelRequirements(model, selected).memoryGiB,
       source,
       candidates: candidates.map((host) => String(host.id)),
       reason: `Placed the whole model on ${selected.name || selected.id}.${fallback}`,

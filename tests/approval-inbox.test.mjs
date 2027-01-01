@@ -6,6 +6,20 @@ import { answerTargets, badge, inboxSummary, itemKey, kindName, trayToolMatch, t
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const item = (over = {}) => ({ kind: "command", event: "e1", index: 0, sender: "claude", ts: 0, text: "git status", label: "bash", risk: null, linked: false, ...over });
 
+test("a terminal drawer cannot cover the inbox or briefing opened from the sidebar", () => {
+  const layer = (css, selector) => {
+    const start = css.indexOf(selector + " {");
+    assert.ok(start >= 0, selector);
+    const rule = css.slice(start, css.indexOf("}", start));
+    return Number(/z-index:\s*(\d+)/.exec(rule)?.[1]);
+  };
+  const drawer = layer(read("src/features/kit/kit.css"), ".kit-drawer");
+  for (const panel of ["approval-inbox", "catch-up"]) {
+    const backdrop = layer(read(`src/${panel}.css`), `.modal-backdrop:has(> .${panel})`);
+    assert.ok(backdrop > drawer, `${panel} layer ${backdrop} must be above drawer layer ${drawer}`);
+  }
+});
+
 test("the summary counts everything, and never calls an unread chat empty", () => {
   const group = (items) => ({ conversation: "c", title: "Site", auto_run: false, items });
   assert.equal(inboxSummary(null), "Reading your conversations…");

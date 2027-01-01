@@ -14,6 +14,8 @@ export type ModelHostCapacity = {
   id: string;
   name: string;
   availableMemoryGiB: number;
+  /** Estimate only; overrides the model’s default runtime allowance for this host. */
+  runtimeMemoryGiB?: number;
   runners: string[];
   os?: string;
   architecture?: string;

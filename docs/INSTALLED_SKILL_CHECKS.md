@@ -96,3 +96,11 @@ The workflow runs when the checker or its workflow changes on main. For another
 release, review and update the version and all three asset digests together.
 The workflow has read access and cannot publish or modify a release. A passing
 run covers the checks above, including the three simulated dependencies.
+
+On 2027-01-01, [the main-branch rerun 53171248918](https://github.com/Ag3nt47/consilium-ai/actions/runs/53171248918)
+at 6b89a5a passed all three pinned **0.6.22** installed jobs: Linux DEB, Windows Setup
+and macOS DMG. Each job verified the pinned digest and the installed version before
+running the emitted tools. The Windows job had timed out in an earlier run of that
+same package. The rerun establishes the bounded checker behavior, not installation of
+0.6.24 or a real authenticated GitHub CLI query. The exact 0.6.24 candidate separately
+passed the hosted Windows PowerShell duplicate-path probe and full native CI.

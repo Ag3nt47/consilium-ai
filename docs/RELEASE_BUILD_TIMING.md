@@ -15,7 +15,7 @@ The universal Mac build finished about **14 min 48 s after Windows**, the next t
 
 On 2027-01-01, the interval from the verification step's first command to the visible-window confirmation was **12.3 s on arm64** (08:21:47.764 to 08:22:00.062 UTC) and **60.3 s on x86_64** (08:23:14.054 to 08:24:14.319 UTC). Those intervals include installer checks. The table uses log boundaries, so GitHub job timestamps in the [panel and CLI](RELEASE_TIMING.md) can differ slightly.
 
-This single run cannot establish a typical speedup. Download, installation and relaunch times on an updating desktop still need an installed trial.
+This single run cannot establish a typical speedup. The [installed portable Linux update trial](INSTALLED_UPDATE_TRIAL.md) measured native replacement and relaunch separately. Authentic download timing, and Windows/macOS installation and relaunch times, remain open.
 
 ## When a comparison is possible
 

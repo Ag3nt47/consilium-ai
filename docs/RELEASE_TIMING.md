@@ -42,11 +42,11 @@ The Intel job checks out the exact source commit and downloads the producing bui
 
 The Intel job compares the downloaded DMG’s SHA-256 with the build’s digest before mounting it. Publication checks that both jobs verified the digest GitHub reports for the draft’s fixed-name macOS asset. All three platforms must pass before the release is published. A missing Intel runner, failed launch or digest mismatch keeps the release unpublished. Manual draft-only runs stay drafts. Signing and rollback are unchanged.
 
-The figures above predate the new verification job. The Apple silicon result is one observation. Measure the full workflow including Intel verification before drawing conclusions about time saved.
+The figures above predate the new verification job. [Release 0.6.21](RELEASE_BUILD_TIMING.md) now supplies a full published workflow with Intel verification; this one observation is not a typical speedup estimate.
 
 ## Not measured yet
 
-The times on a computer (loading, installing, restarting) are recorded from the first update after the switch is turned on. No installed app has gone through one yet, so there are no figures for Windows, macOS or Linux here.
+[An installed portable Linux trial](INSTALLED_UPDATE_TRIAL.md) updated 0.6.4 to 0.6.22 from a locally staged verified payload in 19.093 s, including native executable replacement and frontend confirmation. The complete telemetry record still requires actual source verification, discovery and download. Windows and macOS installed update times remain unmeasured.
 
 ## Read the installer checks
 

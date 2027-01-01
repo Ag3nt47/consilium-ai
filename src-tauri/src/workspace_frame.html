@@ -1,0 +1,11 @@
+<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;overflow:hidden;background:transparent}iframe{display:block;width:100%;height:100%;border:0}</style></head><body><script>
+// Hands each document's port (window_port.js) to Consilium and relays nothing else: after that the
+// page and Consilium talk over the port, which dies with the document that made it. The address says
+// which version of the window this is; the page inside cannot change it.
+addEventListener("message", (event) => {
+  const page = document.getElementById("page");
+  if (page && event.source === page.contentWindow && event.data?.consiliumPort === 1 && event.ports.length === 1) {
+    parent.postMessage({ consiliumPort: 1, address: location.href }, "*", [event.ports[0]]);
+  }
+});
+</script><iframe id="page" sandbox="allow-scripts" referrerpolicy="no-referrer" src="{SRC}"></iframe></body></html>

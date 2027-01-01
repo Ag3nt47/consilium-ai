@@ -68,3 +68,20 @@ test("the separate portable artifact copies the smoke-tested exact candidate exe
   assert.match(workflow, /name: Consilium-Windows-candidate-\$\{\{ needs\.verify\.outputs\.sha \}\}\s+path: \|\s+candidate\/Consilium-Windows-Setup\.exe\s+candidate\/SHA256SUMS\.txt\s+candidate\/CANDIDATE_COMMIT\.txt\s+if-no-files-found: error\s+retention-days: 14/);
   assert.match(workflow, /name: Consilium-Windows-portable-candidate-\$\{\{ needs\.verify\.outputs\.sha \}\}\s+path: \|\s+candidate-portable\/consilium\.exe\s+candidate-portable\/SHA256SUMS\.txt\s+candidate-portable\/CANDIDATE_COMMIT\.txt\s+if-no-files-found: error\s+retention-days: 14/);
 });
+
+test("feature acceptance is separate from building and only runs an exact verified hosted artifact", () => {
+  const feature = readFileSync(fileURLToPath(new URL("../.github/workflows/windows-feature-acceptance.yml", import.meta.url)), "utf8");
+  assert.match(workflow, /verify:\s+if: inputs\.feature == 'build-candidate'/);
+  assert.match(workflow, /acceptance:\s+if: inputs\.feature != 'build-candidate'\s+uses: \.\/\.github\/workflows\/windows-feature-acceptance\.yml/);
+  assert.match(feature, /^permissions:\n\s+contents: read\n\s+actions: read/m);
+  assert.doesNotMatch(feature, /contents:\s*write|secrets: inherit|self-hosted/);
+  assert.match(feature, /RUNNER_ENVIRONMENT -ne 'github-hosted'/);
+  assert.match(feature, /\$run\.path -cne '\.github\/workflows\/windows-candidate\.yml'/);
+  assert.match(feature, /\$run\.head_repository\.full_name -cne \$env:GITHUB_REPOSITORY/);
+  assert.match(feature, /\$run\.conclusion -ne 'success'/);
+  assert.match(feature, /\$commit -cne \$env:CANDIDATE_SHA/);
+  assert.match(feature, /\$actual -cne \$expected/);
+  assert.match(feature, /Consilium-Windows-portable-candidate-\$env:CANDIDATE_SHA/);
+  assert.match(feature, /Consilium-Windows-candidate-\$env:CANDIDATE_SHA/);
+  assert.match(feature, /name: Consilium-Windows-feature-receipt-\$\{\{ inputs\.candidate_sha \}\}-\$\{\{ inputs\.feature \}\}/);
+});

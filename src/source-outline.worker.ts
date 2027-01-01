@@ -11,7 +11,9 @@ async function loadParser() { return (await import("typescript-ast")).default; }
 const outline = createOutlineSession(loadParser);
 let diagnostics: ReturnType<typeof createDiagnosticSession> | undefined;
 
-self.onmessage = async ({ data }: MessageEvent<OutlineRequest | CheckRequest>) => {
+// The compiler chunk imports shared helpers from this entry. WebKitGTK can
+// evaluate it again in the same worker. Keep the handler that owns the file.
+self.onmessage ??= async ({ data }: MessageEvent<OutlineRequest | CheckRequest>) => {
   try {
     if ("drafts" in data) {
       if (!diagnostics) {
