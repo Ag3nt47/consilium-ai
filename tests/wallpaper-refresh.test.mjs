@@ -249,3 +249,31 @@ test("a reconnect before midnight cannot consume the new day's reconnect", async
   assert.equal(f.updates.at(-1), photo);
   f.stop();
 });
+
+test("a hidden offline restore retries only across midnight and keeps the displayed cache", async () => {
+  for (const boundary of [start, midnight]) {
+    const f = fixture(boundary - 25_000);
+    await f.finish(cached);
+    f.visible(false);
+    f.set(boundary + 3_000);
+    f.signal("resume");
+    assert.equal(f.loads.length, 1, "no traffic while hidden");
+    f.set(boundary + 8_000);
+    f.visible(true);
+    f.signal("focus");
+    if (boundary === start) {
+      assert.equal(f.loads.length, 1, "restoring on the same day respects the retry timer");
+      assert.equal(f.tick(), boundary - 25_000 + minute);
+      assert.equal(f.loads.length, 2);
+    } else {
+      assert.equal(f.loads.length, 2, "midnight interrupts the one-minute backoff once");
+      await f.finish({ data_url: "different", fallback: true });
+      assert.deepEqual(f.updates, [cached, cached]);
+      assert.equal(f.tick(), boundary + 8_000 + minute);
+      assert.equal(f.loads.length, 3, "the new day starts at a one-minute backoff");
+    }
+    await f.finish(photo);
+    assert.equal(f.updates.at(-1), photo);
+    f.stop();
+  }
+});
