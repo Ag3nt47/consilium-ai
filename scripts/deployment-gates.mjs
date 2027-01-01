@@ -81,9 +81,19 @@ function matchesGenerationRates(text, { placement, baseline, value, atLeast }) {
     if ((row[delta] === "baseline") !== (name === baseline)) return false;
     const mean = /^(\d{1,9}(?:\.\d{1,6})?)\s*±\s*\d+(?:\.\d+)?$/.exec(row[rate])?.[1];
     if (!mean || Number(mean) <= 0) return false;
-    rates.set(name, mean);
+    rates.set(name, { mean, change: row[delta] });
   }
-  return rates.has(placement) && rates.has(baseline) && rates.get(placement) === value && rates.get(baseline) === atLeast;
+  const direct = rates.get(baseline);
+  if (!direct || direct.mean !== atLeast || !rates.has(placement) || rates.get(placement).mean !== value) return false;
+  // The baseline may come last. Match llama-split-benchmark.mjs's rounding
+  // for the report, but keep the original means for the gate decision.
+  for (const [name, { mean, change }] of rates) {
+    if (name === baseline) continue;
+    const percent = /^([+−-]?\d+\.\d)%$/.exec(change)?.[1];
+    const expected = Math.round((Number(mean) / Number(direct.mean) - 1) * 1000) / 10;
+    if (!percent || Number(percent.replace("−", "-")) !== expected) return false;
+  }
+  return true;
 }
 
 export function judge(gate, root = ROOT, run = null) {
@@ -93,7 +103,7 @@ export function judge(gate, root = ROOT, run = null) {
     const { source, value, atLeast, what } = gate.measured;
     if (typeof source !== "string" || !source.trim()) return { met: false, invalid: true, why: "No measurement report is named." };
     if (!matchesGenerationRates(read(root, source), gate.measured)) {
-      return { met: false, invalid: true, why: `Check the placements, baseline and generation rates in ${source}.` };
+      return { met: false, invalid: true, why: `Check the placements, baseline, generation rates and percentage changes in ${source}.` };
     }
     return { met: Number(value) >= Number(atLeast), why: `Saved result of ${value} against ${atLeast} (${what}, ${source})` };
   }
