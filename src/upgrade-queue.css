@@ -1,0 +1,6 @@
+.upgrade-queue-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.upgrade-queue > ul { list-style: none; padding: 0; }
+.upgrade-queue li label { font-weight: 600; margin: 12px 0 6px; display: flex; align-items: baseline; gap: 8px; }
+.upgrade-queue input { width: auto; flex: none; accent-color: var(--accent); }
+.upgrade-queue small { display: block; color: var(--muted); font-weight: normal; }
+.upgrade-queue > summary { cursor: pointer; }

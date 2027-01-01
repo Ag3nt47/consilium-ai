@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.5
+
+- **Upgrade planning** — In Settings → App and updates, open a document to see which tasks are already on the shared board. Select the ones to add, individually or together. Verified totals stay separate from board status.
+- **Missions** — Choose one step of a film, game, model or app template. Review the brief and evidence before starting. Opening a step leaves the rest of the project unassigned.
+
 ## 0.6.4
 
 - **Settings** — Open **App and updates → Upgrade document progress → Remaining upgrade tasks** to see unfinished items by document. Search Settings for a task by name.

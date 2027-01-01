@@ -61,3 +61,35 @@ export function parseUpgradeProgress(ledger) {
     activePercentage: Math.round(100 * document.active / document.total),
   }));
 }
+
+// The shared board deduplicates on the normalized title (140 characters). Keep the
+// source document stable even as individual rows move between verification states.
+export function upgradeTaskTitle(number, title) {
+  const label = `Consilium · Doc ${number} · ${title.trim().replace(/\s+/g, " ")}`;
+  if ([...label].length > 140) return null;
+  return label;
+}
+
+export function upgradeQueue(doc, board) {
+  const existing = new Map(board.map((task) => [task.title.toLowerCase(), task]));
+  return doc.remaining.map(({ title, status }) => {
+    const key = upgradeTaskTitle(doc.number, title);
+    const task = (key && existing.get(key.toLowerCase())) || existing.get(title.toLowerCase());
+    return { title, status, key, task };
+  });
+}
+
+export function upgradeTotals(documents) {
+  const counts = { total: 0, verified: 0, partial: 0, building: 0, next: 0, later: 0 };
+  for (const doc of documents) {
+    counts.total += doc.total;
+    counts.verified += doc.done;
+    for (const item of doc.remaining) {
+      if (item.status === "Partly verified") counts.partial++;
+      if (item.status === "In progress") counts.building++;
+      if (item.status === "Next") counts.next++;
+      if (item.status === "Later") counts.later++;
+    }
+  }
+  return counts;
+}

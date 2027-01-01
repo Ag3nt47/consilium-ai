@@ -3,3 +3,4 @@ export interface ProjectTemplate { id: string; name: string; hint: string; folde
 export const PROJECT_TEMPLATES: ProjectTemplate[];
 export function firstAnswers(template: ProjectTemplate): Record<string, string>;
 export function missionFrom(template: ProjectTemplate, answers: Record<string, string>, folder: boolean): { goal: string; conditions: string } | null;
+export function templateSteps(goal: string): Array<{ task: string; goal: string; conditions: string }>;

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { parseUpgradeFollowUps, parseUpgradeProgress } from "../src/upgrade-progress.mjs";
+import { parseUpgradeFollowUps, parseUpgradeProgress, upgradeTaskTitle, upgradeQueue, upgradeTotals } from "../src/upgrade-progress.mjs";
 
 function documentSection(number, status = "✅") {
   return `## Document ${number}: Blueprint ${number}\n\n| Item | Status | Notes |\n|---|---|---|\n| Example | ${status} | |\n`;
@@ -77,4 +77,26 @@ test("the self-maintenance and local continuation plan is bundled in global Sett
   assert.match(plan, /durable checkpoint/);
   assert.match(ui, /SELF_MAINTENANCE_PLAN\.md\?raw/);
   assert.match(ui, /Partly built · Autonomous self-maintenance and local continuation/);
+});
+
+test("Settings separates unfinished work and uses stable, unique board titles that fit without truncation", () => {
+  const ledger = readFileSync(new URL("../docs/UPGRADE_STATUS.md", import.meta.url), "utf8");
+  const docs = parseUpgradeProgress(ledger);
+  const totals = upgradeTotals(docs);
+  const rows = docs.flatMap((doc) => upgradeQueue(doc, []));
+  assert.equal(rows.length, totals.partial + totals.building + totals.next + totals.later);
+  assert.equal(rows.length + totals.verified, totals.total);
+  assert.ok(rows.every(({ key }) => key && [...key].length <= 140 && !/[\r\n]/.test(key)));
+  assert.equal(new Set(rows.map(({ key }) => key.toLowerCase())).size, rows.length);
+  assert.equal(upgradeTaskTitle("1", "x".repeat(141)), null);
+});
+
+test("board links respect the document, preserve previously claimed tasks and never promote a row to verified", () => {
+  const docs = parseUpgradeProgress(requiredNumbers.map((n) => documentSection(n, "🔨")).join("\n"));
+  const board = [{ id: 42, title: upgradeTaskTitle("1", "EXAMPLE"), status: "done" }];
+  assert.equal(upgradeQueue(docs[0], board)[0].task.id, 42);
+  assert.equal(upgradeQueue(docs[1], board)[0].task, undefined);
+  assert.equal(upgradeQueue(docs[1], [{ title: "example", owner: "test" }])[0].task.owner, "test");
+  assert.equal(upgradeTotals(docs).verified, 0);
+  assert.equal(upgradeTotals(docs).building, 7);
 });

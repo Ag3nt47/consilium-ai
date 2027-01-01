@@ -8225,7 +8225,7 @@ export default function App() {
             </p>
               <FeatureSettings pane="application" />
             <Suspense fallback={null}>
-              <UpgradeProgress />
+              <UpgradeProgress key={current} conversation={ownsChat && meta?.id === current ? current : null} />
             </Suspense>
             </section>
               <FeatureSettingsPanes />

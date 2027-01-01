@@ -55,3 +55,10 @@
 .night-items small { display: block; color: var(--muted); }
 .night-items .btn { flex: none; margin: 0; }
 .mission-night { justify-self: start; }
+
+.mission-step-picker summary { cursor: pointer; font-weight: 600; }
+.mission-step-picker > p { margin: 8px 0; }
+.mission-step-picker ol { padding-inline-start: 24px; margin: 0; }
+.mission-step-picker li { padding: 8px 10px; margin-bottom: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+.mission-step-picker li::marker { font-weight: bold; color: var(--muted); }
+.mission-step-picker li .btn { margin-top: 6px; }

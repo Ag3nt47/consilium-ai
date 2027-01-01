@@ -1,16 +1,20 @@
 import ledger from "../docs/UPGRADE_STATUS.md?raw";
 import selfMaintenancePlan from "../docs/SELF_MAINTENANCE_PLAN.md?raw";
-import { parseUpgradeFollowUps, parseUpgradeProgress } from "./upgrade-progress.mjs";
+import { UpgradeQueue } from "./UpgradeQueue";
+import { parseUpgradeFollowUps, parseUpgradeProgress, upgradeTotals } from "./upgrade-progress.mjs";
 
 const documents = parseUpgradeProgress(ledger);
 const remaining = documents.reduce((count, doc) => count + doc.remaining.length, 0);
 const followUps = parseUpgradeFollowUps(ledger);
 
-export default function UpgradeProgress() {
+const totals = upgradeTotals(documents);
+
+export default function UpgradeProgress({ conversation }: { conversation: string | null }) {
   return (
     <details className="small">
       <summary>Upgrade document progress</summary>
-      <p className="muted">Status from this build. Percentages show the share of feasible checklist items in each status. In-progress items include partially verified work.</p>
+      <p><strong>{totals.verified} of {totals.total} verified</strong> · {remaining} remaining</p>
+      <p className="muted">{totals.partial} partly verified · {totals.building} in progress · {totals.next} next · {totals.later} later. The table groups partially verified work with work in progress. Counts reflect this build.</p>
       <table className="usage-table">
         <thead>
           <tr>
@@ -33,14 +37,7 @@ export default function UpgradeProgress() {
         <summary>Remaining upgrade tasks ({remaining})</summary>
         <p className="muted">Open a document or use Settings search to find a task. Some tasks only need verification on a device.</p>
         {documents.filter((doc) => doc.remaining.length).map((doc) => (
-          <details className="upgrade-plan" key={doc.number}>
-            <summary>{doc.title} ({doc.remaining.length})</summary>
-            <ul className="upgrade-plan-document">
-              {doc.remaining.map(({ title, status }, index) => (
-                <li key={index}><h4>{title} · {status}</h4></li>
-              ))}
-            </ul>
-          </details>
+          <UpgradeQueue key={doc.number} doc={doc} conversation={conversation} />
         ))}
       </details>
       {followUps.length > 0 && (

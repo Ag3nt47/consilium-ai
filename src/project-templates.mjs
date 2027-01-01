@@ -150,3 +150,23 @@ export function missionFrom(template, answers, folder) {
   const { goal, doneWhen } = template.write(clean, folder);
   return { goal, conditions: doneWhen.join("\n") };
 }
+
+// Read only the numbered block produced by steps(). Never interpret a number in an answer as a step.
+export function templateSteps(goal) {
+  const sections = goal.split("\n\n");
+  const index = sections.findIndex((section) => section.startsWith("Steps, in order:\n"));
+  if (index < 1 || sections[index + 1] !== SHARED) return [];
+  const items = sections[index].split("\n").slice(1);
+  if (!items.length || items.length > 12 || items.some((item, i) => !item.startsWith(`${i + 1}. `) || !item.split(". ").slice(1).join(". ").trim())) return [];
+  return items.map((item, i) => {
+    const task = item.slice(String(i + 1).length + 2);
+    // Keep the brief, authorship constraints and release boundary, but never assign the
+    // rest of the template to the worker or require the whole project as evidence.
+    const instruction = `Work only on step ${i + 1} of ${items.length}. Check prerequisites first. If one is missing, report it and stop.\n${task}`;
+    const brief = sections.slice(0, index);
+    const limits = sections.slice(index + 2);
+    const goal = [instruction, ...brief, "Have a second AI check this step when available. Show evidence and stop before the next step.", ...limits].join("\n\n");
+    const condition = `Step ${i + 1} is complete with a checked file or successful command as evidence.`;
+    return { task, goal, conditions: [...task].length <= 300 ? task + "\n" + condition : condition };
+  });
+}

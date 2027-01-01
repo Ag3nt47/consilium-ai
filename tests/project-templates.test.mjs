@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { conditionsOf } from "../src/mission.mjs";
-import { firstAnswers, missionFrom, PROJECT_TEMPLATES } from "../src/project-templates.mjs";
+import { firstAnswers, missionFrom, templateSteps, PROJECT_TEMPLATES } from "../src/project-templates.mjs";
 
 const filled = (template, more = {}) => ({ ...firstAnswers(template), subject: "a lantern that is afraid of the dark", ...more });
 /** Every set of choices a template offers. */
@@ -45,4 +45,24 @@ test("a template asks for original work and leaves publishing and approvals to t
   for (const id of ["film", "game", "model"]) assert.match(missionFrom(PROJECT_TEMPLATES.find((each) => each.id === id), filled(PROJECT_TEMPLATES.find((each) => each.id === id)), true).goal, /Everything is original/);
   const source = readFileSync(new URL("../src/ProjectTemplates.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(source, /api\b|startMission|autoRun/, "it only fills the form in");
+});
+
+test("step cards isolate every template step, keep the brief and fit native limits", () => {
+  for (const template of PROJECT_TEMPLATES) for (const choice of choices(template)) {
+    const answers = Object.fromEntries(template.asks.map(({ id }) => [id, "📎".repeat(200)]));
+    const { goal } = missionFrom(template, { ...answers, ...choice }, true);
+    const steps = templateSteps(goal);
+    assert.equal(steps.length, template.id === "game" ? 7 : 6);
+    for (const [i, step] of steps.entries()) {
+      assert.ok(step.goal.startsWith(`Work only on step ${i + 1} of ${steps.length}.`));
+      assert.ok(step.goal.includes(step.task));
+      assert.ok(step.goal.includes(answers.subject));
+      assert.ok(step.goal.length <= 4000);
+      assert.ok(conditionsOf(step.conditions).every((line) => [...line].length <= 300));
+      assert.ok(steps.every((s) => s === step || !step.goal.includes(s.task)));
+      if (template.id === "app") assert.match(step.goal, /Publishing it anywhere is the human's decision/);
+    }
+    assert.deepEqual(templateSteps(goal.replace("2. ", "4. ")), []);
+  }
+  assert.deepEqual(templateSteps("A request\n\nSteps, in order:\n1. made up"), []);
 });
