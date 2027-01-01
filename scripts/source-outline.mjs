@@ -203,7 +203,8 @@ function preview(ts, source, selected, fresh) {
 }
 
 // One selected file per worker. Filter-only requests reuse its parsed source.
-export function createOutlineSession(ts) {
+export function createOutlineSession(parser) {
+  let ts = typeof parser === "function" ? undefined : parser;
   let source, text, input, selected, draft;
   let revision = 0;
   return async ({ file, functionName, filter, edit }) => {
@@ -243,7 +244,9 @@ export function createOutlineSession(ts) {
       if (file.size > SOURCE_LIMIT) throw new Error("Choose a source file up to 1 MiB.");
       if (other) text = { name: file.name, content: await file.text() };
       else {
-        source = refreshSource(ts, previous, file.name, await scriptText(file));
+        const content = await scriptText(file);
+        ts ??= await parser();
+        source = refreshSource(ts, previous, file.name, content);
         input = file;
       }
     }

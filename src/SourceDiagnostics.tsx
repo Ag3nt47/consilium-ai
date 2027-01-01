@@ -1,34 +1,41 @@
 import { useEffect, useRef, useState } from "react";
 import { supportedSourceExtensions } from "../scripts/source-outline.mjs";
 import { formatDiagnostic, validateSelection, type DraftFile, type SourceIssue, type SourceReport } from "../scripts/source-diagnostics.mjs";
-import type { CheckReply, CheckRequest } from "./source-outline.worker";
+import { createDiagnosticQueue } from "./source-diagnostic-queue.mjs";
 
 const ACCEPT = [...supportedSourceExtensions].join(",");
-const CACHE_IDLE_MS = 90_000;
 
 export default function SourceDiagnostics({ copyText }: { copyText: (text: string) => Promise<void> }) {
   const [drafts, setDrafts] = useState<DraftFile[]>([]);
   const [index, setIndex] = useState(0);
   const [report, setReport] = useState<SourceReport>();
-  const [busy, setBusy] = useState("");
+  const [busy, setBusy] = useState<"reading" | "checking" | "">("");
+  const [live, setLive] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const editor = useRef<HTMLTextAreaElement>(null);
-  const worker = useRef<Worker | null>(null);
-  const timeout = useRef<number | undefined>(undefined);
   const generation = useRef(0);
   const draft = drafts[index];
+  const [checks] = useState(() => createDiagnosticQueue(
+    () => new Worker(new URL("./source-outline.worker.ts", import.meta.url), { type: "module" }),
+    (result) => {
+      setBusy("");
+      if ("error" in result) setError(result.error);
+      else setReport(result);
+    },
+  ));
 
-  function release() {
-    worker.current?.terminate();
-    worker.current = null;
-    window.clearTimeout(timeout.current);
-  }
+  useEffect(() => () => {
+    generation.current++;
+    checks.cancel();
+  }, [checks]);
+
   function cancel() {
     generation.current++;
-    release();
+    checks.cancel();
+    setBusy("");
+    setLive(false);
   }
-  useEffect(() => cancel, []);
 
   function invalidate() {
     generation.current++;
@@ -37,17 +44,12 @@ export default function SourceDiagnostics({ copyText }: { copyText: (text: strin
     setReport(undefined);
   }
 
-  function reset() {
-    release();
-    invalidate();
-    setBusy("");
-  }
-
   async function select(files: File[]) {
     if (!files.length) return;
-    reset();
+    checks.cancel();
+    invalidate();
     const current = generation.current;
-    setBusy("Reading files…");
+    setBusy("reading");
     try {
       validateSelection(files);
       const next = await Promise.all(files.map(async file => {
@@ -59,46 +61,19 @@ export default function SourceDiagnostics({ copyText }: { copyText: (text: strin
       if (generation.current !== current) return;
       setDrafts(next);
       setIndex(0);
+      if (live) check(next);
+      else setBusy("");
     } catch (failure) {
-      if (generation.current === current) setError(String(failure));
-    } finally {
-      if (generation.current === current) setBusy("");
+      if (generation.current !== current) return;
+      setBusy("");
+      setError(String(failure));
     }
   }
 
-  function check() {
-    if (!draft || busy) return;
+  function check(files: DraftFile[], debounce = false) {
     invalidate();
-    window.clearTimeout(timeout.current);
-    setBusy("Checking syntax and types…");
-    const current = generation.current;
-    function finish(result: CheckReply) {
-      if (current !== generation.current) return;
-      generation.current++;
-      window.clearTimeout(timeout.current);
-      setBusy("");
-      if ("error" in result) {
-        release();
-        setError(result.error);
-      } else {
-        // Only a successful check keeps its parser. Do not keep event closures or the
-        // draft snapshot from the completed request while the user edits another file.
-        const parser = worker.current;
-        if (parser) parser.onmessage = parser.onerror = parser.onmessageerror = null;
-        timeout.current = window.setTimeout(release, CACHE_IDLE_MS);
-        setReport(result);
-      }
-    }
-    try {
-      const parser = worker.current ?? new Worker(new URL("./source-outline.worker.ts", import.meta.url), { type: "module" });
-      worker.current = parser;
-      parser.onmessage = ({ data }: MessageEvent<CheckReply>) => finish(data);
-      parser.onerror = parser.onmessageerror = () => finish({ error: "The local checker stopped. Try fewer files." });
-      timeout.current = window.setTimeout(() => finish({ error: "The check took over 30 seconds. Try fewer files." }), 30_000);
-      parser.postMessage({ drafts } satisfies CheckRequest);
-    } catch {
-      finish({ error: "Could not start the local checker." });
-    }
+    setBusy("checking");
+    checks.check(files, debounce);
   }
 
   function locate(issue: SourceIssue) {
@@ -126,17 +101,22 @@ export default function SourceDiagnostics({ copyText }: { copyText: (text: strin
 
   return (
     <details className="small" onToggle={event => {
-      if (!event.currentTarget.open) {
-        cancel();
-        setBusy("");
-      }
+      if (!event.currentTarget.open) cancel();
     }}>
       <summary>JavaScript and TypeScript diagnostics</summary>
       <p className="muted small">Check up to 16 files from one folder, 1 MiB total. The local TypeScript language service
         uses browser types and selected files only. Unselected imports may be flagged. No code runs and drafts stay in memory.</p>
-      <input type="file" multiple accept={ACCEPT} aria-label="Files for diagnostics" disabled={!!busy}
+      <input type="file" multiple accept={ACCEPT} aria-label="Files for diagnostics" disabled={busy === "reading"}
         onChange={event => { void select(Array.from(event.target.files ?? [])); event.target.value = ""; }} />
       {draft && <>
+        <label className="row gap-sm">
+          <input type="checkbox" checked={live} disabled={busy === "reading"} onChange={event => {
+            if (!event.target.checked) return cancel();
+            setLive(true);
+            check(drafts);
+          }} />
+          Check as I type
+        </label>
         <label className="field">
           Draft
           <select value={index} onChange={event => setIndex(Number(event.target.value))}>
@@ -145,22 +125,29 @@ export default function SourceDiagnostics({ copyText }: { copyText: (text: strin
         </label>
         <textarea ref={editor} aria-label="Source draft" rows={8} spellCheck={false} wrap="off"
           style={{ width: "100%", boxSizing: "border-box", fontFamily: "monospace", resize: "vertical" }}
-          value={draft.text} disabled={!!busy} onChange={event => {
+          value={draft.text} disabled={busy === "reading"} onChange={event => {
             const text = event.target.value;
-            invalidate();
-            setDrafts(previous => previous.map((item, i) => i === index ? { ...item, text } : item));
+            const next = drafts.map((item, i) => i === index ? { ...item, text } : item);
+            setDrafts(next);
+            if (live) check(next, true);
+            else {
+              if (busy) cancel();
+              invalidate();
+            }
           }} />
       </>}
       <div className="row wrap gap-sm">
-        {busy ? <button type="button" className="btn small" onClick={reset}>Cancel</button> :
-          draft && <>
-            <button type="button" className="btn small" onClick={check}>Check files</button>
-            <button type="button" className="btn small ghost" onClick={() => { reset(); setDrafts([]); }}>Clear drafts</button>
-          </>}
+        {busy ? <button type="button" className="btn small" onClick={cancel}>Cancel</button> :
+          draft && <button type="button" className="btn small" onClick={() => check(drafts)}>Check files</button>}
+        {draft && <button type="button" className="btn small ghost" onClick={() => {
+          cancel();
+          invalidate();
+          setDrafts([]);
+        }}>Clear drafts</button>}
         {!!report?.issues.length && <button type="button" className="btn small ghost" onClick={() => void copy()}>Copy diagnostics</button>}
       </div>
       {error && <p role="alert">{error}</p>}
-      {(busy || message) && <p role="status">{busy || message}</p>}
+      {(busy || message) && <p role="status">{busy === "reading" ? "Reading files…" : busy ? "Checking syntax and types…" : message}</p>}
       {report && <>
         <p role="status">{report.issues.length
           ? "Issues found in selected files: " + (report.issues.length + report.omitted) + ". Select a message to locate it."

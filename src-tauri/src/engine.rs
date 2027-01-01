@@ -4959,21 +4959,25 @@ checking what it would remove (list the folder first), so everything else still 
                     if let Some(text) = crate::local_focus::hand_over(
                         &reply.text, agent.id, &board, cloud.as_deref(), continuing, check_handoff.as_ref(),
                     ) {
-                        work_log.handed_over(cloud.as_deref(), &crate::local_focus::beyond_reason(&reply.text).unwrap_or_default());
+                        // An unchanged reply with a helper available means the model already
+                        // moved or blocked the task itself. Never credit or pair that helper.
+                        let target = cloud.as_deref().filter(|_| text != reply.text.trim_end());
+                        let reason = crate::local_focus::beyond_reason(&reply.text).unwrap_or_default();
+                        if target.is_some() || cloud.is_none() {
+                            work_log.handed_over(target, &reason);
+                        }
                         if let Some(request) = handover_request.as_deref() {
-                            // An unchanged reply means the model already moved or blocked
-                            // the task itself. Do not credit our fallback with that decision.
-                            if let Some(target) = cloud.as_deref().filter(|_| text != reply.text.trim_end()) {
+                            if let Some(target) = target {
                                 crate::decisions::picked(&data, workload_host.ui.as_ref(), &workload_host.conversation, target, crate::decisions::Pick::Handover);
                             }
-                            crate::handover_log::record(&data, &crate::handover_log::Handover {
+                            crate::handover_log::record(&data, settings.handover_log_session.as_deref(), &crate::handover_log::Handover {
                                 conversation: &workload_host.conversation,
                                 agent: agent.name,
                                 model: handover_model.as_deref().unwrap_or(agent.name),
                                 request,
                                 attempt: &reply.text,
-                                reason: &crate::local_focus::beyond_reason(&reply.text).unwrap_or_default(),
-                                handed_to: cloud.as_deref(),
+                                reason: &reason,
+                                handed_to: target,
                             });
                         }
                         reply.text = text;

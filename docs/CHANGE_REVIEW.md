@@ -37,6 +37,7 @@ requirement it stands for (`control`), such as a CWE number or a line of your ow
 | `check.kind` | Finds |
 |---|---|
 | `added` | a new line that matches `pattern` and not `unless`; with `without`, only when no file of those names changed too |
+| `added_context` | a new line matching `pattern` followed by a different new line matching `then` within the next `within` lines |
 | `removed` | a line that was taken out and matches `pattern` |
 | `secret` | a new line with something Consilium would mask as a secret |
 | `touched` | any change to the file |
@@ -49,8 +50,32 @@ There are three sources: Consilium's 17 rules (`src-tauri/src/project_rules/buil
 project's file can only add rules, because the AIs can write there, and a change to it is a finding.
 A file that cannot be used is named in every review instead of being passed over.
 
-The rules look for known patterns in lines. They do not follow data through a program, and no finding
-does not mean no fault.
+### Checking nearby lines
+
+Add an `added_context` rule in **Your rules** or the project's rules file to check a pair of lines.
+For example, this rule flags a call to `publish` in the next three lines after `beginBatch` if
+the code skips `validateBatch`.
+
+```json
+{ "version": 1, "rules": [
+  { "id": "check-batch", "title": "Validate a batch before publishing", "severity": "warning",
+    "paths": ["src/**"], "except": ["src/generated/**"],
+    "check": { "kind": "added_context", "pattern": "\\bbeginBatch\\(",
+      "then": "\\bpublish\\(", "within": 3, "unless": "\\bvalidateBatch\\(" } } ] }
+```
+
+- Set `within` to 1 through 8. Use 1 for adjacent lines. Both patterns are regular expressions
+  checked separately on individual lines. Neither may match empty text.
+- Only consecutive additions in one file count. An unchanged line, a line over 2,000 bytes or
+  a match for `unless` anywhere in the pair (including either end) cancels the pending match.
+- A new opening match restarts the count. The first closing match ends it. The finding points
+  to that closing line in the new file and includes only its masked excerpt. Each rule reports
+  at most 20 findings per review.
+- Use `without` as for `added` to skip changes that include companion files. Whole-project
+  review treats every line as new and skips rules with `without`.
+
+These checks look for text patterns. They can match comments and cannot follow data through a
+program. A clean review can still miss a fault.
 
 ## Red and blue readers
 

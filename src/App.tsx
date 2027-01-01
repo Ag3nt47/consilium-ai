@@ -81,7 +81,7 @@ import {
   type ReconnectSyncStatus,
   type OfflineUpdateStatus,
 } from "./api";
-import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpower";
+import { LocalPowerButton, LocalPowerDivider, isLocalOffline, orderLocalAis } from "./localpower";
 import { councilGroups, switchBladeLocalModels } from "./council-groups.mjs";
 import { ArchivedLocals, useModelStorage } from "./ModelStorage";
 import { RedTeamSection } from "./RedTeamSection";
@@ -93,7 +93,6 @@ import { HARNESS_KEY, assignPilot, pilotsFor, readHarnesses, withBuiltIns, type 
 import { HarnessIcon } from "./HarnessIcon";
 import { PILOT_ACTION, PilotOptions, pilotLabel } from "./PilotPicker";
 import "./council-harnesses.css";
-import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLogSwitch";
 import "./mission.css";
 import { later } from "./later";
@@ -110,9 +109,8 @@ import { GuidesSwitch, ShortHistorySwitch } from "./GuidesSwitch";
 import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
 import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
 import { LocalThinkingSwitch } from "./LocalThinking";
-import { MeaningSearchSettings } from "./MeaningSearch";
+import "./meaning-search.css";
 import { ScorecardButton } from "./ScorecardButton";
-import { ProcessInventoryView } from "./ProcessInventoryView";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, startsInterrupt, voiceOn } from "./voice";
 import { onSpecialistVoice, refreshVoicePacks, VoiceDirector } from "./voice-packs";
 import { VoicePackPrompt } from "./VoicePackPrompt";
@@ -121,7 +119,6 @@ import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visuali
 import { FOLDER_HOVER_CLOSE_MS, FOLDER_HOVER_OPEN_MS, UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
 import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "./update-menu-prompts.mjs";
 import { checkForUpdate, nextUpdateCheckDelay, getUpdateRepository, setUpdateRepository, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
-import { UpdateRepository } from "./UpdateRepository";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
 import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
@@ -135,7 +132,7 @@ import { MessagingIndicator, MessagingSettings } from "./messaging";
 import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
 import { LinkIndicator, LinkSettings } from "./link";
 import { ConversationList } from "./ConversationList";
-import { ConversationSearch } from "./ConversationSearch";
+import "./conversation-search.css";
 import { ActivityFeed } from "./ActivityFeed";
 import { StopButton, StoppedNote, useStopState } from "./StopButton";
 import { ResearchMenu } from "./ResearchMenu";
@@ -191,6 +188,11 @@ const demoTour = DEMO_TOUR !== null;
 const { demoAddAi = false, demoDraft = "", demoRuleBooks = false, demoSettings = false, demoTheme = null } = demoData() ?? {};
 const ApprovalInbox = later(() => import("./ApprovalInbox").then((module) => module.ApprovalInbox));
 const BranchesDrawer = later(() => import("./branches").then((module) => module.BranchesDrawer));
+const ConversationSearch = later(() => import("./ConversationSearch").then((module) => module.ConversationSearch));
+const LocalAiPreferences = later(() => import("./LocalAiPreferences").then((module) => module.LocalAiPreferences));
+const MeaningSearchSettings = later(() => import("./MeaningSearch").then((module) => module.MeaningSearchSettings));
+const ProcessInventoryView = later(() => import("./ProcessInventoryView").then((module) => module.ProcessInventoryView));
+const UpdateRepository = later(() => import("./UpdateRepository").then((module) => module.UpdateRepository));
 const CustomAiForm = later(() => import("./customai").then((module) => module.CustomAiForm));
 const DemoDirector = later(() => import("./DemoDirector").then((module) => module.DemoDirector));
 const MemoryInspector = later(() => import("./MemoryInspector").then((module) => module.MemoryInspector));

@@ -106,3 +106,93 @@ fn file_name_patterns_mean_what_people_expect() {
     assert!(hit("src/**", "src/a/b.rs") && hit("**/*.py", "a.py") && hit("**/*.py", "x/y/a.py") && hit("*.md", "README.md"));
     assert!(!hit("*.md", "docs/a.md") && !hit("src/**", "other/src/a") && !hit("a.b", "axb") && !hit("**/.env", "x/my.env"));
 }
+
+const CONTEXT: &str = r#"{"version":1,"rules":[{
+    "id":"batch","title":"Check a batch before publishing","paths":["src/**"],"except":["src/generated/**"],
+    "check":{"kind":"added_context","pattern":"beginBatch","then":"publish","within":2,"unless":"validateBatch"}
+}]}"#;
+
+#[test]
+fn context_is_opt_in_and_rejects_invalid_windows_and_patterns() {
+    assert!(parse(CONTEXT).is_ok());
+    for bad in [
+        CONTEXT.replace("\"within\":2,", ""),
+        CONTEXT.replace(":2,", ":0,"),
+        CONTEXT.replace(":2,", ":9,"),
+        CONTEXT.replace("beginBatch", ".*"),
+        CONTEXT.replace("publish\"", "x*\""),
+        CONTEXT.replace("publish\"", "(\""),
+        CONTEXT.replace("publish\"", &format!("{}\"", "x".repeat(MOST_PATTERN + 1))),
+        CONTEXT.replace("added_context", "added"),
+    ] {
+        assert!(parse(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_context_finding_points_at_the_second_line_and_masks_only_that_excerpt() {
+    let (data, project) = (temp("rules-data"), temp("rules-project"));
+    std::fs::create_dir_all(project.0.join(".consilium")).unwrap();
+    std::fs::write(project.0.join(PROJECT_FILE), CONTEXT).unwrap();
+    let rules = load(&data.0, &project.0);
+    assert!(rules.problems.is_empty());
+    let key = format!("ghp_{}", "A1b2".repeat(10));
+    let files = crate::change_review::parse_diff(&format!(
+        "diff --git a/src/a.js b/src/a.js
+--- a/src/a.js
++++ b/src/a.js
+@@ -6,0 +7 @@
++beginBatch()
+@@ -7,0 +9,5 @@
++publish()
++beginBatch()
++prepare()
++publish('{key}')
++publish()"
+    ));
+    let findings: Vec<_> = rules.apply(&files).into_iter().filter(|f| f.rule == "batch").collect();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].path, "src/a.js");
+    assert_eq!(findings[0].line, 12);
+    assert!(findings[0].excerpt.starts_with("publish(") && findings[0].excerpt.contains("REDACTED"));
+    assert!(!serde_json::to_string(&findings).unwrap().contains(&key));
+}
+
+#[test]
+fn context_resets_at_guards_file_boundaries_long_lines_and_expiry() {
+    let (data, project) = (temp("rules-data"), temp("rules-project"));
+    replace_own(&data.0, parse(CONTEXT).unwrap().rules).unwrap();
+    let rules = load(&data.0, &project.0);
+    let long = "x".repeat(LINE + 1);
+    let files = [
+        change("src/a.js", &["beginBatch", "validateBatch", "publish", "beginBatch"]),
+        change("src/b.js", &["publish", "beginBatch", &long, "publish"]),
+        change("src/c.js", &["beginBatch", "", "", "publish", "beginBatch publish"]),
+        change("src/d.js", &["beginBatch validateBatch", "publish", "beginBatch", "validateBatch publish"]),
+        change("src/generated/e.js", &["beginBatch", "publish"]),
+        change("other/f.js", &["beginBatch", "publish"]),
+    ];
+    assert!(rules.apply(&files).is_empty());
+    let repeated = change("src/a.js", &["beginBatch", "beginBatch", "", "publish", "publish", "beginBatch", "publish"]);
+    let lines = |findings: Vec<Finding>| findings.into_iter().map(|f| f.line).collect::<Vec<_>>();
+    assert_eq!(lines(rules.apply_to_all(&[repeated])), [4, 7]);
+
+    let pair = change("src/pair.js", &["beginBatch", "publish"]);
+    let many = vec![pair; MOST_EACH + 1];
+    assert_eq!(rules.apply(&many).len(), MOST_EACH);
+    switch(&data.0, "batch".into(), false).unwrap();
+    assert!(load(&data.0, &project.0).apply(&many).is_empty());
+}
+
+#[test]
+fn context_with_companion_files_only_applies_to_changes_without_them() {
+    let (data, project) = (temp("rules-data"), temp("rules-project"));
+    let text = CONTEXT.replace("\"within\":2", r#""within":1,"without":["tests/**"]"#);
+    replace_own(&data.0, parse(&text).unwrap().rules).unwrap();
+    let rules = load(&data.0, &project.0);
+    let mut files = vec![change("src/a.js", &["beginBatch", "publish", "beginBatch", "", "publish"])];
+    assert_eq!(rules.apply(&files).len(), 1);
+    assert!(rules.apply_to_all(&files).is_empty());
+    files.push(change("tests/a.js", &["check()"]));
+    assert!(rules.apply(&files).is_empty());
+}

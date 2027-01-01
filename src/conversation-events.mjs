@@ -4,6 +4,7 @@ const deletedIds = new Set();
 export function markDeleted(id) { deletedIds.add(id); }
 // A snapshot read before a deletion landed may still hold the deleted message.
 function withoutDeleted(events) {
+  if (!deletedIds.size) return events;
   return events.some((event) => deletedIds.has(event.id))
     ? events.filter((event) => !deletedIds.has(event.id))
     : events;
@@ -12,7 +13,16 @@ function withoutDeleted(events) {
 /** Merge a bounded repair page while retaining events received during a snapshot read. */
 export function mergeConversationEvents(events, incoming) {
   events = withoutDeleted(events);
-  const positions = new Map(events.map((event, index) => [event.id, index]));
+  if (!incoming.length) return events;
+  // A small live/recovery batch may meet a snapshot with tens of thousands of entries.
+  // Only its IDs can overlap. Avoid a map entry and a temporary pair per stored message.
+  const positions = new Map();
+  const sparse = incoming.length * 2 < events.length;
+  if (sparse) for (const event of incoming) positions.set(event.id, undefined);
+  for (let i = 0; i < events.length; i++) {
+    const id = events[i].id;
+    if (!sparse || positions.has(id)) positions.set(id, i);
+  }
   let result = events;
   let inserted = false;
   for (const event of incoming) {
@@ -23,7 +33,7 @@ export function mergeConversationEvents(events, incoming) {
       positions.set(event.id, result.length);
       result.push(event);
       inserted = true;
-    } else {
+    } else if (event.attachments?.length) {
       const updated = mergeConversationEvent([result[index]], event)[0];
       if (updated !== result[index]) {
         if (result === events) result = events.slice();
