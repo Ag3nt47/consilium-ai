@@ -114,3 +114,28 @@ test("unplaceable models explain why and catalog planning returns one result per
   assert.equal(placements[1].source, "unavailable");
   assert.match(placements[1].reason, /No compatible host/);
 });
+
+test("per-host estimates affect eligibility and tightest placement without changing default policy", () => {
+  const varied = hosts.map((host) => ({
+    ...host, runtimeMemoryGiB: host.id === "mac" ? 4 : host.id === "windows" ? 0 : 2,
+  }));
+  const plan = planWholeModelPlacement(qwen, varied);
+  assert.equal(plan.hostId, "linux", "the local host is too small after its own reserve");
+  assert.equal(plan.requiredMemoryGiB, 5);
+  assert.deepEqual(plan.candidates, ["linux", "windows"]);
+  const zero = planWholeModelPlacement(qwen, varied, { preferredHostId: "windows" });
+  assert.equal(zero.requiredMemoryGiB, 3, "zero is an explicit override");
+  const fallback = planWholeModelPlacement(qwen, varied.map((h) => ({ ...h, runtimeMemoryGiB: NaN })));
+  assert.equal(fallback.hostId, "mac");
+  assert.equal(fallback.requiredMemoryGiB, 4);
+});
+
+test("best-fit compares headroom after each host's individual reserve", () => {
+  const candidates = [
+    { id: "bigger-raw", availableMemoryGiB: 11, runtimeMemoryGiB: 7, runners: ["ollama"], connected: true },
+    { id: "smaller-raw", availableMemoryGiB: 6, runtimeMemoryGiB: 0, runners: ["ollama"], connected: true },
+  ];
+  const plan = planWholeModelPlacement(qwen, candidates, { preferLocal: false });
+  assert.equal(plan.hostId, "bigger-raw");
+  assert.equal(plan.requiredMemoryGiB, 10);
+});

@@ -13,7 +13,9 @@ listed first.
   its newest message, and it is the AI's own claim, not something Consilium checked.
 - **Being here** means using the Consilium window: a pointer move, a key, or coming back to it. A
   window left in front while you walk away counts as an absence.
-- **Any time:** "Catch Me Up" in the command palette covers the last 24 hours.
+- **Catch Me Up** in the command palette covers the last 24 hours when there is no
+  pending absence briefing. The HUD describes the time covered. Only an absence
+  briefing says how long you were away.
 - **On the HUD**, choose “Brief me on the HUD” to send an overview and up to eight conversation
   updates. Aurelia draws them and tells them in captions or its voice. The overview counts
   omitted conversations separately from unread ones. A failed or interrupted command takes
@@ -29,7 +31,13 @@ one warning after nine completed missions. The HUD puts both failures and the wa
 keeps the spoken lines linked to their events and counts the four remaining conversations
 plus three beyond the panel limit. Long titles leave space for the failure description.
 
-## Not verified
+## Installed checks
 
-The button after a real absence in the installed app, and the storyline on a real HUD. The rules
-are covered by tests, and the panel was driven in the browser demo.
+In the [Linux 0.6.22 trial](INSTALLED_WORKFLOW_TRIAL.md), a pointer move after
+20 minutes of inactivity revealed the sidebar offer. Opening it showed the single
+saved answer error. **Show in chat** returned to the conversation and cleared the
+offer. The briefing made no new chat request.
+
+A separate manual report delivered both conversations to Aurelia’s real bus.
+A simulated HUD peer received the timeline and narration cues. Display and
+speech on an installed HUD remain unverified.

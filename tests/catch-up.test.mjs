@@ -59,6 +59,20 @@ test("the briefing is a scene Aurelia's contract accepts, whatever the chats are
   assert.equal(scene.briefing.beats[1].focus_key, scene.windows[0].payload.events[0].id);
 });
 
+test("a manual HUD briefing and a real absence can both cover 24 hours", () => {
+  const day = found({ until: 86_400_000, chats: [chat()] });
+  const manual = catchUpScene(day, 0, nameOf, "day");
+  const away = catchUpScene(day, 0, nameOf, "absence");
+  assert.equal(manual.title, "The last 24 hours");
+  assert.equal(manual.windows[0].title, manual.title);
+  assert.match(manual.briefing.beats[0].say, /in the last 24 hours\. 1 conversation moved on\./);
+  assert.doesNotMatch(manual.briefing.beats[0].say, /away/i);
+  assert.equal(away.title, "While you were away");
+  assert.match(away.briefing.beats[0].say, /^You were away for 24 hours\./);
+  assert.deepEqual(away.windows[0].payload, manual.windows[0].payload);
+  assert.ok(parseScene(JSON.stringify(toWire(manual, "consilium"))).ok);
+});
+
 test("nothing opens by itself, and the records are read without an AI", () => {
   const app = read("src/App.tsx");
   assert.match(app, /<CatchUpButton offer=\{catchUp\.offer\}/);

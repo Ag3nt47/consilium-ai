@@ -626,9 +626,9 @@ dependencies = [
 
 [[package]]
 name = "consilium"
-version = "0.6.24"
+version = "0.6.25"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "cc",
  "chacha20poly1305",
  "dirs",

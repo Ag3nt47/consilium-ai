@@ -33,4 +33,4 @@ export function hasNews(found: CatchUp | null): boolean;
 export function awayText(ms: number): string;
 export function chatLines(chat: CatchUpChat, nameOf: NameOf): { tone: "good" | "warn" | "bad" | "muted"; text: string }[];
 export function headline(found: CatchUp, waiting: number): string;
-export function catchUpScene(found: CatchUp, waiting: number, nameOf: NameOf): SceneMessage;
+export function catchUpScene(found: CatchUp, waiting: number, nameOf: NameOf, period?: "absence" | "day"): SceneMessage;

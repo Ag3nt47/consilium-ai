@@ -1,0 +1,131 @@
+name: Windows candidate feature acceptance
+
+# Run feature checks on a disposable hosted Windows runner, using an exact installer already
+# built and smoke-tested by the Windows candidate workflow.
+on:
+  workflow_call:
+    inputs:
+      candidate_sha:
+        description: Full commit SHA packaged by the candidate workflow
+        required: true
+        type: string
+      candidate_run:
+        description: Successful Windows candidate workflow run ID
+        required: true
+        type: string
+      feature:
+        description: Feature acceptance to run
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  acceptance:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - name: Verify and download exact candidate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          FEATURE: ${{ inputs.feature }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$IsWindows) {
+            throw 'Candidate acceptance requires a disposable GitHub-hosted Windows runner.'
+          }
+          if ($env:FEATURE -notin @('local-fallback','low-memory','hivemind-idle')) { throw 'Unknown feature acceptance case.' }
+          if ($env:CANDIDATE_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:CANDIDATE_RUN -cnotmatch '^[0-9]+$') {
+            throw 'An exact candidate commit and numeric run ID are required.'
+          }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:CANDIDATE_RUN" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.path -cne '.github/workflows/windows-candidate.yml' -or
+              $run.head_repository.full_name -cne $env:GITHUB_REPOSITORY -or $run.event -ne 'workflow_dispatch' -or
+              $run.status -ne 'completed' -or $run.conclusion -ne 'success') {
+            throw 'Run is not a successful immutable candidate workflow in this repository.'
+          }
+          if ($env:FEATURE -eq 'hivemind-idle') {
+            $artifact = "Consilium-Windows-portable-candidate-$env:CANDIDATE_SHA"
+            $file = 'consilium.exe'
+          } else {
+            $artifact = "Consilium-Windows-candidate-$env:CANDIDATE_SHA"
+            $file = 'Consilium-Windows-Setup.exe'
+          }
+          gh run download $env:CANDIDATE_RUN --repo $env:GITHUB_REPOSITORY --name $artifact --dir candidate-input
+          if ($LASTEXITCODE -ne 0) { throw 'Exact candidate artifact was not downloaded.' }
+          $commit = (Get-Content -LiteralPath candidate-input/CANDIDATE_COMMIT.txt -Raw).Trim()
+          if ($commit -cne $env:CANDIDATE_SHA) { throw 'Candidate commit marker differs from requested commit.' }
+          $checksum = (Get-Content -LiteralPath candidate-input/SHA256SUMS.txt -Raw).Trim()
+          if ($checksum -cnotmatch ('^([0-9a-f]{64}) \*' + [regex]::Escape($file) + '$')) {
+            throw 'Unexpected candidate checksum record.'
+          }
+          $expected = $Matches[1]
+          $actual = (Get-FileHash -LiteralPath (Join-Path 'candidate-input' $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -cne $expected) { throw 'Candidate checksum mismatch.' }
+          "Verified $file for commit $commit, SHA256 $actual."
+      - name: Install exact candidate in hosted Windows profile
+        if: inputs.feature != 'hivemind-idle'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$IsWindows) {
+            throw 'Candidate installation requires a disposable GitHub-hosted Windows runner.'
+          }
+          $config = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'consilium/messaging.json'
+          if (Test-Path -LiteralPath $config) { throw 'Unexpected messaging configuration; refusing the fixture.' }
+          $exe = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          if (Test-Path -LiteralPath $exe) { throw 'Unexpected existing Consilium installation.' }
+          $installer = Resolve-Path -LiteralPath candidate-input/Consilium-Windows-Setup.exe
+          $setup = Start-Process -FilePath $installer.Path -ArgumentList '/S','/UPDATE' -Wait -PassThru
+          if ($setup.ExitCode -ne 0 -or !(Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw 'Candidate installer failed.'
+          }
+          $candidate = Get-Item -LiteralPath $exe
+          if ($candidate.VersionInfo.ProductName -ne 'Consilium') { throw 'Unexpected installed executable product.' }
+          "Verified installed feature-test binary SHA256 $((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash)."
+      - name: Local AI and low-memory acceptance
+        if: inputs.feature == 'local-fallback' || inputs.feature == 'low-memory'
+        shell: pwsh
+        env:
+          FEATURE: ${{ inputs.feature }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          $receipt = Join-Path $PWD 'candidate-feature-receipt.json'
+          node scripts/windows-candidate-ui-smoke.mjs --exe $exe --case $env:FEATURE --candidate-commit $env:CANDIDATE_SHA --receipt $receipt
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate UI acceptance failed.' }
+      - name: Install fixture crypto dependency
+        if: inputs.feature == 'hivemind-idle'
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check cryptography==50.0.2
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture crypto dependency failed.' }
+      - name: Authenticated Hivemind acceptance
+        if: inputs.feature == 'hivemind-idle'
+        shell: pwsh
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path -LiteralPath candidate-input/consilium.exe).Path
+          $receipt = Join-Path $PWD 'candidate-feature-receipt.json'
+          ./scripts/windows-hivemind-candidate-smoke.ps1 -Executable $exe -CandidateCommit $env:CANDIDATE_SHA -Receipt $receipt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Consilium-Windows-feature-receipt-${{ inputs.candidate_sha }}-${{ inputs.feature }}
+          path: candidate-feature-receipt.json
+          if-no-files-found: error
+          retention-days: 14

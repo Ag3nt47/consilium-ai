@@ -9,6 +9,15 @@ import { markCleaned, runCleanup } from "../scripts/clean.mjs";
 const GiB = 1024 ** 3;
 const hour = 60 * 60 * 1000;
 
+function ownedTemp(parent, suffix, body) {
+  const path = join(parent, "consilium-" + suffix);
+  mkdirSync(path, { mode: 0o700 });
+  const marker = join(path, ".consilium-temp-owner");
+  writeFileSync(marker, "io.github.ag3nt47.consilium\n", { mode: 0o600 });
+  writeFileSync(join(path, "payload.txt"), body);
+  return { path, bytes: statSync(path).size + statSync(marker).size + Buffer.byteLength(body) };
+}
+
 function fixture(t) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cleanup-status-fixture-")));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -45,9 +54,9 @@ test("one running snapshot covers both scheduled passes and keeps paths out of a
   f.update();
   mkdirSync(join(f.root, "dist"));
   writeFileSync(join(f.root, "dist", "private.txt"), "abc");
-  writeFileSync(join(f.scratch, "stage-private.log"), "defg");
+  const temporary = ownedTemp(f.scratch, "private", "defg");
   // A checkout scan counts the directory entry itself. Its size varies by filesystem.
-  const expectedBytes = statSync(join(f.root, "dist")).size + 7;
+  const expectedBytes = statSync(join(f.root, "dist")).size + 3 + temporary.bytes;
   const outcome = runCleanup({ ...f.opts, longRun: true, days: 2 });
   assert.equal(outcome.result.count, 2);
   assert.equal(outcome.result.totalBytes, expectedBytes);
@@ -110,10 +119,10 @@ test("post-update-only, interval and low-space runs retain the trigger through c
 
 test("a failed item leaves a failed terminal record with only confirmed removals", t => {
   const f = fixture(t);
-  writeFileSync(join(f.scratch, "stage-1.log"), "1234");
-  writeFileSync(join(f.scratch, "stage-2.log"), "123456");
+  const first = ownedTemp(f.scratch, "stage-1", "1234");
+  const second = ownedTemp(f.scratch, "stage-2", "123456");
   const outcome = runCleanup({ ...f.opts, remove(path) {
-    if (path.endsWith("stage-1.log")) throw new Error("private fixture failure");
+    if (path === first.path) throw new Error("private fixture failure");
     f.opts.remove(path);
   } });
   assert.equal(outcome.result.count, 1);
@@ -121,7 +130,7 @@ test("a failed item leaves a failed terminal record with only confirmed removals
   assert.equal(end.state, "failed");
   assert.equal(end.runId, f.moved[0].status.runId);
   assert.equal(end.removedCount, 1);
-  assert.equal(end.reclaimedBytes, 6);
+  assert.equal(end.reclaimedBytes, second.bytes);
   assert.equal(end.freeAfter, 34 * GiB);
   assert.ok(end.finishedAt >= end.startedAt);
   assert.doesNotMatch(JSON.stringify(end), /private|stage-|fixture/);
@@ -173,9 +182,9 @@ test("the CLI reports and rejects invalid arguments without starting cleanup", t
 test("failure to publish app status does not block the cleaner or leave temporary files", t => {
   const f = fixture(t);
   mkdirSync(f.file);
-  writeFileSync(join(f.scratch, "stage-a.log"), "123");
+  const artifact = ownedTemp(f.scratch, "stage-a", "123");
   const result = runCleanup({ ...f.opts, remove(path) { renameSync(path, join(f.root, "saved")); } });
-  assert.equal(result.result.totalBytes, 3);
+  assert.equal(result.result.totalBytes, artifact.bytes);
   assert.deepEqual(readdirSync(f.data), ["cleanup-status.json"]);
   assert.deepEqual(readdirSync(f.file), []);
 });

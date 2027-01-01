@@ -61,8 +61,18 @@ function dependencyName(name) {
 }
 
 function version(entry) {
-  const value = entry?.version;
-  return typeof value === "string" && /^[vV]?\d[0-9a-zA-Z.+-]{0,159}$/.test(value) ? value : null;
+  // This runs without node_modules. Check resolved versions only, never npm ranges or URLs.
+  const raw = entry?.version;
+  if (typeof raw !== "string" || raw.length > 161) return null;
+  const value = raw.replace(/^[vV]/, "");
+  if (value.length > 160) return null;
+  const parts = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/.exec(value);
+  if (!parts) return null;
+  const [, major, minor, patch, prerelease, build] = parts;
+  if ([major, minor, patch].some(n => /^0\d/.test(n) || !Number.isSafeInteger(Number(n)))) return null;
+  if ([prerelease, build].some(field => field?.split(".").includes(""))) return null;
+  if (prerelease?.split(".").some(id => /^0\d+$/.test(id))) return null;
+  return value;
 }
 
 const git = spawnSync("git", ["--no-optional-locks", "status", "--porcelain=v1", "--branch", "--untracked-files=no"], {

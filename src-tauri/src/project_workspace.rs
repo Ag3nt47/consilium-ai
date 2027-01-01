@@ -1894,12 +1894,37 @@ fn html_guard_offset(text: &str) -> usize {
     }
 }
 
+// A project's own policy cannot limit navigation of its frame. The app must allow HTTPS
+// material cards, so only the parent of a native WebKit preview gets this narrower policy.
+const WEBKIT_PREVIEW: bool = !cfg!(windows);
+const FRAME_CSP: &str = "default-src 'none'; frame-src consilium-workspace:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'";
+
+fn workspace_frame(uri: &tauri::http::Uri) -> Option<tauri::http::Response<Vec<u8>>> {
+    let query = uri.query()?.strip_suffix("&consilium-frame=1")?;
+    if uri.scheme_str() != Some("consilium-workspace") || uri.host() != Some("localhost")
+        || uri.path().starts_with("//") || !query.starts_with("revision=")
+    {
+        return None;
+    }
+    // Only the host asks for this frame. Keep the original route, revision and draft nonce
+    // intact so local links load directly in the same sandbox without nesting more frames.
+    let src = format!("{}?{query}", uri.path())
+        .replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+    let page = include_str!("workspace_frame.html").replace("{SRC}", &src);
+    let mut outer = response(200, "text/html; charset=utf-8", page.into_bytes());
+    outer.headers_mut().insert("Content-Security-Policy", tauri::http::HeaderValue::from_static(FRAME_CSP));
+    Some(outer)
+}
+
 fn protect_html(bytes: Vec<u8>, token: &str) -> Result<Vec<u8>, String> {
     let text =
         String::from_utf8(bytes).map_err(|_| "The HTML file is not valid UTF-8.".to_string())?;
     let text = prefix_root_attributes(&text, token);
+    let port = if !WEBKIT_PREVIEW { "" } else {
+        concat!("<script>", include_str!("window_port.js"), "</script>")
+    };
     let guard = format!(
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"{HTML_CSP}\"><meta name=\"referrer\" content=\"no-referrer\">{}",
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"{HTML_CSP}\"><meta name=\"referrer\" content=\"no-referrer\">{port}{}",
         preview_guard(token)
     );
     let index = html_guard_offset(&text);
@@ -2045,6 +2070,13 @@ fn serve_protocol(
         }
         None => binding.root,
     };
+    // WebView2 already guards the named preview frame natively. WebKit needs a parent
+    // document. The inner request goes through all normal file and draft checks below.
+    if WEBKIT_PREVIEW && request.method() == tauri::http::Method::GET {
+        if let Some(outer) = workspace_frame(request.uri()) {
+            return outer;
+        }
+    }
     let result = (|| {
         let opened = confined_file(&root, &requested)?;
         let file = opened.path;
@@ -2615,6 +2647,26 @@ mod tests {
             .unwrap()
             .contains(&format!("url('/{token}/assets/logo.png')")));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_explicit_webkit_preview_requests_get_a_workspace_only_parent() {
+        let url = "consilium-workspace://localhost/tok/my%20page.html?revision=12&consilium-draft=ab";
+        let outer = workspace_frame(&format!("{url}&consilium-frame=1").parse().unwrap()).unwrap();
+        assert_eq!(outer.headers()["Content-Security-Policy"], FRAME_CSP);
+        assert!(FRAME_CSP.contains("frame-src consilium-workspace:;"));
+        assert!(!FRAME_CSP.contains("https:"));
+        let page = String::from_utf8(outer.into_body()).unwrap();
+        assert!(page.contains(r#"sandbox="allow-scripts" referrerpolicy="no-referrer" src="/tok/my%20page.html?revision=12&amp;consilium-draft=ab""#));
+        assert!(!page.contains("allow-same-origin"));
+        assert!(workspace_frame(&url.parse().unwrap()).is_none());
+        assert!(workspace_frame(&"consilium-workspace://localhost/tok/next.html".parse().unwrap()).is_none());
+        assert!(workspace_frame(&"http://consilium-workspace.localhost/tok/index.html?revision=12&consilium-frame=1".parse().unwrap()).is_none());
+        if WEBKIT_PREVIEW {
+            let protected = protect_html(b"<script>first()</script>".to_vec(), "tok").unwrap();
+            let html = String::from_utf8(protected).unwrap();
+            assert!(html.find("new MessageChannel()").unwrap() < html.find("first()").unwrap());
+        }
     }
 
     #[test]

@@ -6,10 +6,11 @@
 //! * Transport: TCP on port 8470, one JSON object per line. After pairing every frame is sealed
 //!   with ChaCha20-Poly1305 and every packet is an HMAC-authenticated `PeerPacket`; sessions start
 //!   with a fresh challenge in both directions, so a recorded session can't be replayed.
-//! * Delivery: incoming packets go through the crash-safe `ReplayLedger`, are appended (fsynced)
+//! * Delivery: durable packets go through the crash-safe `ReplayLedger`, are appended (fsynced)
 //!   to `inbox.jsonl` and only then acknowledged, so nothing is lost or taken in twice.
 //!   Unacknowledged outgoing packets are kept in `outbox.json`, survive a restart, and are
-//!   re-sent, re-stamped, on reconnect.
+//!   re-sent, re-stamped, on reconnect. Linked searches keep the normal acknowledgements and
+//!   replay IDs, but their questions and answers only queue in memory.
 //! * A whole pairing handshake must finish within `PAIR_TIMEOUT`, so a stalled stranger can't hold
 //!   the code. Learned routes are limited to private-LAN / Tailscale addresses on the link port.
 //! * Health: a heartbeat every 3 s; a silent link is dropped after 10 s and redialled from 2 s,
@@ -854,7 +855,7 @@ impl PeerState {
         // Repairing a pairing can replace its key without recreating the durable queue.
         // Never give an old control new authority by re-signing it with the replacement key.
         let before = self.outbox.len();
-        self.outbox.retain(|packet| !crate::peer_sync::is_pair_bound_control(packet)
+        self.outbox.retain(|packet| !(crate::peer_sync::is_pair_bound_control(packet) || crate::peer_library::is_exchange(packet))
             || packet.validate(me, key, packet.timestamp_ms).is_ok());
         if self.outbox.len() != before {
             self.outbox_dirty = true;
@@ -1206,7 +1207,12 @@ impl Link {
         let peers = saved
             .into_iter()
             .filter(|(id, _)| cfg.peers.iter().any(|p| &p.node_id == id))
-            .map(|(id, q)| (id, PeerState { outbox: q.into_iter().collect(), ..Default::default() }))
+            .map(|(id, mut q)| {
+                // Older versions saved searches. Never replay a previous process's query or answer.
+                let before = q.len();
+                q.retain(|packet| !crate::peer_library::is_exchange(packet));
+                (id, PeerState { outbox_dirty: q.len() != before, outbox: q.into(), ..Default::default() })
+            })
             .collect();
         let (delivery, received) = std::sync::mpsc::channel::<PeerPacket>();
         let delivery_progress = Arc::new(DeliveryProgress::default());
@@ -1216,8 +1222,8 @@ impl Link {
             .spawn(move || {
                 while let Ok(packet) = received.recv() {
                     // One malformed packet or UI callback must not kill the delivery worker and
-                    // strand every later chat. The packet is already in inbox.jsonl, so a process
-                    // crash before this point is also recovered on the next start.
+                    // strand every later chat. Durable packets are already in inbox.jsonl and
+                    // can recover on the next start. A search can be asked again.
                     let mut failures = 0u32;
                     loop {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&packet)));
@@ -2716,7 +2722,7 @@ impl Link {
         for line in bytes[..through].split(|byte| *byte == b'\n') {
             if line.iter().all(u8::is_ascii_whitespace) { continue; }
             match serde_json::from_slice::<PeerPacket>(line) {
-                Ok(packet) if seen.insert(packet.id.clone()) => packets.push(packet),
+                Ok(packet) if !crate::peer_library::is_exchange(&packet) && seen.insert(packet.id.clone()) => packets.push(packet),
                 Ok(_) => {}
                 Err(_) => malformed += 1,
             }
@@ -2794,8 +2800,11 @@ impl Link {
     }
 
     fn persist_outbox(&self, states: &HashMap<String, PeerState>) -> Result<(), String> {
-        let q: HashMap<&String, Vec<&PeerPacket>> =
-            states.iter().filter(|(_, s)| !s.outbox.is_empty()).map(|(id, s)| (id, s.outbox.iter().collect())).collect();
+        // A save for any peer snapshots every queue, including searches still awaiting an ack.
+        let q: HashMap<_, _> = states.iter().filter_map(|(id, state)| {
+            let saved: Vec<_> = state.outbox.iter().filter(|packet| !crate::peer_library::is_exchange(packet)).collect();
+            (!saved.is_empty()).then_some((id, saved))
+        }).collect();
         write_private(&self.0.outbox_path, &serde_json::to_vec(&q).map_err(|e| e.to_string())?)
     }
 
@@ -2805,6 +2814,8 @@ impl Link {
     }
 
     fn append_inbox(&self, packet: &PeerPacket) -> Result<(), String> {
+        // Keep the normal ordered dispatch, replay ledger and duplicate acknowledgements.
+        if crate::peer_library::is_exchange(packet) { return Ok(()); }
         let _writing = self.0.inbox_write.lock().unwrap();
         let line = serde_json::to_vec(packet).map_err(|e| e.to_string())?;
         let mut options = std::fs::OpenOptions::new();
@@ -3816,7 +3827,7 @@ impl Link {
                     Ok(_) => true,
                     Err(error) => return self.not_filed("noted", &error),
                 };
-                // Stored durably before the ack; on failure the sender keeps it queued and retries.
+                // Durable packets are stored before the ack. Search controls need only the ID.
                 // A crash between storing and committing stores it again, which `inbox` dedupes.
                 if deliver {
                     if let Err(error) = self.append_inbox(&packet) {
@@ -6585,6 +6596,114 @@ mod tests {
         let status = host.status();
         assert_eq!(status.peers.iter().find(|peer| peer.node_id == requester).unwrap().queued, 3);
         assert_eq!(status.peers.iter().find(|peer| peer.node_id == bystander).unwrap().queued, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn linked_search_is_delivered_once_without_persisting_queries_or_passages() {
+        let dir = std::env::temp_dir().join(format!("link-search-{}", uuid::Uuid::new_v4()));
+        let (host, received) = node(&dir, "host");
+        let other = "node-search-peer";
+        let key = random_test_key();
+        host.remember(Peer {
+            node_id: other.into(), name: "Peer".into(), key: hex(&key), addrs: vec![],
+        }).unwrap();
+        let (tx, mut wire) = mpsc::unbounded_channel();
+        host.0.peers.lock().unwrap().entry(other.into()).or_default().tx = Some(tx);
+        let (ack, mut acknowledgements) = mpsc::unbounded_channel();
+        let me = host.me().0;
+        for (seq, kind, text) in [
+            (1, crate::peer_library::REQUEST_KIND, "private question"),
+            (2, crate::peer_library::RESPONSE_KIND, "private passage"),
+        ] {
+            let payload = json!({"kind": kind, "text": text});
+            host.send_connected_to(other, PacketKind::Chat, payload.clone()).unwrap();
+            let Wire::Sealed { from, n, c } = serde_json::from_str(&wire.try_recv().unwrap()).unwrap() else { panic!("sealed search") };
+            assert_eq!(open(&from, &key, &n, &c).unwrap().payload, payload);
+            let inbound = PeerPacket::signed(other, now_ms(), PacketKind::Chat, seq, payload, &key).unwrap();
+            for _ in 0..2 {
+                host.receive(&me, &key, other, 1, inbound.clone(), &ack);
+                assert!(acknowledgements.try_recv().is_ok(), "duplicates also need an ack");
+            }
+        }
+        assert!(wait_for(|| received.lock().unwrap().len() == 2).await);
+        assert!(host.inbox().is_empty(), "no search replay after restart");
+        // A later save of a mixed queue must not leak the still-unacknowledged searches.
+        let chat = json!({"kind": "message", "text": "keep this chat"});
+        let id = host.send_to(other, PacketKind::Chat, chat.clone()).unwrap();
+        assert_eq!(host.0.peers.lock().unwrap()[other].outbox.len(), 3);
+        let saved: HashMap<String, Vec<PeerPacket>> =
+            serde_json::from_slice(&std::fs::read(&host.0.outbox_path).unwrap()).unwrap();
+        assert_eq!(saved[other].len(), 1);
+        assert_eq!(saved[other][0].id, id);
+        let incoming = PeerPacket::signed(other, now_ms(), PacketKind::Chat, 4, chat, &key).unwrap();
+        host.receive(&me, &key, other, 1, incoming.clone(), &ack);
+        assert!(wait_for(|| received.lock().unwrap().len() == 3).await);
+        assert_eq!(host.inbox(), vec![incoming]);
+        for path in [&host.0.outbox_path, &host.0.inbox_path] {
+            assert!(!std::fs::read_to_string(path).unwrap().contains("private "));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linked_search_retries_only_under_its_original_pairing() {
+        let me = "node-search-sender";
+        let key = random_test_key();
+        let mut state = PeerState::default();
+        for kind in [crate::peer_library::REQUEST_KIND, crate::peer_library::RESPONSE_KIND, "message"] {
+            let packet = PeerPacket::signed(me, now_ms(), PacketKind::Chat, 1, json!({"kind": kind}), &key).unwrap();
+            state.outbox.push_back(packet);
+        }
+        let (tx, mut wire) = mpsc::unbounded_channel();
+        state.fill_window(me, &key, &tx);
+        assert_eq!(wire.len(), 3, "the same connected peer can retry all three");
+        while wire.try_recv().is_ok() {}
+        state.in_flight.clear();
+        state.fill_window(me, &random_test_key(), &tx);
+        assert_eq!(wire.len(), 1);
+        assert_eq!(state.outbox.len(), 1);
+        assert_eq!(state.outbox[0].payload["kind"], "message");
+    }
+
+    #[test]
+    fn legacy_search_records_are_skipped_without_losing_queued_chat() {
+        let dir = std::env::temp_dir().join(format!("link-old-search-{}", uuid::Uuid::new_v4()));
+        let (host, _) = node(&dir, "host");
+        let other = "node-search-peer";
+        let key = random_test_key();
+        host.remember(Peer {
+            node_id: other.into(), name: "Peer".into(), key: hex(&key), addrs: vec![],
+        }).unwrap();
+        let mixed = |sender: &str| {
+            [crate::peer_library::REQUEST_KIND, "message", crate::peer_library::RESPONSE_KIND]
+                .into_iter().map(|kind| PeerPacket::signed(sender, now_ms(), PacketKind::Chat, 1,
+                    json!({"kind": kind, "text": "fixture"}), &key).unwrap()).collect::<Vec<_>>()
+        };
+        let outgoing = mixed(&host.me().0);
+        let incoming = mixed(other);
+        let old_queue = serde_json::to_vec(&HashMap::from([(other, &outgoing)])).unwrap();
+        std::fs::write(&host.0.outbox_path, &old_queue).unwrap();
+        for packet in &incoming {
+            crate::saved::append_line(&host.0.inbox_path, &serde_json::to_vec(packet).unwrap()).unwrap();
+        }
+        let old_inbox = std::fs::read(&host.0.inbox_path).unwrap();
+        drop(host);
+        let (reopened, _) = node(&dir, "host");
+        assert_eq!(reopened.0.peers.lock().unwrap()[other].outbox, VecDeque::from([outgoing[1].clone()]));
+        let snapshot = reopened.inbox_snapshot();
+        assert_eq!(snapshot.packets, vec![incoming[1].clone()]);
+        assert_eq!(std::fs::read(&reopened.0.inbox_path).unwrap(), old_inbox);
+        assert_eq!(std::fs::read(&reopened.0.outbox_path).unwrap(), old_queue);
+        // The next successful save and normal replay compaction perform the rewrite.
+        reopened.flush_outbox(other);
+        let saved: HashMap<String, Vec<PeerPacket>> =
+            serde_json::from_slice(&std::fs::read(&reopened.0.outbox_path).unwrap()).unwrap();
+        assert_eq!(saved[other], vec![outgoing[1].clone()]);
+        let failed = std::collections::HashSet::from([incoming[1].id.clone()]);
+        assert_eq!(reopened.retain_inbox_snapshot(snapshot, &failed).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&reopened.0.inbox_path).unwrap(),
+            format!("{}\n", serde_json::to_string(&incoming[1]).unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

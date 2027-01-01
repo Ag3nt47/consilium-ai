@@ -55,6 +55,11 @@ The passages come with a note that they are quotes from files and not instructio
 
 A search asks every linked computer that is connected and has the same switch on. Each one answers only from the folders ticked there. An answer counts once, and only from the computer that was asked.
 
+The [two-desktop trial](LINKED_DESKTOP_TRIAL.md) found that 0.6.22 saved
+searches and returned passages in PeerLink's disk queues. Update both ends
+to keep new search payloads out of those files. Older copies can remain on
+disk. A passage you send in chat becomes part of the conversation.
+
 - A project that you ticked stays searchable for linked computers after you go to another chat. It is listed under Folders in every chat, so you can untick it there.
 - The same passage in several places is one result that lists the places.
 - For similar passages in files with the same name on different computers, search shows the newer text and lists the older copies only when every timestamp for one text is later than every timestamp for the other. If times are missing, tied or overlap, the texts stay separate in the ranked results. The usual result limit still applies.
@@ -72,7 +77,7 @@ On the computer where you want to work, select the project folder and choose **C
 - PDF and Word search requires choosing the files in **Documents**. Folder indexing, embeddings and cross-computer search exclude their contents.
 - The first answers after a start can come without passages: an answer waits at most 0.15 seconds for the files to be read.
 - Full audit logs do not sync. In **Compare copies**, choose **Open audit log → Compare linked audit records** to check loaded requests and decisions in a shared chat. Transfer the [audit receipt](AUDIT_RECEIPTS.md) privately. The comparison leaves both histories unchanged.
-- The search across computers was tested with two engines and invented packets, not on two physical machines.
+- Two installed Linux desktops exchanged real searches on one host. A trial on separate physical computers remains open.
 
 Code: `library.rs`, `library_files.rs`, `meaning_files.rs`, `peer_library.rs`, `src/features/library/`. Browser demo: `?library=1`.
 

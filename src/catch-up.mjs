@@ -96,7 +96,10 @@ const plain = (text, most) => {
 };
 
 /** The same briefing as an Aurelia storyline: told in order, one beat for each conversation. */
-export function catchUpScene(found, waiting, nameOf) {
+export function catchUpScene(found, waiting, nameOf, period = "absence") {
+  // The palette can request a full day even when the person never left.
+  const title = period === "day" ? "The last 24 hours" : "While you were away";
+  const intro = period === "day" ? "Here’s what happened in the last 24 hours." : `You were away for ${awayText(found.until - found.since)}.`;
   // Each conversation gets one event. Pick its most urgent line before applying the
   // eight-event limit. Preserve the saved order for conversations of equal urgency.
   const levels = { bad: "critical", warn: "warning", good: "info", muted: "neutral" };
@@ -112,11 +115,11 @@ export function catchUpScene(found, waiting, nameOf) {
   const line = headline(found, waiting);
   const coverage = omitted ? ` The HUD leaves out ${many(omitted, "conversation")}.` : "";
   const scene = {
-    type: "SCENE_SPAWN", storyline_id: "while-you-were-away", title: "While you were away", hypothesis: plain(line, 240),
+    type: "SCENE_SPAWN", storyline_id: "while-you-were-away", title, hypothesis: plain(line, 240),
     briefing: {
       headline: plain(line, 160),
       beats: [
-        { id: "all", say: plain(`You were away for ${awayText(found.until - found.since)}.${coverage} ${line}`, 400) },
+        { id: "all", say: plain(`${intro}${coverage} ${line}`, 400) },
         ...told.map(({ text }, index) => ({
           id: `chat-${index + 1}`, window: "events", focus_key: `chat-${index + 1}`,
           say: plain(text, 400),
@@ -127,7 +130,7 @@ export function catchUpScene(found, waiting, nameOf) {
   };
   if (told.length) {
     scene.windows = [{
-      id: "events", component: "timeline", title: "While you were away",
+      id: "events", component: "timeline", title,
       payload: {
         events: told.map(({ latest, severity, text }, index) => ({
           id: `chat-${index + 1}`, severity,

@@ -3,8 +3,8 @@
 //! With the switch on, a question the person asks in the search is also sent to each linked
 //! computer that is connected. That computer searches only the folders its own person ticked for
 //! this, and only while the switch is on there too. It sends back passages with their file and
-//! lines, with secrets masked as everywhere. Nothing is stored of a question or an answer, and an
-//! AI sees a passage only when the person puts it into a message.
+//! lines, with secrets masked as everywhere. Updated peers keep these payloads out of their
+//! disk queues. Replay IDs still persist. A passage put in a message becomes part of that chat.
 //!
 //! The same file is often on both computers. A passage that is the same text is shown once, with
 //! every place it stands in. Similar passages are shown as newer and older versions only when
@@ -27,6 +27,13 @@ use tokio::sync::oneshot;
 pub const SWITCH: &str = "library_linked";
 pub const REQUEST_KIND: &str = "library_request_v1";
 pub const RESPONSE_KIND: &str = "library_response_v1";
+
+/// These two controls serve a waiting search panel. There is no listener after restart.
+pub(crate) fn is_exchange(packet: &PeerPacket) -> bool {
+    packet.kind == PacketKind::Chat
+        && matches!(packet.payload.get("kind").and_then(serde_json::Value::as_str), Some(REQUEST_KIND | RESPONSE_KIND))
+}
+
 const MAX_ENVELOPE: usize = crate::peer_protocol::MAX_FRAME_BYTES - 4_096;
 const MAX_AGE_MS: u64 = 60_000;
 const PATIENCE: Duration = Duration::from_secs(12);

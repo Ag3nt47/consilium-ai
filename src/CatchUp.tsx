@@ -62,6 +62,7 @@ export function CatchUpPanel({ offer, waiting, agents, onShow, onWaiting, onClos
   onWaiting: () => void;
   onClose: () => void;
 }) {
+  const title = offer ? "While you were away" : "The last 24 hours";
   const [found, setFound] = useState(offer);
   const [failed, setFailed] = useState("");
   const [told, setTold] = useState("");
@@ -81,16 +82,16 @@ export function CatchUpPanel({ offer, waiting, agents, onShow, onWaiting, onClos
 
   function brief() {
     if (!found) return;
-    const sent = aureliaLink.send(toWire(catchUpScene(found, waiting, nameOf), "consilium"));
+    const sent = aureliaLink.send(toWire(catchUpScene(found, waiting, nameOf, offer ? "absence" : "day"), "consilium"));
     setTold(sent ? (aureliaLink.hudOpen() ? "Aurelia is telling it now." : "Sent. Aurelia will tell it when its HUD is open.") : "Aurelia is not running.");
   }
 
   return (
     <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div ref={panel} className="modal catch-up" role="dialog" aria-modal="true" aria-label="While you were away" tabIndex={-1}
+      <div ref={panel} className="modal catch-up" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}
         onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }}>
         <div className="catch-up-head">
-          <h2>{offer ? "While you were away" : "The last 24 hours"}</h2>
+          <h2>{title}</h2>
           <button type="button" className="btn small-btn" onClick={onClose}>Close</button>
         </div>
         {failed ? <p className="error-text" role="alert">Couldn't read your conversations: {failed}</p>

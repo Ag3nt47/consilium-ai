@@ -1,4 +1,6 @@
 /* Everything waiting for the person, in every conversation (ApprovalInbox.tsx). */
+/* The sidebar can open the inbox while a feature drawer (layer 30) stays open. */
+.modal-backdrop:has(> .approval-inbox) { z-index: 31; }
 .approval-inbox-open { display: flex; align-items: center; justify-content: center; gap: 8px; }
 .approval-inbox-badge {
   min-width: 20px; padding: 1px 6px; border-radius: 999px;

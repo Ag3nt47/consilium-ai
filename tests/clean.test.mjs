@@ -7,13 +7,31 @@ import { dirname, join } from "node:path";
 import { cleanupNote, combineCleanupResults, findCleanableTargets, runClean, runScheduledPostUpdate } from "../scripts/clean.mjs";
 import { runGit } from "../scripts/clean-worktrees.mjs";
 
-test("identifies Consilium temporary artifacts while preserving unrelated files", () => {
+const markerName = ".consilium-temp-owner";
+const markerText = "io.github.ag3nt47.consilium\n";
+
+function ownedTemp(parent, name, old = false) {
+  const dir = join(parent, name);
+  mkdirSync(dir, { mode: 0o700 });
+  const marker = join(dir, markerName);
+  const payload = join(dir, "payload.txt");
+  writeFileSync(marker, markerText, { mode: 0o600 });
+  writeFileSync(payload, "temporary");
+  if (old) {
+    const at = (Date.now() - 2 * 60 * 60 * 1000) / 1000;
+    for (const path of [marker, payload, dir]) utimesSync(path, at, at);
+  }
+  return dir;
+}
+
+test("identifies only marked temporary directories, never a matching filename alone", () => {
   const fakeTmp = mkdtempSync(join(tmpdir(), "consilium-test-clean-tmp-"));
   const fakeData = mkdtempSync(join(tmpdir(), "consilium-test-clean-data-"));
   const fakeRoot = mkdtempSync(join(tmpdir(), "consilium-test-clean-root-"));
 
   try {
-    // Matching artifacts
+    const owned = ownedTemp(fakeTmp, "consilium-owned", true);
+    // Even old names used by previous stages and other applications are protected.
     mkdirSync(join(fakeTmp, "c0311"));
     writeFileSync(join(fakeTmp, "c0311", "test.txt"), "build");
     writeFileSync(join(fakeTmp, "stage0311.log"), "log content");
@@ -47,11 +65,7 @@ test("identifies Consilium temporary artifacts while preserving unrelated files"
     });
 
     const targetPaths = targets.map((t) => t.path);
-    assert.ok(targetPaths.some((p) => p.endsWith("c0311")));
-    assert.ok(targetPaths.some((p) => p.endsWith("stage0311.log")));
-    assert.ok(targetPaths.some((p) => p.endsWith("stage-ui-after0311.sh")));
-    assert.ok(targetPaths.some((p) => p.endsWith("consilium-screenshots")));
-    assert.ok(targetPaths.some((p) => p.endsWith("reaper-99999")));
+    assert.deepEqual(targetPaths.filter(p => dirname(p) === fakeTmp), [owned]);
     assert.ok(targetPaths.some((p) => p.endsWith("dist")));
 
     // Unrelated files must NOT be in targets
@@ -64,11 +78,74 @@ test("identifies Consilium temporary artifacts while preserving unrelated files"
   }
 });
 
+function tempFixture(t) {
+  const root = mkdtempSync(join(tmpdir(), "cleanup-ownership-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return { root, opts: {
+    customRootDir: root, customDataDir: root, customTmpDirs: [root],
+    customProcessList: "", force: true,
+  } };
+}
+
+test("force keeps loose artifacts, unmarked directories and invalid or shared markers", t => {
+  const { root, opts } = tempFixture(t);
+  writeFileSync(join(root, "stage-build.log"), "keep");
+  writeFileSync(join(root, "consilium-notes"), markerText);
+  mkdirSync(join(root, "consilium-unmarked"));
+  const invalid = ownedTemp(root, "consilium-wrong");
+  writeFileSync(join(invalid, markerName), markerText.toUpperCase());
+  const extra = ownedTemp(root, "consilium-extra");
+  writeFileSync(join(extra, markerName), markerText + "extra");
+  const linked = ownedTemp(root, "consilium-linked");
+  linkSync(join(linked, markerName), join(root, "shared-marker"));
+  const shared = ownedTemp(root, "consilium-shared");
+  linkSync(join(shared, "payload.txt"), join(root, "shared-data"));
+  assert.deepEqual(findCleanableTargets(opts), []);
+});
+
+test("force keeps directory, marker and nested symlinks", { skip: process.platform === "win32" }, t => {
+  const { root, opts } = tempFixture(t);
+  const other = ownedTemp(root, "other-app");
+  symlinkSync(other, join(root, "consilium-alias"));
+  const linked = join(root, "consilium-linked");
+  mkdirSync(linked, { mode: 0o700 });
+  symlinkSync(join(other, markerName), join(linked, markerName));
+  const nested = ownedTemp(root, "consilium-nested");
+  symlinkSync(other, join(nested, "nested"));
+  assert.deepEqual(findCleanableTargets(opts), []);
+});
+
+test("rechecks ownership, contents and activity just before removing a marked directory", t => {
+  for (const change of ["marker", "directory", "payload", "cargo cargo build", "node node --test", "consilium consilium", null]) {
+    const { root, opts } = tempFixture(t);
+    const work = ownedTemp(root, "consilium-owned", true);
+    let calls = 0, removals = 0;
+    const result = runClean({ ...opts, remove() { removals++; }, customProcessList() {
+      if (calls++ === 0) return "";
+      if (change === "marker") {
+        renameSync(join(work, markerName), join(root, "before"));
+        writeFileSync(join(work, markerName), markerText, { mode: 0o600 });
+      } else if (change === "directory") {
+        renameSync(work, join(root, "before"));
+        ownedTemp(root, "consilium-owned", true);
+      } else if (change === "payload") {
+        writeFileSync(join(work, "payload.txt"), "updated");
+      } else {
+        return change;
+      }
+      return "";
+    } });
+    assert.deepEqual(result.targets.map(item => item.path), [work]);
+    assert.equal(removals, 0, String(change));
+    assert.equal(result.count, 0);
+    assert.ok(existsSync(work));
+  }
+});
+
 test("respects minimum idle age unless force is passed", () => {
   const fakeTmp = mkdtempSync(join(tmpdir(), "consilium-test-age-tmp-"));
   try {
-    const activeFile = join(fakeTmp, "stage-active.log");
-    writeFileSync(activeFile, "currently writing");
+    const activeFile = ownedTemp(fakeTmp, "consilium-active");
 
     // Fresh file (modified right now) should be skipped by default
     const freshTargets = findCleanableTargets({
@@ -100,8 +177,7 @@ test("respects minimum idle age unless force is passed", () => {
 test("dry-run reports targets without deleting them", () => {
   const fakeTmp = mkdtempSync(join(tmpdir(), "consilium-test-dry-tmp-"));
   try {
-    const artifact = join(fakeTmp, "stage-0310.sh");
-    writeFileSync(artifact, "#!/bin/sh\necho test\n");
+    const artifact = ownedTemp(fakeTmp, "consilium-sign-a12345");
 
     const res = runClean({
       dryRun: true,
@@ -123,9 +199,8 @@ test("dry-run reports targets without deleting them", () => {
 test("runClean deletes matching artifacts and leaves unrelated files", () => {
   const fakeTmp = mkdtempSync(join(tmpdir(), "consilium-test-run-tmp-"));
   try {
-    const artifact = join(fakeTmp, "stage039.log");
+    const artifact = ownedTemp(fakeTmp, "consilium-sign-a12345");
     const unrelated = join(fakeTmp, "user_work.txt");
-    writeFileSync(artifact, "build output");
     writeFileSync(unrelated, "hello");
 
     const res = runClean({
@@ -151,11 +226,9 @@ test("preserves live builds, AI workspaces, updates, and capacity locks", () => 
   const fakeData = mkdtempSync(join(tmpdir(), "consilium-test-active-data-"));
   const fakeRoot = mkdtempSync(join(tmpdir(), "consilium-test-active-root-"));
   try {
-    const buildDir = join(fakeTmp, "c0312");
-    const turnDir = join(fakeTmp, "consilium-11111111-1111-1111-1111-111111111111");
+    const buildDir = ownedTemp(fakeTmp, "consilium-sign-a12345", true);
+    const turnDir = ownedTemp(fakeTmp, "consilium-11111111-1111-1111-1111-111111111111", true);
     const updateTmp = join(fakeData, "update", "next.tmp");
-    mkdirSync(buildDir);
-    mkdirSync(turnDir);
     mkdirSync(updateTmp, { recursive: true });
     mkdirSync(join(fakeData, "agent-slots"));
     writeFileSync(join(fakeData, "agent-slots", "0"), "capacity lock");
@@ -187,8 +260,7 @@ test("preserves live builds, AI workspaces, updates, and capacity locks", () => 
 test("counts only successful deletions as reclaimed space", () => {
   const fakeTmp = mkdtempSync(join(tmpdir(), "consilium-test-failure-tmp-"));
   try {
-    const artifact = join(fakeTmp, "stage-failure.log");
-    writeFileSync(artifact, "still present");
+    const artifact = ownedTemp(fakeTmp, "consilium-failure");
     const result = runClean({
       force: true,
       customTmpDirs: [fakeTmp],
@@ -213,8 +285,7 @@ test("detects a real stage process without matching future shell text", () => {
   const fakeData = mkdtempSync(join(tmpdir(), "consilium-test-process-data-"));
   const fakeRoot = mkdtempSync(join(tmpdir(), "consilium-test-process-root-"));
   try {
-    const buildDir = join(fakeTmp, "c0312");
-    mkdirSync(buildDir);
+    const buildDir = ownedTemp(fakeTmp, "consilium-sign-a12345", true);
     const old = (Date.now() - 2 * 60 * 60 * 1000) / 1000;
     utimesSync(buildDir, old, old);
     const common = {
@@ -289,6 +360,7 @@ test("post-update cleanup only removes idle generated output in its own checkout
     put(data, "update/next/VERSION"),
     put(data, "update/next.tmp/download"),
     put(scratch, "stage-old.log"),
+    ownedTemp(scratch, "consilium-sign-a12345", true),
   ];
   const preview = runClean({ ...opts, postUpdate: true, dryRun: true });
   assert.deepEqual(preview.targets.map((item) => item.postUpdateOutput), ["dist", ".build-tmp", "node_modules/.vite"]);
@@ -385,7 +457,7 @@ test("the regular scheduled pass preserves overlapping output during a post-upda
   const fresh = put(root, "dist/refreshing.html", true);
   const tracked = put(root, "node_modules/.vite/keep.txt");
   runGit(root, ["add", "--force", "--", "node_modules/.vite/keep.txt"]);
-  const temporary = put(scratch, "stage-old.log");
+  const temporary = ownedTemp(scratch, "consilium-sign-a12345", true);
   const busy = runScheduledPostUpdate(data, { ...opts, customProcessList: "cargo cargo build" });
   const regular = runClean({ ...opts, skipCheckoutOutputs: busy.skipCheckoutOutputs });
   assert.equal(regular.count, 1, "unrelated due maintenance can still run when the build ends");
@@ -502,7 +574,7 @@ test("scheduled notifications include transition-only and combined cleanup resul
   runScheduledPostUpdate(data, opts);
   writeFileSync(installed, "0.3.78");
   put(root, "dist/index.html");
-  put(scratch, "stage-old.log");
+  ownedTemp(scratch, "consilium-sign-a12345", true);
   const transition = runScheduledPostUpdate(data, opts);
   const regular = runClean({ ...opts, scheduled: true, skipCheckoutOutputs: transition.skipCheckoutOutputs });
   const combined = combineCleanupResults(transition.result, regular);

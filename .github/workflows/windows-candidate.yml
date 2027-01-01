@@ -10,6 +10,25 @@ on:
         description: Full 40-character commit SHA whose CI run passed
         required: true
         type: string
+      feature:
+        description: Build a candidate or test an already-built candidate on hosted Windows
+        required: false
+        type: choice
+        default: build-candidate
+        options:
+          - build-candidate
+          - local-fallback
+          - low-memory
+          - hivemind-idle
+      candidate_run:
+        description: Successful candidate workflow run ID (required for feature acceptance)
+        required: false
+        type: string
+      council_controls:
+        description: Run exact candidate's Council control browser regressions before packaging
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -21,6 +40,7 @@ concurrency:
 
 jobs:
   verify:
+    if: inputs.feature == 'build-candidate'
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.candidate.outputs.sha }}
@@ -77,6 +97,13 @@ jobs:
           save-if: false
       - run: node scripts/check-secrets.mjs
       - run: npm ci
+      - name: Check exact candidate Council control browser behavior
+        if: inputs.council_controls
+        shell: pwsh
+        run: |
+          $env:CONSILIUM_REVIEW_OUTPUT = Join-Path $env:RUNNER_TEMP 'council-controls-review'
+          node scripts/check-council-controls-ui.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Council control browser acceptance failed.' }
       - name: Recheck cross-OS parity
         run: node scripts/update-match.mjs
       - name: Build Windows installer
@@ -175,3 +202,11 @@ jobs:
             candidate-portable/CANDIDATE_COMMIT.txt
           if-no-files-found: error
           retention-days: 14
+
+  acceptance:
+    if: inputs.feature != 'build-candidate'
+    uses: ./.github/workflows/windows-feature-acceptance.yml
+    with:
+      candidate_sha: ${{ inputs.candidate_sha }}
+      candidate_run: ${{ inputs.candidate_run }}
+      feature: ${{ inputs.feature }}

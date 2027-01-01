@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  MAX_CHANGES_PER_MINUTE, aisForWindow, computerForWindow, createWindowBridge, readBridgeMessage,
+  MAX_CHANGES_PER_MINUTE, aisForWindow, computerForWindow, createWindowBridge, previewDocumentPort, readBridgeMessage, webkitPreviewFrame,
   runningForWindow, taskChange, tasksForWindow,
 } from "../src/window-bridge.mjs";
 
@@ -178,4 +178,50 @@ test("the starters speak the bridge's protocol", () => {
     assert.match(page, /send\(\{ watch: \[/, name);
     assert.doesNotMatch(page, /fetch\(|XMLHttpRequest|https?:\/\//, `${name} needs no network`);
   }
+});
+
+test("an answer still being read when the window moves on is dropped", async () => {
+  const sent = [];
+  let finish;
+  const bridge = createWindowBridge({
+    send: (message) => sent.push(message),
+    sources: { tasks: () => new Promise((resolve) => { finish = resolve; }), applyTask: async () => {} },
+  });
+  bridge.allow();
+  for (const request of [{ consilium: 1, id: 1, ask: "tasks" }, { consilium: 1, watch: ["tasks"] }]) {
+    bridge.receive(request);
+    bridge.reset();
+    finish([{ id: 1 }]);
+    await flush();
+    bridge.allow();
+  }
+  bridge.receive({ consilium: 1, id: 2, task: { op: "done", task: "#1" } });
+  bridge.reset();
+  await flush();
+  assert.deepEqual(sent, []);
+});
+
+test("WebKit wraps only the native project document and binds its port to the selected draft", () => {
+  const path = "/tok/my%20page.html?revision=12&consilium-draft=ab";
+  const src = `consilium-workspace://localhost${path}`;
+  const address = webkitPreviewFrame(src);
+  assert.equal(address, `${src}&consilium-frame=1`);
+  assert.equal(webkitPreviewFrame(undefined), undefined);
+  assert.equal(webkitPreviewFrame(`http://consilium-workspace.localhost${path}`), undefined);
+  assert.equal(webkitPreviewFrame(`https://example.invalid${path}`), undefined);
+  const source = {};
+  const port = {};
+  const data = { consiliumPort: 1, address };
+  const event = { source, data, ports: [port] };
+  assert.equal(previewDocumentPort(event, source, address), port);
+  for (const change of [{ source: {} }, { ports: [] }, { ports: [port, port] },
+    { data: { ...data, address: address.replace("draft=ab", "draft=cd") } },
+    { data: { ...data, address: address.replace("revision=12", "revision=11") } },
+    { data: { consilium: 1, ask: "tasks", address } }]) {
+    assert.equal(previewDocumentPort({ ...event, ...change }, source, address), null);
+  }
+  const outer = readFileSync(new URL("../src-tauri/src/workspace_frame.html", import.meta.url), "utf8");
+  assert.match(outer, /event\.source === page\.contentWindow/);
+  assert.match(outer, /address: location\.href/);
+  assert.doesNotMatch(outer, /allow-same-origin|allow-top-navigation|allow-popups|postMessage\(event\.data/);
 });

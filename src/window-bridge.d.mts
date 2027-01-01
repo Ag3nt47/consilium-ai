@@ -52,3 +52,5 @@ export function createWindowBridge(options: {
   now?: () => number;
   onAsk?: () => void;
 }): WindowBridge;
+export function webkitPreviewFrame(src?: string): string | undefined;
+export function previewDocumentPort(event: MessageEvent, frame: Window | null | undefined, address: string): MessagePort | null;

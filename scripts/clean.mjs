@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Cleans up temporary files, build workspaces, staging logs, and leftover artifacts
+// Cleans up marked temporary workspaces, build output and leftover artifacts
 // so the host computer does not get bogged down or run out of disk space.
 //
 // Usage:
-//   node scripts/clean.mjs            Safe clean: idle temp workspaces, logs, test artifacts, dist/
+//   node scripts/clean.mjs            Safe clean: idle marked temp workspaces, test artifacts, dist/
 //   node scripts/clean.mjs --all      Deep clean: includes src-tauri/target build cache and cached repos
 //   node scripts/clean.mjs --target   Cleans src-tauri/target Rust build cache
 //   node scripts/clean.mjs --repos    Cleans cached GitHub repo shallow clones
@@ -20,7 +20,7 @@
 
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statfsSync, statSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statfsSync, statSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,16 +40,43 @@ const DATA =
       ? join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), ID)
       : join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), ID));
 
-// Patterns in temporary directories that belong to Consilium builds, tests, and stages.
-const TEMP_FILE_PATTERNS = [
-  /^c0\d+/, // e.g. /tmp/c0311, /tmp/c0310 staging workspaces
-  /^stage.*\.log$/,
-  /^stage.*\.sh$/,
-  /^stage-ui-.*\.log$/,
-  /^stage-ui-.*\.sh$/,
-  /^consilium-/,
-  /^reaper-\d+/,
-];
+// The agent and signing producers mark only fresh, disposable directories.
+const TEMP_OWNER = Buffer.from(ID + "\n");
+
+function tempOwner(path) {
+  const dir = lstatSync(path, { bigint: true });
+  if (!dir.isDirectory() || !dir.ino) return null;
+  if (process.getuid && (dir.uid !== BigInt(process.getuid()) || (dir.mode & 0o022n))) return null;
+  const file = join(path, ".consilium-temp-owner");
+  const marker = lstatSync(file, { bigint: true });
+  if (!marker.isFile() || !marker.ino || marker.nlink !== 1n || marker.dev !== dir.dev ||
+      marker.uid !== dir.uid || marker.size !== BigInt(TEMP_OWNER.length)) return null;
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (opened.dev !== marker.dev || opened.ino !== marker.ino || opened.ctimeNs !== marker.ctimeNs) return null;
+    const bytes = Buffer.alloc(TEMP_OWNER.length + 1);
+    if (readSync(fd, bytes, 0, bytes.length, 0) !== TEMP_OWNER.length ||
+        !bytes.subarray(0, TEMP_OWNER.length).equals(TEMP_OWNER)) return null;
+    return {
+      device: Number(dir.dev),
+      identity: [dir.dev, dir.ino, dir.ctimeNs, marker.ino, marker.ctimeNs].join(":"),
+    };
+  } finally { closeSync(fd); }
+}
+
+function temporaryArtifact(path, opts, prior) {
+  try {
+    const owner = tempOwner(path);
+    if (!owner || (prior && prior.tempIdentity !== owner.identity)) return null;
+    // Use the strict scan so links, mounts and unreadable subtrees all stop removal.
+    const info = inspectPath(path, owner.device);
+    if (!info || (prior && (prior.bytes !== info.bytes || prior.newestMtimeMs !== info.newestMtimeMs))) return null;
+    if (!opts.force && (opts.nowMs ?? Date.now()) - info.newestMtimeMs < (opts.minAgeMs ?? DEFAULT_MIN_AGE_MS)) return null;
+    if (tempOwner(path)?.identity !== owner.identity) return null;
+    return { path, category: "temporary artifact", ...info, tempIdentity: owner.identity };
+  } catch { return null; }
+}
 
 // A full hour avoids mistaking a slow AI turn or release link for abandoned work.
 const DEFAULT_MIN_AGE_MS = 60 * 60 * 1000;
@@ -383,7 +410,7 @@ export function findCleanableTargets(opts = {}) {
   const rootDir = customRootDir || ROOT;
   const dataDir = customDataDir || DATA;
   const targets = [];
-  // Configured Cargo roots, registered worktrees and generic temp patterns
+  // Configured Cargo roots, registered worktrees and marked temp folders
   // must never bypass the ownership and inactivity checks for chat work.
   const managed = join(dataDir, "chat-workspaces");
   const outsideChats = item => item.chatWorkspace || (!isInside(item.path, managed) && !isInside(managed, item.path));
@@ -441,18 +468,12 @@ export function findCleanableTargets(opts = {}) {
   // 1. Temporary directories (system tmpdir and /tmp on Unix).
   const tmpDirs = customTmpDirs || (OS === "win32" ? [tmpdir()] : Array.from(new Set([tmpdir(), "/tmp"])));
   for (const dir of tmpDirs) {
-    if (!existsSync(dir)) continue;
+    if (buildActive || turnActive) break;
     try {
-      const entries = readdirSync(dir);
-      for (const name of entries) {
-        if (TEMP_FILE_PATTERNS.some((re) => re.test(name))) {
-          const full = join(dir, name);
-          add(full, "temporary artifact", {
-            aged: true,
-            buildSensitive: true,
-            turnSensitive: name.startsWith("consilium-"),
-          });
-        }
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !entry.name.startsWith("consilium-")) continue;
+        const item = temporaryArtifact(join(dir, entry.name), opts);
+        if (item) targets.push(item);
       }
     } catch {}
   }
@@ -798,6 +819,11 @@ export function runClean(opts = {}) {
             if (current.state !== "output" || current.path !== item.path || (opts.nowMs ?? Date.now()) - current.newestMtimeMs < DEFAULT_MIN_AGE_MS) continue;
             const { buildActive, testActive } = activity(opts.customProcessList);
             if ((opts.buildActive ?? buildActive) || testActive) continue;
+          }
+          if (item.tempIdentity) {
+            const active = activity(opts.customProcessList);
+            if ((opts.buildActive ?? (active.buildActive || active.testActive)) || (opts.turnActive ?? active.turnActive)) continue;
+            if (!temporaryArtifact(item.path, opts, item)) continue;
           }
           (opts.remove || rmSync)(item.path, { recursive: true, force: true });
         }
