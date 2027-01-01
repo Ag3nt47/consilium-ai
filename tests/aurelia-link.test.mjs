@@ -191,3 +191,58 @@ test("a mismatched scene protocol refuses the session and keeps its slower retry
   say(sockets[1], { type: "WELCOME", protocol: "aurelia.scene/1", hud_online: true });
   assert.equal(link.status().state, "ready");
 });
+
+test("a closing, closed or failed socket cannot report delivery and reconnects once without a close event", async () => {
+  for (const failure of ["closing", "closed", "throw"]) {
+    const { link, sockets, state, frames, settle, say, due, fire } = bench();
+    link.start();
+    await settle();
+    const old = sockets[0];
+    old.readyState = 1;
+    old.onopen();
+    say(old, { type: "WELCOME", hud_online: true });
+    old.close = () => {}; // The platform may delay the close event indefinitely.
+    let attempted = 0;
+    old.send = () => {
+      attempted++;
+      if (failure === "throw") throw new Error("connection lost");
+    };
+    if (failure !== "throw") old.readyState = failure === "closing" ? 2 : 3;
+    assert.equal(link.send({ type: "SCENE_SPAWN" }), false, failure);
+    assert.equal(attempted, failure === "throw" ? 1 : 0);
+    assert.deepEqual(link.status(), { state: "absent", hud: false, reason: "" });
+    assert.equal(link.send({ type: "SYNC_FOCUS" }), false);
+    assert.deepEqual(due.map((item) => item.ms), [3000]);
+    state.bus = { url: SCENE_BUS_URL, token: "renewed" };
+    await fire(3000);
+    const live = sockets[1];
+    live.readyState = 1;
+    live.onopen();
+    say(live, { type: "WELCOME", hud_online: true });
+    say(old, { type: "USER_ACTION", action_id: "late" });
+    old.onclose();
+    old.onerror();
+    assert.deepEqual(frames, []);
+    assert.deepEqual(due, []);
+    assert.equal(live.sent[0].token, "renewed");
+    assert.equal(live.sent.length, 1, "a reconnect does not resend the failed frame");
+    assert.equal(link.send({ type: "SYNC_FOCUS" }), true);
+    link.stop();
+  }
+});
+
+test("a local serialization error leaves a healthy HUD connection available", async () => {
+  const { link, sockets, settle, say, due } = bench();
+  link.start();
+  await settle();
+  const live = sockets[0];
+  live.onopen();
+  say(live, { type: "WELCOME", hud_online: true });
+  const broken = {};
+  broken.cycle = broken;
+  assert.equal(link.send(broken), false);
+  assert.equal(link.send({ type: "SYNC_FOCUS" }), true);
+  assert.deepEqual(live.sent.map(item => item.type), ["HELLO", "SYNC_FOCUS"]);
+  assert.deepEqual(due, []);
+  link.stop();
+});

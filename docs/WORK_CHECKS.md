@@ -52,6 +52,16 @@ you can give it to the model that is stuck, keep up to 400 characters as a lesso
 model on this computer can see one reviewed lesson when its request or failure shares at least two
 telling words with it.
 
+If you leave **Help from a mentor** open, the lesson box fills in when the answer arrives.
+You can edit or clear the draft. While the panel stays open, a refresh keeps your changes
+with that report, even if another answer appears first. Only **Keep as a lesson** saves the
+draft. Clearing the box disables that button.
+
+Run `node scripts/check-mentor-lesson-ui.mjs` with Playwright and Chromium installed to
+check this flow. Set `CHROMIUM_PATH` to use a local browser executable. The fixture delivers
+a simulated answer through the panel's refresh signal and checks the 400-character limit,
+drafts across refreshes and the exact text passed to the save command. It uses no live mentor account.
+
 If you keep a lesson while **Search by meaning** is on with a model chosen, Consilium also saves
 local fingerprints of the request and failed reply. When words find nothing, it can compare the
 current request or failure with those behind the 40 most recent lessons. It uses only messages

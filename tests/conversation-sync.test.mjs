@@ -136,24 +136,66 @@ test("a sync-change notification prevents an older in-flight reply from turning 
   } finally { reader.stop(); }
 });
 
-test("a lost status read expires green evidence, allows recovery and discards its late reply", async () => {
-  const pending = deferred();
+function manualTimers() {
   const timers = new Map();
   let nextTimer = 0;
+  return {
+    setTimer(fn) { const id = ++nextTimer; timers.set(id, fn); return id; },
+    clearTimer(id) { timers.delete(id); },
+    expire() {
+      assert.equal(timers.size, 1);
+      [...timers.values()][0]();
+    },
+    get size() { return timers.size; },
+  };
+}
+
+test("a reconnect during a stalled read gets one fresh check at timeout, without another poll", async () => {
+  const timers = manualTimers();
+  const stale = deferred();
+  const reports = [];
+  let reads = 0;
+  const reader = createConversationSyncReader(() => {
+    reads++;
+    return reads === 2 ? stale.promise : Promise.resolve(reads === 1 ? ready : behind);
+  }, (snapshot) => reports.push(snapshot), timers);
+  try {
+    await reader.refresh();
+    const request = reader.refresh();
+    await reader.invalidate();
+    await reader.invalidate();
+    await reader.refresh();
+    assert.equal(reads, 2);
+    assert.equal(reports.at(-1).verified, false);
+    timers.expire();
+    await request;
+    assert.equal(reads, 3, "a timeout must preserve the queued sync change");
+    assert.equal(timers.size, 0);
+    assert.deepEqual(reports.filter((row) => row.verified).map((row) => row.statuses), [ready, behind]);
+    const count = reports.length;
+    stale.resolve(ready);
+    await Promise.resolve();
+    assert.equal(reports.length, count, "the pre-reconnect response cannot restore the green badge");
+  } finally { reader.stop(); }
+});
+
+test("a lost status read expires green evidence, allows recovery and discards its late reply", async () => {
+  const pending = deferred();
+  const timers = manualTimers();
   let reads = 0;
   const reports = [];
   const reader = createConversationSyncReader(() => {
     reads++;
     return reads === 2 ? pending.promise : Promise.resolve(reads === 1 ? ready : behind);
-  }, (snapshot) => reports.push(snapshot), {
-    setTimer(fn) { const id = ++nextTimer; timers.set(id, fn); return id; },
-    clearTimer(id) { timers.delete(id); },
-  });
+  }, (snapshot) => reports.push(snapshot), timers);
   try {
     await reader.refresh();
     const oldRead = reader.refresh();
-    [...timers.values()][0]();
+    await reader.refresh();
+    timers.expire();
     await oldRead;
+    assert.equal(reads, 2, "ordinary polls cannot sustain a timeout retry loop");
+    assert.equal(timers.size, 0);
     assert.equal(reports.at(-1).verified, false);
     const afterTimeout = reports.length;
     await reader.refresh();

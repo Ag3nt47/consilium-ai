@@ -381,7 +381,12 @@ async function askGitHub(s: Source, force: boolean, current: string, cache: Cach
   const c = readCache(s);
   stageRelease(s, current, c.latest, c.asset, hooks);
   if (c.latest && compareVersions(c.latest.latest, current) > 0) {
-    if (c.expected) writeCache(s, { ...c, ...recordExpected(undefined) });
+    // An intermediate release must not turn off the fast polling for the
+    // newer version still being built on main.  Clear the expectation only
+    // after the published release reaches or passes that version.
+    if (c.expected && compareVersions(c.latest.latest, c.expected) >= 0) {
+      writeCache(s, { ...c, ...recordExpected(undefined) });
+    }
     return { current, ...c.latest };
   }
   // Releases lag behind the source while the release build runs. A newer version on main means an

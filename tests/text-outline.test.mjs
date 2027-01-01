@@ -47,6 +47,20 @@ for (const [file, [text, wanted]] of Object.entries(SAMPLES)) {
   });
 }
 
+test("Markdown examples stay inside a fence until a matching closing line", () => {
+  for (const mark of ["`", "~"]) {
+    const fence = mark.repeat(4);
+    const text = lines("# Guide", "   " + fence + "md", fence + "js", "# Example",
+      mark.repeat(3), "## Short", mark === "~" ? "````" : "~~~~", "## Other",
+      "\t" + fence, "## Indented", "  " + fence + mark + "\t", "# Keep");
+    for (const source of [text, text.replaceAll("\n", "\r\n")]) {
+      assert.deepEqual(rows("guide.md", source), ["1-11 h1 Guide", "12 h1 Keep"]);
+      assert.deepEqual(rows("guide.md", source, "Guide"), []);
+    }
+  }
+  assert.deepEqual(rows("guide.mdx", lines("```inline```", "# Visible", "~~~`info`", "# Hidden")), ["2-4 h1 Visible"]);
+});
+
 test("a scope, a filter and the cap work as in the JavaScript outline", () => {
   const [text] = SAMPLES["a.rs"];
   assert.deepEqual(rows("a.rs", text, "tests"), ["13-14 function tests.works"]);
@@ -95,6 +109,21 @@ test("a language's own program is asked, runs nothing, and is not missed when ab
 
 const edit = (...args) => spawnSync(process.execPath, [at("symbol-edit.mjs"), ...args], { encoding: "utf8" });
 const markOf = (result) => /mark (\w+)/.exec(result.stdout)?.[1];
+
+test("a Markdown edit cannot select a fenced heading or overwrite the following section", () => {
+  folder((place, write) => {
+    const next = "# Keep\r\nImportant\r\n";
+    const file = write("guide.md", "# Guide\r\n```md\r\n```js\r\n# Example\r\n```\r\n" + next);
+    const example = edit(file, "Example");
+    assert.equal(example.status, 1);
+    assert.match(example.stderr, /does not declare "Example"/);
+    const read = edit(file, "Guide");
+    assert.match(read.stdout, /1-5 h1 Guide, mark/);
+    const done = edit(file, "Guide", "--mark", markOf(read), "--with", write("new.txt", "# Guide\nUpdated\n"));
+    assert.equal(done.status, 0, done.stderr);
+    assert.equal(readFileSync(file, "utf8"), "# Guide\r\nUpdated\r\n" + next);
+  });
+});
 
 test("one declaration is replaced and everything around it stays as it was", () => {
   folder((place, write) => {

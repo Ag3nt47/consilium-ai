@@ -183,8 +183,13 @@ function exerciseSkills({ env, bin, data, project }) {
       // Pass all paths and arguments as data. The edit script reads PowerShell's pipeline.
       variables.ACCEPT_SCRIPT = scripts[name];
       variables.ACCEPT_ARGS = JSON.stringify(args);
+      // Older packaged tool-check scripts call Get-Command for many absent tools.
+      // Once ConvertFrom-Json has loaded Utility, avoid searching unrelated
+      // PowerShell modules for those names. Keep the same PATH and version probes.
+      const discovery = name === "tool-check" ? "$PSModuleAutoLoadingPreference = 'None'; " : "";
       command = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command",
-        "[string[]]$a = ConvertFrom-Json -InputObject $env:ACCEPT_ARGS; $input | & $env:ACCEPT_SCRIPT @a; exit $LASTEXITCODE"];
+        "[string[]]$a = ConvertFrom-Json -InputObject $env:ACCEPT_ARGS; " + discovery +
+        "$input | & $env:ACCEPT_SCRIPT @a; exit $LASTEXITCODE"];
     }
     const output = run(project, variables, executable, command, expected, input, name);
     for (const fragment of fragments) {

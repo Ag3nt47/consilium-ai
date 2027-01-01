@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { promptKey, receiveQuickPrompt } from "../src/quick-prompt.mjs";
+import { promptKey, createQuickPromptReceiver, quickPromptOffer } from "../src/quick-prompt.mjs";
 
 function composer(initial = "") {
   return {
@@ -14,6 +14,7 @@ function composer(initial = "") {
 }
 
 test("the default shortcut focuses the existing draft without modifying it", () => {
+  const receiveQuickPrompt = createQuickPromptReceiver();
   const box = composer("my draft  ");
   assert.equal(receiveQuickPrompt(box, null), null);
   assert.equal(box.text, "my draft  ");
@@ -21,17 +22,19 @@ test("the default shortcut focuses the existing draft without modifying it", () 
 });
 
 test("accepting a quick prompt keeps the latest draft byte for byte, including indentation", () => {
+  const receiveQuickPrompt = createQuickPromptReceiver();
   const box = composer("my draft");
   const note = { id: "a", text: "one\ntwo" };
   box.text += "\n    ";
   assert.equal(receiveQuickPrompt(box, note), "a");
   assert.equal(box.text, "my draft\n    \n\none\ntwo");
   assert.ok(box.focused);
-  assert.equal(receiveQuickPrompt(box, { ...note, id: "retry" }), "retry");
+  assert.equal(receiveQuickPrompt(box, note), "a");
   assert.equal(box.text, "my draft\n    \n\none\ntwo");
 });
 
 test("only accepted text gets a receipt and an empty composer gets no extra lines", () => {
+  const receiveQuickPrompt = createQuickPromptReceiver();
   const box = composer();
   const note = { id: "a", text: "one\ntwo" };
   assert.equal(receiveQuickPrompt(null, note), null);
@@ -42,6 +45,47 @@ test("only accepted text gets a receipt and an empty composer gets no extra line
   assert.equal(box.text, note.text);
   assert.equal(receiveQuickPrompt(box, note), "a");
   assert.equal(box.text, note.text);
+});
+
+test("two separate identical notes are both added, but a retry never follows a different chat", () => {
+  const receive = createQuickPromptReceiver();
+  const first = composer("existing");
+  const note = { id: "a", text: "repeat this" };
+  assert.equal(receive(first, note), "a");
+  const second = composer("different conversation");
+  assert.equal(receive(second, note), "a");
+  assert.equal(second.text, "different conversation");
+  assert.equal(receive(first, { ...note, id: "b" }), "b");
+  assert.equal(first.text, "existing\n\nrepeat this\n\nrepeat this");
+  first.set("edited draft");
+  assert.equal(receive(first, note), "a");
+  assert.equal(first.text, "edited draft");
+  assert.equal(receive(first, { ...note, text: "different text" }), null);
+  assert.equal(first.text, "edited draft");
+});
+
+test("only an unchanged retry keeps its offer id; opening again or editing creates a new one", () => {
+  let count = 0;
+  const makeId = () => String(++count);
+  const first = quickPromptOffer(null, "draft", makeId);
+  assert.equal(first.id, "1");
+  assert.strictEqual(quickPromptOffer(first, "draft", makeId), first);
+  assert.equal(quickPromptOffer(first, "different", makeId).id, "2");
+  assert.equal(quickPromptOffer(null, "draft", makeId).id, "3");
+});
+
+test("the receipt history is bounded and scoped to one main window session", () => {
+  const receive = createQuickPromptReceiver(2);
+  const box = composer();
+  for (const id of ["1", "2", "3"]) assert.equal(receive(box, { id, text: id }), id);
+  box.set("");
+  assert.equal(receive(box, { id: "2", text: "2" }), "2");
+  assert.equal(box.text, "");
+  assert.equal(receive(box, { id: "1", text: "1" }), "1");
+  assert.equal(box.text, "1");
+  const newWindow = createQuickPromptReceiver();
+  assert.equal(newWindow(box, { id: "2", text: "2" }), "2");
+  assert.equal(box.text, "1\n\n2");
 });
 
 test("Enter adds, Escape cancels, composition, repeats and modified Enter are left alone", () => {
@@ -61,5 +105,9 @@ test("the detached editor starts without the main app, cannot send and gets no m
   assert.deepEqual([...read("src/QuickPrompt.tsx").matchAll(/invoke\("([^"]+)"/g)].map((m) => m[1]), ["finish_quick_prompt"]);
   assert.deepEqual(JSON.parse(read("src-tauri/capabilities/default.json")).webviews, ["main"]);
   assert.match(read("src/App.tsx"), /if \(!e\.repeat\) onSend\(\)/);
+  assert.match(read("src/App.tsx"), /e\.nativeEvent\.isComposing && e\.nativeEvent\.keyCode !== 229/);
+  assert.match(read("src/App.tsx"), /createQuickPromptReceiver\(\);\s*onQuickSummon/);
+  assert.match(read("src/QuickPrompt.tsx"), /id: pending\?\.id \?\? null/);
+  assert.match(read("src-tauri/src/quick_prompt.rs"), /state\.reserve\(&id\)\?/);
   assert.match(read("src-tauri/src/lib.rs"), /primary \| Modifiers::ALT\), Code::Space/);
 });

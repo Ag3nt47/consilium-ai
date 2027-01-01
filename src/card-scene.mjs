@@ -22,7 +22,7 @@
 // What the person answers on the HUD comes back as the card's own action (`cardAnswer` below),
 // and goes out by the path a click on the card in the chat takes.
 
-import { fromWire, parseScene, readUserAction, MAX_STORYLINE_ID } from "./scene.mjs";
+import { CARD_PREFIX, fromWire, parseScene, readUserAction, MAX_STORYLINE_ID } from "./scene.mjs";
 
 /** The component that holds each kind of card. */
 export const COMPONENT_OF = {
@@ -139,8 +139,6 @@ export function cardWindow(card) {
 // ---------------------------------------------------------------------------------------------
 // A card's storyline. One card is one storyline of one window, named for the card, so a newer
 // version sent under the same name updates the window where it stands.
-
-const CARD_PREFIX = "card.";
 
 /**
  * The storyline a card is shown as, inside its conversation. A card's id may be 64 characters

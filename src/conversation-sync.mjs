@@ -65,9 +65,9 @@ export function createConversationSyncReader(read, report, options = {}) {
             report({ statuses, verified: true });
           }
         } catch (error) {
-          // A lost IPC response must not block every later reconnect or poll. Wait for the next
-          // poll after a timeout, rather than starting an endless retry loop inside this call.
-          if (error === expired) queued = false;
+          // Drop routine polls on timeout so they cannot sustain a retry loop. A sync
+          // change during this read still needs one check of the newer state.
+          if (error === expired && issued === epoch) queued = false;
           unavailable();
         } finally {
           clearTimer(timer);

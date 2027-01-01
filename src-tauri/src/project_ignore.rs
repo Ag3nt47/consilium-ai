@@ -9,6 +9,11 @@
 use std::path::Path;
 
 pub const FILE: &str = ".consilium/ignore";
+/// Git distinguishes a set attribute from the string value `true`.
+pub(crate) const GENERATED_EXCLUSIONS: [&str; 2] = [
+    ":(exclude,attr:linguist-generated)",
+    ":(exclude,attr:linguist-generated=true)",
+];
 /// Written by tools, long, and never worth reading in a change.
 const USUAL: [&str; 11] = [
     "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "go.sum",
@@ -79,7 +84,7 @@ pub(crate) fn index_filter(patterns: &[String]) -> Result<regex::RegexSet, regex
 
 /// Arguments for Git, after `-- .`, that leave these files out of what it prints.
 pub fn pathspecs(project: &Path) -> Vec<String> {
-    let mut out = vec![":(exclude,attr:linguist-generated)".to_owned()];
+    let mut out = Vec::from(GENERATED_EXCLUSIONS.map(str::to_owned));
     for pattern in patterns(project) {
         let folder = pattern.ends_with('/');
         let name = pattern.trim_matches('/');

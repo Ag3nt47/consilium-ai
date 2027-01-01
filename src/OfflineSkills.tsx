@@ -100,10 +100,11 @@ export default function OfflineSkills({ copyText }: { copyText: (text: string) =
 
   async function copySelected() {
     setCopyStatus("copying");
-    const handoff = Object.entries(skills)
-      .filter(([id]) => selected.includes(id))
-      .map(([id, { summary, command, guidance }]) => [`## ${id}`, summary, command, guidance].join("\n"))
-      .join("\n\n");
+    // Match offline-skills.mjs --export, including selection order and the final newline.
+    const handoff = selected.map((id) => {
+      const { summary, command, guidance } = skills[id];
+      return [`## ${id}`, summary, command, guidance, ""].join("\n");
+    }).join("\n");
     try {
       await copyText(handoff);
       setCopyStatus("copied");

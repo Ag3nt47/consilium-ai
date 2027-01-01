@@ -458,7 +458,7 @@ impl Judge {
                 (None, Some(file)) => self.file(file, Dialect::Posix, depth),
                 _ => {}
             },
-            "curl" | "wget" | "fetch" | "iwr" | "irm" => self.found(Level::Look, "it downloads a script and runs it straight away", part),
+            "curl" | "wget" | "fetch" | "iwr" | "irm" => self.found(Level::Stop, "it downloads and executes an unreviewed script straight away", part),
             "base64" | "xxd" | "openssl" | "gunzip" | "rev" | "tr" | "gzip" => {
                 self.found(Level::Look, "it hides what it runs", part);
                 if let Some(text) = before.input.as_deref().and_then(|text| base64::engine::general_purpose::STANDARD.decode(text.trim()).ok()) {

@@ -10,11 +10,11 @@ protection and similar. It takes the command line apart as the
 shell does (quotes, variables, `$(...)`, `sudo`, `env`, `bash -c`, `xargs`, `find -exec`, Python and
 Node one-liners, PowerShell and cmd), so other spellings of the same thing are found too.
 
-There is a weaker finding, **Worth a look**: deleting in the project, piping a download into a shell,
-or `rm -rf "$DIR"` with a folder that is only known when it runs. An AI's own program may still run
-these. Auto-run leaves such a box waiting only for a local model or in a night shift. A name that
-would be dangerous when empty, as in `rm -rf "$DIR/"`, is refused. So is a command too long to be
-read to its end.
+There is a weaker finding, **Worth a look**: deleting in the project, or `rm -rf "$DIR"`
+with a folder that is only known when it runs. Piping a download into a shell is refused because the
+script has not been reviewed before execution. Auto-run leaves other “Worth a look” boxes waiting only
+for a local model or in a night shift. A name that would be dangerous when empty, as in
+`rm -rf "$DIR/"`, is refused. So is a command too long to be read to its end.
 
 ## Where it sits
 

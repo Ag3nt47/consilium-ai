@@ -22,8 +22,15 @@ Every other task sits on an edge case. The tasks come from a number, so the same
 same tasks next month or for another AI.
 
 You see the exact number of requests, and the most there can be, before anything is sent. That plan
-works once and for ten minutes. Stop ends a run, an AI that fails twice in a row is left out, and
-spending limits hold. The AIs get no folder and the lowest access.
+works once and for ten minutes. Stop ends a run. An AI that fails twice in a row is left out.
+The AIs get no folder and the lowest access.
+
+With **Settings → Council → Spending limits** on, Consilium checks the limit before each
+request, including a follow-up for older messages. If the first reply uses up the allowance,
+the AI sits out the rest of the run. The panel shows why and leaves the unfinished task
+ungraded. The first reply’s reported tokens still count even if the follow-up fails.
+When both replies succeed, the result shows their combined usage for one task.
+An answer already under way can take usage past the limit.
 
 A result has the tokens read and written, the time, and how often the AI asked for older messages or
 a guide first (a second request). **What is saved** compares two ways to ask on the same tasks:

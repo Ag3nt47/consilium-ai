@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+
+function project(t) {
+  const root = mkdtempSync(join(tmpdir(), "audit-environment-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const script = join(root, "scripts", "audit-environment.mjs");
+  mkdirSync(dirname(script));
+  copyFileSync(new URL("../scripts/audit-environment.mjs", import.meta.url), script);
+  const write = (file, value) => {
+    const path = join(root, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(value));
+  };
+  const audit = () => execFileSync(process.execPath, [script], {
+    cwd: root, encoding: "utf8", timeout: 10_000,
+    env: { ...process.env, OLLAMA_MODELS: join(root, "models"), PATH: root },
+  });
+  return { write, audit };
+}
+
+test("the audit compares the same dependency section and reports installed versions separately", t => {
+  const { write, audit } = project(t);
+  write("package.json", { dependencies: { moved: "^1" }, devDependencies: { "@tools/check": "^2" } });
+  write("package-lock.json", { packages: {
+    "": { devDependencies: { moved: "^1", "@tools/check": "^2" } },
+    "node_modules/moved": { version: "1.2.3" },
+    "node_modules/@tools/check": { version: "2.1.0" },
+  } });
+  write("node_modules/moved/package.json", { version: "1.2.3" });
+  write("node_modules/@tools/check/package.json", { version: "2.0.0" });
+  const output = audit();
+  assert.match(output, /Dependency moved: .*lockfile mismatch/);
+  assert.match(output, /Dependency @tools\/check: installed 2\.0\.0, lockfile 2\.1\.0/);
+});
+
+test("missing lockfiles leave the local inventory visible without claiming a mismatch", t => {
+  const { write, audit } = project(t);
+  write("package.json", { dependencies: { sample: "^1", absent: "1" } });
+  write("node_modules/sample/package.json", { version: "1.1.1-rc.1+build" });
+  const output = audit();
+  assert.match(output, /Dependency sample: installed 1\.1\.1-rc\.1\+build/);
+  assert.match(output, /Dependency absent: missing locally/);
+  assert.match(output, /No supported npm lockfile/);
+  assert.doesNotMatch(output, /lockfile mismatch/);
+});
+
+test("an array in the lockfile cannot stand in for a dependency map", t => {
+  const { write, audit } = project(t);
+  write("package.json", { dependencies: { "0": "^1" } });
+  write("package-lock.json", { packages: {
+    "": { dependencies: ["^1"] },
+    "node_modules/0": { version: "1.0.0" },
+  } });
+  write("node_modules/0/package.json", { version: "1.0.0" });
+  assert.match(audit(), /Dependency 0: installed 1\.0\.0, lockfile mismatch/);
+});
+
+test("invalid names, requests and version text cannot add lines to the report", t => {
+  const { write, audit } = project(t);
+  const dependencies = { "../escape": "1", "@tools/..": "1", "wrong\\path": "1", "bad\nline": "1", numeric: 2, safe: "^1" };
+  write("package.json", { dependencies });
+  write("package-lock.json", { packages: { "": { dependencies }, "node_modules/safe": { version: "1.2.3" } } });
+  write("node_modules/safe/package.json", { version: "2.0.0\nforged output" });
+  const output = audit();
+  assert.equal(output.match(/^Dependency /gm)?.length, 1);
+  assert.match(output, /Dependency safe: .*unavailable/);
+  assert.doesNotMatch(output, /escape|wrong|bad|numeric|forged|@tools/);
+});
+
+test("the audit bounds package reads and reports incomplete dependency coverage", t => {
+  const { write, audit } = project(t);
+  const dependencies = Object.fromEntries(Array.from({ length: 129 }, (_, i) => [`pkg-${i}`, "1"]));
+  write("package.json", { dependencies });
+  write("package-lock.json", { packages: {} });
+  const output = audit();
+  assert.equal(output.match(/^Dependency /gm)?.length, 128);
+  assert.match(output, /audit limit/);
+  write("package.json", { dependencies: { omitted: "1" }, padding: "x".repeat(2 * 1024 * 1024) });
+  const oversized = audit();
+  assert.doesNotMatch(oversized, /^Dependency /m);
+  assert.match(oversized, /manifest.*unreadable|readable npm package manifest/i);
+  assert.match(oversized, /Ollama inventory/);
+});

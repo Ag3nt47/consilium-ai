@@ -174,3 +174,78 @@ test("switching archive days or disabling the feature cancels timers and ignores
     assert.equal(old.loads.length, 1);
   }
 });
+
+test("reconnecting while hidden wakes a backed-off wallpaper only when visible", async () => {
+  const f = fixture();
+  for (const minutes of [1, 2, 4, 8, 16]) {
+    await f.finish(cached);
+    for (let n = 0; n < minutes; n++) f.tick();
+  }
+  await f.finish(cached); // The next scheduled retry is 30 minutes away.
+  const before = f.loads.length;
+  f.visible(false);
+  f.signal("online");
+  f.signal("resume");
+  assert.equal(f.loads.length, before);
+  assert.equal(f.timers.size, 0);
+  f.visible(true);
+  f.signal("focus");
+  assert.equal(f.loads.length, before + 1);
+  await f.finish();
+  assert.equal(f.updates.at(-1), photo);
+  f.stop();
+});
+
+test("online during a failing request prompts one retry and then respects backoff", async () => {
+  const f = fixture();
+  await f.finish();
+  f.set(start + 30 * minute);
+  f.signal("focus");
+  f.signal("online");
+  f.signal("online");
+  assert.equal(f.loads.length, 2);
+  await f.finish(new Error("offline"));
+  assert.equal(f.loads.length, 3);
+  assert.equal(f.updates.at(-1), photo);
+  assert.equal(f.timers.size, 0);
+  f.signal("online"); // A duplicate during that retry must not start a retry loop.
+  await f.finish(cached);
+  f.tick();
+  assert.equal(f.loads.length, 3);
+  f.tick();
+  assert.equal(f.loads.length, 4);
+  f.stop();
+});
+
+test("a pending reconnect cannot refresh a successful image or revive a stopped watcher", async () => {
+  const f = fixture();
+  f.signal("online");
+  await f.finish();
+  assert.equal(f.loads.length, 1);
+  f.set(start + 30 * minute);
+  f.signal("focus");
+  await f.finish(cached);
+  assert.equal(f.loads.length, 2);
+  f.tick();
+  f.signal("online");
+  f.stop();
+  await f.finish(cached);
+  assert.equal(f.loads.length, 3);
+  assert.equal(f.timers.size, 0);
+});
+
+test("a reconnect before midnight cannot consume the new day's reconnect", async () => {
+  const f = fixture(midnight - minute);
+  await f.finish(cached);
+  f.visible(false);
+  f.signal("online");
+  f.set(midnight + 1);
+  f.visible(true);
+  assert.equal(f.loads.length, 2);
+  f.signal("online");
+  await f.finish(cached);
+  assert.equal(f.loads.length, 3);
+  await f.finish();
+  assert.equal(f.updates.at(-1), photo);
+  f.stop();
+});

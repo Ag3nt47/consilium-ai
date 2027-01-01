@@ -21,6 +21,12 @@ The original file stays untouched. Consilium runs no source code and sends nothi
 
 Other supported languages still have their outline view. The separate command-line editor in `scripts/symbol-edit.mjs` can write to disk.
 
+## Markdown section boundaries
+
+For Markdown and MDX, the outline and command-line editor ignore headings inside backtick or tilde fences. A closing line needs the same marker repeated at least as many times as on the opening line, with up to three leading spaces and only spaces or tabs after the markers. A line with a language label inside the example leaves the fence open.
+
+An unclosed fence hides headings through the end of the file. Before replacing a section, run `node scripts/symbol-edit.mjs guide.md "Section name"` and check the printed range and text. The outline uses a line-based scan and can miss Markdown nested in lists or block quotes.
+
 ## What loads when you open a file
 
 Outlines for languages such as Python use the text parser. A JavaScript or TypeScript outline loads the bundled compiler on first use. Only type checks load the bundled declaration library. These files ship with the app and need no internet connection.

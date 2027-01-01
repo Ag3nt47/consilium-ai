@@ -3,9 +3,10 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   MAX_ACTION_PAYLOAD_CHARS, MAX_STORYLINE_ID, SCENE_ACTION_PREFIX, actionFromAurelia, deliverChoice, describeScene, fromWire, indexScenes,
-  isSceneLanguage, parseScene, pendingScenes, readSceneActionLine, readUserAction, sceneActionLine, sceneText, toWire, wireStoryline,
+  isSceneLanguage, parseScene, parseSceneFence, pendingScenes, readSceneActionLine, readUserAction, sceneActionLine, sceneText, toWire, wireStoryline,
 } from "../src/scene.mjs";
 import schema from "../src/aurelia-scene-schema.mjs";
+import { cardStoryline } from "../src/card-scene.mjs";
 
 const FIXTURES = new URL("./fixtures/aurelia-scene/", import.meta.url);
 const text = (name) => readFileSync(new URL(name, FIXTURES), "utf8");
@@ -50,6 +51,29 @@ test("one fence may carry a few messages, and the writer cannot name its own pro
   assert.equal(parsed.ok, true);
   assert.deepEqual(parsed.messages.map((item) => item.type), ["SCENE_SPAWN", "SYNC_FOCUS"]);
   assert.equal("provider" in parsed.messages[0], false);
+});
+
+test("chat scenes cannot open, focus or resolve a HUD card", () => {
+  for (const file of ["scene-spawn.json", "sync-focus.json", "scene-resolve.json"]) {
+    const reserved = { ...load(file), storyline_id: cardStoryline("deploy") };
+    const source = JSON.stringify(reserved);
+    assert.equal(parseScene(source).ok, true, "the shared wire contract still accepts card names");
+    assert.match(parseSceneFence(source).error, /reserved for HUD cards/);
+    const events = [message("e1", "gpt", fence(source))];
+    assert.deepEqual(pendingScenes(events, { now: 1001, sent: new Set() }), [], file);
+    assert.equal(indexScenes(events).size, 0);
+  }
+});
+
+test("a reserved name rejects the entire fence but leaves adjacent scenes intact", () => {
+  const safe = { ...load("scene-spawn-minimal.json"), storyline_id: "cardinal.1" };
+  const reserved = { ...load("scene-resolve.json"), storyline_id: cardStoryline("a".repeat(64)) };
+  const mixed = [load("scene-spawn.json"), reserved];
+  assert.match(parseSceneFence(JSON.stringify(mixed)).error, /reserved for HUD cards/);
+  const events = [message("e1", "gpt", fence(mixed, "aurelia-scene") + "\n" + fence(safe))];
+  assert.deepEqual([...indexScenes(events).keys()], ["cardinal.1"]);
+  const due = pendingScenes(events, { now: 1001, sent: new Set() });
+  assert.deepEqual(due.map(item => item.messages), [[safe]]);
 });
 
 test("the copied contract is Aurelia's, whole", () => {

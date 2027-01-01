@@ -21,6 +21,7 @@ const LOOK_AGAIN_MS = 8_000;
 const RETRY_MS = 3_000;
 const REFUSED_RETRY_MS = 20_000;
 const GREETING_MS = 5_000;
+const SOCKET_OPEN = 1; // WebSocket.OPEN, including in hosts without a global WebSocket.
 
 /**
  * States: "absent" (no bus file, Aurelia is not running), "connecting", "ready" (greeted; see
@@ -30,6 +31,7 @@ const GREETING_MS = 5_000;
 export function createSceneLink({ readBus, openSocket, onChange = () => {}, onMessage = () => {}, clientId = "consilium", timers = globalThis }) {
   let status = { state: "absent", hud: false, reason: "" };
   let socket = null;
+  let sendFrame = null;
   let timer = null;
   let running = false;
   let generation = 0;
@@ -77,16 +79,26 @@ export function createSceneLink({ readBus, openSocket, onChange = () => {}, onMe
     const retire = (delay = RETRY_MS, refusal = null, closed = false) => {
       if (!current()) return;
       socket = null;
+      sendFrame = null;
       later(delay);
       set({ state: refusal === null ? "absent" : "refused", hud: false, reason: refusal ?? "" });
       if (!closed) close(opened);
+    };
+    // WebSocket.send silently discards writes while closing or closed. A failed
+    // write retires this session even if its close event never reaches us.
+    const write = (text) => {
+      if (!current()) return false;
+      if (opened.readyState === undefined || opened.readyState === SOCKET_OPEN) {
+        try { opened.send(text); return current(); } catch { /* Reconnect below. */ }
+      }
+      retire();
+      return false;
     };
     timer = timers.setTimeout(() => { if (!greeted) retire(); }, GREETING_MS);
     opened.onopen = () => {
       if (!current() || sentHello) return;
       sentHello = true;
-      try { opened.send(JSON.stringify({ type: "HELLO", protocol: SCENE_PROTOCOL, role: "provider", client_id: clientId, token: bus.token })); }
-      catch { retire(); }
+      write(JSON.stringify({ type: "HELLO", protocol: SCENE_PROTOCOL, role: "provider", client_id: clientId, token: bus.token }));
     };
     opened.onmessage = (event) => {
       if (!current() || !sentHello) return;
@@ -101,6 +113,7 @@ export function createSceneLink({ readBus, openSocket, onChange = () => {}, onMe
           }
           greeted = true;
           timers.clearTimeout(timer);
+          sendFrame = write;
           set({ state: "ready", hud: frame.hud_online === true, reason: "" });
         } else if (frame.type === "ERROR") {
           // A stale file from an Aurelia that has since restarted gives a bad token: look again
@@ -130,6 +143,7 @@ export function createSceneLink({ readBus, openSocket, onChange = () => {}, onMe
       timers.clearTimeout(timer);
       const open = socket;
       socket = null;
+      sendFrame = null;
       close(open);
       set({ state: "absent", hud: false, reason: "" });
     },
@@ -140,9 +154,11 @@ export function createSceneLink({ readBus, openSocket, onChange = () => {}, onMe
     status: () => status,
     /** Sends one message. False when there is no greeted link to send it on. */
     send(message) {
-      if (status.state !== "ready" || !socket) return false;
-      try { socket.send(JSON.stringify(message)); } catch { return false; }
-      return true;
+      const write = sendFrame;
+      if (!write) return false;
+      let text;
+      try { text = JSON.stringify(message); } catch { return false; }
+      return typeof text === "string" && write(text);
     },
   };
 }

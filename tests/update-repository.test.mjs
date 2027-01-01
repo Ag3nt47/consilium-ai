@@ -255,6 +255,26 @@ test("the source-branch expectation and polling interval are local to each repos
   assert.equal(u.expectedRelease(), null);
 });
 
+test("an intermediate release keeps polling for the newer version on main", options, async () => {
+  const { u, responses } = fixture();
+  u.setUpdateRepository(alpha);
+  responses.push(reply(release(alpha, "v1.0.0")), reply({ version: "1.2.0" }));
+  await u.checkForUpdate(true);
+  assert.equal(u.expectedRelease(), "1.2.0");
+  assert.ok(u.nextUpdateCheckDelay() <= schedule.EXPECTED_INTERVAL_MS);
+
+  responses.push(reply(release(alpha, "v1.1.0")));
+  const intermediate = await u.checkForUpdate(true);
+  assert.equal(intermediate.latest, "v1.1.0");
+  assert.equal(u.expectedRelease(), "1.2.0");
+  assert.ok(u.nextUpdateCheckDelay() <= schedule.EXPECTED_INTERVAL_MS);
+
+  responses.push(reply(release(alpha, "v1.2.0")));
+  await u.checkForUpdate(true);
+  assert.equal(u.expectedRelease(), null);
+  assert.ok(u.nextUpdateCheckDelay() <= schedule.NORMAL_INTERVAL_MS);
+});
+
 test("a manual check cannot report up to date when main's version is unavailable", options, async () => {
   const { u, responses, requests } = fixture();
   u.setUpdateRepository(alpha);

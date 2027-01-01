@@ -8,25 +8,54 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sourceParser } from "./parse-source.mjs";
 import { blank, textLanguage } from "./text-outline.mjs";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const read = (root, file) => (existsSync(resolve(root, file)) ? readFileSync(resolve(root, file), "utf8") : null);
 const plain = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-// Gates name a literal top-level test. Catch simple disabled declarations and stubs
-// during inventory. Only the runner can see conditional registration and runtime skips.
-function nodeTestLine(text, name) {
-  const call = new RegExp(`^test\\(\\s*(["'])${plain(name)}\\1\\s*,\\s*`, "m").exec(text);
-  if (!call) return null;
-  let body = text.slice(call.index + call[0].length);
-  const options = /^\{([^{}]*)\}\s*,\s*/.exec(body);
-  if (options) {
-    if (/\b(?:skip|todo)\s*:\s*(?:true\b|["'`])/.test(options[1])) return null;
-    body = body.slice(options[0].length);
+// The dependency-free privacy job can still check Rust and saved measurements.
+// A missing parser must never let Node evidence through.
+export function nodeParserAvailable() {
+  try { sourceParser(); return true; }
+  catch (error) {
+    if (error.code !== "MODULE_NOT_FOUND") throw error;
+    return false;
   }
-  if (/^[{)]|^(?:async\s+)?(?:function\s*\w*\s*\([^)]*\)|(?:\([^)]*\)|\w+)\s*=>)\s*\{\s*\}/.test(body)) return null;
-  return text.slice(0, call.index).split("\n").length;
+}
+
+// A gate names exactly one top-level test. Use the same syntax reader as the
+// source outline so quoted examples, comments and nested calls cannot qualify.
+// The runner still checks actual registration and runtime skips.
+function nodeTestLine(text, name) {
+  if (!nodeParserAvailable()) return null;
+  const ts = sourceParser();
+  const source = ts.createSourceFile("gate.mjs", text, ts.ScriptTarget.Latest);
+  if (source.parseDiagnostics.length) return null;
+  let line = null;
+  for (const statement of source.statements) {
+    if (!ts.isExpressionStatement(statement)) continue;
+    const call = statement.expression;
+    if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression) || call.expression.text !== "test") continue;
+    const args = call.arguments;
+    if (!args.length || !ts.isStringLiteral(args[0]) || args[0].text !== name) continue;
+    if (line !== null || args.length < 2 || args.length > 3) return null;
+    if (args.length === 3) {
+      if (!ts.isObjectLiteralExpression(args[1])) return null;
+      for (const option of args[1].properties) {
+        if (!ts.isPropertyAssignment(option) || ts.isComputedPropertyName(option.name)) return null;
+        if (["skip", "todo"].includes(option.name.text) && option.initializer.kind !== ts.SyntaxKind.FalseKeyword) return null;
+      }
+    }
+    const callback = args.at(-1);
+    if (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) {
+      const body = callback.body;
+      if (ts.isBlock(body) && body.statements.every(ts.isEmptyStatement)) return null;
+    } else if (!ts.isIdentifier(callback)) return null;
+    line = source.getLineAndCharacterOfPosition(call.getStart(source)).line + 1;
+  }
+  return line;
 }
 
 /** Whether the file declares a named test without an explicit skip or TODO. */
@@ -185,6 +214,10 @@ export function runTest(file, name, root = ROOT) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (!nodeParserAvailable()) {
+    console.error("Cannot verify Node tests without typescript-ast. Run npm ci before checking deployment gates.");
+    process.exit(1);
+  }
   const args = process.argv.slice(2), at = args.indexOf("--stage"), wanted = at < 0 ? null : args[at + 1];
   const running = args.includes("--run");
   const all = stages(JSON.parse(read(ROOT, "docs/deployment-gates.json")), ROOT, running ? runTest : null);

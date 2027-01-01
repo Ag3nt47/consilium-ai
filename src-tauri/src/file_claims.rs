@@ -8,16 +8,18 @@
 //! of another.
 //!
 //! Two conversations in the same folder cannot be told apart by looking at files, so they are one
-//! here. Nothing is locked on the disk: the person and every other program may do as they like.
+//! here. Advisory locks coordinate Consilium profiles without locking the working files themselves.
 
 use crate::engine::Engine;
 use crate::night_copy;
 use crate::prompt_sections::Ask;
 use crate::restore::git;
 use crate::store::{self, now_ms};
+use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
+use crate::saved::WriteLease;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -37,6 +39,21 @@ pub struct Claim {
     /// Copies that changed it too, and whose conversation was told.
     #[serde(default)]
     pub told: Vec<String>,
+    /// Remember a warning until the lock can be acquired or the claim changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lock_issue: Option<LockIssue>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+enum LockIssue { Busy, Unavailable }
+
+impl LockIssue {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Busy => "another Consilium profile or process holds the lock",
+            Self::Unavailable => "Consilium could not check the file lock",
+        }
+    }
 }
 
 /// By the project's own repository, then by file.
@@ -59,9 +76,69 @@ pub struct Place {
 
 static FILES: Mutex<()> = Mutex::new(());
 static CACHE: crate::file_cache::FileCache<Claims> = crate::file_cache::FileCache::new();
+/// Handles stay open for the lifetime of each active claim. The lock files live
+/// in the repository's common Git directory, shared by all worktrees/processes.
+type Held = BTreeMap<(String, String), WriteLease>;
+static DISK_LOCKS: Mutex<BTreeMap<PathBuf, Held>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn release(data: &Path) {
+    DISK_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(data);
+}
 
 fn known(data: &Path) -> Claims {
     CACHE.get(&data.join(FILE), crate::saved::read_to_show)
+}
+
+fn lock_name(repository: &str, file: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"consilium-file-claim-v1\0");
+    hash.update(repository.as_bytes());
+    hash.update([0]);
+    hash.update(file.as_bytes());
+    crate::watchdog::hex_encode(&hash.finalize()[..16])
+}
+
+fn lock_path(repository: &str, file: &str) -> PathBuf {
+    Path::new(repository).join("consilium-file-locks").join(lock_name(repository, file))
+}
+
+/// Only retire this profile's handles, even if a second profile scans the same project.
+/// Keep each blocked file with the conversation that actually owns its local claim.
+fn sync_disk_locks(data: &Path, claims: &mut Claims) -> Vec<(String, String)> {
+    if claims.is_empty() {
+        release(data);
+        return Vec::new();
+    }
+    let mut profiles = DISK_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    let held = profiles.entry(data.to_owned()).or_default();
+    held.retain(|(repo, file), _| claims.get(repo).is_some_and(|files| files.contains_key(file)));
+    let mut notices = Vec::new();
+    for (repository, files) in claims {
+        let directory = Path::new(repository).join("consilium-file-locks");
+        for (file, claim) in files {
+            let key = (repository.clone(), file.clone());
+            if held.contains_key(&key) {
+                claim.lock_issue = None;
+                continue;
+            }
+            let result = std::fs::create_dir_all(&directory).and_then(|()|
+                WriteLease::acquire(&lock_path(repository, file), "another file claim is active"));
+            let issue = match result {
+                Ok(lease) => {
+                    held.insert(key, lease);
+                    claim.lock_issue = None;
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => LockIssue::Busy,
+                Err(_) => LockIssue::Unavailable,
+            };
+            if claim.lock_issue != Some(issue) {
+                notices.push((claim.conversation.clone(), format!("\n- {file} ({})", issue.reason())));
+                claim.lock_issue = Some(issue);
+            }
+        }
+    }
+    notices
 }
 
 /// The repository a folder belongs to: the same for a project and all its worktrees.
@@ -111,7 +188,7 @@ fn settle(claims: &mut Claims, seen: &[(String, &Place, Vec<String>)], now: u64)
         let folder = place.folder.to_string_lossy().into_owned();
         for file in changed {
             let claim = claims.entry(repo.clone()).or_default().entry(file.clone())
-                .or_insert_with(|| Claim { folder: folder.clone(), title: place.title.clone(), conversation: place.conversation.clone(), since: now, told: vec![] });
+                .or_insert_with(|| Claim { folder: folder.clone(), title: place.title.clone(), conversation: place.conversation.clone(), since: now, told: vec![], lock_issue: None });
             if claim.folder != folder && !claim.told.contains(&folder) {
                 claim.told.push(folder.clone());
                 clashes.push(Clash { conversation: place.conversation.clone(), file: file.clone(), owner: claim.clone() });
@@ -139,7 +216,7 @@ fn places(engine: &Engine) -> Vec<Place> {
     all
 }
 
-fn look(engine: &Engine) -> Result<Vec<Clash>, String> {
+fn look(engine: &Engine) -> Result<Vec<(String, String)>, String> {
     let places = places(engine);
     let mut repos: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     let seen: Vec<(String, &Place, Vec<String>)> = places.iter().filter_map(|place| {
@@ -151,38 +228,52 @@ fn look(engine: &Engine) -> Result<Vec<Clash>, String> {
     let mut claims: Claims = crate::saved::read_to_change(&path)?;
     let before = claims.clone();
     let clashes = settle(&mut claims, &seen, now_ms());
+    let mut notes = sync_disk_locks(&engine.data, &mut claims);
     if claims != before {
         store::write_atomic(&path, &serde_json::to_vec_pretty(&claims).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         CACHE.forget(&path);
         engine.ui.signal("file-claims/changed", &json!({}));
     }
-    Ok(clashes)
+    notes.extend(clashes.into_iter().map(|clash| {
+        (clash.conversation, format!("\n- {}, which “{}” changed first", clash.file, clash.owner.title))
+    }));
+    Ok(notes)
 }
 
 pub fn step(engine: &Arc<Engine>, _first: bool) {
-    let clashes = match look(engine) { Ok(clashes) => clashes, Err(why) => return eprintln!("file claims: {why}") };
+    if let Err(why) = refresh(engine) { eprintln!("file claims: {why}"); }
+}
+
+fn refresh(engine: &Engine) -> Result<(), String> {
     // One note for each conversation, however many files it is about.
     let mut notes: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for clash in clashes {
-        notes.entry(clash.conversation).or_default().push(format!("\n- {}, which “{}” changed first", clash.file, clash.owner.title));
+    for (conversation, line) in look(engine)? {
+        notes.entry(conversation).or_default().push(line);
     }
     for (conversation, lines) in notes {
         if engine.held(&conversation) || crate::peer_sync::is_mirror(&conversation) { continue; }
         let more = if lines.len() > 12 { format!("\n- and {} more", lines.len() - 12) } else { String::new() };
-        let _ = engine.note(&conversation, &format!("This copy of the project now also changes files that other work has:{}{more}\nUnless this work cannot be done without them, put them back as they were. If it cannot, change as little of them as you can and say so.", lines[..lines.len().min(12)].concat()));
+        let _ = engine.note(&conversation, &format!("Check these file claims before continuing:{}{more}\nUnless this work cannot be done without them, put them back as they were. If it cannot, change as little of them as you can and say so.", lines[..lines.len().min(12)].concat()));
     }
+    Ok(())
 }
 
 /// The files of `changed` that other work had first. For a job that says it is finished.
 pub fn of_others(engine: &Engine, folder: &Path, changed: &[String]) -> Vec<String> {
     if !crate::features::is_on(&engine.data, SWITCH) { return vec![]; }
-    let _ = look(engine);
+    if refresh(engine).is_err() && !changed.is_empty() {
+        return vec!["Consilium could not verify the file claims".into()];
+    }
     let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
     let own = |claim: &Claim| std::fs::canonicalize(&claim.folder).unwrap_or_else(|_| PathBuf::from(&claim.folder)) == folder;
     let Some(home) = crate::night_shift::places(&engine.data).into_iter().find(|place| std::fs::canonicalize(&place.folder).is_ok_and(|at| at == folder)).and_then(|place| repo(&place.project)) else { return vec![] };
     let claims = known(&engine.data);
     let Some(files) = claims.get(home.to_string_lossy().as_ref()) else { return vec![] };
-    changed.iter().filter_map(|file| files.get(file).filter(|claim| !own(claim)).map(|claim| format!("{file} (“{}” has it)", claim.title))).collect()
+    changed.iter().filter_map(|file| {
+        let claim = files.get(file)?;
+        if let Some(issue) = claim.lock_issue { return Some(format!("{file} ({})", issue.reason())); }
+        (!own(claim)).then(|| format!("{file} (“{}” has it)", claim.title))
+    }).collect()
 }
 
 /// For an AI at work in one copy: the files that belong to the others.

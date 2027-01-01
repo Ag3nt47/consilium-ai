@@ -9,7 +9,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { api, IN_APP } from "./api";
 import { createSceneLink, type SceneLink, type SceneLinkStatus, type SceneSocket } from "./aurelia-link.mjs";
 import {
-  actionFromAurelia, deliverChoice, describeScene, indexScenes, parseScene, pendingScenes, readSceneActionLine, sceneText, toWire, wireStoryline,
+  actionFromAurelia, deliverChoice, describeScene, indexScenes, parseSceneFence, pendingScenes, readSceneActionLine, sceneText, toWire, wireStoryline,
   type SceneChoice, type SceneEvent, type SceneMessage, type Storyline,
 } from "./scene.mjs";
 import "./scene-chip.css";
@@ -235,7 +235,7 @@ function statusLine(known: Feedback | undefined, resolvedHere: string | null): {
 /** A `scene` fence in a message. */
 export function SceneChip({ source, eventId, conversation }: { source: string; eventId: string; conversation: string }) {
   useSyncExternalStore(subscribe, readRevision);
-  const parsed = useMemo(() => parseScene(source), [source]);
+  const parsed = useMemo(() => parseSceneFence(source), [source]);
   const [opened, setOpened] = useState<Record<string, boolean>>({});
   if (!parsed.ok) {
     return (

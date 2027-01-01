@@ -36,6 +36,7 @@ export const MAX_SCENE_BYTES = 4 * 1024 * 1024;
 export const MAX_MESSAGES = 8;
 /** Aurelia allows 64. Consilium puts a 10-character conversation mark in front. */
 export const MAX_STORYLINE_ID = 48;
+export const CARD_PREFIX = "card.";
 /** A scene is sent to Aurelia by itself only while its message is this new. */
 export const FRESH_MS = 90_000;
 const NEWEST_EVENTS = 400;
@@ -176,7 +177,7 @@ export function isSceneFocus(message) {
 }
 
 /**
- * Reads the body of a `scene` fence: one Scene v1 message or a short list of them.
+ * Checks Scene v1 messages shared by chat scenes, cards and snapshots.
  * Answers `{ ok: true, messages }` or `{ ok: false, error }` with a sentence saying why.
  *
  * Only the messages a provider may send pass. Aurelia checks the rest when it receives them
@@ -211,6 +212,15 @@ export function parseScene(source) {
     messages.push(message);
   }
   return { ok: true, messages };
+}
+
+/** Only cards and snapshots may address a card's window, even for focus or resolve. */
+export function parseSceneFence(source) {
+  const parsed = parseScene(source);
+  if (parsed.ok && parsed.messages.some(message => message.storyline_id.startsWith(CARD_PREFIX))) {
+    return { ok: false, error: `Storyline IDs starting with "${CARD_PREFIX}" are reserved for HUD cards. Choose a different storyline_id.` };
+  }
+  return parsed;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -382,7 +392,7 @@ export function indexScenes(events) {
       }
     }
     for (const fence of sceneFences(event)) {
-      const parsed = parseScene(fence.code);
+      const parsed = parseSceneFence(fence.code);
       if (!parsed.ok) continue;
       for (const message of parsed.messages) {
         const id = message.storyline_id;
@@ -432,7 +442,7 @@ export function pendingScenes(events, { now, sent, freshMs = FRESH_MS }) {
     sceneFences(event).forEach((fence, index) => {
       const key = `${event.id}#${index}`;
       if (sent.has(key)) return;
-      const parsed = parseScene(fence.code);
+      const parsed = parseSceneFence(fence.code);
       if (parsed.ok) out.push({ key, eventId: event.id, author: event.sender, messages: parsed.messages });
     });
   }

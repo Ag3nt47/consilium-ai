@@ -391,8 +391,9 @@ End with one of these lines:\nREVIEW: pass\nREVIEW: fix\nAfter `fix`, list what 
             Ok((_, text)) => match crate::night_shift::verdict(&text) {
                 Some((true, said)) => { self.one.review = Some(if said.is_empty() { "It passed.".into() } else { said }); Ok(None) }
                 Some((false, said)) => Ok(Some(format!("The review found: {said}"))),
-                // No verdict is no pass. The person is told that nobody reviewed it.
-                None => Ok(None),
+                // A configured reviewer must make an explicit decision; prose without a verdict
+                // cannot silently turn an unreviewed patch into a proposal ready for approval.
+                None => Ok(Some("The reviewer did not give an explicit pass or fix verdict.".into())),
             },
             Err(why) if self.stop.is_cancelled() => Err(why),
             Err(_) => Ok(None),
