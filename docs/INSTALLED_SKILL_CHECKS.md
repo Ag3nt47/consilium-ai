@@ -1,0 +1,69 @@
+# Offline check of packaged skills
+
+Run [check-installed-skills.mjs](../scripts/check-installed-skills.mjs) with the absolute path to a
+trusted Consilium executable. The script uses only Node built-ins and can be copied to a machine
+without the source tree. Use Node 22 or later and a local temporary folder that allows script
+execution. Linux and macOS need Bash, Git 2.28 or later and the usual system utilities. Windows
+needs Windows PowerShell and Git for Windows in its standard Program Files location.
+
+Substitute the actual executable path for your installation.
+
+```sh
+node scripts/check-installed-skills.mjs /usr/bin/consilium
+node scripts/check-installed-skills.mjs /Applications/Consilium.app/Contents/MacOS/consilium
+```
+
+```powershell
+node scripts/check-installed-skills.mjs "C:\Program Files\Consilium\consilium.exe"
+```
+
+A successful run prints JSON with the host platform, Node architecture, executable SHA-256,
+runbook count, shell, direct checks and simulated dependencies. Record it alongside the package
+version, installer checksum and installation method. An unexpected result, missing dependency or
+timeout causes a nonzero exit. Each child process has a 30-second limit.
+
+## What runs
+
+The checker starts `consilium new "Offline acceptance fixture"` with a new temporary home,
+data folder, skills folder and empty council. Automatic updates are off. It checks the new
+conversation and all 16 runbook files, verifies the toolbox commands point to the emitted
+scripts, and checks that each tool has both a Bash and PowerShell version. Only the host's shell
+version runs. The checker never substitutes scripts from the source checkout.
+
+The project is a disposable Git repository with a synthetic local commit. The checker supplies
+a restricted executable search path, excludes inherited credentials and shell profiles, disables
+Git transport, and removes the temporary tree on success or failure. It makes no request to a
+model, starts no browser or container, and installs nothing. These controls assume a trusted
+executable. For enforced network isolation, run on a disconnected host.
+
+| Emitted tool | Behavior checked |
+| --- | --- |
+| `repo-status` | Reports the synthetic branch, clean baseline and later change. |
+| `project-check` | Identifies a Rust manifest and reports build and test commands. |
+| `tool-check` | Reads the local Git version. |
+| `edit-file` | Edits a unique match literally, preserves CRLF and refuses ambiguous text. |
+| `cheat-check` | Accepts a clean edit and identifies a deliberately skipped test by file and line. |
+| `docs-search` | Finds a declaration in a synthetic dependency and reports an absent name. |
+| `hooks-setup` | Adds and removes its own hook and preserves a pre-existing hook. |
+| `ci-status` | Handles a missing remote and parses a successful check from a stand-in GitHub CLI. |
+| `page-check` | Rejects an external URL and distinguishes a nonempty page from a blank one using simulated browser output. |
+| `sandbox-run` | A stand-in engine checks the network, capability and privilege flags without executing a container. |
+
+For regression tests, run `node --test tests/installed-skills.test.mjs`. Those tests use a
+source fixture and do not provide evidence of an installed app.
+
+## Recorded result
+
+The Linux x64 **0.6.4** executable extracted from the release DEB passed all ten checks with
+Node 24.24.0, Bash 5.2.37 and Git 2.47.3. It emitted 16 runbooks and 20 scripts. Seven tools
+ran directly and three used the simulated dependencies listed above.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Release DEB | `cc0acc301190eb4745dc4ed03ed3ff32a059b28aaaccb77487e052bbb5b9b436` |
+| Extracted executable | `02dd70a8a3e71c8ccafcfd43d6261d508978f1470eec4fed33e3b25fd045e155` |
+
+[Stage 3](DEPLOYMENT_GATES.md) remains closed. The Linux run used an extracted binary. An
+installed copy on Linux, macOS and Windows still needs verification. The check covers CLI
+seeding and shell behavior. Desktop interaction, model selection of runbooks, live GitHub
+checks, browser rendering and container isolation remain outside this evidence.

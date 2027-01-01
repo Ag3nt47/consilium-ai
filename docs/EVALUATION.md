@@ -78,7 +78,10 @@ computer before drawing conclusions. The tile also flags buffer growth above bot
 
 Paste a few records as JSON or CSV. Consilium takes their shape and makes records in which one field
 is unusual: nothing at all, the largest number, an apostrophe, the 29th of February, a formula, an
-order to an AI. None of your values is used, the sample is not kept, and nothing is sent.
+order to an AI. The generator copies up to 40 distinct field names, with 4,096 bytes allowed
+across those names. Read the names before sharing the results. It generates new record values
+locally and discards the sample. If a CSV repeats a name, the last column with that name supplies
+its type. Short records count as missing values without expanding each row to the header width.
 
 ## Measured record of each AI
 

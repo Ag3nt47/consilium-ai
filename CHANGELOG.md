@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.11
+
+- Check the selected CLI model throughout onboarding. A model change stops the check before its result can be saved.
+- New linked computers can recover a long first AI reply in full when it has no files and fits a sync page. Both computers need the update.
+- [Reviewed mentor lessons](docs/WORK_CHECKS.md) can match by meaning using messages already indexed on this computer.
+- Generate edge cases from wide tables without padding each short row. Review the copied field names before sharing results.
+- [Deployment checks](docs/DEPLOYMENT_GATES.md) now flag skipped and missing Node tests even when the test process exits successfully.
+
 ## 0.6.10
 
 - Check the file revision twice during a Windows edit even when PowerShell cannot load its file hashing command.

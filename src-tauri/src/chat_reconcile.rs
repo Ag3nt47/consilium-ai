@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 const PAGE_EVENTS: usize = 32;
 const PAGE_BYTES: usize = 512 * 1024;
 
-/// Whether one page of a check can carry a message of `text`, as it is written on the wire.
-/// A page may be `PAGE_BYTES` and 16 KiB more (`Frame::value`); as much again is left here for
-/// the message's ids and the page's own fields.
-pub(super) fn page_carries(text: &str) -> bool {
-    serde_json::to_vec(text).is_ok_and(|json| json.len() + 16 * 1024 <= PAGE_BYTES)
+/// Count the JSON-escaped text and recipients on both sides of an offer. A page may be
+/// `PAGE_BYTES` and 16 KiB more (`Frame::value`). Leave as much again for IDs and routing.
+pub(super) fn page_carries(text: &str, to: &[String]) -> bool {
+    text.len() <= PAGE_BYTES && serde_json::to_vec(&(text, to))
+        .is_ok_and(|json| json.len() + 16 * 1024 <= PAGE_BYTES)
 }
 
 const ATTACHMENT_VERSION: u32 = 1;
@@ -2697,6 +2697,78 @@ mod tests {
     }
 
     #[test]
+    fn the_first_page_budget_counts_json_escaping_and_recipients() {
+        assert!(page_carries(&long_card(), &[]));
+        assert!(!page_carries(&"\n".repeat(PAGE_BYTES / 2), &[]));
+        assert!(!page_carries(&long_card(), &["x".repeat(PAGE_BYTES - MAX_TEXT)]));
+    }
+
+    #[test]
+    fn a_first_long_answer_waits_for_a_page_whether_live_or_history_arrives_first() {
+        for history_first in [false, true] {
+            let (root, owner, mirror, conversation) = setup();
+            let text = format!("password=hunter2hunter2\n{}", long_card());
+            let answer = owner.store.append(&conversation, "claude", "message", vec![], &text).unwrap();
+            let live = owner.outgoing(&answer).unwrap();
+            assert_eq!(live["owner_page_v1"], true);
+            assert!(!live["text"].as_str().unwrap().contains("hunter2hunter2"));
+            owner.store.append(&conversation, "human", "message", vec![], "Thank you").unwrap();
+            let history = owner.history(&conversation, None, "first-history").unwrap();
+            assert_eq!(history["history"][0]["owner_page_v1"], true);
+            assert!(history["history"][1].get("owner_page_v1").is_none());
+            let packets = if history_first { [history, live] } else { [live, history] };
+            for payload in &packets {
+                mirror.file(&packet("owner-node", payload.clone()), "Mac").unwrap();
+            }
+            let source = format!("ev:owner-node/{}", answer.id);
+            let local = {
+                let m = mirror.mirrors.lock().unwrap();
+                assert!(m.chat_cursors.is_empty());
+                assert!(!m.filed.contains(&source));
+                m.map[&format!("owner-node/{conversation}")].clone()
+            };
+            assert_eq!(texts(&mirror, &local), ["Thank you"], "later messages still arrive");
+            assert!(!verified(&mirror, &local, "owner-node"));
+
+            let frames = repair(&owner, &mirror, &conversation);
+            assert!(frames.iter().all(|frame| !frame.to_string().contains("hunter2hunter2")));
+            assert!(verified(&mirror, &local, "owner-node"));
+            assert!(verified(&owner, &conversation, "mirror-node"));
+            for payload in packets {
+                mirror.file(&packet("owner-node", payload), "Mac").unwrap();
+            }
+            let saved = mirror.store.load(&local).unwrap();
+            assert_eq!(saved.len(), 2, "neither replay adds a copy");
+            let whole = saved.iter().find(|e| e.source_event.as_deref() == Some(source.as_str())).unwrap();
+            assert_eq!(whole.text, answer.text);
+            assert!(whole.text.ends_with("\n```"));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_first_answer_needs_an_explicit_matching_owner_offer_and_no_files() {
+        let (root, owner, mirror, conversation) = setup();
+        for case in ["legacy", "relay", "wrong_event", "missing", "via", "omitted"] {
+            let answer = owner.store.append(&conversation, "claude", "message", vec![], &long_card()).unwrap();
+            let mut live = owner.outgoing(&answer).unwrap();
+            match case {
+                "legacy" => { live.as_object_mut().unwrap().remove("owner_page_v1"); }
+                "relay" => live["source_event"] = Value::String(format!("ev:other/{}", answer.id)),
+                "wrong_event" => live["source_event"] = Value::String("ev:owner-node/different".into()),
+                "missing" => { live.as_object_mut().unwrap().remove("source_event"); }
+                "via" => live["via"] = Value::String("Relay".into()),
+                "omitted" => live["attachments_omitted"] = Value::from(1),
+                _ => unreachable!(),
+            }
+            let filed = mirror.file(&packet("owner-node", live), "Mac").unwrap()
+                .unwrap_or_else(|| panic!("{case} must keep the immediate fallback"));
+            assert!(filed.text.contains("cut short"), "{case}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_long_answer_from_the_owner_is_left_for_its_check_and_arrives_whole() {
         let (root, owner, mirror, conversation) = setup();
         owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
@@ -2706,7 +2778,9 @@ mod tests {
 
         // The owner's AI answers with a card longer than one live message may be here.
         let answer = owner.store.append(&conversation, "claude", "message", vec![], &long_card()).unwrap();
-        let live = owner.outgoing(&answer).unwrap();
+        let mut live = owner.outgoing(&answer).unwrap();
+        // An older owner that already checked here never needed to offer the page explicitly.
+        live.as_object_mut().unwrap().remove("owner_page_v1");
         assert!(mirror.file(&packet("owner-node", live.clone()), "Mac").unwrap().is_none(), "no cut copy is filed");
         assert_eq!(texts(&mirror, &local), ["Begin"]);
         assert!(!verified(&mirror, &local, "owner-node"), "this copy is behind until the owner's check");
@@ -2779,7 +2853,10 @@ mod tests {
         let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
         // No check can bring this one, so leaving it out would lose it altogether.
         let huge = owner.store.append(&conversation, "claude", "message", vec![], &"x".repeat(PAGE_BYTES + 32 * 1024)).unwrap();
-        let copy = mirror.file(&packet("owner-node", owner.outgoing(&huge).unwrap()), "Mac").unwrap()
+        let mut live = owner.outgoing(&huge).unwrap();
+        assert!(live.get("owner_page_v1").is_none());
+        live["owner_page_v1"] = Value::Bool(true); // A claimed offer cannot override the receiver's page bound.
+        let copy = mirror.file(&packet("owner-node", live), "Mac").unwrap()
             .expect("the cut copy is filed as before");
         assert!(copy.text.contains("cut short") && copy.text.chars().count() < MAX_TEXT + 200);
         // As before, the owner cannot put it in a page, and the copy stays out of sync.

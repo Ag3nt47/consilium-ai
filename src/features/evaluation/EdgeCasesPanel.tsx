@@ -28,7 +28,7 @@ export function EdgeCasesPanel({ ctx, onClose }: PanelProps) {
         <button type="button" className="btn ghost" disabled={!made} onClick={() => { ctx.offerDraft(`Write tests for these inputs. They are made up.\n\n\`\`\`${made!.format}\n${made!.text}\`\`\``); onClose(); }}>Put in the message box</button>
         <button type="button" className="btn primary" onClick={onClose}>Done</button></>}>
       <KeepFocus />
-      <Section title="A few of your records" note="JSON records, one a line or in a list, or CSV with a first line of names.">
+      <Section title="A few of your records" note="Paste JSON records or CSV with column names. Results copy the first 40 distinct field names (4,096 bytes total). Check those names before sharing.">
         <label className="measure-field"><span>Sample</span><textarea data-autofocus value={sample} placeholder={EXAMPLE} spellCheck={false} onChange={(event) => setSample(event.target.value)} /></label>
         <div className="kit-row">
           <button type="button" className="btn" onClick={() => void make(seed)}>Make edge cases</button>

@@ -251,19 +251,22 @@ async fn onboard(engine: &Arc<Engine>, id: &str) -> Result<Profile, String> {
     let agent = agents::by_id(id).ok_or("There is no such AI.")?;
     if let Some(why) = hindered(engine, agent) { return Err(why); }
     let _one = Asking::start(id).ok_or_else(|| format!("{} is being asked already.", agent.name))?;
-    let model = engine.config.model(id).unwrap_or_default();
+    let model = engine.config.model(id);
     engine.ui.signal(CHANGED, &json!({ "asking": id }));
     // A local model's window is known to the program that runs it; half of it is left for the rest.
     let window = match agents::provider_of(agent) { Some(provider) => crate::apiagent::routed_local_window(agent.id, provider).await, None => None };
     let reach = window.map_or(LONG, |tokens| tokens * crate::apiagent::CHARS_PER_TOKEN / 2);
     let bench = engine.bench.clone();
-    let (checks, holds, stopped) = shake(agents::is_local(agent), reach, |system, prompt| {
+    check_selected_model(engine, agent, model, reach, |system, prompt, selected| {
         let (bench, engine) = (bench.clone(), engine.clone());
         async move {
-            // Each question costs something, so switching it off ends it here.
-            if !crate::features::is_on(&engine.data, SWITCH) { return Err("Onboarding was switched off.".into()); }
             let token = CancellationToken::new();
-            match tokio::time::timeout(PATIENCE, crate::live_runs::beside(&engine.data, "", agent.id, &token, agents::run_with_usage(agent, Access::Chat, None, &system, &prompt, &token))).await {
+            let files = crate::attach::Files::default();
+            let question = agents::run_with_files_observed(
+                agent, Access::Chat, None, &system, &prompt, &files, &token,
+                None, Vec::new(), selected.as_deref(), window,
+            );
+            match tokio::time::timeout(PATIENCE, crate::live_runs::beside(&engine.data, "", agent.id, &token, question)).await {
                 Ok(Ok(reply)) => { bench.clear(agent.id); crate::limits::used(&engine.data, agent.id, reply.usage); Ok(reply.text) }
                 Ok(Err(why)) => {
                     let now = crate::store::now_ms();
@@ -273,10 +276,27 @@ async fn onboard(engine: &Arc<Engine>, id: &str) -> Result<Profile, String> {
                 Err(_) => { token.cancel(); Err(format!("It did not answer within {} minutes.", PATIENCE.as_secs() / 60)) }
             }
         }
+    }).await
+}
+
+// Pin the CLI choice for the whole check, including the shorter retry. None means the
+// CLI's default. Do not spend another question or keep a result for a changed selection.
+async fn check_selected_model<F, Fut>(
+    engine: &Engine, agent: &Agent, model: Option<String>, reach: usize, ask: F,
+) -> Result<Profile, String>
+where F: Fn(String, String, Option<String>) -> Fut, Fut: Future<Output = Reply> {
+    let id = agent.id;
+    let current = || -> Result<(), String> {
+        if !crate::features::is_on(&engine.data, SWITCH) { return Err("Onboarding was switched off, so nothing was kept.".into()); }
+        if engine.config.model(id) != model { return Err("The selected model changed during the check. Ask it again.".into()); }
+        Ok(())
+    };
+    let (checks, holds, stopped) = shake(agents::is_local(agent), reach, |system, prompt| {
+        let question = current().map(|()| ask(system, prompt, model.clone()));
+        async move { question?.await }
     }).await;
-    if !crate::features::is_on(&engine.data, SWITCH) { return Err("Onboarding was switched off, so nothing was kept.".into()); }
-    if engine.config.model(id).unwrap_or_default() != model { return Err("The selected model changed during the check. Ask it again.".into()); }
-    let profile = Profile { agent: id.into(), at: crate::store::now_ms(), model, checks, stopped, holds, briefing: true, preferred: Vec::new(), project_mark: None };
+    current()?;
+    let profile = Profile { agent: id.into(), at: crate::store::now_ms(), model: model.unwrap_or_default(), checks, stopped, holds, briefing: true, preferred: Vec::new(), project_mark: None };
     keep(engine, profile)
 }
 

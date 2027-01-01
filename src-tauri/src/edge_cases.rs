@@ -2,8 +2,7 @@
 //!
 //! The person pastes a few records as JSON or CSV. What is taken from them is their shape: the
 //! names of the fields, the kind of each, and whether it is ever missing. The values themselves are
-//! not used, so the result can be given to an AI, a colleague or a test without passing on anyone's
-//! data. For every field come the values that programs of its kind trip over: nothing, the largest
+//! not used. Review field names before sharing the result, since they are copied verbatim. For every field come the values that programs of its kind trip over: nothing, the largest
 //! number, a name with an apostrophe, the 29th of February, text that reads like a formula or an
 //! order to an AI.
 //!
@@ -16,6 +15,8 @@ use std::collections::BTreeSet;
 /// More than this is no sample.
 const MOST_BYTES: usize = 200_000;
 const MOST_FIELDS: usize = 40;
+// Names are copied into every generated record and its text rendering.
+const FIELD_NAME_BUDGET: usize = 4096;
 const MOST_CASES: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -149,8 +150,7 @@ fn csv_rows(text: &str, separator: char) -> Result<Vec<Vec<String>>, String> {
 /// The records with the names of their fields, in the order of the columns where there are any.
 struct Sample {
     format: &'static str,
-    names: Vec<String>,
-    records: Vec<Map<String, Value>>,
+    fields: Vec<Field>,
     separator: char,
 }
 
@@ -172,41 +172,56 @@ fn read(sample: &str) -> Result<Sample, String> {
                 .map_err(|_| format!("This JSON cannot be read: {error}"))?,
         };
         let records: Option<Vec<_>> = values.into_iter().map(|value| match value { Value::Object(record) => Some(record), _ => None }).collect();
-        return match records {
-            Some(records) if !records.is_empty() => Ok(Sample { format: "json", names: records.iter().flat_map(Map::keys).cloned().collect(), records, separator: ',' }),
-            _ => Err("The sample has to be records with named fields.".into()),
-        };
+        let records = records.filter(|rows| !rows.is_empty())
+            .ok_or("The sample has to be records with named fields.")?;
+        let mut seen = BTreeSet::new();
+        let fields = records.iter().flat_map(Map::keys)
+            .filter(|name| seen.insert(name.as_str()))
+            .take(MOST_FIELDS)
+            .map(|name| field(name, records.iter().map(|record| record.get(name).and_then(kind_of))))
+            .collect();
+        return Ok(Sample { format: "json", fields, separator: ',' });
     }
     let first = sample.lines().next().unwrap_or_default();
     let separator = [',', ';', '\t'].into_iter().max_by_key(|mark| first.matches(*mark).count()).unwrap_or(',');
-    let mut rows = csv_rows(sample, separator)?.into_iter();
-    let names: Vec<String> = rows.next().unwrap_or_default().into_iter().map(|name| name.trim().to_string()).collect();
-    let records: Vec<Map<String, Value>> = rows.map(|row| names.iter().enumerate().map(|(at, name)| (name.clone(), cell(row.get(at).map_or("", String::as_str)))).collect()).collect();
-    if records.is_empty() || names.iter().any(String::is_empty) {
+    let rows = csv_rows(sample, separator)?;
+    let Some((names, data)) = rows.split_first() else {
+        return Err("The CSV needs a first line of names and at least one more line.".into());
+    };
+    if data.is_empty() || names.iter().any(|name| name.trim().is_empty()) {
         return Err("The CSV needs a first line with a name for every column, and at least one more line.".into());
     }
-    Ok(Sample { format: "csv", names, records, separator })
+    // Read selected columns directly. A short row with a very wide header must
+    // never turn into a padded map with a copy of every name. Match the old map
+    // behavior for repeated headers by using the last occurrence of each name.
+    let mut seen = BTreeSet::new();
+    let fields = names.iter().map(|name| name.trim())
+        .filter(|name| seen.insert(*name))
+        .take(MOST_FIELDS)
+        .map(|name| {
+            let at = names.iter().rposition(|key| key.trim() == name).unwrap();
+            field(name, data.iter().map(|row| row.get(at).and_then(|text| kind_of(&cell(text)))))
+        })
+        .collect();
+    Ok(Sample { format: "csv", fields, separator })
 }
 
-fn fields(all: &[String], records: &[Map<String, Value>]) -> Vec<Field> {
-    let mut names: Vec<&String> = Vec::new();
-    for name in all {
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names.into_iter().take(MOST_FIELDS).map(|name| {
-        let kinds: Vec<Option<Kind>> = records.iter().map(|record| record.get(name).and_then(kind_of)).collect();
-        let known: BTreeSet<String> = kinds.iter().flatten().map(|kind| format!("{kind:?}")).collect();
-        let first = kinds.iter().flatten().next().copied();
-        let kind = match first {
-            Some(kind) if known.len() == 1 => kind,
-            // Whole numbers and fractions together are numbers; anything else mixed is text.
-            Some(Kind::Whole | Kind::Number) if known.iter().all(|kind| kind == "Whole" || kind == "Number") => Kind::Number,
-            _ => Kind::Text,
+fn field(name: &str, kinds: impl Iterator<Item = Option<Kind>>) -> Field {
+    let mut known = None;
+    let mut optional = false;
+    for item in kinds {
+        let Some(next) = item else {
+            optional = true;
+            continue;
         };
-        Field { name: name.clone(), kind, optional: kinds.iter().any(Option::is_none) }
-    }).collect()
+        known = Some(match known {
+            None => next,
+            Some(first) if first == next => first,
+            Some(Kind::Whole | Kind::Number) if matches!(next, Kind::Whole | Kind::Number) => Kind::Number,
+            _ => Kind::Text,
+        });
+    }
+    Field { name: name.to_owned(), kind: known.unwrap_or(Kind::Text), optional }
 }
 
 /// An ordinary made-up value, for the fields that are not the point of a case.
@@ -270,8 +285,10 @@ fn quoted(value: &Value, separator: char) -> String {
 }
 
 pub(crate) fn make(sample: &str, seed: u64) -> Result<Made, String> {
-    let Sample { format, names, records, separator } = read(sample)?;
-    let fields = fields(&names, &records);
+    let Sample { format, fields, separator } = read(sample)?;
+    if fields.iter().map(|f| f.name.len()).sum::<usize>() > FIELD_NAME_BUDGET {
+        return Err("Shorten the field names to 4,096 bytes in total before making cases.".into());
+    }
     let mut dice = crate::eval_tasks::Dice::new(seed);
     let mut by_field: Vec<Vec<Case>> = Vec::new();
     for field in &fields {
@@ -344,6 +361,39 @@ mod tests {
         assert_eq!(list.fields.iter().map(|field| (field.kind, field.optional)).collect::<Vec<_>>(), [(Kind::Number, false), (Kind::YesNo, false), (Kind::List, true)]);
         assert!(list.text.lines().all(|line| serde_json::from_str::<Map<String, Value>>(line).is_ok()));
         assert_eq!(make("{\"n\":1}\n{\"n\":2}\n", 1).unwrap().fields[0].kind, Kind::Whole);
+    }
+
+    #[test]
+    fn a_wide_sparse_csv_only_inspects_the_selected_columns() {
+        let header = (0..4000).map(|n| format!("n{n}")).collect::<Vec<_>>().join(",");
+        let input = format!("{header}\n{}", "7\n".repeat(5000));
+        let made = make(&input, 21).unwrap();
+        assert_eq!(made.fields.len(), MOST_FIELDS);
+        assert_eq!(made.cases.len(), MOST_CASES);
+        assert_eq!(made.fields[0].kind, Kind::Whole);
+        assert!(!made.fields[0].optional);
+        assert_eq!(made.fields[39].name, "n39");
+        assert!(made.fields[1..].iter().all(|f| f.kind == Kind::Text && f.optional));
+    }
+
+    #[test]
+    fn repeated_names_keep_the_last_column_and_missing_values_stay_optional() {
+        let csv = "code,other,code\nold,1,42\nolder,2.5\noldest,3,12";
+        let made = make(csv, 1).unwrap();
+        assert_eq!(made.fields.len(), 2);
+        assert_eq!(made.fields[0].kind, Kind::Whole);
+        assert!(made.fields[0].optional);
+        assert_eq!(made.fields[1].kind, Kind::Number);
+        assert!(!made.fields[1].optional);
+    }
+
+    #[test]
+    fn name_budget_applies_to_both_formats_before_record_expansion() {
+        let name = "é".repeat(FIELD_NAME_BUDGET / 2);
+        assert!(make(&format!("{name}\n1"), 1).is_ok());
+        for sample in [format!("{name}z\n1"), format!(r#"{{"{name}z":true}}"#)] {
+            assert!(make(&sample, 1).unwrap_err().contains("field names"));
+        }
     }
 
     #[test]

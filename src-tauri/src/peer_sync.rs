@@ -674,6 +674,10 @@ struct ChatRouting {
     trigger: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signal_group: Option<String>,
+    /// This owner can supply the whole answer on its next check, even on a new link.
+    /// Never sent in a contribution or a check page. Older peers can ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    owner_page_v1: bool,
 }
 
 pub(crate) fn source_parts(source: &str) -> Option<(&str, &str)> {
@@ -710,7 +714,23 @@ impl ChatRouting {
         let signal_group = if event.sender == "human" && event.via.as_deref() == Some("Signal") {
             event.signal_group.clone().filter(|group| valid_signal_group(group))
         } else { None };
-        Self { trigger, signal_group, handoff_owner: None }
+        Self { trigger, signal_group, ..Self::default() }
+    }
+
+    fn with_owner_page(mut self, event: &Event) -> Self {
+        // History carries no attachment manifest. Only the owner can tell whether the
+        // original can travel without a separate file transfer.
+        self.owner_page_v1 = event.sender != "human" && event.kind == "message"
+            && event.via.is_none() && event.source_event.is_none() && event.attachments.is_empty()
+            && event.text.len() > MAX_TEXT && truncated_chat(&event.text)
+            && reconcile::page_carries(&event.text, &event.to);
+        self
+    }
+
+    fn offers_page(&self, node: &str, id: &str, source: Option<&str>, via: Option<&str>) -> bool {
+        // Only trust an offer for the authenticated owner's own journal event. A relay,
+        // an inferred legacy source or an offer alone can never verify a message.
+        self.owner_page_v1 && via.is_none() && source.and_then(source_parts) == Some((node, id))
     }
 
     fn trigger_in(&self, me: &str, resolve: impl FnOnce(&str) -> Option<String>) -> Option<String> {
@@ -1043,15 +1063,15 @@ impl Sync {
     /// Filed cut, as it used to be, the copy never matched the owner's message again: the
     /// conversation stayed "out of sync", its checks stopped at that message, and a card in it
     /// lost its end and was shown as text. It is left out only when a check is known to bring it:
-    /// that computer has checked a conversation with this one before, and one page of a check
-    /// can carry the message. Otherwise it is filed cut as before, which is better than not at all.
+    /// one page can carry it and the owner either offered that page or already checked a
+    /// conversation here. Older owners without either signal retain the immediate cut copy.
     /// A person's own message is always filed at once, cut if it must be: it is what the AIs on
     /// this computer are woken by, and a check does not wake them.
-    fn left_for_check(mirrors: &Mirrors, node: &str, sender: &str, text: &str) -> bool {
+    fn left_for_check(mirrors: &Mirrors, node: &str, sender: &str, text: &str, to: &[String], offered: bool) -> bool {
         let checked = format!("{node}/");
-        sender != "human" && text.chars().count() > MAX_TEXT && capped(text.to_string()) != text
-            && reconcile::page_carries(text)
-            && mirrors.chat_cursors.keys().any(|conversation| conversation.starts_with(&checked))
+        sender != "human" && truncated_chat(text) && capped(text.to_string()) != text
+            && reconcile::page_carries(text, to)
+            && (offered || mirrors.chat_cursors.keys().any(|conversation| conversation.starts_with(&checked)))
     }
 
     /// Stops waiting for the owner to confirm a reply it can never take, and returns whether one
@@ -3390,7 +3410,7 @@ impl Sync {
             to,
             text: e.text.clone(),
             via: e.via.clone(),
-            routing,
+            routing: routing.with_owner_page(e),
             owner: None,
             history: vec![],
             attachments,
@@ -3455,7 +3475,7 @@ impl Sync {
             let item = Earlier {
                 id: ev.id.clone(), sender: ev.sender.clone(), to: ev.to.clone(), text: ev.text.clone(), via: ev.via.clone(),
                 source_event: sources.get(ev.id.as_str()).cloned(),
-                routing: ChatRouting::outgoing(ev, |trigger| sources.get(trigger).cloned()),
+                routing: ChatRouting::outgoing(ev, |trigger| sources.get(trigger).cloned()).with_owner_page(ev),
             };
             // Counted as sent: a line break or a quote is two bytes on the wire, and each
             // message carries its ids and routing as well as its text.
@@ -3845,7 +3865,8 @@ impl Sync {
         // this copy is behind and says so. One with files is filed cut as before: a check that
         // could not send its files again would never bring it.
         if shared.attachments.is_empty() && shared.attachments_omitted == 0
-            && Self::left_for_check(&m, &packet.node_id, &shared.sender, &shared.text)
+            && Self::left_for_check(&m, &packet.node_id, &shared.sender, &shared.text, &shared.to,
+                shared.routing.offers_page(&packet.node_id, &shared.id, canonical_source.as_deref(), shared.via.as_deref()))
         {
             drop(m);
             self.reconciliation.changed(&local);
@@ -3939,9 +3960,10 @@ impl Sync {
         let mut behind = false;
         for item in earlier.into_iter().take(HISTORY_LIMIT) {
             let seen = format!("ev:{node}/{}", item.id);
+            let offered = item.routing.offers_page(node, &item.id, item.source_event.as_deref(), item.via.as_deref());
             let source = item.source_event.filter(|source| source_parts(source).is_some()).unwrap_or_else(|| seen.clone());
-            let left = item.text.chars().count() > MAX_TEXT
-                && Self::left_for_check(&self.mirrors.lock().unwrap(), node, &item.sender, &item.text);
+            let left = truncated_chat(&item.text)
+                && Self::left_for_check(&self.mirrors.lock().unwrap(), node, &item.sender, &item.text, &item.to, offered);
             let text = capped(item.text);
             if !peer_sender(&item.sender) || {
                 let mirrors = self.mirrors.lock().unwrap();

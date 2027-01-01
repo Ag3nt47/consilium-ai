@@ -11,11 +11,12 @@
 //!    no other AI is asked in its place.
 //! 4. The person reads the answer. Only then can it go back to the model that is stuck, and only
 //!    what the person keeps becomes a lesson. A lesson is shown to a model on this computer when a
-//!    request or a failure has the same words in it.
+//!    request or failure shares its words, or already indexed messages are close in meaning.
 //!
 //! Nothing is asked twice: a failure that led to a report counts from zero again.
 
 use crate::engine::Engine;
+use crate::meaning::lessons::{self, Anchor, Context};
 use crate::own_files::JsonFile;
 use crate::store::{now_ms, Event};
 use crate::work_check::Recorded;
@@ -102,6 +103,9 @@ struct State {
     /// The newest last.
     cases: Vec<Case>,
     lessons: Vec<Lesson>,
+    /// References to indexed messages, kept apart from what the panel and the mentor see.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    sources: BTreeMap<String, Context>,
 }
 
 static FILE: JsonFile<State> = JsonFile::new("mentor.json");
@@ -352,20 +356,69 @@ fn found<'a>(lessons: &'a [Lesson], about: &str, most: usize) -> Vec<&'a Lesson>
     close.into_iter().take(most).map(|(_, lesson)| lesson).collect()
 }
 
+/// Use only a direct request and the latest failure of this model since that request.
+/// Do not reach back through a new task, a message from a linked computer or a long log.
+fn context(events: &[Event], conversation: &str, agent: &str) -> Context {
+    let mut out = Context::default();
+    let mut saw_reply = false;
+    for event in events.iter().rev().take(64).filter(|e| e.kind == "message") {
+        if event.conversation != conversation || event.source_event.is_some() || event.via.is_some() {
+            break;
+        }
+        if event.sender == "human" && crate::held::lets_go(event.trigger.as_deref(), &event.text) {
+            out.request = Anchor::of(event);
+            break;
+        }
+        if event.sender == agent && !saw_reply {
+            saw_reply = true;
+            out.failure = Anchor::of(event).filter(|_| matches!(crate::work_check::recorded(&event.text).last(), Some(Recorded::Failed { .. })));
+        }
+    }
+    out
+}
+
+/// Reading the source conversation happens only when a person explicitly saves a lesson.
+/// Missing or deleted reports, and old lessons without a source, still work by words.
+fn source(engine: &Engine, id: &str) -> Option<Context> {
+    let settings = engine.config.get();
+    if !settings.meaning_search || settings.meaning_model.is_empty() {
+        return None;
+    }
+    let case = FILE.read(&engine.data).cases.into_iter().find(|case| case.id == id && case.stage == Stage::Answered)?;
+    let events = engine.store.load(&case.conversation).ok()?;
+    let at = events.iter().position(|event| event.seq == case.seq && event.sender == case.agent && event.kind == "message")?;
+    let source = context(&events[..=at], &case.conversation, &case.agent);
+    source.failure.map(|_| source)
+}
+
+fn by_meaning<'a>(ask: &crate::prompt_sections::Ask, state: &'a State) -> Option<&'a Lesson> {
+    if !ask.settings.meaning_search || ask.settings.meaning_model.is_empty() || state.sources.is_empty() {
+        return None;
+    }
+    let query = context(ask.events, ask.conversation, ask.agent.id);
+    let (lessons, sources): (Vec<_>, Vec<_>) = state.lessons.iter().rev().take(KEPT)
+        .filter_map(|lesson| state.sources.get(&lesson.id).map(|source| (lesson, *source))).unzip();
+    let i = lessons::best(ask.data, ask.settings, query, &sources)?;
+    lessons.get(i).copied()
+}
+
 /// For a model on this computer: the lessons that fit what it was asked or what failed last.
 pub(crate) fn for_prompt(ask: &crate::prompt_sections::Ask) -> String {
-    if !ask.local {
+    if !ask.local || ask.reviewing {
         return String::new();
     }
-    let lessons = FILE.read(ask.data).lessons;
-    if lessons.is_empty() {
+    let state = FILE.read(ask.data);
+    if state.lessons.is_empty() {
         return String::new();
     }
     let request = ask.events.iter().rev().find(|event| event.sender == "human" && event.kind == "message").map_or("", |event| event.text.as_str());
     let failed = ask.events.iter().rev().find(|event| event.sender == ask.agent.id && event.kind == "message").map(|event| evidence_in(&event.text)).unwrap_or_default();
-    let found = found(&lessons, &format!("{request} {failed}"), 1);
-    // A long command is cut, so that the lesson itself never is.
-    found.first().map(|lesson| format!("\n\nLESSON FROM AN EARLIER FAILURE OF `{}` (the person reviewed it; use it if it fits)\n{}", lesson.check.chars().take(50).collect::<String>(), lesson.text)).unwrap_or_default()
+    let found = found(&state.lessons, &format!("{request} {failed}"), 1);
+    let Some(lesson) = found.first().copied().or_else(|| by_meaning(ask, &state)) else { return String::new() };
+    // A long command is cut, so that the lesson itself never is. Mask before cutting.
+    let check: String = crate::redact::scrub(&lesson.check).chars().take(50).collect();
+    let text: String = crate::redact::scrub(&lesson.text).chars().take(LESSON_CHARS).collect();
+    format!("\n\nLESSON FROM AN EARLIER FAILURE OF `{check}` (the person reviewed it; use it if it fits)\n{text}")
 }
 
 /// Keeps what the person made of an answer as a lesson.
@@ -374,11 +427,16 @@ fn keep(engine: &Engine, id: &str, text: &str) -> Result<(), String> {
     if text.is_empty() || text.chars().count() > LESSON_CHARS {
         return Err(format!("Write the lesson in at most {LESSON_CHARS} characters."));
     }
+    let source = source(engine, id);
     FILE.change(&engine.data, |state| {
         let case = state.cases.iter_mut().find(|case| case.id == id && case.stage == Stage::Answered).ok_or("That answer is not waiting for you any more.")?;
         case.stage = Stage::Closed;
         let words = words_of(&format!("{} {} {text}", case.check, case.report));
-        state.lessons.push(Lesson { id: uuid::Uuid::new_v4().to_string(), ts: now_ms(), check: case.check.clone(), text, words });
+        let lesson = Lesson { id: uuid::Uuid::new_v4().to_string(), ts: now_ms(), check: case.check.clone(), text, words };
+        if let Some(source) = source {
+            state.sources.insert(lesson.id.clone(), source);
+        }
+        state.lessons.push(lesson);
         Ok(())
     })?;
     engine.ui.signal(CHANGED, &Value::Null);
@@ -452,7 +510,11 @@ pub async fn mentor_settle(state: tauri::State<'_, crate::AppState>, id: String,
 pub async fn mentor_forget(state: tauri::State<'_, crate::AppState>, lesson: String) -> Result<(), String> {
     let engine = state.engine.clone();
     crate::ui_request::blocking(move || {
-        FILE.change(&engine.data, |state| { state.lessons.retain(|had| had.id != lesson); Ok(()) })?;
+        FILE.change(&engine.data, |state| {
+            state.lessons.retain(|had| had.id != lesson);
+            state.sources.remove(&lesson);
+            Ok(())
+        })?;
         engine.ui.signal(CHANGED, &Value::Null);
         Ok(())
     }).await
@@ -460,8 +522,14 @@ pub async fn mentor_forget(state: tauri::State<'_, crate::AppState>, lesson: Str
 
 /// A deleted conversation takes its reports along. A lesson stays: the person wrote it to be kept.
 pub(crate) fn forget_conversation(data: &std::path::Path, conversation: &str) {
-    if FILE.read(data).cases.iter().any(|case| case.conversation == conversation) {
-        let _ = FILE.change(data, |state| { state.cases.retain(|case| case.conversation != conversation); Ok(()) });
+    let state = FILE.read(data);
+    let from_here = |source: &Context| source.failure.is_some_and(|a| a.belongs_to(conversation));
+    if state.cases.iter().any(|case| case.conversation == conversation) || state.sources.values().any(from_here) {
+        let _ = FILE.change(data, |state| {
+            state.cases.retain(|case| case.conversation != conversation);
+            state.sources.retain(|_, source| !from_here(source));
+            Ok(())
+        });
     }
 }
 

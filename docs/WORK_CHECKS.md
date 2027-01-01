@@ -30,9 +30,20 @@ The mentor gets that report and a fixed line about its task: no memory, project 
 conversation. It is asked once, and if it cannot answer, no other AI is asked instead. A command-line
 AI still reads its own settings, as it does whenever it starts. You read the answer in the panel. Then
 you can give it to the model that is stuck, keep up to 400 characters as a lesson, or close it. A
-lesson is shown to a model on this computer when its request or failure has the same words in it.
-Lessons stay on this computer and can be deleted one by one. Deleting a conversation deletes its
-reports and check results, but not a lesson.
+model on this computer can see one reviewed lesson when its request or failure shares at least two
+telling words with it.
+
+If you keep a lesson while **Search by meaning** is on with a model chosen, Consilium also saves
+local fingerprints of the request and failed reply. When words find nothing, it can compare the
+current request or failure with those behind the 40 most recent lessons. It uses only messages
+already in the local search index. A close, unambiguous match can bring back the lesson even when
+the wording differs. New messages often have no index entry yet. When the index is busy, paused,
+off or unavailable, word matching still works.
+
+This lookup makes no model request. It sends no lesson to the embedding model or mentor, and
+never includes the earlier messages in the lesson. Lessons stay on this computer and can be
+deleted one by one. Deleting a conversation removes its reports, check results and lesson links.
+The reviewed lesson itself remains available by words.
 
 ## What replaced two unused files
 
