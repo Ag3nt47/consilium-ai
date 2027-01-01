@@ -7,7 +7,7 @@ import { nameIn } from "../measuring/names";
 import { KeepFocus } from "../measuring/KeepFocus";
 import type { PanelProps } from "../registry";
 import { limitsView, saveLimits, type Limits, type Projection } from "./api";
-import { costAt, nextEstimate, parseLimits, showCost, type Typed } from "./cost.mjs";
+import { costAt, nextEstimate, parseLimits, sharedTokenWarning, showCost, type Typed } from "./cost.mjs";
 
 const questionChars = 400;
 const limitTone = (used: number, max: number | null) => max && used >= max ? "bad" : max && used >= max * 0.8 ? "warn" : "info";
@@ -69,6 +69,7 @@ export function LimitsPanel({ ctx, onClose }: PanelProps) {
     { id: "written", label: "Price, 1M written", figure: true, render: (row) => cell(row.agent, "written", "price for a million tokens written") },
   ];
   const estimate = nextEstimate(rows, on);
+  const warning = sharedTokenWarning(rows, on, total, data?.limits.all ?? null);
   return (
     <Dialog title="Spending limits" size="wide" note="For cloud AIs, over the last 24 hours. Models on this computer are never held back." onClose={onClose}
       footer={<>{typed && <button type="button" className="btn ghost" disabled={busy} onClick={() => { setTyped(null); setProblem(""); }}>Undo changes</button>}
@@ -92,6 +93,7 @@ export function LimitsPanel({ ctx, onClose }: PanelProps) {
           </Section>
           <Section title="Each AI" note={`Estimates use a ${questionChars}-character question and one reply per AI, based on recent answers in this chat or other chats. Enter prices in your own currency.`}>
             <DataTable caption="Limits of each AI" columns={columns} rows={rows} rowKey={(row) => row.agent} empty={<EmptyState title="No cloud AI in the council." />} />
+            {warning && <p role="status"><strong>{warning}</strong></p>}
             {estimate && <p>{estimate}</p>}
             <p className="kit-note">An answer under way is never cut off, so the last one can go past a limit. An AI whose provider reports no tokens cannot be limited.</p>
           </Section>
