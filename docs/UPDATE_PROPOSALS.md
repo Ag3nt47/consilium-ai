@@ -2,6 +2,8 @@
 
 Settings → Tools turns it on; Control Room → **Proposed updates** opens it. In the browser demo: `?proposals=1`.
 
+If the selected writer becomes unavailable while you draft a proposal, the form keeps your text and pauses **Ask to start**. Choose another available writer or wait for the original writer to return. The reviewer shown depends on the selected writer.
+
 ## Review failed checks before work starts
 
 Turn on **Settings → Tools → Propose one update from the evidence**. The GitHub watcher now prepares a local repair plan when an active project's checks fail. It replaces the automatic request for the council to fix and push. Switching this feature off restores that request. Agents that explicitly asked to wait for a check still receive its result.
