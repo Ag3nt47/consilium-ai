@@ -1010,7 +1010,10 @@ test("a card in a cell is compact, and a dashboard draws one 3D model at a time"
   // No pin, no collapse, no HUD button, no exports, no arrival of its own.
   assert.match(card, /\{!staged && !elsewhere && !cell && \(\s*<button type="button" className="genui-pin" data-chat-hint="Keep this beside the chat/);
   assert.match(card, /\{!staged && !elsewhere && !cell && \(\s*<button type="button" className="genui-collapse"/);
-  assert.match(card, /const offerHud = [^;]*&& !cell &&/);
+  // Both the interactive HUD and the diagram snapshot share the compact-cell guard.
+  assert.match(card, /const canSend = [^;]*&& !cell && aureliaLink\.ready\(\)/);
+  assert.match(card, /const offerHud = conversation && canSend &&/);
+  assert.match(card, /<DiagramWidget[^>]*conversation=\{canSend && !locked &&/);
   assert.match(card, /\{widget\.data && visual && !cell && \(/);
   assert.match(card, /const Frame = staged \|\| cell \? Fragment : CardReveal;/);
   assert.match(card, /if \(reveal && !staged && !cell && widget\.state !== "error"/, "a card in a cell never pins itself");
