@@ -1190,8 +1190,8 @@ const appApi = {
   nightRun: (on: boolean) => invoke<void>("night_run", { on }),
   nightForgetLessons: () => invoke<void>("night_forget_lessons"),
   /** One job with a checked end (src-tauri/src/mission.rs), newest first. */
-  missions: (id: string) => invoke<Mission[]>("missions", { id }),
-  startMission: (id: string, goal: string, doneWhen: string[], targets: string[]) => invoke<Mission>("start_mission", { id, goal, doneWhen, targets }),
+  missions: (id: string, handoffTo?: string) => invoke<Mission[]>("missions", { id, handoffTo }),
+  startMission: (id: string, goal: string, doneWhen: string[], targets: string[], resumeFrom?: [string, string]) => invoke<Mission>("start_mission", { id, goal, doneWhen, targets, resumeFrom }),
   stopMission: (id: string) => invoke<void>("stop_mission", { id }),
   /** Puts back the files an ended mission changed, except those edited since. */
   undoMission: (id: string, mission: string) => invoke<MissionUndone>("undo_mission", { id, mission }),

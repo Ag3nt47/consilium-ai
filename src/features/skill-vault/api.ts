@@ -1,6 +1,6 @@
 import { command } from "../backend";
 
-export interface Skill { id: string; title: string; summary: string; keywords: string[]; origin: string; about: string; licence: string; version: number; versions: { version: number; sha256: string; at: number }[]; retired: boolean; problem: string | null }
+export interface Skill { id: string; instance?: string; title: string; summary: string; keywords: string[]; origin: string; about: string; licence: string; version: number; versions: { version: number; sha256: string; at: number }[]; retired: boolean; problem: string | null }
 export interface VaultView { skills: Skill[]; offers: { id: string; summary: string }[]; folder: string }
 export interface Draft { id: string; title: string; keywords: string[]; about: string; licence: string; text: string }
 export interface Handoff { text: string; sha256: string; chars: number }
@@ -13,6 +13,7 @@ const texts: Record<string, string> = {
 };
 const sum = (text: string) => [...text].reduce((at, char) => (at * 31 + char.charCodeAt(0)) >>> 0, 7).toString(16).padStart(8, "0").repeat(8);
 const version = (id: string, number: number, at: number) => ({ version: number, at, sha256: sum(texts[`${id} ${number}`]) });
+let nextInstance = 1;
 let skills: Skill[] = [
   { id: "price-format", title: "Show prices", summary: "Use this whenever a price is shown.", keywords: ["price", "money"], origin: "written", about: "corner-shop", licence: "", version: 1, versions: [version("price-format", 1, Date.now() - 6 * DAY)], retired: false, problem: null },
   { id: "run-the-tests", title: "Run the tests of the till", summary: "Use this before you say that a change to the till works.", keywords: ["test", "tests"], origin: "proposed", about: "corner-shop", licence: "", version: 2, versions: [version("run-the-tests", 1, Date.now() - 9 * DAY), version("run-the-tests", 2, Date.now() - DAY)], retired: false, problem: null },
@@ -33,7 +34,7 @@ export const saveSkill = command<{ draft: Draft; imported: boolean }, Skill>("sk
   if (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(draft.id)) throw new Error("Give it a short name of small letters, digits and dashes, such as run-the-tests.");
   const old = skills.find((item) => item.id === draft.id), number = (old?.versions[old.versions.length - 1]?.version ?? 0) + 1;
   texts[`${draft.id} ${number}`] = draft.text;
-  const skill: Skill = { ...draft, summary: draft.text.trim().split("\n")[0], origin: old?.origin ?? (imported ? "imported" : "written"), version: number, versions: [...(old?.versions ?? []), version(draft.id, number, Date.now())], retired: false, problem: null };
+  const skill: Skill = { ...draft, instance: old ? old.instance : `demo-${nextInstance++}`, summary: draft.text.trim().split("\n")[0], origin: old?.origin ?? (imported ? "imported" : "written"), version: number, versions: [...(old?.versions ?? []), version(draft.id, number, Date.now())], retired: false, problem: null };
   skills = [...skills.filter((item) => item.id !== draft.id), skill].sort((a, b) => a.id.localeCompare(b.id));
   return skill;
 });

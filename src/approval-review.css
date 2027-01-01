@@ -1,0 +1,36 @@
+dialog.modal.approval-review {
+  width: min(920px, 94vw);
+  max-height: 90vh;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.approval-review:not([open]) { display: none; }
+.approval-review::backdrop { background: #03070dc2; }
+.approval-review .approval-review-body {
+  overflow-y: auto;
+  min-height: 0;
+  padding-right: 4px;
+}
+.approval-review-body p { margin: 8px 0; }
+.approval-review-body pre {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  color: var(--text);
+  font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+  padding: 12px;
+  margin: 12px 0;
+}
+.approval-review-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.approval-review-actions .ghost { margin-right: auto; }

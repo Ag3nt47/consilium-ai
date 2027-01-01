@@ -435,6 +435,25 @@ pub async fn check(data: &Path, copy: &Path, base: Option<&str>, expected: &[Str
     told(crate::work_check::run(&checks, copy, &data.join("run"), std::env::consts::OS, stop, base, |_| {}).await)
 }
 
+/// A watched repair has to pass every approved project check on its own, without
+/// a baseline exemption or a skipped test being mistaken for a passing run.
+fn check_all_result(verdict: Result<Verdict, String>, expected: &[String]) -> Result<String, Refused> {
+    match &verdict {
+        Ok(Verdict::Passed { ran, .. }) if !expected.is_empty()
+            && ran.iter().filter(|name| !crate::work_check::is_consiliums_own(name)).eq(expected) => told(verdict),
+        Ok(Verdict::Passed { .. } | Verdict::Nothing) => Err(Refused::Not("Some approved checks did not run.".into())),
+        _ => told(verdict),
+    }
+}
+
+pub async fn check_all(data: &Path, copy: &Path, expected: &[String], stop: &CancellationToken) -> Result<String, Refused> {
+    let checks = checks_of(data, copy);
+    if check_names(&checks) != expected || expected.is_empty() {
+        return Err(Refused::Not("The approved checks have changed.".into()));
+    }
+    check_all_result(crate::work_check::run(&checks, copy, &data.join("run"), std::env::consts::OS, stop, None, |_| {}).await, expected)
+}
+
 fn told(verdict: Result<Verdict, String>) -> Result<String, Refused> {
     match verdict {
         Ok(Verdict::Failed { check, evidence }) => Err(Refused::Failed { check, evidence: crate::redact::scrub(&evidence) }),

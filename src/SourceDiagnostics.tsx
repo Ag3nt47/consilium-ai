@@ -4,6 +4,7 @@ import { formatDiagnostic, validateSelection, type DraftFile, type SourceIssue, 
 import type { CheckReply, CheckRequest } from "./source-outline.worker";
 
 const ACCEPT = [...supportedSourceExtensions].join(",");
+const CACHE_IDLE_MS = 90_000;
 
 export default function SourceDiagnostics({ copyText }: { copyText: (text: string) => Promise<void> }) {
   const [drafts, setDrafts] = useState<DraftFile[]>([]);
@@ -18,20 +19,28 @@ export default function SourceDiagnostics({ copyText }: { copyText: (text: strin
   const generation = useRef(0);
   const draft = drafts[index];
 
-  function cancel() {
-    generation.current++;
+  function release() {
     worker.current?.terminate();
     worker.current = null;
     window.clearTimeout(timeout.current);
   }
+  function cancel() {
+    generation.current++;
+    release();
+  }
   useEffect(() => cancel, []);
 
-  function reset() {
-    cancel();
-    setBusy("");
+  function invalidate() {
+    generation.current++;
     setError("");
     setMessage("");
     setReport(undefined);
+  }
+
+  function reset() {
+    release();
+    invalidate();
+    setBusy("");
   }
 
   async function select(files: File[]) {
@@ -59,18 +68,29 @@ export default function SourceDiagnostics({ copyText }: { copyText: (text: strin
 
   function check() {
     if (!draft || busy) return;
-    reset();
+    invalidate();
+    window.clearTimeout(timeout.current);
     setBusy("Checking syntax and types…");
     const current = generation.current;
     function finish(result: CheckReply) {
       if (current !== generation.current) return;
-      cancel();
+      generation.current++;
+      window.clearTimeout(timeout.current);
       setBusy("");
-      if ("error" in result) setError(result.error);
-      else setReport(result);
+      if ("error" in result) {
+        release();
+        setError(result.error);
+      } else {
+        // Only a successful check keeps its parser. Do not keep event closures or the
+        // draft snapshot from the completed request while the user edits another file.
+        const parser = worker.current;
+        if (parser) parser.onmessage = parser.onerror = parser.onmessageerror = null;
+        timeout.current = window.setTimeout(release, CACHE_IDLE_MS);
+        setReport(result);
+      }
     }
     try {
-      const parser = new Worker(new URL("./source-outline.worker.ts", import.meta.url), { type: "module" });
+      const parser = worker.current ?? new Worker(new URL("./source-outline.worker.ts", import.meta.url), { type: "module" });
       worker.current = parser;
       parser.onmessage = ({ data }: MessageEvent<CheckReply>) => finish(data);
       parser.onerror = parser.onmessageerror = () => finish({ error: "The local checker stopped. Try fewer files." });
@@ -105,7 +125,12 @@ export default function SourceDiagnostics({ copyText }: { copyText: (text: strin
   }
 
   return (
-    <details className="small">
+    <details className="small" onToggle={event => {
+      if (!event.currentTarget.open) {
+        cancel();
+        setBusy("");
+      }
+    }}>
       <summary>JavaScript and TypeScript diagnostics</summary>
       <p className="muted small">Check up to 16 files from one folder, 1 MiB total. The local TypeScript language service
         uses browser types and selected files only. Unselected imports may be flagged. No code runs and drafts stay in memory.</p>
@@ -122,7 +147,7 @@ export default function SourceDiagnostics({ copyText }: { copyText: (text: strin
           style={{ width: "100%", boxSizing: "border-box", fontFamily: "monospace", resize: "vertical" }}
           value={draft.text} disabled={!!busy} onChange={event => {
             const text = event.target.value;
-            reset();
+            invalidate();
             setDrafts(previous => previous.map((item, i) => i === index ? { ...item, text } : item));
           }} />
       </>}

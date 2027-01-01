@@ -5,6 +5,8 @@ import { useCapability } from "../capabilities";
 import { ApprovalRow, Badge, CapabilitySwitch, Dialog, EmptyState } from "../kit";
 import type { PanelProps } from "../registry";
 import { changeOnboarding, onboardingRows, startOnboarding, type Row } from "./api";
+import { vaultView, type Skill } from "../skill-vault/api";
+import { availableSkills, currentChoices, skillChange } from "./skill-choice.mjs";
 
 const TITLES: Record<string, string> = { instructions: "Keeps to instructions", commands: "Writes commands", long: "Holds a long text" };
 
@@ -16,6 +18,7 @@ export function OnboardingPanel({ onClose }: PanelProps) {
     <Dialog title="Get to know a new AI" note="Questions a program can check. What an AI says about itself is not asked." size="wide" onClose={onClose}
       footer={<button type="button" className="btn primary" onClick={onClose}>Done</button>}>
       <CapabilitySwitch id="ai_onboarding" />
+      <p className="kit-note">Choose each AI’s automatic instructions below. Turn on Skill vault in Settings → Tools to edit these choices.</p>
       {error && <p className="kit-error" role="alert">The council could not be read: {error}</p>}
       {data && !rows.length && <EmptyState title="The council is empty.">Add an AI in Settings first.</EmptyState>}
       {rows.map((row) => <AiCard key={row.id} row={row} on={on} refresh={refresh} />)}
@@ -25,6 +28,9 @@ export function OnboardingPanel({ onClose }: PanelProps) {
 
 function AiCard({ row, on, refresh }: { row: Row; on: boolean; refresh: () => Promise<void> }) {
   const [asking, setAsking] = useState(false);
+  const { on: vaultOn } = useCapability("skill_vault");
+  const [editing, setEditing] = useState(false);
+  const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
   const act = async (work: () => Promise<unknown>) => {
     setError("");
@@ -42,6 +48,17 @@ function AiCard({ row, on, refresh }: { row: Row; on: boolean; refresh: () => Pr
       <label className="fields-check"><input type="checkbox" checked={profile.briefing} disabled={!on} onChange={(event) => void act(() => changeOnboarding({ agent: row.id, act: "briefing", on: event.target.checked }))} /> Brief it for its first three answers in a chat</label>
     </> : <p>{row.waiting ? "It joined and was not asked anything yet." : "It was never asked."}</p>}
     {row.hindered && <p className="kit-note">{row.hindered}</p>}
+    {row.skill_error ? <p className="kit-error" role="alert">No vault instructions will be used. {row.skill_error}</p>
+      : row.skills !== undefined && <>
+        <div className="kit-row">
+          <button type="button" className="btn ghost" disabled={!vaultOn} aria-expanded={vaultOn && editing}
+            onClick={() => { setEditing(!editing); setSaved(false); }}>Vault skills and tool instructions</button>
+          <span className="kit-note" role="status">{saved && "Saved. "}{row.skills === null ? "All active skills" :
+            Object.keys(row.skills).length ? "Selected skills only" : "No automatic skills"}</span>
+        </div>
+        {vaultOn && editing && <SkillPicker key={JSON.stringify(row.skills)} row={row}
+          done={() => { setEditing(false); setSaved(true); void refresh(); }} />}
+      </>}
     {error && <p className="kit-error" role="alert">{error}</p>}
     {asking ? <ApprovalRow title={`Ask ${row.name} up to four short questions?`} why={row.local ? "It runs on this computer and costs nothing but time." : "They count against its allowance like messages. The longest has about 24,000 characters. It sees no files and nothing of your chats."} approve="Ask it" deny="Not now"
       onOnce={async () => { setAsking(false); await act(() => startOnboarding({ agent: row.id })); }} onDeny={() => setAsking(false)} />
@@ -51,4 +68,49 @@ function AiCard({ row, on, refresh }: { row: Row; on: boolean; refresh: () => Pr
         {profile && <button type="button" className="btn ghost" onClick={() => void act(() => changeOnboarding({ agent: row.id, act: "forget" }))}>Forget the results</button>}
       </div>}
   </article>;
+}
+
+function SkillPicker({ row, done }: { row: Row; done: () => void }) {
+  const { data, error } = useEngine(() => vaultView(), "skill_vault/changed", []);
+  if (error) return <p className="kit-error" role="alert">{error}</p>;
+  if (!data) return <p className="kit-note">Reading the vault…</p>;
+  const skills = availableSkills(data.skills);
+  return <SkillForm key={JSON.stringify(skills.map(s => [s.id, s.instance, s.version]))} row={row} skills={skills} done={done} />;
+}
+
+function SkillForm({ row, skills, done }: { row: Row; skills: Skill[]; done: () => void }) {
+  const selected = currentChoices(skills, row.skills);
+  const [restricted, setRestricted] = useState(row.skills !== null);
+  const [chosen, setChosen] = useState(() => selected.map(skill => skill.id));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const save = async () => {
+    setBusy(true);
+    try {
+      await changeOnboarding(skillChange(row.id, restricted, skills.filter(skill => chosen.includes(skill.id))));
+      done();
+    } catch (reason) {
+      setError(sentence(reason));
+      setBusy(false);
+    }
+  };
+  return <fieldset className="fields" disabled={busy}>
+    <legend>Automatic instructions for {row.name}</legend>
+    <p className="kit-note">These choices apply across chats. They never grant file access or permission to run a tool. Hand over still requires separate approval.</p>
+    <label className="fields-check"><input type="checkbox" checked={restricted} onChange={e => setRestricted(e.target.checked)} />Use only the skills I select</label>
+    {restricted ? <>
+      {selected.length < Object.keys(row.skills ?? {}).length && <p className="kit-note">Some saved skills are unavailable. Saving removes those selections.</p>}
+      {!skills.length && <p className="kit-note">The vault has no available skills.</p>}
+      <div className="fields-checks">{skills.map(skill => <label key={skill.id} className="fields-check">
+        <input type="checkbox" checked={chosen.includes(skill.id)} onChange={e => {
+          const checked = e.target.checked;
+          setChosen(now => checked ? [...now, skill.id] : now.filter(id => id !== skill.id));
+        }} />
+        <span><strong>{skill.title}</strong> <Badge>{skill.id}</Badge> {skill.origin === "wrapper" && <Badge>Tool wrapper</Badge>} {skill.summary}</span>
+      </label>)}</div>
+      {!chosen.length && <p className="kit-note">Saving an empty selection keeps all automatic vault instructions out of this AI’s prompts.</p>}
+    </> : <p className="kit-note">All active skills can match, including ones added later.</p>}
+    {error && <p className="kit-error" role="alert">{error}</p>}
+    <div className="kit-row"><button type="button" className="btn primary" onClick={() => void save()}>Save skill choices</button></div>
+  </fieldset>;
 }

@@ -19,16 +19,32 @@ export function validateSelection(files) {
   }
 }
 
+// TypeScript indexes UTF-16 code units. Comparing the common ends gives one conservative
+// change range even for a paste with multiple edits. No snapshot retains its predecessor.
+function draftSnapshot(ts, text) {
+  const snapshot = ts.ScriptSnapshot.fromString(text);
+  snapshot.getChangeRange = previous => {
+    if (!previous) return undefined;
+    const old = previous.getText(0, previous.getLength());
+    const limit = Math.min(old.length, text.length);
+    let start = 0, suffix = 0;
+    while (start < limit && old[start] === text[start]) start++;
+    while (suffix < limit - start && old[old.length - 1 - suffix] === text[text.length - 1 - suffix]) suffix++;
+    return ts.createTextChangeRange(ts.createTextSpan(start, old.length - start - suffix), text.length - start - suffix);
+  };
+  return snapshot;
+}
+
 /** A virtual TypeScript project. Never fall back to ts.sys, Node, project plugins or tsconfig.
  * Only sibling files explicitly selected by the user and bundled declarations are readable. */
-export function sourceDiagnostics(ts, files, libraries) {
-  const encoder = new TextEncoder();
-  validateSelection(files.map(({ name, text }) => ({ name, size: encoder.encode(text).length })));
-  const names = files.map(({ name }) => "/workspace/" + name);
-  const contents = new Map(files.map(({ text }, index) => [names[index], text]));
+function openProject(ts, names, libraries) {
+  const contents = new Map();
+  let revision = 0;
   for (const [path, text] of Object.entries(libraries)) {
     const name = path.split("/").pop();
-    if (/^lib\.[a-z0-9.]+\.d\.ts$/.test(name)) contents.set("/lib/" + name, text);
+    if (/^lib\.[a-z0-9.]+\.d\.ts$/.test(name)) contents.set("/lib/" + name, {
+      text, version: "0", snapshot: ts.ScriptSnapshot.fromString(text),
+    });
   }
   if (!contents.has("/lib/lib.es5.d.ts") || !contents.has("/lib/lib.es2021.full.d.ts")) {
     throw new Error("The bundled TypeScript library could not be loaded.");
@@ -43,14 +59,23 @@ export function sourceDiagnostics(ts, files, libraries) {
     getCurrentDirectory: () => "/workspace",
     getDefaultLibFileName: () => "/lib/lib.es2021.full.d.ts",
     getScriptFileNames: () => names,
-    getScriptVersion: () => "1",
-    getScriptSnapshot: path => contents.has(path) ? ts.ScriptSnapshot.fromString(contents.get(path)) : undefined,
+    getProjectVersion: () => String(revision),
+    getScriptVersion: path => contents.get(path)?.version ?? "",
+    getScriptSnapshot: path => contents.get(path)?.snapshot,
     fileExists: path => contents.has(path),
-    readFile: path => contents.get(path),
+    readFile: path => contents.get(path)?.text,
     directoryExists: path => ["/", "/workspace", "/lib"].includes(path),
     useCaseSensitiveFileNames: () => true,
   });
-  try {
+  function check(files) {
+    for (const [index, path] of names.entries()) {
+      const { text } = files[index];
+      if (contents.get(path)?.text !== text) {
+        contents.set(path, { text, version: String(++revision), snapshot: draftSnapshot(ts, text) });
+      }
+    }
+    // A changed export can invalidate a previously clean importer. Query every file and let
+    // TypeScript reuse the unchanged syntax trees and recompute affected types.
     const issues = [];
     let total = 0;
     for (const [index, path] of names.entries()) {
@@ -70,8 +95,42 @@ export function sourceDiagnostics(ts, files, libraries) {
       }
     }
     return { issues, omitted: total - issues.length };
+  }
+  return { names, check, dispose: () => service.dispose() };
+}
+
+// Cache one validated selection in memory. A new file list needs fresh import resolution,
+// including when a formerly missing module is added or removed.
+export function createDiagnosticSession(ts, libraries) {
+  const encoder = new TextEncoder();
+  let project;
+  function dispose() {
+    project?.dispose();
+    project = undefined;
+  }
+  function check(files) {
+    try {
+      validateSelection(files.map(({ name, text }) => ({ name, size: encoder.encode(text).length })));
+      const names = files.map(({ name }) => "/workspace/" + name);
+      if (!project || project.names.length !== names.length || names.some((name, i) => name !== project.names[i])) {
+        dispose();
+        project = openProject(ts, names, libraries);
+      }
+      return project.check(files);
+    } catch (failure) {
+      dispose();
+      throw failure;
+    }
+  }
+  return { check, dispose };
+}
+
+export function sourceDiagnostics(ts, files, libraries) {
+  const session = createDiagnosticSession(ts, libraries);
+  try {
+    return session.check(files);
   } finally {
-    service.dispose();
+    session.dispose();
   }
 }
 

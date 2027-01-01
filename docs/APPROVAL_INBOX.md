@@ -5,6 +5,14 @@ button with a count appears in the sidebar. It opens one list of all of it: requ
 MCP tool calls and window control, grouped by conversation, with the longest wait first. The
 command palette opens it too.
 
+For a command, open its review dialog to inspect the whole text, sender, shell and warnings.
+An item that changed or disappeared while you were reading it needs a fresh review. Running a
+command once leaves the automatic approval settings unchanged.
+
+Night shift also provides a side-by-side review of a finished job. The dialog requires a complete
+text patch before it offers a merge. A binary or truncated patch needs inspection in Git. A moved
+branch stops the merge even if it changed after you opened the dialog.
+
 - **What you see is what you approve.** The whole request, command or arguments are shown. A
   command that could do lasting damage says why.
 - **Approve, Run and Deny do what the item's own card does.** The rules for what needs approval

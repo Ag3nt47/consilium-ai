@@ -1,6 +1,6 @@
 import ts from "typescript-ast";
 import { createOutlineSession } from "../scripts/source-outline.mjs";
-import { sourceDiagnostics, type DraftFile, type SourceReport } from "../scripts/source-diagnostics.mjs";
+import { createDiagnosticSession, type DraftFile, type SourceReport } from "../scripts/source-diagnostics.mjs";
 
 export type OutlineRequest = { file?: File; functionName: string; filter: string };
 export type OutlineReply = { rows: string[]; omitted: number } | { error: string };
@@ -15,10 +15,12 @@ const libraries = import.meta.glob<string>([
   "../node_modules/typescript-ast/lib/lib.{es5,dom*,decorators*,scripthost,webworker.importscripts}.d.ts",
 ], { query: "?raw", eager: true, import: "default" });
 
+const diagnostics = createDiagnosticSession(ts, libraries);
+
 self.onmessage = async ({ data }: MessageEvent<OutlineRequest | CheckRequest>) => {
   try {
     if ("drafts" in data) {
-      self.postMessage(sourceDiagnostics(ts, data.drafts, libraries));
+      self.postMessage(diagnostics.check(data.drafts));
       return;
     }
     const result: OutlineReply = await outline(data);

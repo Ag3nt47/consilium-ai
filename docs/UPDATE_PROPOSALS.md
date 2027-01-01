@@ -10,6 +10,22 @@ Choose the failing repository as the conversation's project, then open **Control
 
 There is one current draft per watched repository. A new result replaces it. **Ask to start** opens an approval card. The app checks the latest local status again at approval. A result older than two minutes, a changed plan or a local checkout at a different revision blocks the request. Let the watcher refresh and review the new draft. A plan suggests where to look. It does not diagnose the cause or create a patch before approval.
 
+## Watch one commit for a repair
+
+Choose **New proposal → Watch this commit for a failing GitHub check**. This option needs a
+GitHub origin, an authenticated GitHub CLI, a recognized project check and two available AIs.
+Inspect the approval card in chat for the exact repository, commit, project, checks and participants.
+The watch occupies the proposal slot until it finishes. Use **Stop** in **Proposals** to cancel it.
+
+Consilium checks push workflows on the approved commit about once a minute for up to one hour.
+It stops without drafting on success, cancellation, an ambiguous answer, a changed project or
+an expired watch. A restart also ends the watch. CI logs never become model instructions.
+
+When a settled failure occurs, an approved check must also fail in a fresh project copy before
+the writer receives the local evidence. Project checks run with your account's permissions.
+Every approved check must run and pass on the repair and a second AI must accept it. Read the
+result before deciding whether to merge. The watch has no permission to merge, push or release.
+
 ## From proposal to branch
 
 One proposal is one small change with its evidence.

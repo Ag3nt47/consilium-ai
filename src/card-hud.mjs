@@ -26,8 +26,9 @@
 //   onChange()                                  -> something a card in the chat shows has changed
 
 import { cardAnswer, cardStoryline, cardWindow, sceneFromCard } from "./card-scene.mjs";
+import { snapshotScene } from "./diagram-hud.mjs";
 import { parseWidget } from "./genui.mjs";
-import { readUserAction, toWire, wireStoryline } from "./scene.mjs";
+import { isSceneFocus, readUserAction, toWire, wireStoryline } from "./scene.mjs";
 
 /** An answer names the version it was given in, so the last few versions sent are kept to read it against. */
 const KEPT_VERSIONS = 8;
@@ -37,12 +38,40 @@ const KEPT_NOTES = 200;
 const REFUSALS = ["invalid_message", "too_many_storylines", "not_owner"];
 const UNSENT = "An answer given on the HUD was not sent";
 
+// Scene v1 names these targets by ID, never by a field value or the text of a change.
+// Only keys in the checked version actually shown can cross the link.
+function hasTarget(entry, key) {
+  if (entry.snapshot) return false;
+  const card = entry.cards.get(entry.version);
+  switch (card.type) {
+    case "poll": return card.data.options.some((item) => item.id === key);
+    case "form": return card.data.fields.some((item) => item.id === key);
+    case "diff": return card.data.changes.some((item) => item.id === key);
+    case "approval": return ["approve_once", "approve_session", "reject"].includes(key);
+    default: return false;
+  }
+}
+
 export function createCardHud({ send, dispatch, captionsOnly = () => false, onChange = () => {} }) {
   /** Storyline on the bus -> the card shown under it. */
   const shown = new Map();
   /** Storyline on the bus -> why a card that was there no longer is, for the card in the chat to say. */
   const gone = new Map();
   const wireOf = (conversation, cardId) => wireStoryline(conversation, cardStoryline(cardId));
+
+  // Aurelia has one pointer. A quick move to another card can replace a pending leave.
+  const listeners = new Set();
+  let incoming = null;
+  let outgoing = null;
+  function highlight(next) {
+    if (incoming?.entry === next?.entry && incoming?.key === next?.key) return;
+    incoming = next;
+    for (const listener of listeners) listener();
+  }
+  function forgetFocus(entry) {
+    if (!entry || outgoing?.entry === entry) outgoing = null;
+    if (!entry || incoming?.entry === entry) highlight(null);
+  }
 
   /** Sends one version of a card. Nothing is remembered here. */
   function hand(conversation, card) {
@@ -56,6 +85,7 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
   }
 
   function drop(wire, why) {
+    forgetFocus(shown.get(wire));
     shown.delete(wire);
     gone.set(wire, why);
     if (gone.size > KEPT_NOTES) gone.delete(gone.keys().next().value);
@@ -90,6 +120,7 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
       const sent = hand(conversation, card);
       if (sent.ok) {
         const entry = { conversation, storyline: cardStoryline(card.id), id: card.id, version: card.version, cards: new Map([[card.version, card]]), behind: 0, note: "" };
+        if (shown.has(wire)) forgetFocus(shown.get(wire));
         shown.set(wire, entry);
         gone.delete(wire);
       } else if (!shown.has(wire)) {
@@ -97,6 +128,21 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
       }
       onChange();
       return sent.ok ? { ok: true } : sent;
+    },
+
+    /** A still picture is a deliberate, one-time send. Keep neither pixels nor a card to answer. */
+    showSnapshot(conversation, card, png) {
+      const made = snapshotScene(card, png);
+      if (!made.ok) return made;
+      const wire = wireOf(conversation, card.id);
+      const previous = shown.get(wire);
+      if (previous && previous.version > card.version) return { ok: false, reason: "A newer version is already on the HUD." };
+      if (!send(toWire(made.scene, conversation))) return { ok: false, reason: "Aurelia is not running." };
+      if (previous) forgetFocus(previous);
+      shown.set(wire, { snapshot: true, conversation, id: card.id, version: card.version, cards: new Map(), note: "" });
+      gone.delete(wire);
+      onChange();
+      return { ok: true };
     },
 
     /**
@@ -108,11 +154,12 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
     sync(conversation, index) {
       let changed = false;
       for (const [wire, entry] of shown) {
-        if (entry.conversation !== conversation) continue;
+        if (entry.snapshot || entry.conversation !== conversation) continue;
         const newest = index.latest.get(entry.id)?.version ?? 0;
         if (newest <= entry.version || newest === entry.behind) continue;
         const source = index.sources.get(`${entry.id}@${newest}`);
         const parsed = source === undefined ? { ok: false, error: "its source is not in the newest messages." } : parseWidget(source);
+        forgetFocus(entry);
         const sent = parsed.ok ? hand(conversation, parsed.widget) : { ok: false, reason: parsed.error };
         if (sent.ok) {
           entry.cards.set(newest, parsed.widget);
@@ -127,6 +174,29 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
       if (changed) onChange();
     },
 
+    /** Display-only. Never feed a pointer back through the answer router. */
+    subscribeFocus(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    focused(conversation, id, version) {
+      const entry = incoming?.entry;
+      return entry && entry.conversation === conversation && entry.id === id && entry.version === version
+        ? incoming.key : null;
+    },
+    clearFocus() { forgetFocus(); },
+    point(conversation, id, version, key, active) {
+      const wire = wireOf(conversation, id);
+      const entry = shown.get(wire);
+      if (!entry || entry.conversation !== conversation || entry.id !== id || entry.version !== version
+        || entry.behind || typeof active !== "boolean" || !hasTarget(entry, key)) return false;
+      const current = outgoing?.entry === entry && outgoing.key === key;
+      if (active === current) return false;
+      if (!send({ type: "SYNC_FOCUS", storyline_id: wire, source_window: id, focus_key: key, active })) return false;
+      outgoing = active ? { entry, key } : null;
+      return true;
+    },
+
     /**
      * Something Aurelia sent. True when it is about one of these cards, and so nobody else's
      * business; false when it is not.
@@ -136,6 +206,13 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
       const entry = shown.get(wire);
       // A card that has gone still owns its storyline's last messages (the resolve after a close).
       if (!entry) return gone.has(wire);
+      if (frame.type === "SYNC_FOCUS") {
+        if (!entry.behind && isSceneFocus(frame) && frame.source_window === entry.id && hasTarget(entry, frame.focus_key)) {
+          if (frame.active !== false) highlight({ entry, key: frame.focus_key });
+          else if (incoming?.entry === entry && incoming.key === frame.focus_key) highlight(null);
+        }
+        return true;
+      }
       if (frame.type === "WINDOW_CLOSED") {
         if (frame.window_id === entry.id) drop(wire, "Closed on the HUD.");
       } else if (frame.type === "SCENE_RESOLVE") {
@@ -147,14 +224,14 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
           drop(wire, `Aurelia did not show this: ${why}`);
         } else {
           // A newer version was refused. The window keeps the one before it.
+          forgetFocus(entry);
           entry.cards.delete(entry.version);
           const kept = Math.max(...entry.cards.keys());
           Object.assign(entry, { behind: entry.version, version: kept, note: `The HUD still shows version ${kept}. Aurelia refused the newer one: ${why}` });
         }
-      } else if (frame.type === "USER_ACTION") {
+      } else if (frame.type === "USER_ACTION" && !entry.snapshot) {
         answer(entry, frame);
       }
-      // Where the pointer rests in the card on the HUD (SYNC_FOCUS) has nothing to light here.
       onChange();
       return true;
     },
@@ -163,12 +240,14 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
     status(conversation, cardId) {
       const wire = wireOf(conversation, cardId);
       const entry = shown.get(wire);
+      if (entry?.snapshot) return { on: true, version: entry.version, snapshot: true, note: "" };
       return entry ? { on: true, version: entry.version, note: entry.note } : { on: false, version: 0, note: gone.get(wire) ?? "" };
     },
 
     /** The link to Aurelia dropped: its windows went with it. */
     reset() {
       if (!shown.size && !gone.size) return;
+      forgetFocus();
       shown.clear();
       gone.clear();
       onChange();

@@ -39,7 +39,10 @@ const TRIES: u32 = 3;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Source { Checks, List, You }
+pub enum Source { Checks, List, You, Watch }
+
+#[path = "proposal_watch.rs"]
+mod watch;
 
 /// What the proposal is about.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -68,6 +71,8 @@ pub struct Proposal {
     pub conversation: String,
     pub project: String,
     pub base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_repo: Option<String>,
     pub subject: Subject,
     pub writers: Vec<String>,
     pub reviewer: Option<String>,
@@ -133,6 +138,10 @@ fn line(text: &str, most: usize) -> String {
 fn read_subject(value: &Value) -> Result<Subject, String> {
     let mut subject: Subject = serde_json::from_value(value.clone()).map_err(|_| "This proposal cannot be read.")?;
     (subject.title, subject.detail) = (line(&subject.title, TITLE), line(&subject.detail, DETAIL));
+    if subject.source == Source::Watch {
+        subject.title = "Repair one failing check on the approved commit".into();
+        subject.detail.clear();
+    }
     if subject.title.is_empty() { return Err("Say what should be proposed.".into()); }
     Ok(subject)
 }
@@ -146,6 +155,7 @@ pub fn words(action: &Value) -> Result<String, String> {
     let text = |name: &str| action[name].as_str().filter(|text| !text.is_empty()).ok_or_else(|| format!("no {name}"));
     let (writers, checks) = (list("writers"), list("checks"));
     if writers.is_empty() { return Err("no AI to write it".into()); }
+    let prefix = if subject.source == Source::Watch { watch::terms(action)? } else { String::new() };
     let checks = if checks.is_empty() { "no checks run, because this project has none Consilium knows".into() } else { format!("its checks (`{}`) run there up to {} times, on what the AI wrote and with your rights", checks.join("`, `"), TRIES + 1) };
     // The text under the title goes along; the list it comes from may be long, so its beginning stands here.
     let note = match subject.detail.chars().count() {
@@ -154,7 +164,7 @@ pub fn words(action: &Value) -> Result<String, String> {
     };
     let review = match action["reviewer"].as_str() { Some(id) => format!("{} reads the patch and reviews it", crate::prompt::label(id)), None => "no second AI is there to review it".into() };
     Ok(format!(
-        "write one small change for “{}”. {} may ask for up to {MOST_FILES} source files of {} (commit {}) and is sent them{note}, the last commits about them and what the checks say. The change is tried in a copy: {checks}. Then {review}. Your own files stay as they are",
+        "{prefix}write one small change for “{}”. {} may ask for up to {MOST_FILES} source files of {} (commit {}) and is sent them{note}, the last commits about them and what the checks say. The change is tried in a copy: {checks}. Then {review}. Your own files stay as they are",
         subject.title, candidate::names(&writers), text("project")?, text("base")?.get(..10).unwrap_or_default()))
 }
 
@@ -174,7 +184,9 @@ pub fn approved(engine: &Arc<Engine>, ok: Approved) {
         read_subject(&action["subject"])
             .and_then(|subject| crate::ci::draft::validate(Path::new(action["project"].as_str().unwrap_or_default()), action["base"].as_str().unwrap_or_default(), &subject))
             .and_then(|()| begin(engine, &conversation, action, mind))
-            .map(|()| "The proposal is being written. Its panel shows how far it is.".to_owned())
+            .map(|()| if action["subject"]["source"] == "watch" {
+                "Watching this commit for up to one hour. Stop it at any time in Proposed updates.".to_owned()
+            } else { "The proposal is being written. Its panel shows how far it is.".to_owned() })
     };
     let _ = engine.note(&conversation, &match said { Ok(text) => text, Err(why) => format!("Nothing was done: {why}") });
 }
@@ -183,10 +195,16 @@ pub fn approved(engine: &Arc<Engine>, ok: Approved) {
 fn begin(engine: &Arc<Engine>, conversation: &str, action: &Value, mind: Arc<dyn Mind>) -> Result<(), String> {
     let list = |name: &str| action[name].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
     let text = |name: &str| action[name].as_str().unwrap_or_default().to_owned();
+    let subject = read_subject(&action["subject"])?;
+    let watch_repo = if subject.source == Source::Watch {
+        watch::terms(action)?;
+        Some(text("watch_repo"))
+    } else { None };
+    let doing = if watch_repo.is_some() { "Waiting for GitHub checks" } else { "Making the copy" };
     let one = Proposal {
         id: uuid::Uuid::new_v4().simple().to_string(), conversation: conversation.into(), project: text("project"), base: text("base"),
-        subject: read_subject(&action["subject"])?, writers: list("writers"), reviewer: action["reviewer"].as_str().map(str::to_owned), checks: list("checks"),
-        state: State::Working, started: now_ms(), ended: None, doing: "Making the copy".into(), says: String::new(), files: vec![], before: String::new(),
+        subject, watch_repo, writers: list("writers"), reviewer: action["reviewer"].as_str().map(str::to_owned), checks: list("checks"),
+        state: State::Working, started: now_ms(), ended: None, doing: doing.into(), says: String::new(), files: vec![], before: String::new(),
         tried: vec![], after: String::new(), review: None, why: None, commit: None, tokens: 0,
     };
     let stop = CancellationToken::new();
@@ -222,15 +240,21 @@ async fn whole(engine: &Arc<Engine>, one: Proposal, mind: Arc<dyn Mind>, stop: C
     let (job, project, conversation) = (one.job(), PathBuf::from(&one.project), one.conversation.clone());
     let watch = tokio::spawn(candidate::until_stopped(engine.clone(), SWITCH, one.started, stop.clone()));
     let mut work = Work { engine: engine.clone(), one, mind, stop, copy: PathBuf::new() };
-    let ended = work.go().await;
+    let gate = if work.one.subject.source == Source::Watch {
+        watch::wait(&work).await
+    } else { Ok(()) };
+    let waiting = gate.is_err();
+    let ended = match gate { Ok(()) => work.go().await, Err(why) => Err(why) };
     let stopped = work.stop.is_cancelled();
     work.stop.cancel();
     let said = watch.await.ok().flatten();
     match ended {
         Ok(()) => over(&mut work.one, State::Ready, None),
         Err(_) if stopped => over(&mut work.one, State::Stopped, Some(said.unwrap_or_else(|| "You stopped it.".into()))),
+        Err(why) if waiting => over(&mut work.one, State::Stopped, Some(why)),
         Err(why) => over(&mut work.one, State::Failed, Some(why)),
     }
+    if work.one.state != State::Ready { work.one.commit = None; }
     work.save();
     if let Err(why) = night_copy::remove(&engine.data, &project, &job, false) {
         eprintln!("update proposal: {why}");
@@ -279,6 +303,7 @@ impl Work {
     }
 
     async fn go(&mut self) -> Result<(), String> {
+        self.doing("Making the copy")?;
         let project = PathBuf::from(&self.one.project);
         let (copy, base) = night_copy::make(&self.engine.data, &project, &self.one.job())?;
         self.copy = copy;
@@ -292,8 +317,14 @@ impl Work {
             Err(Refused::Not(why)) => return Err(why),
         };
         night_copy::back_to(&self.copy, &base)?;
-        if self.one.subject.source == Source::Checks && failing.is_none() && !self.one.checks.is_empty() {
+        if matches!(self.one.subject.source, Source::Checks | Source::Watch) && failing.is_none() && !self.one.checks.is_empty() {
             return Err("The checks pass on this computer, so there is nothing here to show the fault with. It may only happen on GitHub's other systems.".into());
+        }
+        if self.one.subject.source == Source::Watch {
+            if !failing.as_ref().is_some_and(|name| self.one.checks.contains(name)) {
+                return Err("No approved project check reproduced this failure.".into());
+            }
+            watch::recheck(self)?;
         }
         self.doing("Choosing the files")?;
         let mut asked = self.evidence()?;
@@ -332,7 +363,11 @@ impl Work {
         let commit = night_copy::commit(&self.copy, &self.one.says)?;
         if commit == base { return Ok(Some("The edits change nothing.".into())); }
         self.doing("Running the checks on the change")?;
-        let mut checked = candidate::check(&self.engine.data, &self.copy, Some(&base), &self.one.checks, &self.stop).await;
+        let mut checked = if self.one.subject.source == Source::Watch {
+            candidate::check_all(&self.engine.data, &self.copy, &self.one.checks, &self.stop).await
+        } else {
+            candidate::check(&self.engine.data, &self.copy, Some(&base), &self.one.checks, &self.stop).await
+        };
         // Compared with the start, a check that failed before does not count. Here it is the work itself.
         if checked.is_ok() && failing.is_some() && self.one.subject.source == Source::Checks {
             checked = candidate::check(&self.engine.data, &self.copy, None, &self.one.checks, &self.stop).await;
@@ -365,6 +400,10 @@ End with one of these lines:\nREVIEW: pass\nREVIEW: fix\nAfter `fix`, list what 
     }
 
     fn deliver(&mut self) -> Result<(), String> {
+        if self.one.subject.source == Source::Watch {
+            if self.one.review.is_none() { return Err("No second AI confirmed this repair.".into()); }
+            watch::recheck(self)?;
+        }
         let tip = self.one.commit.take().ok_or("nothing was made")?;
         let commit = candidate::as_one_step(&self.copy, &tip, &self.one.base, &self.one.says)?;
         self.one.files = git(&self.copy, &["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", &self.one.base, &commit])?.lines().map(str::to_owned).collect();
@@ -545,7 +584,12 @@ pub fn ask(engine: &Arc<Engine>, conversation: &str, subject: Subject, writer: &
     }
     let reviewer = ready.iter().find(|id| *id != writer);
     let checks = candidate::check_names(&candidate::checks_of(&engine.data, Path::new(&project)));
-    crate::feature_approval::ask(engine, conversation, SWITCH, json!({ "do": "run", "project": project, "base": base, "subject": subject, "writers": [writer], "reviewer": reviewer, "checks": checks }))
+    let mut action = json!({ "do": "run", "project": project, "base": base, "subject": subject, "writers": [writer], "reviewer": reviewer, "checks": checks });
+    if subject.source == Source::Watch {
+        action["watch_repo"] = json!(watch::origin(Path::new(&project))?);
+        watch::terms(&action)?;
+    }
+    crate::feature_approval::ask(engine, conversation, SWITCH, action)
 }
 
 fn find(engine: &Engine, id: &str) -> Result<Proposal, String> {

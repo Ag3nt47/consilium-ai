@@ -168,6 +168,11 @@ function problem(schema, value, at) {
   return null;
 }
 
+/** A focus from the HUD is already named for the wire, including the conversation prefix. */
+export function isSceneFocus(message) {
+  return isObject(message) && message.type === "SYNC_FOCUS" && problem(SCHEMA.$defs.sync_focus, message, "") === null;
+}
+
 /**
  * Reads the body of a `scene` fence: one Scene v1 message or a short list of them.
  * Answers `{ ok: true, messages }` or `{ ok: false, error }` with a sentence saying why.

@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useContext, useMemo, useState } from "react";
+import { CardFocus } from "./card-focus";
 import type { FormData, KanbanData, MatrixData, PollData, SentAction, StatsData, StepsData, TableData, TimelineData } from "./genui.mjs";
 
 // The everyday widget cards (see genui.mjs for what each one's data is). Like every widget, they
@@ -131,6 +132,7 @@ export function StatsWidget({ data }: { data: StatsData }) {
 }
 
 export function PollWidget({ data, answer, locked, send }: { data: PollData; answer: SentAction | undefined; locked: boolean; send: Send }) {
+  const target = useContext(CardFocus);
   const [picked, setPicked] = useState<readonly string[]>([]);
   const chosen = answer ? (answer.payload.options as string[] | undefined) ?? [] : picked;
   const done = Boolean(answer) || locked;
@@ -139,7 +141,7 @@ export function PollWidget({ data, answer, locked, send }: { data: PollData; ans
       <div className="genui-ask">{data.question}</div>
       <div role={data.multiple ? "group" : "radiogroup"} aria-label={data.question}>
         {data.options.map((option) => (
-          <label key={option.id} className="genui-option" data-picked={chosen.includes(option.id) || undefined}>
+          <label key={option.id} {...target(option.id)} className="genui-option" data-picked={chosen.includes(option.id) || undefined}>
             <input type={data.multiple ? "checkbox" : "radio"} name={`poll-${data.question}`} disabled={done} checked={chosen.includes(option.id)}
               onChange={() => setPicked((now) => (data.multiple ? (now.includes(option.id) ? now.filter((id) => id !== option.id) : [...now, option.id]) : [option.id]))} />
             <span>{option.label}{option.note && <small> {option.note}</small>}</span>
@@ -154,6 +156,7 @@ export function PollWidget({ data, answer, locked, send }: { data: PollData; ans
 }
 
 export function FormWidget({ data, answer, locked, send }: { data: FormData; answer: SentAction | undefined; locked: boolean; send: Send }) {
+  const target = useContext(CardFocus);
   const [values, setValues] = useState<Record<string, string | number | boolean>>(() => Object.fromEntries(data.fields.map((field) => [field.id, field.value])));
   const shown = answer ? (answer.payload.values as Record<string, string | number | boolean> | undefined) ?? values : values;
   const done = Boolean(answer) || locked;
@@ -163,7 +166,7 @@ export function FormWidget({ data, answer, locked, send }: { data: FormData; ans
     <form className="genui-form" onSubmit={(event) => { event.preventDefault(); if (!done && !missing) void send("submit", { values }); }}>
       {data.intro && <p>{data.intro}</p>}
       {data.fields.map((field) => (
-        <label key={field.id} className="genui-field" data-kind={field.kind}>
+        <label key={field.id} {...target(field.id)} className="genui-field" data-kind={field.kind}>
           <span>{field.label}{field.required && <em aria-label="required"> *</em>}</span>
           {field.kind === "checkbox" && <input type="checkbox" disabled={done} checked={shown[field.id] === true} onChange={(event) => set(field.id, event.target.checked)} />}
           {field.kind === "select" && <select disabled={done} value={String(shown[field.id])} onChange={(event) => set(field.id, event.target.value)}>{field.options.map((option) => <option key={option}>{option}</option>)}</select>}

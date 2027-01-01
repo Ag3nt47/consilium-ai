@@ -110,6 +110,25 @@ The button is there only while Aurelia's bus has greeted Consilium and the card 
 Aurelia has a window for. If Aurelia is not running there is no button, and nothing is kept to
 send later.
 
+**Following a card on both screens.** After you choose **Show on HUD**, rest the pointer
+on a poll option, form field, proposed change or approval button. The same element lights up
+in Aurelia. Tab to a control in Consilium to point to it from the keyboard. In the other
+direction, the HUD pointer draws a dashed outline in the open card in chat or beside it.
+Focus messages carry the element's key only. They never send what you typed, move keyboard
+focus, submit a form, vote or approve anything.
+
+**Sending a diagram as a picture.** After a Mermaid diagram finishes rendering, choose
+**Send snapshot to HUD** to send a still PNG through the local Aurelia link. The picture
+includes visible labels. Consilium sends the card's title, ID and version with it. The
+Mermaid source and card caption stay in Consilium. A version badge shows which snapshot
+you sent. Send another snapshot to replace it after an edit. A snapshot has no controls,
+pointer targets or automatic updates.
+
+Consilium draws the PNG locally from the rendered SVG, with a dark background. Diagrams
+that depend on external resources, embedded images or HTML cannot be captured. Large
+images are scaled down to fit Aurelia's limits of 4096 pixels per side and 2 MiB per image.
+If the picture still exceeds the limit, the card explains why sending failed.
+
 **What goes.** One card is one storyline of one window. The translation is Aurelia's
 (`scene_from_card` in its `aurelia/spatial/cards.py`); `src/card-scene.mjs` is the same few
 lines in JavaScript and is held to the Python's output card by card.
@@ -121,7 +140,7 @@ lines in JavaScript and is held to the Python's output card by card.
 | `approval` | `approval` | `risk` also sets the window's severity: low `info`, medium `warning`, high `critical` |
 | `timeline` | `schedule` | Aurelia already had a `timeline` of another kind |
 | `map` | `map_pin` | One pin at the card's place, named by its `label` or else its title. `zoom` is not carried |
-| `diagram` | not carried | The HUD has no web engine to draw Mermaid with |
+| `diagram` | Manual snapshot via `image_canvas` | The live card translation excludes Mermaid. Consilium can send a still picture separately. |
 | `model` | not carried | The HUD has no view for a 3D model |
 | `dashboard` | not carried | It arranges other cards and holds no data of its own. Each card in it can be shown on the HUD by itself |
 
@@ -138,7 +157,7 @@ lines in JavaScript and is held to the Python's output card by card.
   beyond ±1e18, a day that is not on the calendar). A card it refuses stays in the chat and
   says why: **Aurelia did not show this: …**
 
-**A newer version changes the card where it stands.** While a card is on the HUD, a newer
+**A newer version changes a live card where it stands.** While a live card is on the HUD, a newer
 version that arrives in its conversation, written out whole or made by a `widget-edit`, is
 sent to the same storyline and window, and Aurelia redraws the window in place. This lasts
 until the window goes: you close it on the HUD, Aurelia folds it away, Aurelia quits, or
@@ -200,6 +219,7 @@ none of this is active and a scene reads as text.
 | `src/aurelia-link.mjs` | The connection to the bus |
 | `src/SceneChip.tsx` | The chip, and the one place the app meets the link |
 | `src/card-scene.mjs` | A card as a scene of one window, and an answer on the HUD as the card's action |
+| `src/diagram-hud.mjs` | Make a bounded PNG from a rendered diagram and check its `image_canvas` scene |
 | `src/card-hud.mjs` | Which cards are on the HUD: updates in place, answers, and when a card has gone |
 | `src/WidgetCard.tsx` | The **Show on HUD** button, and the card's own way out for an answer |
 | `src-tauri/src/aurelia_scene.rs` | Find and read the bus file |
@@ -229,6 +249,11 @@ node --test tests/card-scene.test.mjs
 against Aurelia's real bus, and Consilium's cards on Aurelia's real HUD drawn without a display
 (shown, updated in place, answered by clicks in the HUD's windows, closed).
 
+With Playwright and Chromium installed, `node scripts/check-card-hud-ui.mjs` checks focus
+in both directions and captures a real Mermaid diagram using an in-memory Aurelia link.
+It checks that the PNG decodes, newer versions wait for a click and closing a window
+clears its status.
+
 ## Limits
 
 - **Port 8765 only.** The app's content policy allows that one local address. If Aurelia is
@@ -252,8 +277,10 @@ against Aurelia's real bus, and Consilium's cards on Aurelia's real HUD drawn wi
   the HUD is delivered to the card's conversation whichever one is open.
 - **`card.` names.** An AI-written scene called `card.` and a card's id, in the same
   conversation, would share that card's storyline.
-- **The pointer is not passed for a card.** Resting on a row of a card on the HUD lights
-  nothing in the chat, and the other way round.
+- **Card focus covers polls, forms, diffs and approvals.** Other card types, dashboard cells
+  and separate dock views do not follow the pointer. A highlight clears when the card is
+  replaced, closed on the HUD or disconnected. Scene v1 focus messages have no version.
+  A delayed pointer can still light a key reused in a newer version.
 
 ## Not yet verified
 

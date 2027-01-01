@@ -356,16 +356,21 @@ pub struct Row {
     /// Its model is another one than when it was asked.
     changed: bool,
     profile: Option<Profile>,
+    skills: Option<crate::skill_vault::Selection>,
+    skill_error: Option<String>,
 }
 
 fn rows(engine: &Engine) -> Vec<Row> {
     let all = saved(&engine.data);
+    let skills = crate::skill_vault::selections(&engine.data);
     let asking = ASKING.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
     engine.config.regular().members.iter().filter_map(|id| agents::by_id(id)).map(|agent| {
         let profile = all.profiles.get(agent.id).cloned();
         Row {
             id: agent.id.into(), name: agent.name.into(), local: agents::is_local(agent), waiting: all.waiting.iter().any(|id| id == agent.id), asking: asking.contains(agent.id),
             hindered: hindered(engine, agent), changed: profile.as_ref().is_some_and(|profile| profile.model != engine.config.model(agent.id).unwrap_or_default()), profile,
+            skills: skills.as_ref().ok().and_then(|choices| choices.get(agent.id)).cloned(),
+            skill_error: skills.as_ref().err().cloned(),
         }
     }).collect()
 }
@@ -383,17 +388,24 @@ pub async fn ai_onboarding_start(state: tauri::State<'_, crate::AppState>, agent
     onboard(&engine, &agent).await
 }
 
-/// `briefing` on or off, `skip` one that waits, or `forget` what was found.
+/// Skill choices live separately so repeating or forgetting the handshake cannot widen them.
 #[tauri::command]
-pub async fn ai_onboarding_change(state: tauri::State<'_, crate::AppState>, agent: String, act: String, on: Option<bool>) -> Result<(), String> {
+pub async fn ai_onboarding_change(
+    state: tauri::State<'_, crate::AppState>, agent: String, act: String, on: Option<bool>,
+    skills: Option<crate::skill_vault::Selection>,
+) -> Result<(), String> {
     let engine = state.engine.clone();
     crate::ui_request::blocking(move || {
-        change(&engine.data, |all| match act.as_str() {
-            "briefing" => all.profiles.get_mut(&agent).map(|profile| profile.briefing = on.unwrap_or(true)).ok_or("It was not asked yet."),
-            "skip" => { all.waiting.retain(|id| *id != agent); Ok(()) }
-            "forget" => { all.profiles.remove(&agent); Ok(()) }
-            _ => Err("That cannot be done."),
-        })??;
+        match act.as_str() {
+            "skills" => crate::skill_vault::choose(&engine, &agent, Some(skills.ok_or("Choose the skills to save.")?))?,
+            "reset-skills" => crate::skill_vault::choose(&engine, &agent, None)?,
+            _ => change(&engine.data, |all| match act.as_str() {
+                "briefing" => all.profiles.get_mut(&agent).map(|profile| profile.briefing = on.unwrap_or(true)).ok_or("It was not asked yet."),
+                "skip" => { all.waiting.retain(|id| *id != agent); Ok(()) }
+                "forget" => { all.profiles.remove(&agent); Ok(()) }
+                _ => Err("That cannot be done."),
+            })??,
+        }
         engine.ui.signal(CHANGED, &json!({ "id": agent }));
         Ok(())
     }).await

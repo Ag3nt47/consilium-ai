@@ -162,3 +162,18 @@ async fn an_answer_the_person_ended_ends_the_whole_run() {
     assert_eq!((why.as_str(), mind.0.into_inner().unwrap()), ("stopped", vec!["claude".to_owned()]));
     assert!(stop.is_cancelled());
 }
+
+#[test]
+fn watched_repairs_must_pass_every_approved_check_without_baseline_exemptions() {
+    let passed = |ran: &[&str]| Ok(Verdict::Passed {
+        ran: ran.iter().map(|s| s.to_string()).collect(),
+        skipped: vec![],
+        took: std::time::Duration::ZERO,
+    });
+    let checks = vec!["types".into(), "tests".into()];
+    assert!(check_all_result(passed(&["types", "tests"]), &checks).is_ok());
+    assert!(check_all_result(passed(&["types"]), &checks).is_err());
+    assert!(check_all_result(passed(&["types", "tests"]), &[]).is_err());
+    assert!(check_all_result(Ok(Verdict::Nothing), &checks).is_err());
+    assert!(check_all_result(passed(&["types"]), &["types".into(), "types".into()]).is_err());
+}

@@ -133,14 +133,33 @@ const PATCH: usize = 600_000;
 /// What a job changed, as a patch: from its branch once it is delivered, and until then from its
 /// copy with what is not committed. Whether some was left out goes with it.
 pub fn patch(project: &Path, copy: Option<&Path>, job: &str, base: &str) -> Result<(String, bool), String> {
+    patch_at(project, copy, job, base, None)
+}
+
+/// For a finished job, compare the delivered tip with the saved commit. Use the object ID
+/// returned by Git for both diff and merge so a later branch move cannot substitute other work.
+fn checked_tip(repo: &Path, branch: &str, commit: &str) -> Result<String, String> {
+    let tip = git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])?;
+    if tip != commit {
+        return Err(format!("{branch} has changed since the job finished. Check the branch in Git before merging."));
+    }
+    Ok(tip)
+}
+
+pub fn patch_at(project: &Path, copy: Option<&Path>, job: &str, base: &str, expected: Option<&str>) -> Result<(String, bool), String> {
     let plain = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--unified=3"];
     let branch = branch(job);
     let repo = repo_of(project)?;
-    let delivered = git(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
-    let text = match copy.filter(|copy| !delivered && copy.join(".git").exists()) {
-        Some(copy) => git(copy, &[&plain[..], &[base]].concat())?,
-        None if delivered => git(&repo, &[&plain[..], &[base, &branch]].concat())?,
-        None => return Err("This job's work is no longer kept.".into()),
+    let delivered = match expected {
+        Some(commit) => Some(checked_tip(&repo, &branch, commit)?),
+        None => git(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).ok(),
+    };
+    let text = if let Some(tip) = delivered {
+        git(&repo, &[&plain[..], &[base, tip.as_str()]].concat())?
+    } else if let Some(copy) = copy.filter(|copy| copy.join(".git").exists()) {
+        git(copy, &[&plain[..], &[base]].concat())?
+    } else {
+        return Err("This job's work is no longer kept.".into());
     };
     if text.len() <= PATCH {
         return Ok((text, false));
@@ -170,6 +189,10 @@ pub fn merge(project: &Path, job: &str, title: &str, only_onto: Option<&str>) ->
 
 /// `merge` with the whole message of the merge.
 pub fn merge_as(project: &Path, job: &str, message: &str, only_onto: Option<&str>) -> Result<(), String> {
+    merge_at(project, job, message, only_onto, None)
+}
+
+pub fn merge_at(project: &Path, job: &str, message: &str, only_onto: Option<&str>, expected: Option<&str>) -> Result<(), String> {
     let repo = repo_of(project)?;
     if git(&repo, &["symbolic-ref", "--quiet", "HEAD"]).is_err() {
         return Err("The project has no branch checked out.".into());
@@ -181,7 +204,8 @@ pub fn merge_as(project: &Path, job: &str, message: &str, only_onto: Option<&str
         return Err("The project has changes that are not committed. Commit them first.".into());
     }
     let branch = branch(job);
-    git(&repo, &["merge", "--quiet", "--no-ff", "--no-gpg-sign", "-m", message, &branch]).map(|_| ()).map_err(|why| {
+    let tip = expected.map(|commit| checked_tip(&repo, &branch, commit)).transpose()?;
+    git(&repo, &["merge", "--quiet", "--no-ff", "--no-gpg-sign", "-m", message, tip.as_deref().unwrap_or(&branch)]).map(|_| ()).map_err(|why| {
         let _ = git(&repo, &["merge", "--abort"]);
         format!("{branch} could not be merged, and nothing was changed. {why}")
     })
@@ -190,6 +214,12 @@ pub fn merge_as(project: &Path, job: &str, message: &str, only_onto: Option<&str
 /// Whether the person already has the job's work, however they merged it.
 pub fn merged(project: &Path, job: &str) -> bool {
     repo_of(project).is_ok_and(|repo| git(&repo, &["merge-base", "--is-ancestor", &branch(job), "HEAD"]).is_ok())
+}
+
+/// A finished job's branch can be moved or deleted. Only the saved object ID proves inclusion.
+pub fn merged_commit(project: &Path, commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && repo_of(project).is_ok_and(|repo| git(&repo, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok())
 }
 
 /// Removes the copy, and with `branch_too` the job's branch in the project.
