@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { promptKey } from "./quick-prompt.mjs";
+import { promptKey, quickPromptOffer } from "./quick-prompt.mjs";
 import "./quick-prompt.css";
 
 export function QuickPrompt() {
   const editor = useRef<HTMLTextAreaElement>(null);
   const submitting = useRef(false);
+  const offer = useRef<ReturnType<typeof quickPromptOffer> | null>(null);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -22,7 +23,8 @@ export function QuickPrompt() {
     setBusy(true);
     setError("");
     try {
-      await invoke("finish_quick_prompt", { text: action === "add" ? text : null });
+      const pending = action === "add" ? (offer.current = quickPromptOffer(offer.current, text)) : null;
+      await invoke("finish_quick_prompt", { text: pending?.text ?? null, id: pending?.id ?? null });
     } catch (reason) {
       setError(String(reason));
       submitting.current = false;
@@ -42,7 +44,7 @@ export function QuickPrompt() {
       <label htmlFor="quick-note">Add to the current draft</label>
       <textarea id="quick-note" ref={editor} autoFocus spellCheck={false} readOnly={busy}
         placeholder="Write a message to review in Consilium…" aria-describedby="quick-help"
-        value={text} onChange={(event) => setText(event.target.value)} />
+        value={text} onChange={(event) => { offer.current = null; setText(event.target.value); }} />
       <p id="quick-help">Enter adds without sending · Shift+Enter for a new line · Esc cancels</p>
       {error && <p role="alert">{error}</p>}
       <footer>

@@ -61,19 +61,28 @@ test("a saved runner inventory checks available memory and device names", (t) =>
   assert.equal(tooLarge.status, 1, tooLarge.stderr);
   assert.match(tooLarge.stderr, /Vulkan0 has 6000 MiB free.*need 6144 MiB/);
   assert.equal(tooLarge.stdout, "");
+  for (const free of [8193, "9".repeat(320)]) {
+    save(free);
+    const impossible = run();
+    assert.equal(impossible.status, 1, impossible.stdout);
+    assert.match(impossible.stderr, /memory reading/);
+    assert.equal(impossible.stdout, "");
+  }
 });
 
-test("RPC tunnel arguments preserve the saved registration order and the selected device order", (t) => {
+function rpcFixture(t) {
   const folder = mkdtempSync(join(tmpdir(), "consilium-rpc-inventory-"));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   const inventory = join(folder, "devices.txt");
-  writeFileSync(inventory, [
+  const rows = [
     "Available devices:",
     "  CUDA0: NVIDIA GPU (8192 MiB, 6400 MiB free)",
     "  RPC0: 127.0.0.1:50052 (4096 MiB, 3000 MiB free)",
     "  RPC1: 127.0.0.1:50052 (4096 MiB, 3000 MiB free)",
     "  RPC2: 127.0.0.1:50053 (6144 MiB, 4000 MiB free)",
-  ].join("\r\n"));
+  ];
+  const save = (lines) => writeFileSync(inventory, lines.join("\r\n"));
+  save(rows);
   const input = JSON.stringify({ models: [{ name: "Distributed model", weights: 10, allocation: [
     { name: "This computer", allocated: 6 }, { name: "Mac", allocated: 2 }, { name: "Linux", allocated: 2 },
   ] }] });
@@ -85,6 +94,11 @@ test("RPC tunnel arguments preserve the saved registration order and the selecte
       ...bindings.flatMap((value) => ["--device", value]),
     ], { input, encoding: "utf8" });
   const tunnels = ["Mac=127.0.0.1:50052", "Linux=127.0.0.1:50053"];
+  return { rows, save, run, tunnels };
+}
+
+test("RPC tunnel arguments preserve the saved registration order and the selected device order", (t) => {
+  const { run, tunnels } = rpcFixture(t);
   const valid = run(tunnels);
   assert.equal(valid.status, 0, valid.stderr);
   assert.deepEqual(JSON.parse(valid.stdout), [
@@ -103,5 +117,24 @@ test("RPC tunnel arguments preserve the saved registration order and the selecte
     assert.equal(result.status, 1);
     assert.match(result.stderr, message);
     assert.equal(result.stdout, "");
+  }
+});
+
+test("RPC tunnel planning refuses incomplete or mixed device registrations before emitting arguments", (t) => {
+  const { rows, save, run, tunnels } = rpcFixture(t);
+  const [header, local, first, second, third] = rows;
+  for (const lines of [
+    [header, local, header, first, second, third],
+    [header, local, second, third],
+    [header, local, second, first, third],
+    [...rows, first.replace("RPC0", "RPC3")],
+    [...rows, "  RPC3: 127.0.0.1:50054 (truncated"],
+    [...rows, "  RPC[127.0.0.1:50054]: GPU (4096 MiB, 3000 MiB free)"],
+  ]) {
+    save(lines);
+    const refused = run(tunnels);
+    assert.equal(refused.status, 1, refused.stdout);
+    assert.match(refused.stderr, /inventory/i);
+    assert.equal(refused.stdout, "");
   }
 });

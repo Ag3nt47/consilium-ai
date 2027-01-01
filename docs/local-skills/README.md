@@ -116,7 +116,7 @@ Where to look things up and how to fetch a page as text from a command box when 
 
 Keywords · docs, documentation, website, link, url, look up, reference, api, internet, online, download, how do i, example, syntax, cheat sheet, package, version, library
 
-SHA-256 · `bfa364f83a2a397a7e3faa2ad8962752fa2009c6cdead6775441ddc38ba1325b`
+SHA-256 · `628c874dab3e5685abe8a47ee2ea476a35ed7e6036d6002d8c4564127ffbcec8`
 
 ### [Working a task from start to finish](./kit-work-loop.md)
 

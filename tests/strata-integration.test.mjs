@@ -47,11 +47,13 @@ test("late Strata scans cannot overwrite a newer provider or manual model edit",
   const form = await read("src/customai.tsx");
   assert.match(form, /const strataScan = useRef\(0\)/);
   assert.match(form, /const scan = \+\+strataScan\.current/);
-  assert.match(form, /if \(scan !== strataScan\.current\) return/);
+  assert.match(form, /if \(!scanIsCurrent\(scan, strataScan\.current\)\) return/);
   const change = form.slice(form.indexOf("function changeService("), form.indexOf("function pick("));
-  assert.match(change, /invalidateStrataScan\(\);[\s\S]*setUrl\(address\)/);
-  assert.match(change, /if \(address !== url \|\| isLocal !== local\) setKey\(""\)/);
+  assert.match(change, /invalidateOllamaScan\(\);[\s\S]*invalidateStrataScan\(\);[\s\S]*setUrl\(next\.url\)/);
+  assert.match(change, /if \(next\.changed\) \{\s*setKey\(""\);\s*setOllamaModels\(\[\]\);\s*setStrataModels\(\[\]\);/);
   assert.match(form, /changeService\(e\.target\.value, local\)/);
-  assert.match(form, /changeService\(p\.url, p\.local\)/);
+  assert.match(form, /changeService\(p\.url, p\.local, i\)/);
   assert.match(form, /invalidateStrataScan\(\);\s*setModel\(e\.target\.value\)/);
+  assert.match(form, /const scan = \+\+ollamaScan\.current/);
+  assert.match(form, /if \(!scanIsCurrent\(scan, ollamaScan\.current\)\) return/);
 });

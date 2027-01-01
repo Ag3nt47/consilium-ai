@@ -34,9 +34,29 @@ test("the text says how much is indexed while the index is unfinished or full", 
   assert.match(coverageNote(status({ indexed: 900, left_out: 840 })), /900 of 1,840 messages are indexed so far.*oldest 840 messages/);
 });
 
+test("a ready index can still miss text in a message counted as indexed", () => {
+  // Same counts as the scripted server in a_text_the_model_will_not_take_is_shortened_or_left_out_once.
+  const ready = status({ indexed: 3, total: 3, skipped: 1 });
+  const warning = "The model skipped text in 1 message. Search by meaning may miss matches.";
+  assert.equal(coverageNote(ready), warning);
+  assert.equal(progressText(ready), `Ready: 3 of 3 messages indexed, 2.0 MB on disk. ${warning}`);
+});
+
+test("Settings and results distinguish skipped text from pending and oldest messages", () => {
+  const partial = status({ phase: "indexing", total: 10, indexed: 5, skipped: 2, left_out: 3 });
+  const limits = "The index is as large as it may get: the oldest 3 messages are not in it. The model skipped text in 2 messages. Search by meaning may miss matches.";
+  assert.equal(coverageNote(partial), `5 of 10 messages are indexed so far, so this list may miss some. ${limits}`);
+  for (const phase of ["indexing", "waiting", "paused", "problem"]) {
+    const text = progressText({ ...partial, phase, note: "busy" });
+    assert.ok(text.endsWith(limits), text);
+    assert.equal(text.match(/5 of 10/g)?.length, 1);
+  }
+  assert.equal(progressText({ ...partial, phase: "off", on: false }), "Off.");
+  assert.doesNotMatch(progressText({ ...partial, phase: "no_model", model: "" }), /skipped|oldest/);
+});
+
 test("each state of the indexing has its own plain words", () => {
   assert.equal(progressText(status()), "Ready: 1,840 of 1,840 messages indexed, 2.0 MB on disk.");
-  assert.match(progressText(status({ skipped: 1 })), /The model would not take part of 1 message\.$/);
   assert.match(progressText(status({ phase: "no_model", model: "" })), /nothing is indexed and nothing is sent/);
   assert.equal(progressText(status({ phase: "waiting", indexed: 5, note: "a local AI to finish answering" })), "5 of 1,840 messages indexed. Waiting for a local AI to finish answering.");
   assert.match(progressText(status({ phase: "problem", note: "Nothing answered." })), /will try again by itself: Nothing answered\.$/);

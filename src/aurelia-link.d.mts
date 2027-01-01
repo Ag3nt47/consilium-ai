@@ -1,5 +1,6 @@
 export interface SceneLinkStatus { state: "absent" | "connecting" | "ready" | "refused"; hud: boolean; reason: string }
 export interface SceneSocket {
+  readonly readyState?: number;
   onopen: (() => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
   onclose: (() => void) | null;

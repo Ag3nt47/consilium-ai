@@ -110,11 +110,16 @@ struct Note {
     text: String,
 }
 
+fn valid_offer_id(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+}
+
 #[tauri::command]
 pub async fn finish_quick_prompt(
     window: Webview,
     state: State<'_, QuickPrompt>,
     text: Option<String>,
+    id: Option<String>,
 ) -> Result<(), String> {
     if window.label() != PROMPT || !window.url().is_ok_and(|url| local_page(&url)) {
         return Err("Only the floating prompt can offer a draft.".into());
@@ -123,9 +128,11 @@ pub async fn finish_quick_prompt(
         if text.trim().is_empty() {
             return Err("Type a message first.".into());
         }
-        let id = uuid::Uuid::new_v4().to_string();
-        let (tx, rx) = oneshot::channel();
-        *state.receipt.lock().unwrap() = Some((id.clone(), tx));
+        // The editor reuses this identifier after an uncertain delivery, but creates
+        // a fresh one for a different note. Never deduplicate by the note's text.
+        let id = id.filter(|id| valid_offer_id(id))
+            .ok_or("The prompt is missing a valid offer identifier. Try opening it again.")?;
+        let rx = state.reserve(&id)?;
         let sent = window
             .emit_to(
                 MAIN,
@@ -151,6 +158,16 @@ pub async fn finish_quick_prompt(
 }
 
 impl QuickPrompt {
+    fn reserve(&self, id: &str) -> Result<oneshot::Receiver<()>, String> {
+        let mut receipt = self.receipt.lock().unwrap();
+        if receipt.is_some() {
+            return Err("Another draft is awaiting confirmation. Try again shortly.".into());
+        }
+        let (tx, rx) = oneshot::channel();
+        *receipt = Some((id.into(), tx));
+        Ok(rx)
+    }
+
     fn take(&self, id: &str) -> Option<oneshot::Sender<()>> {
         self.receipt
             .lock()
@@ -197,14 +214,24 @@ mod tests {
     }
 
     #[test]
+    fn an_offer_uses_one_canonical_uuid() {
+        let id = "12a45678-1234-4123-8123-123456789abc";
+        assert!(valid_offer_id(id));
+        assert!(!valid_offer_id(&id.to_uppercase()));
+        assert!(!valid_offer_id(&id.replace('-', "")));
+        assert!(!valid_offer_id("not-an-id"));
+    }
+
+    #[test]
     fn a_stale_receipt_cannot_close_a_new_prompt() {
         let state = QuickPrompt::default();
         assert!(!state.floating.load(Ordering::Relaxed));
-        let (tx, mut rx) = oneshot::channel();
-        *state.receipt.lock().unwrap() = Some(("current".into(), tx));
+        let mut rx = state.reserve("current").unwrap();
+        assert!(state.reserve("second").is_err());
         assert!(state.take("previous").is_none());
         state.take("current").unwrap().send(()).unwrap();
         assert_eq!(rx.try_recv(), Ok(()));
         assert!(state.take("current").is_none());
+        assert!(state.reserve("second").is_ok());
     }
 }

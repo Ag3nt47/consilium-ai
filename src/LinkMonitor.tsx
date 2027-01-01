@@ -41,7 +41,8 @@ export function LanActivity({ status }: { status: LinkStatus }) {
         <button type="button" className="btn small ghost" disabled={!history.length}
           onClick={() => { setHistory([]); setNode(""); }}>Clear all changes</button>
       </div>
-      <p className="muted">Up to 100 changes seen in this panel. Checked every five seconds. Newest first.</p>
+      <p className="muted">The latest 100 changes appear newest first. Checks run every five seconds and may miss brief outages.
+        Reconnection times measure the gap between the first offline check and the next online check.</p>
       {!visible.length ? <p>No changes observed.</p> : (
         <ol className="link-history" aria-label="LAN changes">
           {visible.map((entry, index) => (

@@ -24,6 +24,8 @@ Two linked computers that took the same entry of a list notice it, and the one t
 
 Lock files, minified files and whatever Git marks as `linguist-generated` are named in the Git status the AIs get, but their contents are not. A project adds its own in `.consilium/ignore`, one pattern a line, like `.gitignore`. `!Cargo.lock` takes a usual one back in.
 
+In `.gitattributes`, both `linguist-generated` and `linguist-generated=true` exclude files from patch excerpts, Git project indexing, dependency maps and automatic CLI preflight. These files do not count toward the 16-source limit. Use `linguist-generated=false` to override a broader generated pattern or pass a file name to preflight to check it directly.
+
 ## Syntax of more languages
 
 The check of changed files also asks `bash -n`, `gofmt`, `php -l` and `ruby -c`, for files of those kinds, when the program is installed. None of them runs the file. On macOS a script with newer syntax than its bash 3.2 knows is not asked about, and on Windows the bash that only starts Linux is not used.

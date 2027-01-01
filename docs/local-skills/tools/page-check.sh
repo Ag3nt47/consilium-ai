@@ -9,6 +9,12 @@ if [ -z "$target" ]; then
 fi
 own='^https?://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/[^@\\]*)?$'
 if [[ "$target" =~ $own ]]; then
+  # Keep this in parity with the PowerShell tool: reject control characters and
+  # quoted text before handing the address to the browser URL parser.
+  if [[ "$target" == *'"'* || "$target" == *$'\r'* || "$target" == *$'\n'* ]]; then
+    echo "Invalid page address."
+    exit 2
+  fi
   url=$target
 elif [[ "$target" == *://* ]]; then
   echo "page-check opens this project's own pages only: a file here, or an address that starts with http://localhost"

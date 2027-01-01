@@ -81,3 +81,10 @@ Code: `library.rs`, `library_files.rs`, `meaning_files.rs`, `peer_library.rs`, `
 Turn on **Search project files and notes**, select a local folder and choose **Prepare local index**. Wait for the file and passage counts before asking a question about a large project. The scan uses the usual file limits and exclusions. It builds the local word index without contacting an embedding provider or linked computer. It leaves all AI access and sharing choices unchanged.
 
 Concurrent replies share a background scan of the same folder. A reply still has a short time budget and can omit passages when the index is cold, the folder changed or another folder is being read. Preparing the word index does not build semantic vectors.
+
+## Installed project search
+
+The [Linux desktop trial](INSTALLED_MODEL_TRIAL.md) used BGE small English v1.5
+and a four-file project. The same query returned no word matches before vector
+indexing and ranked the intended line first after it. A separate Qwen request
+contained a case code from the related file, without pasting a search result.

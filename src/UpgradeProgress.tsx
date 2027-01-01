@@ -10,6 +10,17 @@ const followUps = parseUpgradeFollowUps(ledger);
 const reviews = parseUpgradeReviews(ledger);
 const reviewTotals = upgradeTotals(reviews);
 const openFollowUps = followUps.filter((row) => row.status !== "Verified" && row.status !== "Excluded");
+const followUpDocument = {
+  number: "follow-ups",
+  title: "Follow-up tasks",
+  done: followUps.length - openFollowUps.length,
+  total: followUps.length,
+  active: openFollowUps.filter((row) => row.status === "Partly verified" || row.status === "In progress").length,
+  excluded: 0,
+  remaining: openFollowUps,
+  percentage: followUps.length ? Math.round(100 * (followUps.length - openFollowUps.length) / followUps.length) : 100,
+  activePercentage: followUps.length ? Math.round(100 * openFollowUps.filter((row) => row.status === "Partly verified" || row.status === "In progress").length / followUps.length) : 0,
+};
 const totals = upgradeTotals(documents);
 
 export default function UpgradeProgress({ conversation }: { conversation: string | null }) {
@@ -44,17 +55,10 @@ export default function UpgradeProgress({ conversation }: { conversation: string
         ))}
       </details>
       {followUps.length > 0 && (
-        <details className="small upgrade-plan">
-          <summary>Follow-up tasks ({followUps.length})</summary>
-          <div className="upgrade-plan-document">
-            <p className="muted">{openFollowUps.length} remaining. These tasks are tracked separately from the documents above.</p>
-            <ul>
-              {followUps.map(({ title, status }, index) => (
-                <li key={index}><h4>{title} · {status}</h4></li>
-              ))}
-            </ul>
-          </div>
-        </details>
+        <div className="upgrade-plan">
+          <p className="muted">{openFollowUps.length} remaining. These tasks are tracked separately from the documents above.</p>
+          <UpgradeQueue doc={followUpDocument} conversation={conversation} />
+        </div>
       )}
       {reviews.length > 0 && (
         <details className="small upgrade-plan">

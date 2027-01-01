@@ -54,7 +54,9 @@ export function MentorPanel({ ctx, onClose }: PanelProps) {
 }
 
 function Report({ one, nameOf, attempt }: { one: Case; nameOf: (id: string) => string; attempt: (what: () => Promise<unknown>) => Promise<void> }) {
-  const [lesson, setLesson] = useState(one.answer.slice(0, MOST));
+  // The answer can arrive after the report mounts. An empty edit still belongs to the reviewer.
+  const [draft, setDraft] = useState<string>();
+  const lesson = draft ?? one.answer.slice(0, MOST);
   const waits = one.stage === "answered";
   return (
     <li>
@@ -63,7 +65,7 @@ function Report({ one, nameOf, attempt }: { one: Case; nameOf: (id: string) => s
       {one.answer && <details open={waits}><summary>The answer</summary><pre className="measure-text">{one.answer}</pre></details>}
       {waits && (
         <>
-          <label className="measure-field"><span>What to remember, in at most {MOST} characters</span><textarea maxLength={MOST} value={lesson} onChange={(event) => setLesson(event.target.value)} /></label>
+          <label className="measure-field"><span>What to remember, in at most {MOST} characters</span><textarea maxLength={MOST} value={lesson} onChange={(event) => setDraft(event.target.value)} /></label>
           <div className="kit-row">
             <button type="button" className="btn" onClick={() => void attempt(() => settle({ id: one.id, action: "pass", text: null }))}>Give the answer to {nameOf(one.agent)}</button>
             <button type="button" className="btn" disabled={!lesson.trim()} onClick={() => void attempt(() => settle({ id: one.id, action: "keep", text: lesson }))}>Keep as a lesson</button>

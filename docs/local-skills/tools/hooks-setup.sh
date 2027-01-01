@@ -22,7 +22,7 @@ if [ -f "$hook" ] && ! grep -q "$mark" "$hook"; then
   echo "This project already has a pre-commit hook that Consilium did not write, so nothing was changed:"
   echo "  $hook"
   echo "To add the check for silenced checks to it, put this line in that file:"
-  echo "  bash \"$tools/cheat-check.sh\" || exit 1"
+  echo "  bash \"$tools/cheat-check.sh\" --staged || exit 1"
   exit 1
 fi
 mkdir -p "$(dirname "$hook")"
@@ -42,14 +42,13 @@ fi
 if command -v gitleaks >/dev/null 2>&1; then
   gitleaks protect --staged --no-banner --redact || exit 1
 fi
-if [ -f "$tools/cheat-check.sh" ]; then
-  bash "$tools/cheat-check.sh"
-  if [ $? -eq 1 ]; then
-    echo "Commit stopped: fix what cheat-check lists above, then commit again."
-    exit 1
-  fi
-fi
-exit 0
+bash "$tools/cheat-check.sh" --staged
+case $? in
+  0) exit 0 ;;
+  1) echo "Commit stopped: fix what cheat-check lists above, then commit again." ;;
+  *) echo "Commit stopped: cheat-check could not check the staged change." ;;
+esac
+exit 1
 HOOK
 } > "$hook"
 chmod +x "$hook"

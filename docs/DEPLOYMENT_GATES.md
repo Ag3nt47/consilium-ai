@@ -10,6 +10,21 @@ node scripts/deployment-gates.mjs --stage 4    ends with an error while stage 4 
 
 The default command checks test declarations and reads saved measurements. Add `--run` to run each named Node test. The exact test in the listed file and every reported child case must pass. Skips, TODOs and a filter that matches nothing fail the check. A test failure gives `--run` a nonzero exit code. Use `--stage 4` to require the entire stage to be open, including its prerequisites.
 
+## Node evidence for Document 1, Phase 27
+
+Install the development dependencies with `npm ci` before checking the gates.
+The source outline parser looks for one direct, top-level `test("name", callback)`
+call per listed name. Use an inline function or a named callback. An optional
+options object must list its properties directly. Omit `skip` and `todo` or
+set them to `false`.
+
+Comments, quoted examples, nested calls and empty inline blocks cannot supply
+evidence. A duplicate declaration or a syntax error closes the gate. Use
+`--run` to check registration and execution. It matches the file, line and
+test name reported by Node to the declaration in the source.
+
+## Saved generation rates
+
 The split-model gate checks the **Generation tok/s** means for the two placements named in
 the manifest. The **Generation vs direct** column must mark the named baseline with
 `baseline`. For every other row, report `(mean / baseline mean − 1) × 100` to one

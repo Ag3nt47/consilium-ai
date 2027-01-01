@@ -34,7 +34,7 @@ function buildJob(job) {
 
 // The Apple check is inside the build. Intel runs after all three builds, so
 // counting that job as a fourth build would distort both platform and cache data.
-function installerChecks(jobs, last, whole) {
+function installerChecks(jobs, ready) {
   const mac = jobs.find((job) => /^build/.test(job.name) && platform(job) === "macOS");
   const intel = jobs.find((job) => job.name === "verify-intel");
   const stepTime = (job, target) => {
@@ -44,9 +44,6 @@ function installerChecks(jobs, last, whole) {
   };
   const appleCheck = stepTime(mac, "Apple silicon");
   if (!intel && appleCheck === null) return null;
-  const ready = whole && last && ["macOS", "Windows", "Linux"].every((name) =>
-    jobs.some((job) => /^build/.test(job.name) && platform(job) === name && at(job.ended) !== null))
-    ? last.ended : null;
   const began = at(intel?.began), ended = at(intel?.ended);
   const wait = between(ready, began), job = between(began, ended);
   return {
@@ -60,21 +57,24 @@ export function releaseRun(run, releases = []) {
   const jobs = (run.jobs ?? []).filter((job) => job.result === "success");
   const prepare = jobs.find((job) => job.name === "prepare"), publish = jobs.find((job) => job.name === "publish");
   const builds = jobs.filter((job) => /^build/.test(job.name)).map(buildJob).filter((job) => job.platform);
-  const last = builds.reduce((late, job) => (job.ended !== null && (!late || job.ended > late.ended) ? job : late), null);
-  const others = builds.filter((job) => job !== last && job.ended !== null);
-  const second = others.reduce((late, job) => Math.max(late, job.ended), 0);
   // A preview can share a commit with a subsequent publication.
   const release = publish && run.sha ? releases.find((one) => one.sha === run.sha) : null;
   // A second attempt keeps the jobs that passed, so the time from its beginning says nothing.
   const whole = (run.attempt ?? 1) === 1;
+  // Keep individual measurements, but only compare a complete three-platform build.
+  const platforms = ["macOS", "Windows", "Linux"];
+  const complete = whole && builds.length === platforms.length && platforms.every((name) =>
+    builds.some((job) => job.platform === name && job.took !== null));
+  const [last, second] = complete ? [...builds].sort((a, b) => b.ended - a.ended) : [];
+  const ready = last?.ended ?? null;
   return {
-    checks: installerChecks(jobs, last, whole),
+    checks: installerChecks(jobs, ready),
     id: run.id, version: release?.version ?? null, attempt: run.attempt ?? 1, published: at(release?.published) ?? at(publish?.ended),
     // Before the first job: the release before it was still being built.
     waited: whole ? between(at(run.created), at(prepare?.began)) : null, builds,
-    build: whole ? between(at(prepare?.ended), last?.ended ?? null) : null,
+    build: between(at(prepare?.ended), ready),
     total: whole ? between(at(run.created), at(publish?.ended)) : null,
-    slowest: last?.platform ?? null, heldUp: whole && last && others.length ? between(second, last.ended) : null,
+    slowest: last?.platform ?? null, heldUp: between(second?.ended ?? null, ready),
   };
 }
 

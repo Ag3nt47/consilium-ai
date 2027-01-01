@@ -12,7 +12,7 @@
 
 use crate::store::Event;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub const FILE: &str = "inventory.txt";
 const SEED: &str = "apples 4\npears 3\nplums 5\ntotal 11\n";
@@ -123,8 +123,38 @@ pub fn begin(data: &Path, os: &str, conversation: &str, agent: &str, name: &str)
     Ok(Begun { folder: latest.folder, request })
 }
 
+fn safe_practice_folder(data: &Path, folder: &str) -> Option<PathBuf> {
+    let root = root(data);
+    let path = Path::new(folder);
+    let relative = path.strip_prefix(&root).ok()?;
+    // A run is always one direct child of this data directory. Reject absolute
+    // paths, traversal, nested folders and the practice root itself.
+    if relative.components().count() != 1
+        || !matches!(relative.components().next(), Some(Component::Normal(_)))
+    {
+        return None;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        // Keep the existing report behavior for a practice folder removed by
+        // cleanup; the lexical scope check still prevents an escape.
+        return Some(path.to_path_buf());
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    // The lexical check above is not enough if a run directory is replaced by
+    // a symlink after latest.json was written.
+    let real_root = std::fs::canonicalize(root).ok()?;
+    let real_path = std::fs::canonicalize(path).ok()?;
+    real_path.starts_with(real_root).then_some(path.to_path_buf())
+}
+
+/// The practice run that was started last. Ignore tampered or stale records
+/// that could make the report inspect a directory outside Consilium's data.
 pub fn latest(data: &Path) -> Option<Latest> {
-    serde_json::from_str(&std::fs::read_to_string(root(data).join(LATEST)).ok()?).ok()
+    let latest: Latest = serde_json::from_str(&std::fs::read_to_string(root(data).join(LATEST)).ok()?).ok()?;
+    safe_practice_folder(data, &latest.folder)?;
+    Some(latest)
 }
 
 /// How the practice file stands.
@@ -343,6 +373,27 @@ mod tests {
         assert_ne!(again.folder, begun.folder);
         assert_eq!(latest(&data).unwrap().conversation, "conv-2");
         assert!(begin(&data, os, "../..", "qwen", "Qwen").is_err());
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn latest_rejects_practice_records_outside_the_data_folder() {
+        let data = data();
+        let begun = begin(&data, "linux", "conv-1", "qwen", "Qwen").unwrap();
+        let latest_path = root(&data).join(LATEST);
+        let mut record = latest(&data).unwrap();
+
+        record.folder = data.join("outside").to_string_lossy().into_owned();
+        std::fs::write(&latest_path, serde_json::to_string(&record).unwrap()).unwrap();
+        assert!(latest(&data).is_none());
+
+        record.folder = Path::new(&begun.folder).join("nested").to_string_lossy().into_owned();
+        std::fs::write(&latest_path, serde_json::to_string(&record).unwrap()).unwrap();
+        assert!(latest(&data).is_none());
+
+        record.folder = begun.folder;
+        std::fs::write(&latest_path, serde_json::to_string(&record).unwrap()).unwrap();
+        assert!(latest(&data).is_some());
         let _ = std::fs::remove_dir_all(data);
     }
 

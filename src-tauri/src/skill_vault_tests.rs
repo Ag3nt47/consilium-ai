@@ -115,6 +115,20 @@ fn another_process_cannot_edit_during_a_vault_change() {
 }
 
 #[test]
+fn a_vault_change_unlocks_even_with_an_inherited_handle() {
+    let data = temp("vault-inherited");
+    let path = folder(&data.0).join("vault.lock");
+    let lock = vault_lock(&data.0).unwrap();
+    // Model a concurrent fork that has not reached exec yet.
+    let inherited = lock.duplicate();
+    let other = std::fs::File::options().read(true).write(true).open(path).unwrap();
+    assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    drop(lock);
+    other.try_lock().unwrap();
+    drop(inherited);
+}
+
+#[test]
 fn an_intervening_edit_invalidates_the_card_and_the_review() {
     let data = temp("vault-review");
     let data = &data.0;

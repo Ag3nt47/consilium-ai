@@ -95,6 +95,33 @@ fn run_git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
     }
 }
 
+struct InspectionLease {
+    file: std::fs::File,
+    creator_pid: u32,
+}
+
+impl InspectionLease {
+    fn acquire(root: &Path, key: &str) -> Result<Self, String> {
+        let file = std::fs::File::options().read(true).write(true).create(true).truncate(false)
+            .open(root.join(format!(".{key}.lock"))).map_err(|e| e.to_string())?;
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => "Could not lock this copy. Another fetch may still be running.".to_string(),
+            std::fs::TryLockError::Error(error) => format!("Could not lock this copy: {error}"),
+        })?;
+        Ok(Self { file, creator_pid: std::process::id() })
+    }
+}
+
+impl Drop for InspectionLease {
+    fn drop(&mut self) {
+        // A child may briefly inherit the descriptor. Only the process that acquired
+        // the lock may release it, even if another copy of the handle stays open.
+        if self.creator_pid == std::process::id() {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
 /// Build the inspection copy beside the current one. A failed network request must
 /// leave the last working copy available to /deconstruct, even on the first retry.
 fn refresh(root: &Path, key: &str, fetch: impl FnOnce(&Path) -> Result<(), String>) -> Result<PathBuf, String> {
@@ -102,9 +129,7 @@ fn refresh(root: &Path, key: &str, fetch: impl FnOnce(&Path) -> Result<(), Strin
     let dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     if !dir(root) { return Err("The repository cache must be a regular folder.".into()); }
-    let lease = fs::File::options().read(true).write(true).create(true).truncate(false)
-        .open(root.join(format!(".{key}.lock"))).map_err(|e| e.to_string())?;
-    lease.try_lock().map_err(|_| "Could not lock this copy. Another fetch may still be running.")?;
+    let _lease = InspectionLease::acquire(root, key)?;
     let dest = root.join(key);
     let existing = match fs::symlink_metadata(&dest) {
         Ok(m) if m.is_dir() && dir(&dest.join(".git")) => true,
@@ -308,6 +333,24 @@ fn risky_npm_scripts(path: &Path, rel: &str, risks: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retained_descriptor_cannot_extend_or_release_an_inspection_lease() {
+        let root = std::env::temp_dir().join(format!("inspection-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let key = "example__book";
+        let owner = InspectionLease::acquire(&root, key).unwrap();
+        let retained = owner.file.try_clone().unwrap();
+        assert!(InspectionLease::acquire(&root, key).is_err());
+        assert!(InspectionLease::acquire(&root, key).is_err(), "failed admission unlocked the owner");
+
+        drop(owner);
+        let next = InspectionLease::acquire(&root, key).expect("a retained descriptor blocked the retry");
+        drop(retained);
+        assert!(InspectionLease::acquire(&root, key).is_err(), "closing the old descriptor unlocked the retry");
+        drop(next);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_failed_or_concurrent_fetch_preserves_the_working_inspection_copy() {

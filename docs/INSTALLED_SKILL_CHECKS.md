@@ -22,6 +22,20 @@ runbook count, shell, direct checks and simulated dependencies. Record it alongs
 version, installer checksum and installation method. An unexpected result, missing dependency or
 timeout causes a nonzero exit. Each child process has a 30-second limit.
 
+On Windows, the checker turns off PowerShell module discovery only for `tool-check`
+after loading the argument parser. This keeps missing executable names from triggering
+a search through installed modules. The packaged script still probes the restricted
+PATH and must report a real Git version. The checker never copies a newer script into
+an installed release.
+
+The source version of `tool-check.ps1` uses Windows PowerShell 5.1 process arguments,
+drains both output pipes during execution and waits up to two seconds per program.
+After 20 seconds it marks remaining probes as unchecked. These changes to the bundled
+script take effect in a new build. On Windows, `node --test tests/windows-tool-check.test.mjs`
+checks Git, a slow executable and batch launchers under Windows PowerShell. An optional
+Unix run with `CONSILIUM_TEST_PWSH` set to an absolute PowerShell executable uses
+stand-ins and cannot verify Windows compatibility.
+
 ## What runs
 
 The checker from 0.6.23 expects the CommonJS TypeScript support introduced in 0.6.22. To check an earlier package, use the corresponding revision of the checker.

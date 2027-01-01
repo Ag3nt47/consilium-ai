@@ -163,3 +163,27 @@ test("launcher pathspec settings cannot turn generated files into task sources",
   }
   assert.equal(check("generated.css").status, 1, "the explicit file still gets checked");
 });
+
+test("explicit generated attributes keep tracked and new outputs out of the source limit", (t) => {
+  const { write, git, check } = taskFixture(t);
+  write(".gitattributes", "output-*.css linguist-generated=true\noutput-source.css linguist-generated=false\n");
+  write("output-tracked.css", ".base {}\n");
+  git("add", ".");
+  git("commit", "-qm", "Base");
+  const base = git("rev-parse", "HEAD");
+  write("output-tracked.css", ".incomplete {\n");
+  git("commit", "-qam", "Generated change");
+  for (let i = 0; i < 16; i++) write(`output-${i}.css`, ".incomplete {\n");
+  git("add", "output-0.css");
+  write("output-source.css", ".incomplete {\n");
+  const before = git("status", "--porcelain=v1");
+  for (const args of [["--changed"], ["--since", base]]) {
+    const result = check(...args);
+    assert.equal(result.status, 1, result.stderr || result.stdout);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.syntaxChecked, 1);
+    assert.deepEqual(report.syntaxErrors.map(({ path }) => path), ["output-source.css"]);
+  }
+  assert.equal(check("output-tracked.css").status, 1, "an explicit check still reads the generated source");
+  assert.equal(git("status", "--porcelain=v1"), before);
+});

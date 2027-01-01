@@ -71,7 +71,6 @@ export function MeaningSearchSettings({ on, onSaved, onError }: {
               {canAsk(status) && status.total > 0 && status.indexed + status.left_out < status.total && (
                 <progress max={status.total - status.left_out} value={status.indexed} aria-label="Messages indexed" />
               )}
-              {status.left_out > 0 && <p className="muted small">{coverageNote({ ...status, indexed: status.total - status.left_out })}</p>}
               <ModelChoice status={status} onChosen={setStatus} />
             </>
           )}
