@@ -32,20 +32,32 @@ export function canAsk(status) {
   return Boolean(status?.on && status.model);
 }
 
+// Skipped messages already count toward indexed. Other pieces of them can still match.
+function indexLimits(status) {
+  const parts = [];
+  if (status.left_out > 0) parts.push(`The index is as large as it may get: the oldest ${messages(status.left_out)} are not in it.`);
+  if (status.skipped > 0) parts.push(`The model skipped text in ${messages(status.skipped)}. Search by meaning may miss matches.`);
+  return parts.join(" ");
+}
+
 /** What the list may be missing, or "" when everything is in the index. */
 export function coverageNote(status) {
   // Just after a start there is an index to search before anyone has counted what it lacks.
   if (status?.phase === "reading" && status.total === 0) return "Consilium is still checking which messages are indexed, so this list may miss some.";
   if (!status || status.total === 0) return "";
-  const parts = [];
   const waiting = status.total - status.left_out - status.indexed;
-  if (waiting > 0) parts.push(`${count(status.indexed)} of ${messages(status.total)} are indexed so far, so this list may miss some.`);
-  if (status.left_out > 0) parts.push(`The index is as large as it may get: the oldest ${messages(status.left_out)} are not in it.`);
-  return parts.join(" ");
+  const progress = waiting > 0 ? `${count(status.indexed)} of ${messages(status.total)} are indexed so far, so this list may miss some.` : "";
+  return [progress, indexLimits(status)].filter(Boolean).join(" ");
 }
 
 /** One line for Settings on what the indexing is doing. */
 export function progressText(status) {
+  const phase = phaseText(status);
+  if (!canAsk(status)) return phase;
+  return [phase, indexLimits(status)].filter(Boolean).join(" ");
+}
+
+function phaseText(status) {
   const done = `${count(status.indexed)} of ${messages(status.total)} indexed`;
   switch (status.phase) {
     case "off": return "Off.";
@@ -55,10 +67,7 @@ export function progressText(status) {
     case "waiting": return `${done}. Waiting for ${status.note || "this computer to be free"}.`;
     case "paused": return `Paused until you continue or Consilium restarts. ${done}.`;
     case "problem": return `${done}. It stopped and will try again by itself: ${status.note}`;
-    default: {
-      const skipped = status.skipped > 0 ? ` The model would not take part of ${messages(status.skipped)}.` : "";
-      return `Ready: ${done}, ${sizeWords(status.bytes)} on disk.${skipped}`;
-    }
+    default: return `Ready: ${done}, ${sizeWords(status.bytes)} on disk.`;
   }
 }
 
