@@ -15,6 +15,11 @@ programs inside its own sandbox. Two jobs never work in one folder, or in a fold
 it, when one of them edits. An AI in a conversation can change the same folder at the same time, as
 several AIs there can already; the worker is told to read a file again before it changes it.
 
+Choose **It may edit files** and **Goes on by itself after Consilium restarts** for each new job.
+Both start off. Changing the worker, its permissions, the conversation or the project clears both
+choices and keeps the steps you wrote. If a start fails, you can retry with the same choices for
+the same worker and project.
+
 ## What survives
 
 Each job is one file in `workers/`. A step is written down before it runs and after it ends.
@@ -90,3 +95,13 @@ in Consilium still asks them to keep nothing.
 The tests use a made-up AI, and a script in the place of Codex for the session. No job was run with
 the real programs, because that spends someone's plan. So how much faster warm starts are is not
 known here; the panel shows it from real use.
+
+## Document 4 verification
+
+[Persistent workers and stall recovery](UPGRADE_STATUS.md#document-4-consilium-app-improvementsdocx)
+remains partly verified. Codex reproduced both choices carrying over to a different worker on
+`61d59c6`. After the change to `src/features/workers/WorkersPanel.tsx`, run
+`node scripts/check-worker-start-ui.mjs` with Playwright and Chromium to repeat the check.
+The Linux Chromium trial used simulated workers. It covered switching workers and projects,
+changed permissions, a refresh, a refused start and the options sent for two successive jobs.
+A restart in an installed app and cold and warm timings with real providers still need a trial.
