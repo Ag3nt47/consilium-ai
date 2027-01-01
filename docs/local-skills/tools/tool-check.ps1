@@ -33,7 +33,7 @@ function Get-ToolVersion([string]$Path, [string]$Flag) {
     }
     $process = Start-Process -FilePath $file -ArgumentList $arguments -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -WindowStyle Hidden -PassThru
     if (-not $process.WaitForExit($budget)) {
-      if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+      if ("Win32NT" -eq [Environment]::OSVersion.Platform) {
         & taskkill.exe /PID $process.Id /T /F 2>$null | Out-Null
       } else {
         try { $process.Kill() } catch { }
@@ -49,7 +49,7 @@ function Get-ToolVersion([string]$Path, [string]$Flag) {
     }
     return "<no version reported>"
   } catch {
-    return "<failed to read version>"
+    return "<failed to read version: $($_.Exception.Message)>"
   } finally {
     if ($process) { $process.Dispose() }
     Remove-Item -LiteralPath @($stdoutPath, $stderrPath) -Force -ErrorAction SilentlyContinue
