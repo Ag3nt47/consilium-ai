@@ -79,9 +79,7 @@ export function WorkersPanel({ ctx, onClose }: PanelProps) {
   const [title, setTitle] = useState("");
   const [chosen, setChosen] = useState("");
   const [steps, setSteps] = useState("");
-  const [edit, setEdit] = useState(false);
   const [stall, setStall] = useState("10");
-  const [again, setAgain] = useState(false);
   const [starting, setStarting] = useState(false);
   const [failed, setFailed] = useState("");
   // The time since the last sign of life goes on by itself.
@@ -94,7 +92,13 @@ export function WorkersPanel({ ctx, onClose }: PanelProps) {
   const nameOf = (id: string) => ctx.agents.find((agent) => agent.id === id)?.name ?? id;
   const worker = data?.workers.find((one) => one.id === chosen) ?? data?.workers.find((one) => one.may_read);
   const list = steps.split(/\n\s*\n/).map((step) => step.trim()).filter(Boolean);
-  const mayEdit = edit && Boolean(worker?.may_edit);
+  // A refresh can replace the selected worker or change its access without a select event.
+  // Reset both opt-ins before rendering that target, keeping the person's draft intact.
+  const target = JSON.stringify([ctx.conversation, ctx.workspace, worker?.id, worker?.may_read, worker?.may_edit, on]);
+  const defaults = { target, edit: false, again: false };
+  const [options, setOptions] = useState(defaults);
+  if (options.target !== target) setOptions(defaults);
+  const mayEdit = options.edit && Boolean(worker?.may_edit);
   const ready = on && Boolean(worker?.may_read) && Boolean(ctx.conversation) && list.length > 0 && list.length <= 20;
   const measured = useMemo(() => latencies(data?.jobs ?? []), [data]);
   const columns: Column<Latency>[] = [
@@ -108,8 +112,8 @@ export function WorkersPanel({ ctx, onClose }: PanelProps) {
     if (!worker || !ctx.conversation) return;
     setStarting(true); setFailed("");
     try {
-      await startJob({ job: { title, agent: worker.id, conversation: ctx.conversation, steps: list, edit: mayEdit, stall_minutes: Number(stall), after_restart: again } });
-      setTitle(""); setSteps("");
+      await startJob({ job: { title, agent: worker.id, conversation: ctx.conversation, steps: list, edit: mayEdit, stall_minutes: Number(stall), after_restart: options.again } });
+      setTitle(""); setSteps(""); setOptions(defaults);
       await refresh();
     } catch (reason) { setFailed(sentence(reason)); } finally { setStarting(false); }
   }
@@ -132,18 +136,18 @@ export function WorkersPanel({ ctx, onClose }: PanelProps) {
         {data?.jobs.map((job) => <JobCard key={job.id} job={job} name={nameOf(job.agent)} act={act} />)}
       </Section>
       <Section title="New job">
-        <form className="workers-form" onSubmit={(event) => { event.preventDefault(); if (ready) void begin(); }}>
-          <label className="workers-wide">Name<input type="text" maxLength={80} value={title} onChange={(event) => setTitle(event.target.value)} /></label>
-          <label className="workers-wide">Steps, with an empty line between two of them<textarea rows={5} value={steps} onChange={(event) => setSteps(event.target.value)} /></label>
+        <form className="workers-form" onSubmit={(event) => { event.preventDefault(); if (ready && !starting) void begin(); }}>
+          <label className="workers-wide">Name<input type="text" maxLength={80} disabled={starting} value={title} onChange={(event) => setTitle(event.target.value)} /></label>
+          <label className="workers-wide">Steps, with an empty line between two of them<textarea rows={5} disabled={starting} value={steps} onChange={(event) => setSteps(event.target.value)} /></label>
           <div className="workers-line">
-            <label>Done by <select value={worker?.id ?? ""} onChange={(event) => setChosen(event.target.value)}>
+            <label>Done by <select disabled={starting} value={worker?.id ?? ""} onChange={(event) => setChosen(event.target.value)}>
               {data?.workers.map((one) => <option key={one.id} value={one.id} disabled={!one.may_read}>{one.name}{one.may_read ? "" : " (may not read your project)"}</option>)}
             </select></label>
-            <label><input type="checkbox" checked={mayEdit} disabled={!worker?.may_edit} onChange={(event) => setEdit(event.target.checked)} /> It may edit files in the project folder</label>
+            <label><input type="checkbox" checked={mayEdit} disabled={starting || !worker?.may_edit} onChange={(event) => setOptions({ ...options, edit: event.target.checked })} /> It may edit files in the project folder</label>
           </div>
           <div className="workers-line">
-            <label>Ends a run after <input type="number" min={3} max={14} required value={stall} onChange={(event) => setStall(event.target.value)} /> minutes without a sign of life</label>
-            <label><input type="checkbox" checked={again} onChange={(event) => setAgain(event.target.checked)} /> Goes on by itself after Consilium restarts</label>
+            <label>Ends a run after <input type="number" min={3} max={14} required disabled={starting} value={stall} onChange={(event) => setStall(event.target.value)} /> minutes without a sign of life</label>
+            <label><input type="checkbox" checked={options.again} disabled={starting} onChange={(event) => setOptions({ ...options, again: event.target.checked })} /> Goes on by itself after Consilium restarts</label>
           </div>
           <p className="kit-note">It works in the project folder of the open conversation, and says there when it is done. {worker?.keeps_sessions ? "Later steps go on with its session, so they start warm." : "This AI cannot keep a session, so each step starts cold and is told what the ones before it brought."}</p>
           {!ctx.conversation && <p className="kit-note">Open a conversation first.</p>}
