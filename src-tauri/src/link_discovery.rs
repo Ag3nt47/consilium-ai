@@ -166,6 +166,10 @@ fn on_link_v6(address: &if_addrs::Ifv6Addr, candidate: Ipv6Addr) -> bool {
         return false;
     }
     let mask = u128::MAX << (128 - address.prefixlen);
+    // A bit count alone cannot establish that the interface has a contiguous prefix.
+    if u128::from(address.netmask) != mask {
+        return false;
+    }
     let local = u128::from(address.ip);
     let target = u128::from(candidate);
     private_lan(address.ip.into())
@@ -244,6 +248,38 @@ mod tests {
             prefixlen: 32,
         };
         assert!(!on_link(&host, "192.168.4.21".parse().unwrap()));
+    }
+
+    #[test]
+    fn ipv6_hints_reject_noncontiguous_masks_even_with_the_right_bit_count() {
+        // A Unix interface can report prefixlen as the number of set bits.
+        let netmask: Ipv6Addr = "ffff:ffff:ffff:fffe::1".parse().unwrap();
+        let interface = if_addrs::Ifv6Addr {
+            ip: "fe80::20".parse().unwrap(),
+            netmask,
+            broadcast: None,
+            prefixlen: u128::from(netmask).count_ones() as u8,
+        };
+        assert_eq!(interface.prefixlen, 64);
+        assert!(ipv6_candidate(&interface, Some(7), "fe80::21".parse().unwrap(), 7, 8470).is_none());
+    }
+
+    #[test]
+    fn ipv6_hints_require_a_matching_mask_and_keep_point_to_point_links() {
+        let interface = if_addrs::Ifv6Addr {
+            ip: "fd7a:115c::20".parse().unwrap(),
+            netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe".parse().unwrap(),
+            broadcast: None,
+            prefixlen: 127,
+        };
+        let peer = "fd7a:115c::21".parse().unwrap();
+        assert!(ipv6_candidate(&interface, Some(7), peer, 0, 8470).is_some());
+        for netmask in [Ipv6Addr::UNSPECIFIED, Ipv6Addr::from(u128::MAX)] {
+            let mismatched = if_addrs::Ifv6Addr { netmask, ..interface };
+            assert!(ipv6_candidate(&mismatched, Some(7), peer, 0, 8470).is_none(), "{netmask}");
+        }
+        let host = if_addrs::Ifv6Addr { prefixlen: 128, netmask: Ipv6Addr::from(u128::MAX), ..interface };
+        assert!(ipv6_candidate(&host, Some(7), peer, 0, 8470).is_none());
     }
 
     #[test]
