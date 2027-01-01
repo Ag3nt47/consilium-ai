@@ -71,6 +71,7 @@ foreach ($tool in $tools) {
     $unchecked += $name
     continue
   }
+  # A host can expose more than one application record; probe only the first resolved path.
   $program = @(Get-Command -Name $name -CommandType Application -ErrorAction SilentlyContinue)[0]
   if ($program) {
     $version = Get-ToolVersion $program.Path $tool[1]
