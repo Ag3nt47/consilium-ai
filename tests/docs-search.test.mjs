@@ -20,8 +20,8 @@ function packageFile(cwd, name, file, text) {
   writeFileSync(join(folder, file), text);
 }
 
-function runBash(cwd, name, package) {
-  return spawnSync("bash", [bashTool.pathname, name, package], { cwd, encoding: "utf8" });
+function runBash(cwd, name, packageName) {
+  return spawnSync("bash", [bashTool.pathname, name, packageName], { cwd, encoding: "utf8" });
 }
 
 test("docs-search finds definitions that exist only in CommonJS TypeScript declarations", (t) => {
