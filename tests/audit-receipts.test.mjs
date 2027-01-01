@@ -44,6 +44,49 @@ test("a receipt compares the selected source by original identity across mirror 
   assert.deepEqual(await compareAuditReceipt(local, receipt), report, "comparing again is inert");
 });
 
+test("a message restored from a peer compares by its own original source identity", async () => {
+  const original = message(7, "Response to request: Which color?\nCobalt.");
+  // Peer history repair can restore a missing event with a new local journal ID,
+  // but keeps its canonical source (store::import_once_at_with_trigger).
+  const restored = { ...original, id: "restored-7", seq: 91, via: "Laptop",
+    source_event: `ev:workstation/${original.id}` };
+  const receipt = await createAuditReceipt(there([received(original)]));
+  assert.deepEqual(await compareAuditReceipt(here([restored]), receipt),
+    { version: 3, matching: 1, changed: [], missing: [], proofIds: 0, proofDetails: 0, onlyThere: 0 });
+  const changed = { ...restored, text: "Response to request: Which color?\nAmber." };
+  assert.deepEqual((await compareAuditReceipt(here([changed]), receipt)).changed, [91]);
+  await assert.rejects(compareAuditReceipt(here([original, restored]), receipt), /repeated identity/);
+});
+
+test("recovered local sources do not include another origin, another chat or imported proof notes", async () => {
+  const anchor = message(1, "Common discussion");
+  const original = message(7, "Approved: compare the copies");
+  const copy = { ...original, id: "restored-7", seq: 91, via: "Laptop",
+    source_event: `ev:workstation/${original.id}` };
+  const receipt = await createAuditReceipt(there([received(anchor), received(original)]));
+  const unrelated = [
+    { ...copy, source_event: `ev:tablet/${original.id}` },
+    { ...copy, source_event: `ev:workstation-other/${original.id}` },
+    { ...copy, conversation: "different" },
+    { ...copy, id: "restored-proof", source_event: "ev:workstation/proof", kind: "system", sender: "consilium",
+      text: "Cloud review outcome: " + JSON.stringify({ completed: true, action: "approve" }) },
+  ];
+  const local = here([anchor, copy, ...unrelated]);
+  const before = structuredClone(local);
+  assert.deepEqual(await compareAuditReceipt(local, receipt),
+    { version: 3, matching: 1, changed: [], missing: [], proofIds: 0, proofDetails: 0, onlyThere: 0 });
+  assert.deepEqual(local, before);
+  assert.equal((await compareAuditReceipt(here([anchor, ...unrelated]), receipt)).onlyThere, 1);
+
+  const reply = message(7, "Denied: another change", { conversation: "mirror" });
+  const importedReply = { ...reply, id: "peer-reply", seq: 92, conversation: "original", via: "Laptop",
+    source_event: `ev:laptop/${reply.id}` };
+  const reverse = await createAuditReceipt(here([copy, importedReply]));
+  assert.equal(JSON.parse(reverse).rows.length, 1, "only the selected peer enters a receipt");
+  assert.deepEqual(await compareAuditReceipt(there([reply, received(original)]), reverse),
+    { version: 3, matching: 1, changed: [], missing: [], proofIds: 0, proofDetails: 0, onlyThere: 0 });
+});
+
 test("ordinary messages establish overlap but are never counted as audit findings", async () => {
   const anchor = message(1, "Project discussion");
   const receipt = await createAuditReceipt(there([received(anchor)]));
