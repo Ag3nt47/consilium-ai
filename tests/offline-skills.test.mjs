@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,7 +17,41 @@ function fixture(t) {
   const env = { ...process.env, HOME: home, USERPROFILE: home };
   const write = (name, content) => writeFileSync(join(dir, name + ".md"), content);
   const run = (...args) => spawnSync(process.execPath, [script, ...args], { env, encoding: "utf8" });
-  return { run, write };
+  // Swap the selected file at precisely the filesystem boundary, not with a timing race.
+  const race = join(home, "race.mjs");
+  writeFileSync(race, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
+const chosen = join(process.env.HOME, ".consilium", "skills", "chosen.md");
+const other = join(process.env.HOME, "outside.md");
+const mode = process.env.CONSILIUM_TEST_RUNBOOK_SWAP;
+const originalOpen = fs.openSync, originalRead = fs.readSync;
+let fd, changed = false;
+function replace() {
+  fs.renameSync(chosen, chosen + ".saved");
+  if (mode === "link") fs.symlinkSync(other, chosen, "file");
+  else fs.renameSync(other, chosen);
+}
+fs.openSync = function(path, ...args) {
+  if (path === chosen && (mode === "replace" || mode === "link")) replace();
+  const result = originalOpen.call(this, path, ...args);
+  if (path === chosen) fd = result;
+  return result;
+};
+fs.readSync = function(handle, ...args) {
+  const result = originalRead.call(this, handle, ...args);
+  if (handle === fd && !changed && mode === "during-read") {
+    changed = true;
+    fs.writeFileSync(chosen, "Changed while reading, with different length.");
+  }
+  return result;
+};
+syncBuiltinESMExports();
+`);
+  const runRace = (mode, ...args) => spawnSync(process.execPath, ["--import", race, script, ...args], {
+    env: { ...env, CONSILIUM_TEST_RUNBOOK_SWAP: mode }, encoding: "utf8",
+  });
+  return { run, write, runRace, home, dir };
 }
 
 test("review hashes exactly the selected Markdown in first-choice order, including the last newline", (t) => {
@@ -71,3 +105,23 @@ test("invalid and oversized reviewed batches never emit partial Markdown", (t) =
     assert.match(result.stderr, error);
   }
 });
+
+for (const mode of ["replace", "link", "during-read"]) {
+  for (const command of ["--review", "--export"]) {
+    test(`refuses a ${mode} of a selected runbook during ${command}`, {
+      skip: mode === "link" && process.platform === "win32" && "Creating file symlinks requires Windows privileges",
+    }, (t) => {
+      const { write, runRace, home, dir } = fixture(t);
+      write("chosen", "Reviewed original.");
+      const outside = join(home, "outside.md");
+      const privateText = "Outside the selected runbook.";
+      writeFileSync(outside, privateText);
+      const run = runRace(mode, command, "model-fit", "runbook:chosen");
+      assert.equal(run.status, 1, run.stderr || run.stdout);
+      assert.equal(run.stdout, "", "no preceding skill or selected text may leak");
+      assert.doesNotMatch(run.stderr, /Outside the selected runbook/);
+      if (mode === "link") assert.equal(readFileSync(outside, "utf8"), privateText);
+      if (mode === "replace") assert.equal(readFileSync(join(dir, "chosen.md.saved"), "utf8"), "Reviewed original.");
+    });
+  }
+}

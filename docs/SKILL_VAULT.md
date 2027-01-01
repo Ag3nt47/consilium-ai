@@ -44,7 +44,7 @@ Read the local JSON preview. It contains the exact Markdown, the ordered IDs, th
 
 The command reads only the chosen files again and prints nothing to standard output if their exported text or order changed. Repeated IDs count once. The reviewed mode refuses malformed UTF-8, empty or NUL-containing runbooks, council request lines and batches above 24,000 characters. Each runbook is limited to 16 KiB. The original `--export` remains available for direct local output without a review check.
 
-The tests in `tests/offline-skills.test.mjs` use a temporary home folder and verify Unicode counts, missing and changed files, and refusals without partial output. Both commands run locally. They never contact an AI, authorize a handoff or run any exported instructions.
+The tests in `tests/offline-skills.test.mjs` use a temporary home folder and verify Unicode counts, missing and changed files, and refusals without partial output. The CLI checks the selected regular file's identity, size and modification metadata before opening, on the open file handle and pathname, and after the bounded read. Where the OS provides the no-follow open flag, opening a replacement symbolic link is also refused by the OS. Deterministic filesystem-boundary fixtures replace a selected file with another file or a symbolic link just before opening, or change its bytes during reading. Neither a reviewed batch nor a direct export emits any Markdown on refusal. This is not a sandbox against another local process with write access to the entire library or its parent directories, and the separate native runbook reader and installed desktop require their own trials. Both commands run locally. They never contact an AI, authorize a handoff or run any exported instructions.
 
 ## Tool wrappers
 
