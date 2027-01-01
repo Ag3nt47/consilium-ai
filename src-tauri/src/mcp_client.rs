@@ -303,14 +303,23 @@ async fn read_output(output: tokio::process::ChildStdout, shared: Arc<Shared>, o
             (Some(_), _) => {}
             (None, Some(id)) => {
                 let Some(waiting) = id.as_u64().and_then(|id| shared.take(id)) else { continue };
-                let _ = waiting.send(match (message.get("error"), message.get("result")) {
-                    (Some(error), _) => Err(Failure::Refused {
-                        code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
-                        message: error.get("message").and_then(Value::as_str).unwrap_or("").to_owned(),
-                    }),
-                    (None, Some(result)) => Ok(result.clone()),
-                    (None, None) => Err(Failure::Malformed("an answer with neither a result nor an error".into())),
-                });
+                // A matching ID alone is not a valid reply. Do not turn a broken envelope
+                // into a successful tool result or invent the server's error code/message.
+                let malformed = |why: &str| Err(Failure::Malformed(why.into()));
+                let answer = if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || message.contains_key("method") {
+                    malformed("an answer is not a JSON-RPC 2.0 response")
+                } else {
+                    match (message.get("error"), message.get("result")) {
+                        (Some(_), Some(_)) => malformed("an answer with both a result and an error"),
+                        (Some(error), None) => match (error.get("code").and_then(Value::as_i64), error.get("message").and_then(Value::as_str)) {
+                            (Some(code), Some(message)) => Err(Failure::Refused { code, message: message.to_owned() }),
+                            _ => malformed("an answer with an invalid error object"),
+                        },
+                        (None, Some(result)) => Ok(result.clone()),
+                        (None, None) => malformed("an answer with neither a result nor an error"),
+                    }
+                };
+                let _ = waiting.send(answer);
             }
             (None, None) => log.push(&format!("[output, not a message] {text}")),
         }
@@ -565,5 +574,63 @@ impl Drop for Connection {
         for task in &self.tasks {
             task.abort();
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn malformed_matching_replies_fail_without_poisoning_the_next_call() {
+        let executable = if cfg!(windows) { "node.exe" } else { "node" };
+        let Some(program) = crate::searchpath::dirs().into_iter().map(|dir| dir.join(executable)).find(|path| path.is_file()) else {
+            eprintln!("skipped: node is not on the search path");
+            return;
+        };
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_server.mjs");
+        let launch = Launch {
+            program,
+            args: vec![script.to_string_lossy().into_owned(), "bad-replies".into()],
+            env: vec![],
+            cwd: None,
+        };
+        let limits = Limits {
+            start: Duration::from_secs(20),
+            list: Duration::from_secs(20),
+            call: Duration::from_secs(20),
+            stop: Duration::from_secs(2),
+            message_bytes: 4 * 1024 * 1024,
+        };
+        let (connection, hello) = Connection::start(&launch, limits, Arc::new(Log::new(vec![]))).await.unwrap();
+        assert_eq!(hello.protocol, PROTOCOL_VERSION);
+        assert!(hello.tools);
+        let listed = connection.list_tools(64).await.unwrap();
+        assert!(!listed.cut);
+        assert_eq!(listed.tools.len(), 14);
+        let echo = |text: &str| json!({ "text": text }).as_object().unwrap().clone();
+        let mut unexpected = Vec::new();
+        for case in ["missing-version", "wrong-version", "both", "neither", "null-error", "bad-code", "bad-message", "not-a-response"] {
+            let result = connection.call_tool("echo", &echo(case)).await;
+            eprintln!("{case}: {result:?}");
+            if !matches!(result, Err(Failure::Malformed(_))) {
+                unexpected.push(case);
+            }
+            // A malformed reply completes only the matching request. No reconnect or retry.
+            let next = connection.call_tool("echo", &echo("still working")).await.unwrap();
+            assert_eq!(next, json!({ "content": [{ "type": "text", "text": "still working" }] }));
+        }
+        // A reply to an unknown ID is ignored; legitimate responses and errors still arrive.
+        let valid = connection.call_tool("echo", &echo("unmatched-id")).await.unwrap();
+        assert_eq!(valid, json!({ "content": [{ "type": "text", "text": "unmatched-id" }] }));
+        assert_eq!(
+            connection.call_tool("absent", &Map::new()).await,
+            Err(Failure::Refused { code: -32602, message: "Unknown tool: absent".into() })
+        );
+        assert_eq!(connection.call_tool("fail", &Map::new()).await.unwrap()["isError"], true);
+        assert!(connection.ended().is_none());
+        connection.stop().await;
+        assert!(unexpected.is_empty(), "accepted malformed replies: {unexpected:?}");
     }
 }
