@@ -79,6 +79,9 @@ other jobs that could make conflicting edits to the same folder also wait.
 5. Reopen Consilium and review the interrupted step and project changes before selecting **Go on**
    in **Control Room → Workers**. A job stopped for good can instead be removed from the list.
 
+The [installed Linux launch-record trial](WORKER_LAUNCH_RECORD_TRIAL.md) checked that a
+missing PID kept a nested project on hold across startup while an unrelated job advanced.
+
 ## Cold and warm
 
 Claude Code (`--resume`) and Codex (`exec resume`) can go on with the session of the step before.
