@@ -42,7 +42,9 @@ function readManifest(name) {
         length += count;
       }
       if (length !== metadata.size) return null;
-      const value = JSON.parse(bytes.toString("utf8", 0, length));
+      // Lossy decoding can make different dependency requests look identical.
+      const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      const value = JSON.parse(decoder.decode(bytes.subarray(0, length)));
       return isRecord(value) ? value : null;
     } finally {
       closeSync(file);
