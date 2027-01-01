@@ -5,8 +5,8 @@ or month: how often it answered, how long it took, the tokens its provider count
 took and finished, and how its command boxes ended. Under the table it says, in plain words, what
 those counts support about who has finished the tasks it took.
 
-It is the first step of measured routing: today the person chooses whom to ask by habit, and the
-scorecard puts the record beside that choice. It does no more than that.
+You can also let Consilium use the project’s task history to break a tie when it chooses one AI
+to check a finished board. This is off by default.
 
 Open it from **usage** beside the Council heading, then **Scorecard**.
 
@@ -15,11 +15,10 @@ Open it from **usage** beside the Council heading, then **Scorecard**.
 - It **counts only what is already written down** on this computer: the conversations, the task
   board's notes in them, the local work log, and one new log of how long cloud AIs took (below).
   Nothing is estimated.
-- It **shows the result in the scorecard window and nowhere else**. The counts and the suggestion
-  are never put into a prompt, never sent to a linked computer and never added to an export.
-- It **never changes who a message goes to**. No AI is chosen, preferred, skipped or told about
-  its record because of the scorecard. Consilium has no place where the person asks it to pick an
-  AI, and the scorecard does not add one.
+- The counts and the suggestion stay on this computer. They never enter a prompt, go to a linked
+  computer or appear in an export.
+- Your messages still go to the AIs you choose. The optional tie-break applies only to a completion
+  check that Consilium was already going to start.
 - It **shows no cost**. Consilium holds no price for any AI and no provider's cost figure is
   kept, so there is nothing to multiply the tokens by. No price is invented.
 - It **does not rank**. Different AIs are given different work, so a share of finished tasks is
@@ -87,8 +86,34 @@ Under the table, **What the figures support** is built from the same rows:
   five, the whole suggestion is that one sentence.
 - When two or more AIs have a typical time to answer, those are listed, fastest first.
 
-The words describe a record. They do not tell anyone whom to ask, and nothing reads them but the
-person.
+The suggestion describes the records in the selected window. Changing the window or scope has
+no effect on automatic checks.
+
+## Tied completion checks
+
+Turn on **Use the scorecard for tied completion checks** under **Usage → Scorecard** or in
+the Control Room. The setting is independent of the switch for timing cloud turns.
+
+When the task board reaches 100%, the usual rules decide which AIs are eligible to check it.
+Consilium still favours a cloud AI and the most remaining plan allowance. A local favourite or
+fallback list takes precedence. Only a tie in the preferred group can use the scorecard. A known
+zero allowance is never a reason to choose a different AI. AIs with unknown allowance are
+compared only with others whose allowance is also unknown.
+
+Each tied AI must have taken at least five tasks in the project over the previous 30 days.
+One AI must have a 90% Wilson range for the share finished entirely above every other tied AI’s
+range. Otherwise the usual council order decides. The check starts no additional turns. A task
+marked finished may still contain mistakes, and different AIs may have been given different work.
+
+The comparison uses only local task board notes, including reopenings, in chats assigned to the
+same project. Chats with no explicit folder use the configured default folder. It does not read
+the timing log or the local work log. Without a project, readable history or a complete scan
+within 32 recent project chats, 8 MiB per chat and 16 MiB in total, Consilium keeps its usual
+choice.
+
+Refresh the scorecard to see the last selection and its reason in this chat while the setting
+was enabled. These explanations stay in memory for up to 64 chats until the app exits. The
+normal completion request names the chosen AI without disclosing the comparison.
 
 ## The timing log
 

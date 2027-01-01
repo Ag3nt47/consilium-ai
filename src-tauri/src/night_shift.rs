@@ -204,7 +204,7 @@ pub struct Shift {
     /// Whether it already looked for an improvement of its own.
     #[serde(default)]
     pub looked: bool,
-    /// Fewer tokens than the settings allow, for one that `idle_maintenance` began.
+    /// Remaining daily tokens. Set only for a shift begun by idle maintenance.
     #[serde(default)]
     pub budget: Option<u64>,
     /// No job begins any more, and why: it ends with the one it is on.
@@ -591,6 +591,12 @@ impl Engine {
             if moved || at_work.len() >= all.settings.abreast as usize { return Ok(()); }
         }
         if let Some(why) = &shift.closing { return if others { Ok(()) } else { self.night_end(why) }; }
+        // A job can finish between the idle watcher's minute checks. Let active jobs
+        // finish, but check before resuming a waiting job or opening another copy.
+        if shift.budget.is_some() && crate::idle_maintenance::pending_update(&self.data) {
+            let why = crate::idle_maintenance::UPDATE;
+            return if others { self.night_close(shift.started, why) } else { self.night_end(why) };
+        }
         // Work the person was asked about, and has since answered.
         for job in all.jobs.iter().filter(|job| job.state == State::NeedsYou) {
             let Some(conversation) = &job.conversation else { continue };
@@ -631,6 +637,15 @@ impl Engine {
     }
 
     pub fn night_begin(self: &Arc<Self>, until: Option<u64>, now: u64) -> Result<(), String> {
+        self.night_begin_with_budget(until, now, None)
+    }
+
+    /// Save the daily allowance with the shift so a concurrent step can tell how it began.
+    pub(crate) fn night_begin_idle(self: &Arc<Self>, budget: u64, now: u64) -> Result<(), String> {
+        self.night_begin_with_budget(None, now, Some(budget))
+    }
+
+    fn night_begin_with_budget(&self, until: Option<u64>, now: u64, budget: Option<u64>) -> Result<(), String> {
         edit(&self.data, |all| {
             if all.running() {
                 return Err("A night shift is already running.".into());
@@ -640,15 +655,9 @@ impl Engine {
             }
             let project = all.project.as_deref().ok_or("Choose a conversation with a project folder first.")?;
             night_copy::repo_of(Path::new(project))?;
-            all.shift = Some(Shift { started: now, until, ..Shift::default() });
+            all.shift = Some(Shift { started: now, until, budget, ..Shift::default() });
             Ok(())
         })
-    }
-
-    /// Begins a shift that nobody asked for just now, with what is left of the day's tokens.
-    pub(crate) fn night_begin_idle(self: &Arc<Self>, budget: u64, now: u64) -> Result<(), String> {
-        self.night_begin(None, now)?;
-        edit(&self.data, |all| { if let Some(shift) = all.shift.as_mut() { shift.budget = Some(budget); } Ok(()) })
     }
 
     /// Lets the shift that began at `started` finish the job it is on, and begin no other.

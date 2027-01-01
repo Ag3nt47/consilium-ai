@@ -37,3 +37,7 @@ p.library-path { font-weight: 400; }
   .library-found { grid-template-columns: 1fr; }
   .library-reader { position: static; }
 }
+
+.library-doc-files { display: grid; min-width: 0; max-width: 100%; gap: var(--k-2); font-size: var(--k-type-3); }
+.library-doc-files input { max-width: 100%; color: var(--k-dim); }
+.library-doc-text { line-height: 1.55; overflow-wrap: anywhere; }

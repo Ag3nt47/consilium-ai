@@ -104,6 +104,11 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.9
+
+- [Search selected documents](docs/PROJECT_LIBRARY.md#search-selected-documents) to quote a passage from a PDF or Word file with its source. Readable text is required.
+- [Use the Scorecard](docs/SCORECARD.md) to break ties between eligible reviewers. Idle maintenance gives way to a waiting update after the current job finishes.
+
 ### New in 0.6.8
 
 - [Continue a mission](docs/MISSIONS.md) in a new local chat for the same project. Review the previous goals and start with fresh evidence.

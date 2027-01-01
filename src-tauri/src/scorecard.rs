@@ -9,15 +9,17 @@
 //! - `logs/local-work.jsonl`: how long and how fast each local AI was, and what Consilium
 //!   corrected (`local_work_log`).
 //!
-//! This module only counts. The medians, the rates, the least number of samples a rate needs and
-//! the wording are the window's (`src/scorecard.mjs`). The result goes to that window and
-//! nowhere else: it is never put into a prompt, sent to a linked computer or added to an export,
-//! and it never changes who a message goes to.
+//! The window calculates the displayed figures. A separate, optional tie-break in `audit`
+//! uses project board counts for automatic completion checks only. No figures enter a prompt,
+//! go to a linked computer or become part of an export.
 //!
 //! The work is bounded. Only conversations changed since the chosen day are opened, the newest
 //! `MAX_CONVERSATIONS` of them, and of each only the last `MAX_LOG_BYTES`. A line older than the
 //! day is skipped by its time without being parsed, and what was counted from a log is
 //! remembered until that log changes (`file_cache`).
+
+#[path = "scorecard_audit.rs"]
+pub(crate) mod audit;
 
 use crate::cloud_turn_log::Ended;
 use crate::council::{CONSILIUM, COULD_NOT_ANSWER};
@@ -437,6 +439,8 @@ pub struct Report {
     /// The same counts from that project's conversations only; empty without a project.
     pub here: Vec<AgentFacts>,
     pub read: Read,
+    /// Last completion check with the optional tie-break enabled, on this computer.
+    pub audit: Option<audit::Decision>,
 }
 
 /// A project folder as it is compared: the same folder written with or without a last slash.
@@ -548,6 +552,7 @@ fn build_within(
         project: here_project.as_deref().map(|folder| folder.rsplit(['/', '\\']).next().unwrap_or(folder).to_string()),
         here: if here_project.is_some() { here.rows() } else { Vec::new() },
         read,
+        audit: conversation.and_then(|id| audit::last(store, id)),
     }
 }
 

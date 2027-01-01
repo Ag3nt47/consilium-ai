@@ -32,6 +32,8 @@ export interface ScorecardFacts {
 
 /** What the scorecard window is given. */
 export interface ScorecardReport {
+  /** Most recent opt-in completion check for this chat in the current app session. */
+  audit?: { agent: string; at: number; reason: string } | null;
   from: number;
   to: number;
   /** Whether cloud turns are being timed now, and local turns logged. */

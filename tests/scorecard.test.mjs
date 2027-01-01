@@ -290,7 +290,9 @@ test("the timing log is on by default, has its switch in the scorecard, and stay
   assert.match(panel, /The log stays on this computer: it is never sent to an AI, never synced to a linked computer, and not part of any\s+export\./);
   assert.match(panel, /No request and no reply is\s+saved\./);
   assert.match(panel, /Consilium holds no price for any AI, and none is invented\./);
-  assert.match(panel, /it never\s+changes who a message goes to, and no AI is told it\./);
+  assert.match(panel, /No AI receives these figures/);
+  assert.match(panel, /useCapability\("measured_completion"\)/);
+  assert.match(panel, /report\.audit\.reason/);
   for (const label of ["Copy summary", "Open the logs' folder", "Clear the timing log", "Keep the log", "Refresh"]) assert.ok(panel.includes(label), label);
   assert.match(panel, /Delete every timed cloud turn from this computer\? This cannot be undone\./);
   assert.ok(panel.includes("{FAIRNESS}"), "the caution about comparing is in the window");
@@ -303,7 +305,14 @@ test("the timing log is on by default, has its switch in the scorecard, and stay
   // (The scorecard's own file names itself where it says how to run its measurement.)
   assert.deepEqual(users("scorecard::"), ["engine.rs", "lib.rs", "scorecard.rs"]);
   const engine = read("src-tauri/src/engine.rs");
-  assert.equal(engine.split("#[cfg(test)]")[0].match(/scorecard::/g), null, "outside its tests the engine never reads the scorecard, so a turn cannot be steered by it");
+  const completion = engine.slice(engine.indexOf("    fn completion_audit("), engine.indexOf("    pub fn board_changed("));
+  assert.match(completion, /scorecard::audit::select\(self, conv, members, &usage, &auditor\)/);
+  assert.deepEqual(engine.match(/scorecard::[\w:]+/g), ["scorecard::audit::select", "scorecard::build", "scorecard::build"],
+    "the opt-in completion tie-break is the only production selection and two tests read timing figures");
+  const audit = read("src-tauri/src/scorecard_audit.rs").split("#[cfg(test)]")[0];
+  assert.doesNotMatch(audit, /cloud_turn_log|local_work_log|prompt::|peer_sync|store\.append|\.send_|send_to/);
+  assert.match(audit, new RegExp(`const MIN_TASKS: u32 = ${MIN_SAMPLES};`));
+  assert.match(audit, /let z = 1\.645;/);
   for (const file of ["cloud_turn_log.rs", "scorecard.rs"]) {
     assert.ok(!read(`src-tauri/src/${file}`).split("#[cfg(test)]")[0].match(/peer_sync|prompt::|\.send_|send_to|store\.append|\.append_/), `${file} builds no prompt, sends nothing and adds nothing to a conversation`);
   }

@@ -28,6 +28,13 @@ const QUIET: u64 = 20 * MINUTE;
 const REST: u64 = 60 * MINUTE;
 /// After a shift that finished nothing, or that the person ended.
 const LONG_REST: u64 = 12 * 60 * MINUTE;
+pub(crate) const UPDATE: &str = "It gave way to an update.";
+
+/// Use the same decision as the installer. Leftover files from an older or equal build
+/// do not mean an update is waiting.
+pub(crate) fn pending_update(data: &Path) -> bool {
+    crate::update::staged(data).is_some()
+}
 
 /// The shifts begun here, to add up what a day cost.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -77,15 +84,16 @@ pub(crate) fn look(engine: &Arc<Engine>, now: u64) -> Result<String, String> {
     }
     let spent: u64 = begun.iter().map(|one| one.tokens).sum();
     let written = last_written(engine);
+    let update = pending_update(&engine.data);
     // Only a shift that began here gives way; one the person started goes on as they set it up.
-    if let Some(shift) = work.last.as_ref().filter(|shift| work.running && shift.closing.is_none() && begun.last().is_some_and(|one| one.at == shift.started)) {
+    if let Some(shift) = work.last.as_ref().filter(|shift| work.running && shift.closing.is_none() && shift.budget.is_some()) {
         if written > shift.started {
             engine.night_close(shift.started, "It gave way to your work.")?;
-        } else if crate::update::staged_build(&engine.data).is_some() {
-            engine.night_close(shift.started, "It gave way to an update.")?;
+        } else if update {
+            engine.night_close(shift.started, UPDATE)?;
         }
     }
-    let busy = busy(engine, now);
+    let busy = busy(engine, now, update);
     let why = waits(&work, spent, written, busy.as_deref(), now);
     let said = match why {
         Some(why) => why,
@@ -125,13 +133,13 @@ fn last_written(engine: &Engine) -> u64 {
     newest
 }
 
-fn busy(engine: &Engine, now: u64) -> Option<String> {
+fn busy(engine: &Engine, now: u64, update: bool) -> Option<String> {
     if crate::held::everywhere_since(engine.store.dir(), now.saturating_sub(LONG_REST)) { return Some("You pressed Stop all. It waits until tomorrow, or until you start the night shift yourself.".into()); }
     if let Some(id) = engine.running_ids().first() {
         return Some(format!("The AIs are at work in “{}”.", engine.store.meta(id).map(|meta| meta.title).unwrap_or_else(|_| "another conversation".into())));
     }
     if crate::runcmd::running() > 0 { return Some("A command is running.".into()); }
-    if crate::update::staged_build(&engine.data).is_some() { return Some("An update is ready and comes first.".into()); }
+    if update { return Some("An update is ready and comes first.".into()); }
     None
 }
 
