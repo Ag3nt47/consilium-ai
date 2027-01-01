@@ -9,6 +9,8 @@
 //! Only messages from the linked account itself are accepted (Signal delivers what the human
 //! sends from their phone to this linked device as a "sync" message), and only in Consilium's own
 //! groups. Other chats and other people are ignored.
+//! A launch directive from the verified primary phone can request local desktop
+//! confirmation only. It never becomes a council prompt or fetches attachments.
 
 use crate::bridge::{self, BridgeConfig, ResolvedSignalAction};
 use crate::engine::Engine;
@@ -35,6 +37,10 @@ pub mod notice {
     pub const RECEIVED: &str = "Consilium: Message received from Signal.";
     /// Sent when a phone "Approve" or "Deny" answered a pending request.
     pub const DECISION: &str = "Consilium: Decision received and passed to the AI that asked.";
+    pub const LAUNCH_PENDING: &str =
+        "Consilium: Waiting for confirmation on the computer. Nothing has opened yet.";
+    pub const LAUNCH_FAILED: &str =
+        "Consilium: Could not request a launch. Check the target and send the command alone from your primary phone.";
     /// No AI in the council can take the message right now.
     pub const NO_AI: &str =
         "Consilium: Message received, but no AI can answer right now (all are out of usage or none are in the council). It's saved in the chat and will be answered once one is back.";
@@ -326,11 +332,58 @@ pub(crate) fn verified_incoming(value: &Value, cfg: &BridgeConfig) -> Option<Inc
     Some(message)
 }
 
+enum Launch {
+    Confirm(String),
+    Reject,
+}
+
+/// Reserve explicit action directives, leaving ordinary prose such as "launch a new project" alone.
+fn launch_command(text: &str) -> Option<Launch> {
+    if let ResolvedSignalAction::Launch { target } = bridge::resolve_incoming_message(text, &[], false) {
+        return Some(Launch::Confirm(target));
+    }
+    const PREFIX: &str = "action:launch:";
+    let text = text.trim();
+    (text.eq_ignore_ascii_case("action:launch") || text.get(..PREFIX.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(PREFIX))).then_some(Launch::Reject)
+}
+
+/// Keep launch authority on the live subscription. Serialized watchdog messages
+/// carry neither the sender identity nor the primary device assertion.
+fn live_incoming(value: &Value, cfg: &BridgeConfig) -> Option<(Incoming, Option<Launch>)> {
+    let msg = verified_incoming(value, cfg)?;
+    let Some(mut action) = launch_command(&msg.text) else { return Some((msg, None)) };
+    let env = receive_envelope(value)?;
+    let number = env["sourceNumber"].as_str().or_else(|| env["source"].as_str())?;
+    let aci = env["sourceUuid"].as_str().or_else(|| env["sourceAci"].as_str())?;
+    if !cfg.enabled || number != cfg.account || !cfg.is_sender_allowed(aci)
+        || env["sourceDevice"].as_u64() != Some(1)
+        || value.pointer("/params/result/account").and_then(Value::as_str).is_some_and(|account| account != cfg.account)
+    {
+        return None;
+    }
+    // Inspect the original envelope. Parsing a chat trims long text and omits
+    // malformed file descriptors, which must never turn it into a valid command.
+    let sent = env.pointer("/syncMessage/sentMessage")?;
+    let files = sent.get("attachments").filter(|files| !files.is_null());
+    if msg.timestamp == 0 || sent["message"].as_str()?.trim() != msg.text
+        || files.is_some_and(|files| !files.as_array().is_some_and(Vec::is_empty))
+    {
+        action = Launch::Reject;
+    }
+    Some((msg, Some(action)))
+}
+
+fn launch_receipt(action: Launch, request: impl FnOnce(&str) -> Result<(), String>) -> &'static str {
+    let Launch::Confirm(target) = action else { return notice::LAUNCH_FAILED };
+    if request(&target).is_ok() { notice::LAUNCH_PENDING } else { notice::LAUNCH_FAILED }
+}
+
 fn generated_notice(text: &str) -> bool {
     // The receipt may carry task progress and usage lines after its first line.
     text.starts_with(notice::RECEIVED)
         || matches!(text, notice::DECISION | notice::NO_AI | notice::NOT_POSTED
-        | notice::NO_CONVERSATION | notice::BACK_ONLINE
+        | notice::NO_CONVERSATION | notice::BACK_ONLINE | notice::LAUNCH_PENDING | notice::LAUNCH_FAILED
         | "Consilium: Message received. Please wait for the AI response.")
         || text.starts_with("Consilium: Message received. Assigned to ")
         || text.starts_with("Consilium: Decision received and passed to ")
@@ -798,12 +851,12 @@ fn session(engine: &Arc<Engine>, cfg_path: &Path, seen: &mut RecentInbound) -> R
     let subscription = subscriber::start_with_restart(addr(&cfg)?, move || {
         BridgeConfig::load(&current_path).map(|now| same_receiver_config(&now, &expected))
     }, move |value| {
-        let msg = verified_incoming(value, &decode_cfg)?;
+        let (msg, launch) = live_incoming(value, &decode_cfg)?;
         // The setup code is consumed by the verifier, not sent to the council.
         if crate::signal_setup::is_verification_reply(&msg.group, msg.timestamp, &msg.text, &decode_cfg.groups.main) {
             return None;
         }
-        Some(msg)
+        Some((msg, launch))
     }, move |active| {
         receive_ready.store(active, Ordering::Release);
         crate::link::set_signal_on(active);
@@ -829,11 +882,25 @@ fn session(engine: &Arc<Engine>, cfg_path: &Path, seen: &mut RecentInbound) -> R
             request_daemon_recovery(cfg_path);
         }
         let first = match subscription.recv_timeout(Duration::from_millis(250)) {
-            Ok(message) => Some(message),
+            Ok((message, Some(action))) => {
+                if !seen.first(&message) || !crate::link_answers_signal() { continue; }
+                if !BridgeConfig::load(cfg_path).is_ok_and(|current| same_receiver_config(&current, &cfg)) { return Ok(()); }
+                let reply = launch_receipt(action, |target| {
+                    let convs = engine.store.list();
+                    let conv = signal_conversation(&convs, |c| c.id.as_str()).ok_or(notice::NO_CONVERSATION)?;
+                    crate::phone_launch::request(engine, &conv.id, target, &cfg, message.timestamp)
+                });
+                let _ = send_group_receipt(&cfg, &message.group, reply);
+                continue;
+            }
+            Ok((message, None)) => Some(message),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("Signal subscriber stopped".into()),
         };
         let Some(msg) = receive_from_watchdog_inbox(data.as_deref(), &cfg, first) else { continue };
+        // A queued copy has no device proof. Discard it before deduplication
+        // so it cannot displace a fresh, verified live envelope.
+        if launch_command(&msg.text).is_some() { continue; }
         if crate::signal_setup::is_verification_reply(&msg.group, msg.timestamp, &msg.text, &cfg.groups.main) {
             continue;
         }
@@ -1040,6 +1107,8 @@ fn receipt_text(
 
 /// Posts a phone message and reports only outcomes that add to the listener's initial receipt.
 fn deliver(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox, msg: Incoming) -> Option<String> {
+    // A replayed or legacy command must reach neither a desktop request nor an AI.
+    if launch_command(&msg.text).is_some() { return Some(notice::LAUNCH_FAILED.into()); }
     let convs = engine.store.list();
     let Some(conv) = signal_conversation(&convs, |c| c.id.as_str()) else {
         return Some(notice::NO_CONVERSATION.to_string());
@@ -2045,6 +2114,101 @@ mod tests {
 
     fn sync(source: &str, sent: Value) -> Value {
         json!({"method": "receive", "params": {"envelope": {"sourceNumber": source, "syncMessage": {"sentMessage": sent}}}})
+    }
+
+    // The subscribeReceive wrapper plus the primary-device fields used by the Signal watchdog.
+    fn phone(group: &str, text: &str) -> (BridgeConfig, Value) {
+        let aci = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+        let cfg = BridgeConfig { enabled: true, account: ACC.into(), groups: groups(), allowed_acis: vec![aci.into()], ..Default::default() };
+        let event = json!({"jsonrpc":"2.0", "method":"receive", "params":{"subscription":0, "result":{
+            "account": ACC, "envelope": {"sourceNumber": ACC, "sourceUuid": aci, "sourceDevice": 1,
+                "syncMessage":{"sentMessage":{"groupInfo":{"groupId":group}, "timestamp":1234, "message":text}}}
+        }}});
+        (cfg, event)
+    }
+
+    #[test]
+    fn phone_launch_only_requests_confirmation_in_the_original_group() {
+        for (group, text, expected) in [
+            ("MAIN=", "action:launch:terminal", "terminal"), ("CLAUDE=", "launch vscode", "vscode"),
+            ("MAIN=", "Launch dashboard", "dashboard"), ("CLAUDE=", "launch code", "code"),
+        ] {
+            let (cfg, event) = phone(group, text);
+            let (msg, action) = live_incoming(&event, &cfg).unwrap();
+            assert_eq!(msg.group, group);
+            let mut requested = None;
+            let reply = launch_receipt(action.unwrap(), |target| { requested = Some(target.to_string()); Ok(()) });
+            assert_eq!(requested.as_deref(), Some(expected));
+            assert_eq!(reply, notice::LAUNCH_PENDING);
+            let mut seen = RecentInbound::default();
+            assert!(seen.first(&msg) && !seen.first(&msg));
+        }
+        let (cfg, event) = phone("MAIN=", "launch terminal");
+        let (_, action) = live_incoming(&event, &cfg).unwrap();
+        assert_eq!(launch_receipt(action.unwrap(), |_| Err("private local detail".into())), notice::LAUNCH_FAILED);
+        for receipt in [notice::LAUNCH_PENDING, notice::LAUNCH_FAILED] {
+            let (_, mut echo) = phone("MAIN=", receipt);
+            echo["params"]["result"]["envelope"]["sourceDevice"] = json!(2);
+            assert!(live_incoming(&echo, &cfg).is_none());
+        }
+    }
+
+    #[test]
+    fn phone_launch_requires_a_verified_primary_phone_and_a_configured_group() {
+        let (cfg, event) = phone("MAIN=", "launch terminal");
+        for (field, value) in [
+            ("sourceNumber", json!("+15559999999")), ("sourceUuid", json!("wrong")),
+            ("sourceUuid", Value::Null), ("sourceDevice", json!(4)), ("sourceDevice", Value::Null),
+        ] {
+            let mut other = event.clone();
+            other["params"]["result"]["envelope"][field] = value;
+            assert!(live_incoming(&other, &cfg).is_none(), "{field}");
+        }
+        let (_, other) = phone("FAMILY=", "launch terminal");
+        assert!(live_incoming(&other, &cfg).is_none());
+        let mut wrong_account = event.clone();
+        wrong_account["params"]["result"]["account"] = json!("+15559999999");
+        assert!(live_incoming(&wrong_account, &cfg).is_none());
+        let mut off = cfg;
+        off.enabled = false;
+        assert!(live_incoming(&event, &off).is_none());
+    }
+
+    #[test]
+    fn phone_launch_rejects_files_and_invalid_directives_without_sending_them_to_an_ai() {
+        let (cfg, event) = phone("MAIN=", "launch terminal");
+        for files in [json!([{"id":"private-file"}]), json!([{}]), json!({})] {
+            let mut with_file = event.clone();
+            with_file["params"]["result"]["envelope"]["syncMessage"]["sentMessage"]["attachments"] = files;
+            let (_, action) = live_incoming(&with_file, &cfg).unwrap();
+            assert_eq!(launch_receipt(action.unwrap(), |_| panic!("must not queue")), notice::LAUNCH_FAILED);
+        }
+        for text in ["action:launch:", "action:launch:sh", "action:launch:code extra", "ACTION:LAUNCH:unknown"] {
+            let (_, invalid) = phone("MAIN=", text);
+            let (_, action) = live_incoming(&invalid, &cfg).unwrap();
+            assert_eq!(launch_receipt(action.unwrap(), |_| panic!("must not queue")), notice::LAUNCH_FAILED);
+        }
+        let (_, long) = phone("MAIN=", &format!("launch terminal{}extra", " ".repeat(8000)));
+        assert!(matches!(live_incoming(&long, &cfg), Some((_, Some(Launch::Reject)))));
+        for text in ["launch a new project", "Explain launch vscode", "Approve", "Deny"] {
+            let (_, ordinary) = phone("MAIN=", text);
+            assert!(matches!(live_incoming(&ordinary, &cfg), Some((_, None))));
+        }
+    }
+
+    #[test]
+    fn phone_launch_replayed_as_chat_never_posts_or_downloads() {
+        let bench = crate::test_support::temp_engine("");
+        let conv = bench.engine.store.create("Phone intake").unwrap();
+        let mut out = Outbox::default();
+        for text in ["launch terminal", "action:launch:unknown"] {
+            let (cfg, event) = phone("CLAUDE=", text);
+            let mut msg = parse_incoming(&event, ACC, &cfg.groups).unwrap();
+            msg.files.push(RemoteFile { id: "unused".into(), name: "unused.txt".into() });
+            assert_eq!(deliver(&bench.engine, &cfg, &mut out, msg).as_deref(), Some(notice::LAUNCH_FAILED));
+        }
+        assert!(out.cursors.is_empty());
+        assert!(bench.engine.store.load(&conv.id).unwrap().is_empty());
     }
 
     #[test]

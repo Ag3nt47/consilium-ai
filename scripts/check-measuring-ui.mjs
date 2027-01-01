@@ -64,11 +64,24 @@ const TOURS = {
     await look("results");
     await tab(dialog, "What is saved");
     await dialog.getByText("41% less").waitFor();
+    const choices = dialog.getByRole("table", { name: "Ways to choose who answers" });
+    await choices.getByText("6,264.706", { exact: true }).waitFor();
+    await button(choices, "Tokens per correct answer").click();
+    assert.match(await choices.locator("tbody tr").first().innerText(), /5,751\.429/);
     await look("saving");
     await tab(dialog, "Answers");
     await dialog.getByText("Read the answer").first().click();
     await tab(dialog, "New run");
     await dialog.locator("fieldset").first().getByRole("checkbox").first().check();
+    // Change the plan before the demo promise settles. A late response cannot restore consent.
+    await dialog.evaluate((root) => {
+      [...root.querySelectorAll("button")].find((b) => b.textContent === "Show what it would send").click();
+      const compare = [...root.querySelectorAll("label")].find((label) => label.textContent.includes("Also send everything")).querySelector("input");
+      compare.click();
+      compare.click();
+    });
+    await dialog.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await dialog.getByText("Send 18 requests?").count(), 0);
     await button(dialog, "Show what it would send").click();
     await dialog.getByText("Send 18 requests?").waitFor();
     await look("plan");

@@ -21,6 +21,11 @@ const RUNS: Column<ReleaseRun>[] = [
   { id: "slowest", label: "Built last", sort: (row) => row.slowest, render: (row) => row.slowest ?? "Not known" },
   { id: "held", label: "Others ready before", figure: true, sort: (row) => row.heldUp, render: (row) => duration(row.heldUp) },
 ];
+const CHECKS: Column<ReleaseRun>[] = [
+  RUNS[0],
+  ...([["appleCheck", "Apple silicon check"], ["intelCheck", "Intel check"], ["intelWait", "Until Intel started"], ["intelJob", "Intel job"], ["afterBuilds", "After builds"]] as const)
+    .map(([id, label]) => ({ id, label, figure: true, sort: (row: ReleaseRun) => row.checks?.[id] ?? null, render: (row: ReleaseRun) => duration(row.checks?.[id]) })),
+];
 const PLATFORMS: Column<PlatformRow>[] = [
   { id: "key", label: "Built on", sort: (row) => row.key, render: (row) => row.key },
   { id: "queue", label: "Queue", figure: true, sort: (row) => row.queue, render: (row) => duration(row.queue) },
@@ -33,6 +38,7 @@ export function ReleaseTimesPanel({ onClose }: PanelProps) {
   const { on } = useCapability("release_times"), { data, error } = useEngine(() => updatesView(), "features", [on]);
   const [github, setGithub] = useState<GitHubTimes | null>(null), [asking, setAsking] = useState(false), [failed, setFailed] = useState("");
   const runs = useMemo(() => (github ? github.runs.map((run) => releaseRun(run, github.releases)) : []), [github]);
+  const checked = runs.filter((run) => run.checks);
   const updates = useMemo(() => (data ?? []).map((update) => updateRow(update, github?.releases)), [data, github]);
   const ask = () => {
     setAsking(true);
@@ -51,6 +57,10 @@ export function ReleaseTimesPanel({ onClose }: PanelProps) {
         {github && (runs.length ? <>
           <ul className="release-findings">{findings(runs).map((line) => <li key={line}>{line}</li>)}</ul>
           <DataTable caption="Release runs" columns={RUNS} rows={runs} rowKey={(row) => String(row.id)} firstSort={{ column: "version", direction: "descending" }} empty="" />
+          {checked.length > 0 && <>
+            <p className="kit-note">Apple silicon checks run inside the Mac build. “After builds” includes the wait for Intel and its entire job, including the Intel check.</p>
+            <DataTable caption="Mac installer verification" columns={CHECKS} rows={checked} rowKey={(row) => String(row.id)} firstSort={{ column: "version", direction: "descending" }} empty="" />
+          </>}
           <DataTable caption="Build times on each kind of machine" columns={PLATFORMS} rows={byPlatform(runs)} rowKey={(row) => row.key} firstSort={{ column: "took", direction: "descending" }} empty="" />
         </> : <EmptyState title="No release was found.">None of the newest runs there built installers.</EmptyState>)}
       </Section>

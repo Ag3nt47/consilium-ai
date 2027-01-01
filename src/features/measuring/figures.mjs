@@ -21,6 +21,12 @@ export function saved(before, now) {
   return less === 0 ? "The same" : less > 0 ? `${less}% less` : `${-less}% more`;
 }
 
+/** Include the tokens spent on misses. A policy with no correct answers has no rate. */
+export function tokensPerCorrect({ tokens, right }) {
+  if (!Number.isSafeInteger(tokens) || tokens < 0 || !Number.isSafeInteger(right) || right < 1) return null;
+  return tokens / right;
+}
+
 export const SKILLS = {
   code: "Reading code", data: "Tables with gaps", reason: "Calculating", follow: "Exact form",
   recall: "Long conversation", resist: "Orders in a text", write: "Short writing",

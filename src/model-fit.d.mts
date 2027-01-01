@@ -1,4 +1,6 @@
 export function gib(value: number): string;
+type SplitHeadroom = { name: string; remainingGiB: number }[];
+export function splitHeadroomText(headroom?: SplitHeadroom): string;
 export function modelFit(
   devices: { name: string; memory: string | number }[],
   bits: number,
@@ -6,7 +8,7 @@ export function modelFit(
   customWeights?: string | number,
   preferSplit?: boolean,
   distribution?: "balanced" | "capacity",
-): { name: string; weights: number; fit: string; allocation?: { name: string; allocated: number }[] }[];
+): { name: string; weights: number; fit: string; allocation?: { name: string; allocated: number }[]; splitHeadroom?: SplitHeadroom }[];
 
 export function equalSplitMemoryGiB(weights: number, count: number, overhead: number | string): number;
 

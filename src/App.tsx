@@ -1,5 +1,6 @@
 import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
 import { CleanupNotifications } from "./CleanupNotifications";
+import { PhoneLaunch } from "./PhoneLaunch";
 import { CardWriting, CardWritingView, useCardTyping } from "./typed";
 import { NETRUNNER_CONTENT_START_MS, NETRUNNER_REVEAL_ACTIVE_MS, netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { clock, clockShort, day, num } from "./fmt";
@@ -2932,6 +2933,12 @@ export default function App() {
   }, [armedDelete]);
   /** Files waiting to go with the next message. */
   const [pending, setPending] = useState<Attachment[]>([]);
+  const clipboardRead = useRef<symbol | null>(null);
+  const [readingClipboard, setReadingClipboard] = useState(false);
+  const discardClipboardRead = useCallback(() => {
+    clipboardRead.current = null;
+    setReadingClipboard(false);
+  }, []);
   const [dropping, setDropping] = useState(false);
   const [targets, setTargets] = useState<string[]>(["gpt", "claude"]);
   const [discuss, setDiscuss] = useState(!IN_APP);
@@ -4718,6 +4725,8 @@ export default function App() {
 
   // Sending while the AIs are answering doesn't interrupt them: they read it and carry on. Stop interrupts.
   async function send(budgetChecked = false) {
+    // Enter also calls send directly. Keep the image with this draft until the user can review it.
+    if (clipboardRead.current || readingClipboard) return;
     const text = draftBox.current?.get() ?? "";
     if (budgetCheck.current || (!budgetChecked && budgetWarning) || (!text.trim() && !pending.length)) return;
     const limit = prefs.dailyTokenWarning;
@@ -4973,18 +4982,19 @@ export default function App() {
   const attachPastedRef = useRef(attachPasted);
   attachPastedRef.current = attachPasted;
 
-  async function attachPasted(files: File[]) {
+  async function attachPasted(files: File[], active = () => current === currentRef.current) {
     if (!current) { setError(NO_CHAT_TO_ATTACH); return false; }
     let all = true;
     for (const f of files) {
       try {
         const data = Array.from(new Uint8Array(await f.arrayBuffer()));
         const name = f.name && f.name !== "image.png" ? f.name : `pasted-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.${f.type.split("/")[1] || "png"}`;
-        if (current !== currentRef.current) return false;
+        if (!active()) return false;
         const a = await api.attachData(current, name, data);
-        if (current !== currentRef.current) return false;
+        if (!active()) return false;
         setPending((p) => [...p, a]);
       } catch (e) {
+        if (!active()) return false;
         setError(`Couldn't attach ${f.name || "the pasted file"}: ${e}`);
         all = false;
       }
@@ -4993,12 +5003,17 @@ export default function App() {
   }
 
   async function attachClipboardImage() {
-    if (!current) return;
+    if (!current || clipboardRead.current) return;
     const conversation = current;
+    // A change of chat, even away and back, invalidates an outstanding read.
+    const request = Symbol();
+    clipboardRead.current = request;
+    setReadingClipboard(true);
+    const active = () => clipboardRead.current === request && conversation === currentRef.current;
     try {
       if (IN_APP) {
         const attachment = await api.attachClipboardImage(conversation);
-        if (conversation === currentRef.current) {
+        if (active()) {
           setPending((previous) => [...previous, attachment]);
           setError(null);
         }
@@ -5007,22 +5022,25 @@ export default function App() {
       const items = await navigator.clipboard.read();
       const files: File[] = [];
       for (const item of items) {
+        if (!active()) return;
         const format = item.types.find((type) => ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(type));
         if (!format) continue;
         const blob = await item.getType(format);
         const extension = format === "image/jpeg" ? "jpg" : format.split("/")[1];
         files.push(new File([blob], `clipboard-${files.length + 1}.${extension}`, { type: format }));
       }
-      if (conversation !== currentRef.current) return;
+      if (!active()) return;
       if (files.length === 0) {
         setError("Copy a screenshot or image first, then try again.");
         return;
       }
-      await attachPasted(files);
+      await attachPasted(files, active);
     } catch (error) {
-      if (conversation === currentRef.current) {
+      if (active()) {
         setError(IN_APP ? String(error) : "Couldn't read an image from the clipboard. Paste the copied image directly into the message box instead.");
       }
+    } finally {
+      if (clipboardRead.current === request) discardClipboardRead();
     }
   }
 
@@ -5048,7 +5066,10 @@ export default function App() {
   }, []);
 
   // Attachments belong to the conversation they were made in.
-  useEffect(() => setPending([]), [current]);
+  useLayoutEffect(() => {
+    discardClipboardRead();
+    setPending([]);
+  }, [current, discardClipboardRead]);
 
   // A click in a widget (WidgetCard.tsx) goes to the AI that drew it, as one typed line. So does
   // an answer given in the widget's window on the Aurelia HUD, which may belong to a
@@ -7350,8 +7371,14 @@ export default function App() {
               </>
             )}
           </div>
-          {pending.length > 0 && (
+          {(pending.length > 0 || readingClipboard) && (
             <div className="attachments pending">
+              {readingClipboard && (
+                <span className="attachment">
+                  <span role="status">Attaching clipboard image…</span>
+                  <button className="link" onClick={discardClipboardRead} aria-label="Cancel clipboard attachment">×</button>
+                </span>
+              )}
               {pending.map((a) => (
                 <span key={a.path} className="attachment" title={a.kind === "text" ? "The AIs read its text" : a.kind === "image" || a.kind === "pdf" ? "AIs that can open it look at it" : "AIs with access can open it"}>
                   {attachmentIcon(a.kind)} {a.name} <small>{fileSize(a.size)}</small>
@@ -7446,7 +7473,7 @@ export default function App() {
                 >
                   <span aria-hidden="true">🎙️</span>
                 </button>
-                <button className="btn ghost" onClick={attachClipboardImage} disabled={!current}
+                <button className="btn ghost" onClick={attachClipboardImage} disabled={!current || readingClipboard}
                   title="Attach a copied screenshot or image from the clipboard" aria-label="Attach clipboard image">
                   📋
                 </button>
@@ -7463,7 +7490,7 @@ export default function App() {
               <button
                 className="btn primary"
                 onClick={() => void send()}
-                disabled={draftEmpty && !pending.length}
+                disabled={readingClipboard || (draftEmpty && !pending.length)}
                 title={busy ? "Add this to the discussion; the AIs read it without being interrupted (Enter)" : "Send (Enter)"}
               >
                 Send
@@ -8936,6 +8963,7 @@ export default function App() {
         } : null} />
       {toast && <div className="toast">{toast}</div>}
       {IN_APP && <CleanupNotifications />}
+      {IN_APP && getCurrentWebview().label === "main" && <PhoneLaunch />}
     </div>
   );
 }

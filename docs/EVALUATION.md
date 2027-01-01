@@ -31,6 +31,12 @@ short, as Consilium asks today, and with the whole conversation and every guide.
 from the same results, what always asking one AI, asking everyone, and routing would have got right
 and cost. Routing is judged on tasks it did not learn from.
 
+Sort **Who should answer** by **Tokens per correct answer** to compare the same automatically
+graded tasks. Consilium divides each policy’s total reported tokens, including mistakes, by the
+number of tasks it got right. For Everyone, all replies count toward tokens and each task counts
+at most once toward correct answers. Missing token totals and zero correct answers have no rate.
+Compare the number right alongside this rate, especially for small samples.
+
 What a cloud AI runs with its own tools inside one answer is not visible to Consilium, so it is not
 counted.
 

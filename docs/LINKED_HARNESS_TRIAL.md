@@ -27,10 +27,10 @@ For a separate test profile use its actual location, including any `CONSILIUM_DA
 
 3. On B, note the mirrored chat’s switches and approvals. Leave a harmless unsent draft containing `LH771-DRAFT` in the message box. Open **Harnesses** in the mirror and choose a simple custom harness that only replies with OK. Choose an already available chat-only pilot. Confirm the dialog says another computer owns the chat, displays B’s pilot access, and shows B’s expected default project or **Chat files**. Stop if anything differs.
 4. In the harness task field put the trial code from A followed by `Reply with OK only. No tools.` Choose **Run in new local chat** exactly once. Find the new chat on B under Conversations if it did not open immediately. Verify the chosen pilot, local folder and one request. Check the original draft, switches and approvals on B are unchanged. Check the original chat on A has no harness task or result. Normal sync can make the new conversation visible separately.
-5. After sync settles, run the linked check on B. Use `chat` if there was no default project. For a pinned default project use `project` instead. Check the actual folder yourself in the app.
+5. Wait for the pilot to reply and sync to settle, then run the linked check on B. Use `chat` if there was no default project. For a pinned default project use `project` instead. Check the actual folder yourself in the app.
 
    ```sh
-   node scripts/linked-harness-check.mjs linked "PROFILE" "MIRROR_ID" "RUN_ID" "CODE" chat
+   node scripts/linked-harness-check.mjs linked "PROFILE" "MIRROR_ID" "RUN_ID" "CODE" chat --require-reply
    ```
 
 6. Repeat the owner check on A. Require the same code, all three checks successful, and all the manual observations above. For the other folder mode, use a suitably configured test pair and a fresh source chat. Record any untested mode as pending.
@@ -39,6 +39,10 @@ For a separate test profile use its actual location, including any `CONSILIUM_DA
 
 Exit 0 means the selected local journal checks matched. Exit 1 means the check failed or lacked evidence. Never edit a journal to get a match. The checker reads only the specified chats’ direct, regular metadata and journal files, up to 64 KiB and 1 MiB respectively, with at most 256 events. It requires exactly one human message per chat. It emits fixed messages and the owner trial code. It does not read pairing data, attachments, project contents or settings.
 
-The linked check matches the imported source identity, requires a distinct local chat and checks the first event for the code, a harness flag, one addressed pilot and no attached files or history references. It also checks for the source marker in the run, the run marker in the source and the draft marker anywhere in these journals. A journal cannot establish which button was pressed, prove two physical installations, confirm live approvals or verify the response quality. The code is a correlation aid. Keep the manual checks separate.
+The checker rejects duplicate event IDs in each chat and checks for the draft marker across decoded metadata and journal fields, including titles and attachment names. The linked check matches the imported source identity, requires a distinct local chat and checks the first event for the code, a harness flag, one addressed pilot and no attached files or history references. It also checks for the source marker in the run and the run marker in the source.
+
+For this single-reply trial, `--require-reply` requires exactly one nonempty message after the request, sent by the addressed pilot with the request ID as its trigger. Status notes do not count as replies. All activity in the new chat must be local, with trigger and history references pointing only to earlier events in that chat. Omitting the flag lets you diagnose the request before a reply arrives. A passing request alone leaves reply verification pending.
+
+A journal cannot establish which button was pressed, prove two physical installations, confirm live approvals or verify the response quality. The code is a correlation aid. Keep the manual checks separate.
 
 Record only versions, OS pair, folder mode, the three check outcomes, and whether the displayed folder, pilot, draft, switches, approvals and chat separation matched. Use **pending** for any observation you could not make.

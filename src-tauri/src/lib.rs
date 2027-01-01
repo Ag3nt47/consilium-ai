@@ -138,6 +138,7 @@ mod rulebooks;
 mod setup;
 mod skills;
 mod stall;
+mod phone_launch;
 mod signal_chat;
 mod signal_hive;
 mod signal_watchdog;
@@ -4422,6 +4423,8 @@ pub fn run() {
             ethernet_recovery_remove,
             messaging_status,
             signal_relay_status,
+            phone_launch::phone_launch_pending,
+            phone_launch::phone_launch_decide,
             messaging_config,
             messaging_save,
             messaging_setup,

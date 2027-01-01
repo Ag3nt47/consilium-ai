@@ -32,6 +32,29 @@ function buildJob(job) {
   };
 }
 
+// The Apple check is inside the build. Intel runs after all three builds, so
+// counting that job as a fourth build would distort both platform and cache data.
+function installerChecks(jobs, last, whole) {
+  const mac = jobs.find((job) => /^build/.test(job.name) && platform(job) === "macOS");
+  const intel = jobs.find((job) => job.name === "verify-intel");
+  const stepTime = (job, target) => {
+    const step = job?.steps?.find((one) => one.name === `Verify universal macOS installer on ${target}`);
+    const took = between(at(step?.began), at(step?.ended));
+    return took || null; // Zero-length steps can be skipped.
+  };
+  const appleCheck = stepTime(mac, "Apple silicon");
+  if (!intel && appleCheck === null) return null;
+  const ready = whole && last && ["macOS", "Windows", "Linux"].every((name) =>
+    jobs.some((job) => /^build/.test(job.name) && platform(job) === name && at(job.ended) !== null))
+    ? last.ended : null;
+  const began = at(intel?.began), ended = at(intel?.ended);
+  const wait = between(ready, began), job = between(began, ended);
+  return {
+    appleCheck, intelCheck: stepTime(intel, "Intel"), intelWait: wait, intelJob: job,
+    afterBuilds: wait !== null && job !== null ? between(ready, ended) : null,
+  };
+}
+
 /** One release run: where its time went, and what would have been ready without the slowest platform. */
 export function releaseRun(run, releases = []) {
   const jobs = (run.jobs ?? []).filter((job) => job.result === "success");
@@ -40,10 +63,12 @@ export function releaseRun(run, releases = []) {
   const last = builds.reduce((late, job) => (job.ended !== null && (!late || job.ended > late.ended) ? job : late), null);
   const others = builds.filter((job) => job !== last && job.ended !== null);
   const second = others.reduce((late, job) => Math.max(late, job.ended), 0);
-  const release = releases.find((one) => one.sha === run.sha) ?? null;
+  // A preview can share a commit with a subsequent publication.
+  const release = publish && run.sha ? releases.find((one) => one.sha === run.sha) : null;
   // A second attempt keeps the jobs that passed, so the time from its beginning says nothing.
   const whole = (run.attempt ?? 1) === 1;
   return {
+    checks: installerChecks(jobs, last, whole),
     id: run.id, version: release?.version ?? null, attempt: run.attempt ?? 1, published: at(release?.published) ?? at(publish?.ended),
     // Before the first job: the release before it was still being built.
     waited: whole ? between(at(run.created), at(prepare?.began)) : null, builds,
@@ -73,10 +98,15 @@ export function byPlatform(runs) {
 
 /** What the numbers say, in sentences. Only what was measured, and with how many runs. */
 export function findings(runs) {
-  const said = [], platforms = byPlatform(runs), held = runs.filter((run) => run.heldUp !== null);
+  const said = [], platforms = byPlatform(runs), held = runs.filter((run) => run.heldUp !== null && run.published !== null);
   if (held.length) {
     const slowest = middle(held.map((run) => run.heldUp)), names = [...new Set(held.map((run) => run.slowest))];
     said.push(`${names.join(" or ")} was built last in ${held.length === 1 ? "the one whole run" : `each of ${held.length} whole runs`}; the other installers stood ready ${duration(slowest)} before it (middle value) and were published with it.`);
+  }
+  const checked = runs.filter((run) => run.checks?.afterBuilds != null && run.published !== null);
+  if (checked.length) {
+    const delay = middle(checked.map((run) => run.checks.afterBuilds));
+    said.push(`Intel verification finished ${duration(delay)} after the last build, including runner wait (middle value across ${checked.length} published ${checked.length === 1 ? "run" : "runs"}).`);
   }
   const waited = middle(runs.map((run) => run.waited));
   if (waited !== null) said.push(`A release run waited ${duration(waited)} for its first job (middle value). Release runs go one after another, so a version waits for the one before it.`);
