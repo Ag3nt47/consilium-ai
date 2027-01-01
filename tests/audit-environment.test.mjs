@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -47,6 +47,43 @@ test("missing lockfiles leave the local inventory visible without claiming a mis
   assert.match(output, /Dependency absent: missing locally/);
   assert.match(output, /No supported npm lockfile/);
   assert.doesNotMatch(output, /lockfile mismatch/);
+});
+
+test("invalid installed and locked versions cannot appear to agree", t => {
+  const { write, audit } = project(t);
+  const cases = JSON.parse(readFileSync(new URL("fixtures/environment-versions.json", import.meta.url), "utf8"));
+  cases.oversized = ["1.2.3+" + "x".repeat(160), null];
+  const dependencies = {};
+  const packages = { "": { dependencies } };
+  for (const [name, [version]] of Object.entries(cases)) {
+    dependencies[name] = "*";
+    packages["node_modules/" + name] = { version };
+    write("node_modules/" + name + "/package.json", { version });
+  }
+  write("package.json", { dependencies });
+  write("package-lock.json", { packages });
+  const lines = audit().split(/\r?\n/).filter(line => line.startsWith("Dependency "));
+  const expectedLines = Object.entries(cases).map(([name, [, expected]]) => {
+    const status = expected ? "installed " + expected : "installed version unavailable, lockfile mismatch";
+    return "Dependency " + name + ": " + status;
+  });
+  assert.deepEqual(lines.sort(), expectedLines.sort());
+});
+
+test("one unreadable version leaves the other side visible", t => {
+  const { write, audit } = project(t);
+  const dependencies = { badLocal: "^2", badLock: "^2" };
+  write("package.json", { dependencies });
+  write("package-lock.json", { packages: {
+    "": { dependencies },
+    "node_modules/badLocal": { version: "2.0.0" },
+    "node_modules/badLock": { version: "2..0" },
+  } });
+  write("node_modules/badLocal/package.json", { version: "2.0.0+" });
+  write("node_modules/badLock/package.json", { version: "2.0.0" });
+  const output = audit();
+  assert.match(output, /^Dependency badLocal: installed version unavailable, lockfile 2\.0\.0$/m);
+  assert.match(output, /^Dependency badLock: installed 2\.0\.0, lockfile mismatch$/m);
 });
 
 test("an array in the lockfile cannot stand in for a dependency map", t => {
