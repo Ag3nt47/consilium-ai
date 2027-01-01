@@ -210,6 +210,42 @@ fn stand_in(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+// A parallel fork can briefly retain the stand-in's writable descriptor until exec. Only retry
+// the specific spawn failure: a program that actually started must report its real result.
+#[cfg(unix)]
+async fn retry_busy_stand_in(program: &tunnel::Program, mut attempt: impl std::ops::AsyncFnMut() -> Result<String, String>) -> Result<String, String> {
+    let busy = format!("{} could not be started: {}", program.name, std::io::Error::from_raw_os_error(libc::ETXTBSY));
+    for _ in 0..20 {
+        match attempt().await {
+            Err(error) if error == busy => tokio::time::sleep(Duration::from_millis(50)).await,
+            result => return result,
+        }
+    }
+    attempt().await
+}
+
+#[cfg(unix)]
+async fn open_stand_in(program: &'static tunnel::Program, path: &Path, port: u16) -> Result<String, String> {
+    retry_busy_stand_in(program, async || tunnel::open(program, path, port).await).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_busy_stand_in_spawn_is_retried() {
+    let program = tunnel::program("cloudflared").unwrap();
+    let mut attempts = 0;
+    let error = retry_busy_stand_in(program, async || {
+        attempts += 1;
+        match attempts {
+            1 => Err(format!("{} could not be started: {}", program.name, std::io::Error::from_raw_os_error(libc::ETXTBSY))),
+            2 => Err("Cloudflare Tunnel gave no address. It said: Text file busy".into()),
+            _ => panic!("an error from a running tunnel must not be retried"),
+        }
+    }).await.unwrap_err();
+    assert_eq!(attempts, 2);
+    assert_eq!(error, "Cloudflare Tunnel gave no address. It said: Text file busy");
+}
+
 /// A stand-in for the tunnel program, which none of the test computers has: it says an address
 /// and stays, as the real one does.
 #[cfg(unix)]
@@ -220,7 +256,7 @@ async fn a_tunnel_opens_only_by_the_person_and_ends_with_the_gateway() {
     let program = tunnel::program("cloudflared").unwrap();
     let fake = engine.data.join("cloudflared");
     stand_in(&fake, "#!/bin/sh\necho \"$@\" > \"$0.args\"\necho 'INF | https://made-up-words.trycloudflare.com |' >&2\nexec sleep 60\n");
-    let address = tunnel::open(program, &fake, door.port).await.unwrap();
+    let address = open_stand_in(program, &fake, door.port).await.unwrap();
     assert_eq!(address, "https://made-up-words.trycloudflare.com");
     assert!(std::fs::read_to_string(engine.data.join("cloudflared.args")).unwrap().contains(&format!("http://127.0.0.1:{}", door.port)));
     // Its address is one of the gateway's now, and the key is still needed.
@@ -230,6 +266,24 @@ async fn a_tunnel_opens_only_by_the_person_and_ends_with_the_gateway() {
     // So is the address of a tunnel the person runs themselves, beside it.
     act(engine, Step::Address { address: "https://gateway.example.org".into() }).await.unwrap();
     assert_eq!(door.raw(&through(&door.key).replace("made-up-words.trycloudflare.com", "gateway.example.org")).await.0, 200);
+    // Another gateway fixture has its own listener but shares the process-wide tunnel slot.
+    // Wait for its shutdown signal (emitted after tunnel cleanup), not merely the socket closing.
+    let other = self::door("Other app", &["status"]).await;
+    assert_ne!(other.port, door.port);
+    let changes = || other.bench.ui.signals().iter().filter(|(topic, _)| topic == CHANGED).count();
+    for _ in 0..500 {
+        if changes() > 0 { break; }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(changes() > 0, "the other gateway started");
+    let before = changes();
+    crate::features::set(&other.bench.engine.data, SWITCH, false).unwrap();
+    for _ in 0..500 {
+        if changes() > before { break; }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(changes() > before && TcpStream::connect(("127.0.0.1", other.port)).await.is_err(), "the other gateway stopped");
+    assert_eq!(tunnel::open_now().map(|(_, address, _)| address), Some(address), "the other gateway must not close this tunnel");
     // The switch goes off: nothing listens, and the tunnel is gone.
     crate::features::set(&engine.data, SWITCH, false).unwrap();
     for _ in 0..500 {
@@ -241,7 +295,7 @@ async fn a_tunnel_opens_only_by_the_person_and_ends_with_the_gateway() {
     // One that is closed before it has said its address does not go on by itself.
     stand_in(&fake, "#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 60\n");
     let (path, port, pid) = (fake.clone(), door.port, engine.data.join("cloudflared.pid"));
-    let starting = tokio::spawn(async move { tunnel::open(program, &path, port).await });
+    let starting = tokio::spawn(async move { open_stand_in(program, &path, port).await });
     let mut id = 0;
     for _ in 0..500 {
         id = std::fs::read_to_string(&pid).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0);
@@ -260,7 +314,8 @@ async fn a_tunnel_opens_only_by_the_person_and_ends_with_the_gateway() {
     assert!(!there(), "the program is gone");
     // One that ends at once, with its reason.
     stand_in(&fake, "#!/bin/sh\necho 'no such account' >&2\n");
-    assert!(tunnel::open(program, &fake, door.port).await.unwrap_err().contains("no such account"));
+    let why = open_stand_in(program, &fake, door.port).await.unwrap_err();
+    assert!(why.contains("no such account"), "{why}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
