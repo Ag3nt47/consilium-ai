@@ -75,7 +75,8 @@ function version(entry) {
   return value;
 }
 
-const git = spawnSync("git", ["--no-optional-locks", "status", "--porcelain=v1", "--branch", "--untracked-files=no"], {
+// Match the desktop audit: optional locks do not prevent repository fsmonitor hooks.
+const git = spawnSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "--branch", "--untracked-files=no"], {
   cwd: root,
   encoding: "utf8",
   timeout: 5000,

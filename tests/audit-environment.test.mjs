@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -16,11 +16,11 @@ function project(t) {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, JSON.stringify(value));
   };
-  const audit = () => execFileSync(process.execPath, [script], {
+  const audit = (env = { ...process.env, PATH: root }) => execFileSync(process.execPath, [script], {
     cwd: root, encoding: "utf8", timeout: 10_000,
-    env: { ...process.env, OLLAMA_MODELS: join(root, "models"), PATH: root },
+    env: { ...env, OLLAMA_MODELS: join(root, "models") },
   });
-  return { write, audit };
+  return { root, write, audit };
 }
 
 test("the audit compares the same dependency section and reports installed versions separately", t => {
@@ -122,4 +122,49 @@ test("the audit bounds package reads and reports incomplete dependency coverage"
   assert.doesNotMatch(oversized, /^Dependency /m);
   assert.match(oversized, /manifest.*unreadable|readable npm package manifest/i);
   assert.match(oversized, /Ollama inventory/);
+});
+
+test("the CLI reads tracked Git status without invoking a configured fsmonitor hook", t => {
+  const { root, audit } = project(t);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  const home = join(root, "home");
+  mkdirSync(home);
+  Object.assign(env, {
+    HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home,
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(home, "gitconfig"),
+    GIT_TERMINAL_PROMPT: "0",
+  });
+  const git = (...args) => execFileSync("git", args, { cwd: root, env, encoding: "utf8", timeout: 10_000 });
+  git("init", "--template=", "--initial-branch=audit-fixture");
+  const tracked = join(root, "tracked.txt");
+  writeFileSync(tracked, "original\n");
+  git("add", "tracked.txt");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "fixture");
+  writeFileSync(tracked, "changed content\n");
+
+  const hook = join(root, ".git", "fixture-monitor");
+  const marker = join(root, ".git", "fsmonitor-observed");
+  writeFileSync(hook, "#!/bin/sh\nprintf 'invoked\\n' >> .git/fsmonitor-observed\nexit 1\n");
+  chmodSync(hook, 0o755);
+  git("config", "core.fsmonitor", ".git/fixture-monitor");
+  git("config", "core.fsmonitorHookVersion", "2");
+
+  // Positive control: optional locks alone do not prevent Git from running this hook.
+  git("--no-optional-locks", "status", "--porcelain=v1", "--branch", "--untracked-files=no");
+  assert.match(readFileSync(marker, "utf8"), /^invoked$/m);
+  rmSync(marker);
+  const index = join(root, ".git", "index");
+  const config = join(root, ".git", "config");
+  const originalIndex = readFileSync(index);
+  const originalConfig = readFileSync(config);
+
+  const output = audit(env);
+  assert.match(output, /^Repository: audit-fixture \(1 tracked changes\)$/m);
+  assert.equal(existsSync(marker), false, "read-only audit ran the repository's fsmonitor hook");
+  assert.deepEqual(readFileSync(tracked), Buffer.from("changed content\n"));
+  writeFileSync(tracked, "original\n");
+  assert.match(audit(env), /^Repository: audit-fixture \(0 tracked changes\)$/m);
+  assert.equal(existsSync(marker), false);
+  assert.deepEqual(readFileSync(index), originalIndex);
+  assert.deepEqual(readFileSync(config), originalConfig);
 });

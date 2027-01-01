@@ -63,7 +63,13 @@ function changedSources(root, diffBases) {
   return [...new Set([...tracked, ...untracked])]
     .filter((path) => script(path) || other(path))
     .map((path) => resolve(root, path))
-    .filter((path) => lstatSync(path, { throwIfNoEntry: false })?.isFile());
+    .filter((path) => {
+      const entry = lstatSync(path, { throwIfNoEntry: false });
+      // A changed source link is not a checked source. Do not follow it into
+      // another checkout or silently certify an incomplete automatic scope.
+      if (entry?.isSymbolicLink()) stop("Changed source scope contains a symbolic link. Review the link and pass regular files explicitly.");
+      return entry?.isFile();
+    });
 }
 
 const args = process.argv.slice(2);

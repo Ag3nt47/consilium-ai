@@ -65,14 +65,18 @@ function recordType(event, received, version) {
 
 function records({ events, conversation, local, peer }, received, version) {
   if (!conversation || !NODE.test(local) || !NODE.test(peer) || peer === local) throw new Error("Select a linked computer.");
-  const prefix = `ev:${peer}/`;
+  const prefix = `ev:${received ? peer : local}/`;
   const found = new Map();
   for (const event of events) {
     if (event.conversation !== conversation) continue;
-    if (received ? !event.via || !event.source_event?.startsWith(prefix) : event.source_event != null) continue;
+    const canonical = event.source_event?.startsWith(prefix);
+    // History repair may restore our own message under a new journal ID. Compare its
+    // original identity, but never treat imported proof notes as local decisions.
+    if (received ? !event.via || !canonical
+      : event.source_event != null && !(canonical && event.kind === "message")) continue;
     const type = recordType(event, received, version);
     if (!type) continue;
-    const id = received ? event.source_event.slice(prefix.length) : event.id;
+    const id = canonical ? event.source_event.slice(prefix.length) : event.id;
     if (!ID.test(id) || found.has(id)) throw new Error("A source event has an invalid or repeated identity.");
     found.set(id, { id, type, event });
     if (found.size > MAX_EVENTS) throw new Error("This chat exceeds the 4,096-record comparison limit.");

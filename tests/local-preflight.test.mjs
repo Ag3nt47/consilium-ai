@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -185,5 +185,82 @@ test("explicit generated attributes keep tracked and new outputs out of the sour
     assert.deepEqual(report.syntaxErrors.map(({ path }) => path), ["output-source.css"]);
   }
   assert.equal(check("output-tracked.css").status, 1, "an explicit check still reads the generated source");
+  assert.equal(git("status", "--porcelain=v1"), before);
+});
+
+// Real linked checkouts: the task must not claim a clean source scope when a
+// changed filename is a link rather than a source owned by this worktree.
+for (const state of ["untracked", "staged replacement", "committed replacement"]) {
+  test(`automatic preflight refuses a ${state} source link to another worktree`, { skip: process.platform === "win32" && "symlink creation requires Windows privileges" }, (t) => {
+    const { cwd, write, git } = taskFixture(t);
+    write(".gitattributes", "generated.ts linguist-generated=true\n");
+    write("target.ts", "export const original = 1;\n");
+    write("source.ts", "export const owned = 2;\n");
+    git("add", ".");
+    git("commit", "-qm", "Base");
+    const base = git("rev-parse", "HEAD");
+    const pair = mkdtempSync(join(tmpdir(), "consilium-link-scope-"));
+    t.after(() => rmSync(pair, { recursive: true, force: true }));
+    const copy = join(pair, "AI copy");
+    git("worktree", "add", "-qb", "consilium/task", copy);
+    const inCopy = (...args) => {
+      const result = spawnSync("git", args, { cwd: copy, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout;
+    };
+    const check = (...args) => spawnSync(process.execPath, [script, "--json", ...args], { cwd: copy, encoding: "utf8" });
+    const name = state === "untracked" ? "new.ts" : "source.ts";
+    if (state !== "untracked") rmSync(join(copy, name));
+    const other = join(cwd, "target.ts");
+    symlinkSync(other, join(copy, name), "file");
+    if (state !== "untracked") inCopy("add", "--", name);
+    // Use the fixture's identity for the committed case, not the user's Git config.
+    if (state === "committed replacement") {
+      inCopy("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", // consilium-allow-secret-scan (reserved fixture email)
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Replace source with link");
+    }
+    const before = [inCopy("status", "--porcelain=v1"), inCopy("ls-files", "--stage"), inCopy("rev-parse", "HEAD")];
+    const mainBefore = [git("status", "--porcelain=v1"), git("ls-files", "--stage"), git("rev-parse", "HEAD"), readFileSync(other, "utf8")];
+    // Explicit checks already reject the external target; automatic checks must
+    // not silently report zero checked sources for a changed link.
+    assert.equal(check(name).status, 2);
+    const selections = state === "committed replacement" ? [["--since", base]] : [["--changed"], ["--since", base]];
+    for (const args of selections) {
+      const refused = check(...args);
+      assert.equal(refused.status, 2, refused.stderr || refused.stdout);
+      assert.equal(refused.stdout, "");
+      assert.match(refused.stderr, /symbolic link/i);
+      assert.doesNotMatch(refused.stderr, /target\.ts|original|AI copy/);
+    }
+    if (state === "committed replacement") assert.equal(check("--changed").status, 0, "unchanged links are outside the pending scope");
+    assert.deepEqual([inCopy("status", "--porcelain=v1"), inCopy("ls-files", "--stage"), inCopy("rev-parse", "HEAD")], before);
+    assert.deepEqual([git("status", "--porcelain=v1"), git("ls-files", "--stage"), git("rev-parse", "HEAD"), readFileSync(other, "utf8")], mainBefore);
+    assert.equal(readlinkSync(join(copy, name)), other);
+  });
+}
+
+test("generated links stay excluded and an ordinary source can be checked separately", { skip: process.platform === "win32" && "symlink creation requires Windows privileges" }, (t) => {
+  const { cwd, write, git, check } = taskFixture(t);
+  write(".gitattributes", "generated.ts linguist-generated=true\n");
+  write("ordinary.css", ".ordinary { color: red; }\n");
+  git("add", ".");
+  git("commit", "-qm", "Base");
+  const base = git("rev-parse", "HEAD");
+  symlinkSync("missing.ts", join(cwd, "generated.ts"), "file");
+  write("ordinary.css", ".ordinary { color: blue; }\n");
+  for (const args of [["--changed"], ["--since", base]]) {
+    const result = check(...args);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.equal(JSON.parse(result.stdout).syntaxChecked, 1);
+  }
+  symlinkSync("missing.ts", join(cwd, "dangling.ts"), "file");
+  const before = git("status", "--porcelain=v1");
+  for (const args of [["--changed"], ["--since", base]]) {
+    const refused = check(...args);
+    assert.equal(refused.status, 2, refused.stderr || refused.stdout);
+    assert.match(refused.stderr, /symbolic link/i);
+    assert.equal(refused.stdout, "");
+  }
+  assert.equal(check("ordinary.css").status, 0);
   assert.equal(git("status", "--porcelain=v1"), before);
 });

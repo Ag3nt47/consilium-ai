@@ -1,6 +1,7 @@
 // Exercise only synthetic data and a disposable child process. Pass the executable explicitly.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +14,16 @@ const templates = { request: await fixture("request"), decision: await fixture("
 
 function exchange(instance, ageMs = 0) {
   const { request, decision, delivery } = structuredClone(templates);
+  // A new approval is a new exchange, not the old grant with an edited route.
+  const correlation = randomUUID();
+  for (const message of [request, decision, delivery]) {
+    message.message_id = randomUUID();
+    message.correlation_id = correlation;
+    message.idempotency_key = "appointment-trial:" + message.message_id;
+  }
+  decision.causation_id = decision.payload.request_message_id = delivery.payload.request_message_id = request.message_id;
+  delivery.causation_id = decision.message_id;
+  decision.payload.grant_id = delivery.payload.grant_id = randomUUID();
   const now = Date.now() - ageMs;
   const at = seconds => new Date(now + 1000 * seconds).toISOString();
   request.sent_at = at(-5);
@@ -26,7 +37,7 @@ function exchange(instance, ageMs = 0) {
   return { request, decision, delivery };
 }
 
-async function session(bin, run) {
+async function session(bin, run, { interrupt = false } = {}) {
   const child = spawn(bin, ["--aurelia-provider-stdio"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   const timer = setTimeout(() => child.kill(), 15_000);
   const done = once(child, "close");
@@ -49,9 +60,15 @@ async function session(bin, run) {
     assert.equal(greeting.wire_version, "1.0");
     assert.match(greeting.provider_instance_id, /^[0-9a-f-]{36}$/);
     await run(greeting.provider_instance_id, send);
-    child.stdin.end();
-    const [status] = await done;
-    assert.equal(status, 0, "Provider should stop on EOF.");
+    if (interrupt) {
+      // Only the disposable child spawned above: model an unexpected provider loss.
+      assert.equal(child.kill("SIGKILL"), true, "Provider should still be running.");
+      assert.deepEqual(await done, [null, "SIGKILL"], "Provider should have been interrupted.");
+    } else {
+      child.stdin.end();
+      const [status] = await done;
+      assert.equal(status, 0, "Provider should stop on EOF.");
+    }
     assert.equal(diagnosticBytes, 0, "The provider should not log private data.");
   } finally {
     clearTimeout(timer);
@@ -111,12 +128,27 @@ export async function checkProvider(runSession) {
     assert.equal(await send(prior), null, "An old decision cannot be replayed on reconnect.");
     const fresh = exchange(id);
     checkResult(await send(fresh), fresh);
+    prior = fresh;
+  }, { interrupt: true });
+  await runSession(async (id, send) => {
+    assert.notEqual(id, prior.delivery.destination.instance_id);
+    assert.ok(Date.parse(prior.delivery.expires_at) > Date.now(), "The lost grant must still be within its deadline.");
+    assert.equal(await send(prior), null, "A lost provider's decision cannot be replayed.");
+    const redirected = structuredClone(prior);
+    // Keep the old decision and its causally matching delivery source. Change
+    // only the destination, as a careless provider reconnect might do.
+    redirected.delivery.destination.instance_id = id;
+    assert.equal(await send(redirected), null, "A retargeted delivery cannot reuse an old decision.");
+    const fresh = exchange(id);
+    const result = await send(fresh);
+    checkResult(result, fresh);
+    assert.deepEqual(await send(fresh), result, "A fresh grant should still be retryable.");
   });
 }
 
 if (import.meta.main ?? (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))) {
   if (process.argv.length !== 3) throw new Error("Pass the path to a Consilium executable.");
   const bin = resolve(process.argv[2]);
-  await checkProvider(run => session(bin, run));
-  console.log("Passed synthetic appointment denial, expiry, edits, three cards, retry, EOF and reconnect.");
+  await checkProvider((run, options) => session(bin, run, options));
+  console.log("Passed synthetic appointment denial, expiry, edits, three cards, retry, EOF, abrupt provider loss, rejected old/redirected grants and fresh reconnect.");
 }

@@ -39,7 +39,7 @@ jobs:
       - run: node scripts/update-match.mjs
       - name: Verify deployment gate declarations with the source parser
         run: node --test tests/deployment-gates.test.mjs
-      - run: node --test scripts/symbol-map.test.mjs scripts/local-preflight.test.mjs scripts/peer-sync-doctor.test.mjs scripts/usage-ready-effect.test.mjs tests/explainability-rows.test.mjs tests/voice-pick.test.mjs tests/voice-playback.test.mjs tests/update-match.test.mjs
+      - run: node --test scripts/symbol-map.test.mjs tests/symbol-edit.test.mjs tests/local-preflight.test.mjs scripts/local-preflight.test.mjs scripts/peer-sync-doctor.test.mjs scripts/usage-ready-effect.test.mjs tests/explainability-rows.test.mjs tests/voice-pick.test.mjs tests/voice-playback.test.mjs tests/update-match.test.mjs
       - run: npm audit --omit=dev --audit-level=high
 
   long-run:
