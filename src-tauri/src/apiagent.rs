@@ -668,24 +668,29 @@ impl LocalGeneration {
     }
 }
 
-/// Whether two Ollama model names are the same model: a name without a tag means `:latest`.
-fn same_ollama_model(a: &str, b: &str) -> bool {
-    let full = |name: &str| if name.contains(':') { name.to_lowercase() } else { format!("{}:latest", name.to_lowercase()) };
-    full(a) == full(b)
+/// A loaded model with no reported size can still be checked for a larger window.
+/// A model absent from the list must not trigger a new per-request override.
+#[derive(Debug, PartialEq, Eq)]
+enum OllamaWindow {
+    Loaded(usize),
+    Unloaded,
 }
 
-/// The window `model` has on an Ollama server, from its answer to `/api/ps` (the models it has
-/// loaded). The loaded size when it says one; Ollama's default when the model is not loaded yet
-/// or an older Ollama does not say. None when the answer is not Ollama's.
-fn ollama_window(ps: &serde_json::Value, model: &str) -> Option<usize> {
+/// Read identity and window from the same /api/ps entry. Prefer a nonempty name,
+/// falling back to model on servers that only expose that field. A registry's
+/// port is not a tag. None means the server did not return an Ollama model list.
+fn ollama_window(ps: &serde_json::Value, model: &str) -> Option<OllamaWindow> {
     let loaded = ps.get("models")?.as_array()?;
-    let reported = loaded
-        .iter()
-        .find(|entry| ["name", "model"].iter().any(|key| entry.get(key).and_then(|name| name.as_str()).is_some_and(|name| same_ollama_model(name, model))))
-        .and_then(|entry| entry.get("context_length")?.as_u64())
+    let wanted = crate::local_scout::canonical(model);
+    let entry = loaded.iter().find(|entry| {
+        ["name", "model"].iter().find_map(|key| entry[*key].as_str().filter(|name| !name.trim().is_empty()))
+            .is_some_and(|name| crate::local_scout::canonical(name) == wanted)
+    });
+    let Some(entry) = entry else { return Some(OllamaWindow::Unloaded) };
+    let reported = entry.get("context_length").and_then(|n| n.as_u64())
         .and_then(|n| usize::try_from(n).ok())
         .filter(|n| *n >= 512);
-    Some(reported.unwrap_or(OLLAMA_DEFAULT_WINDOW))
+    Some(OllamaWindow::Loaded(reported.unwrap_or(OLLAMA_DEFAULT_WINDOW)))
 }
 
 /// The context window (tokens) a local server has loaded its model with: llama.cpp's `/props`,
@@ -710,17 +715,17 @@ pub async fn local_window(provider: &Provider) -> Option<usize> {
     }
     let ps: serde_json::Value = web_answer::json(ask("/api/ps").await.ok()?).await.ok()?;
     let model = provider.prefer.first().copied().unwrap_or_default();
-    let window = ollama_window(&ps, model)?;
-    // Which window a model that is not loaded yet will get is not known, so it is left alone.
-    let loaded = ps["models"].as_array().is_some_and(|all| all.iter().any(|entry| same_ollama_model(entry["name"].as_str().unwrap_or_default(), model)));
-    Some(if loaded { crate::ollama_window::settle(base_url, model, window).await } else { crate::ollama_window::asked(base_url, model).unwrap_or(window) })
+    Some(match ollama_window(&ps, model)? {
+        OllamaWindow::Loaded(window) => crate::ollama_window::settle(base_url, model, window).await,
+        OllamaWindow::Unloaded => crate::ollama_window::asked(base_url, model).unwrap_or(OLLAMA_DEFAULT_WINDOW),
+    })
 }
 
 /// Has the window of a model that was just loaded looked at (`ollama_window`).
 pub(crate) async fn settle_window(base: &str, model: &str) {
     let Ok(client) = client() else { return };
     let Ok(answer) = client.get(format!("{base}/api/ps")).timeout(Duration::from_secs(3)).send().await else { return };
-    if let Some(window) = web_answer::json::<serde_json::Value>(answer).await.ok().and_then(|ps| ollama_window(&ps, model)) {
+    if let Some(OllamaWindow::Loaded(window)) = web_answer::json::<serde_json::Value>(answer).await.ok().and_then(|ps| ollama_window(&ps, model)) {
         crate::ollama_window::settle(base, model, window).await;
     }
 }
@@ -1297,22 +1302,40 @@ mod tests {
 
     #[test]
     fn an_ollama_models_window_is_the_loaded_one_or_ollamas_default() {
+        use OllamaWindow::{Loaded, Unloaded};
         let ps = serde_json::json!({ "models": [
             { "name": "qwen2.5-coder:7b", "model": "qwen2.5-coder:7b", "context_length": 8192 },
             { "name": "llama3.2:latest", "model": "llama3.2:latest", "context_length": 32768 },
             { "name": "phi4-mini:latest", "model": "phi4-mini:latest" },
         ] });
-        assert_eq!(ollama_window(&ps, "qwen2.5-coder:7b"), Some(8192));
-        assert_eq!(ollama_window(&ps, "llama3.2"), Some(32768), "a name without a tag is :latest");
-        assert_eq!(ollama_window(&ps, "Llama3.2:Latest"), Some(32768));
-        // An older Ollama does not say, and a model that is not loaded yet has no entry: the
-        // default is what it will be loaded with, so the instructions are not cut off unseen.
-        assert_eq!(ollama_window(&ps, "phi4-mini"), Some(OLLAMA_DEFAULT_WINDOW));
-        assert_eq!(ollama_window(&ps, "deepseek-r1:8b"), Some(OLLAMA_DEFAULT_WINDOW));
-        assert_eq!(ollama_window(&serde_json::json!({ "models": [] }), "qwen2.5-coder:7b"), Some(OLLAMA_DEFAULT_WINDOW));
+        assert_eq!(ollama_window(&ps, "qwen2.5-coder:7b"), Some(Loaded(8192)));
+        assert_eq!(ollama_window(&ps, "llama3.2"), Some(Loaded(32768)), "a name without a tag is :latest");
+        assert_eq!(ollama_window(&ps, "Llama3.2:Latest"), Some(Loaded(32768)));
+        // A match without a size and an absent model have different override eligibility.
+        assert_eq!(ollama_window(&ps, "phi4-mini"), Some(Loaded(OLLAMA_DEFAULT_WINDOW)));
+        assert_eq!(ollama_window(&ps, "deepseek-r1:8b"), Some(Unloaded));
+        assert_eq!(ollama_window(&serde_json::json!({ "models": [] }), "qwen2.5-coder:7b"), Some(Unloaded));
         // Another server's answer says nothing about a window.
         assert_eq!(ollama_window(&serde_json::json!({ "error": "not found" }), "qwen2.5-coder:7b"), None);
         assert_eq!(ollama_window(&serde_json::json!({ "models": "none" }), "qwen2.5-coder:7b"), None);
+    }
+
+    #[test]
+    fn ollama_uses_the_same_identity_for_window_and_loaded_status() {
+        use OllamaWindow::{Loaded, Unloaded};
+        let ps = serde_json::json!({ "models": [
+            { "name": "host:5000/team/model:small", "context_length": 32768 },
+            { "model": "host:5000/team/model:latest", "context_length": 2048 },
+            { "name": "", "model": "legacy", "context_length": 0 },
+            { "name": "other", "model": "conflicting", "context_length": 65536 },
+            { "context_length": 65536 },
+        ] });
+        assert_eq!(ollama_window(&ps, "HOST:5000/team/model"), Some(Loaded(2048)));
+        assert_eq!(ollama_window(&ps, "host:5000/team/model:small"), Some(Loaded(32768)));
+        assert_eq!(ollama_window(&ps, "legacy"), Some(Loaded(OLLAMA_DEFAULT_WINDOW)));
+        for absent in ["", "conflicting", "host:5001/team/model", "host:5000/team/model:large"] {
+            assert_eq!(ollama_window(&ps, absent), Some(Unloaded), "{absent}");
+        }
     }
 
     #[test]

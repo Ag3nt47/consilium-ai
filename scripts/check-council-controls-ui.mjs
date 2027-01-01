@@ -153,13 +153,25 @@ import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import "/src/styles.css";
 
 localStorage.setItem("consilium.prefs", JSON.stringify({autoUpdate:false, bingWallpaper:false}));
-const state = window.voiceFixture = {toggles:[], submissions:[], reads:[], captures:0, releases:0};
+const state = window.voiceFixture = {toggles:[], submissions:[], reads:[], checks:[], powerCalls:[], captures:0, releases:0};
 const events = [];
 mockWindows("main");
 const { demoApi } = await import("/src/demo");
 mockIPC(async (command, args) => {
+  if (command.startsWith("local_power_")) state.powerCalls.push(command);
   switch (command) {
-    case "agents_status": return demoApi.agents();
+    case "agents_status": {
+      const members = await demoApi.agents();
+      if (location.search !== "?health") return members;
+      const local = {...members[0], name:"Fixture model", id:"diagnostic", local_model:true, local_power:"off", usage:null};
+      return [members[0], local, {...local, name:"Paired model", id:"paired", local_power:null}];
+    }
+    case "local_model_check":
+      state.checks.push(args);
+      return new Promise((resolve, reject) => {
+        state.finishCheck = resolve;
+        state.rejectCheck = reject;
+      });
     case "agents_usage": return demoApi.usage();
     case "get_council": return demoApi.getCouncil();
     case "get_conversation_sync_status": return {};
@@ -554,6 +566,48 @@ try {
     await until("window.voiceFixture.submissions.length === 1");
     assert.deepEqual(await evaluate("window.voiceFixture.submissions"), [draft]);
     assert.deepEqual(await evaluate("window.voiceFixture.files"), ["new.png"]);
+  });
+
+  await check("local AI check-up requires consent and keeps its report private", async () => {
+    await page.call("Page.navigate", {url:origin + voiceFixturePath + "?health"});
+    const trigger = '[data-council-member="diagnostic"] .council-name-trigger';
+    const action = '.council-control-action[aria-haspopup="dialog"]';
+    const modal = 'dialog[aria-labelledby="local-check-title"]';
+    await until(`location.search === '?health' && document.querySelector('${trigger}')`, 1500);
+    for (const id of ["gpt", "paired"]) {
+      await click(`[data-council-member="${id}"] .council-name-trigger`);
+      await until("document.querySelector('.council-control-panel')");
+      assert.equal(await evaluate("document.querySelector('.council-control-panel').innerText.includes('Check local AI')"), false);
+      await key("Escape", 27);
+      await until("!document.querySelector('.council-control-panel')");
+    }
+    const openCheck = async () => {
+      await click(trigger);
+      await until(`document.querySelector('${action}')`);
+      await click(action);
+      await until(`document.querySelector('${modal}[open]')`);
+    };
+    await openCheck();
+    assert.match(await evaluate(`document.querySelector('${modal}').innerText`), /Check Fixture model.*on and idle/s);
+    await key("Escape", 27);
+    await until(`!document.querySelector('${modal}') && document.activeElement.matches('${trigger}')`);
+    assert.deepEqual(await evaluate("window.voiceFixture.checks"), []);
+    await openCheck();
+    await click(modal + " .primary");
+    await until("window.voiceFixture.checks.length === 1");
+    assert.ok(await evaluate(`document.querySelector('${modal} .primary').disabled`));
+    await evaluate("window.voiceFixture.rejectCheck('Fixture server unavailable')");
+    await until(`document.querySelector('${modal} [role=alert]')?.innerText.includes('Fixture server unavailable')`);
+    await click(modal + " .primary");
+    await until("window.voiceFixture.checks.length === 2");
+    await evaluate("window.voiceFixture.finishCheck('Local AI check: fixture <i>ready</i>')");
+    await until(`document.querySelector('${modal} [role=status]')?.innerText.includes('<i>ready</i>')`);
+    await click(modal + " .btn:not(.primary)");
+    await until(`!document.querySelector('${modal}')`);
+    assert.deepEqual(await evaluate("window.voiceFixture.checks"), [{id:"diagnostic"}, {id:"diagnostic"}]);
+    assert.deepEqual(await evaluate("window.voiceFixture.submissions"), []);
+    assert.deepEqual(await evaluate("window.voiceFixture.powerCalls"), []);
+    assert.equal(await evaluate("document.body.innerText.includes('Local AI check: fixture')"), false);
   });
 
   for(const [width,height] of [[760,520],[1000,700]]) {

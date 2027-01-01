@@ -1457,6 +1457,7 @@ const appApi = {
   addCustomAi: (name: string, baseUrl: string, model: string, local: boolean, key: string) =>
     invoke<string>("add_custom_ai", { name, baseUrl, model, local, key }),
   removeCustomAi: (id: string) => invoke<void>("remove_custom_ai", { id }),
+  localModelCheck: (id: string) => invoke<string>("local_model_check", { id }),
   localPowerOn: (id: string, force: boolean, conversation?: string | null) =>
     invoke<LocalPowerReport>("local_power_on", { id, force, conversation: conversation ?? null }),
   localPowerOff: (id: string, conversation?: string | null) =>

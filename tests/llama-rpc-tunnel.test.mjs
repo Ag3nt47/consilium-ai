@@ -195,7 +195,10 @@ test("authenticated TLS streams preserve concurrent fragmented binary requests a
     socket.on("data", (chunk) => chunks.push(chunk));
     socket.on("end", () => socket.end(Buffer.concat(chunks).reverse()));
   });
-  const { client } = await pair(t, target.port);
+  // Exercise the normal transport deadlines on the concurrent transfer. The
+  // short-deadline cases below separately verify stalled connections.
+  const normal = { handshakeMs: undefined, connectMs: undefined };
+  const { client } = await pair(t, target.port, normal, normal);
   const payloads = [randomBytes(3 * 1024 * 1024 + 137), randomBytes(3 * 1024 * 1024 + 251)];
   payloads[0].fill(0, 0, 16);
   payloads[0].fill(10, 16, 32);

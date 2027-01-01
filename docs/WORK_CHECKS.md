@@ -1,5 +1,24 @@
 # Checks, mentors and lessons
 
+## Check an HTML file after a build
+
+Put the following two lines in `.consilium/checks.txt` if your build writes `site/index.html`. Change the first line to the build command you use. An explicit check list replaces the project's detected test commands, so include any other checks you still need.
+
+```text
+npm run build
+page-check site/index.html
+```
+
+The second line runs the copy of `page-check` bundled with Consilium. It opens the page in a headless browser on this computer. It runs the page's scripts. Those scripts may request external resources, so use this only with a project you trust. The same chat permissions apply as for other checks.
+
+Supply an unquoted, relative HTML filename with forward slashes. Spaces within a name are allowed. URLs, shell expressions, hidden folders, parent directories and linked paths are rejected. The file is checked after preceding build commands finish. The page must exist then. This form never opens an address copied from chat.
+
+A passing run requires an exit code of zero and a final `RESULT: OK`. The tool reports page problems separately from a missing browser or failed browser process. Page checks run again even if the Git files have not changed, because build output or linked assets can change independently. They do not run in the previous-commit comparison folder.
+
+## Check a local AI on demand
+
+Open the member's council menu, select **Check local AI**, then **Run check**. The report covers its local server, installed model, memory and disk. An idle model that is on gets a short readiness question. This can load its weights. The check never sends the conversation, starts a server, posts an answer to chat or changes the power switches. If the model is busy, off or starting, the question is skipped. Closing the window discards the report.
+
 ## Check a cloud AI's work
 
 A cloud AI changes files with its own tools. When its turn is over, Consilium runs the checks of the

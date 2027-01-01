@@ -10,6 +10,14 @@ export function modelFit(
   distribution?: "balanced" | "capacity",
 ): { name: string; weights: number; fit: string; allocation?: { name: string; allocated: number }[]; splitHeadroom?: SplitHeadroom }[];
 
+export function ollamaPrecisionFit(
+  model: { size: number; details?: { parameter_size: string; quantization_level: string } | null },
+  devices: { name: string; memory: string | number }[],
+  overhead: string | number,
+  preferSplit?: boolean,
+  distribution?: "balanced" | "capacity",
+): { parameters: string; rows: ReturnType<typeof modelFit> } | undefined;
+
 export function equalSplitMemoryGiB(weights: number, count: number, overhead: number | string): number;
 
 export function weightBudgets(

@@ -7,12 +7,13 @@ if (-not $target) {
   exit 2
 }
 if ($target -match '^https?://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/[^@\\]*)?$') {
+  if ($target -match '["\r\n]') { "Invalid page address."; exit 2 }
   $url = $target
 } elseif ($target -match '://') {
   "page-check opens this project's own pages only: a file here, or an address that starts with http://localhost"
   exit 2
 } elseif (Test-Path -LiteralPath $target -PathType Leaf) {
-  $url = ([Uri](Resolve-Path -LiteralPath $target).Path).AbsoluteUri
+  $url = [Uri]::new((Resolve-Path -LiteralPath $target).ProviderPath, [UriKind]::Absolute).AbsoluteUri
 } else {
   "No such file: $target"
   exit 2
@@ -52,37 +53,40 @@ function Read-Output($path) {
   return ""
 }
 $work = Join-Path ([IO.Path]::GetTempPath()) ("page-check-" + [guid]::NewGuid())
-New-Item -ItemType Directory -Path $work | Out-Null
 $code = 0
 try {
+  New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
+  $profilePath = Join-Path $work "profile"
   $dom = Join-Path $work "dom.html"
   $log = Join-Path $work "log.txt"
-  $list = "--headless --disable-gpu --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-component-update --disable-sync --no-pings `"--user-data-dir=$work\profile`" --virtual-time-budget=5000 --enable-logging=stderr --v=0 --dump-dom `"$url`""
-  $run = Start-Process -FilePath $browser -ArgumentList $list -RedirectStandardOutput $dom -RedirectStandardError $log -WindowStyle Hidden -PassThru
+  $list = "--headless --disable-gpu --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-component-update --disable-sync --no-pings `"--user-data-dir=$profilePath`" --virtual-time-budget=5000 --enable-logging=stderr --v=0 --dump-dom `"$url`""
+  $options = @{}
+  if ([PlatformID]::Win32NT -eq [Environment]::OSVersion.Platform) { $options.WindowStyle = "Hidden" }
+  $run = Start-Process -FilePath $browser -ArgumentList $list -RedirectStandardOutput $dom -RedirectStandardError $log -PassThru -ErrorAction Stop @options
   if (-not $run.WaitForExit(45000)) {
     try { $run.Kill() } catch { }
     "The browser did not finish loading $target in 45 seconds."
-    $code = 2
-    return
+    exit 2
+  }
+  if ($run.ExitCode -ne 0) {
+    "The browser failed while checking $target."
+    exit 2
   }
   $page = "$(Read-Output $dom)"
   $logged = @("$(Read-Output $log)" -split "\r?\n")
   if ($logged -match 'ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE') {
     "Nothing answered at $target. Is the project's server running, and on that port?"
-    $code = 2
-    return
+    exit 2
   }
-  if (-not $page.Trim()) {
+  if ($page -notmatch '<html[\s>]') {
     "The browser gave no page for $target."
     $logged | Where-Object { $_ } | Select-Object -Last 2 | ForEach-Object { if ($_.Length -gt 200) { $_.Substring(0, 200) } else { $_ } }
-    $code = 2
-    return
+    exit 2
   }
   $flat = $page -replace '\s+', ' '
   if ($flat -match 'id="main-frame-error"') {
     "Nothing answered at $target. Is the project's server running, and on that port?"
-    $code = 2
-    return
+    exit 2
   }
   $title = ""
   if ($flat -match '<title[^>]*>([^<]*)</title>') { $title = $Matches[1].Trim() }
@@ -129,6 +133,9 @@ try {
   } else {
     "RESULT: OK"
   }
+} catch {
+  "The browser could not check $target."
+  $code = 2
 } finally {
   # A helper program of the browser can hold the folder for a moment more; try for three seconds.
   for ($try = 0; $try -lt 12 -and (Test-Path -LiteralPath $work); $try++) {

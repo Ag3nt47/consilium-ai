@@ -104,6 +104,13 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.15
+
+- Choose **Check local AI** in a council member's menu for a private readiness report. Busy or powered-off models skip the test question.
+- Compare a selected Ollama model with estimated 4-, 8- and 16-bit weight sizes. Fix context detection when a loaded model has only a model field or its registry includes a port.
+- Add [page-check](docs/WORK_CHECKS.md) to a project's checks for a specific HTML file. A browser that exits unsuccessfully cannot report a pass.
+- Keep command and material controls visible when the workspace narrows the chat.
+
 ### New in 0.6.14
 
 - [Signal launch requests](docs/MESSAGING_BRIDGE.md) wait for a one-time decision on the desktop. A request expires after 90 seconds. A physical phone trial remains open.
@@ -432,7 +439,7 @@ Changing from one connection to another when a cable is pulled has only been tes
 | Long conversations: off-screen cards not drawn | Built for Windows | macOS and Linux wait on their web views |
 | Local AIs kept on the request, `BEYOND:` hand-over, retry cap | Built | |
 | Runbooks, packaged tools and rule books | Built | `sandbox-run` has not run a command in a real container. Rule-book answers are marked by key words |
-| The app running a project's checks before a task is done | Built | Runs only with Auto-run on. In Node projects an old failure still counts |
+| The app running a project's checks before a task is done | Built | Run manually or with Auto-run. A Git comparison can reuse installed Node packages. See [Work checks](docs/WORK_CHECKS.md). |
 | Practice run and prompts fitted to Ollama's window | Built | Per-request context tested on Linux with Ollama 0.40 and a 1.7B model. Windows, Mac and GPU trials remain open |
 | Model scout and gold star | Built | Reads NVIDIA cards, AMD on Linux and Apple Silicon; other cards are not measured |
 | Plan and debug modes, project memory | Built | Orchestrator mode is not built: use the task board |
@@ -446,8 +453,8 @@ Changing from one connection to another when a cable is pulled has only been tes
 
 - **Verify with real accounts and devices.** Most of what is new in 0.6.0 has run only with made-up AIs on Linux: the phone bridges, the gateway's tunnels, the vault on Windows and macOS, and work shared between two computers.
 - **Verify on real hardware.** Re-check the local-AI fixes on an installed build and with larger Qwen and Llama models, run `sandbox-run` in a real container, and measure Intel Arc and AMD-on-Windows cards in the model scout.
-- **Build.** Let AIs see and act inside a web page in the Project Workspace. Run the page check from the app's own check run. Add a check-up button for the human in a local AI's council box. Leave off-screen cards undrawn on macOS and Linux.
-- **Fix.** With a card pinned or the workspace open, the buttons of a command box or a material card are squeezed in the narrow chat column. A Node project's check run has no clean baseline; list the checks that count in `.consilium/checks.txt`.
+- **Build.** Let AIs see and act inside a web page in the Project Workspace. Leave off-screen cards undrawn on macOS and Linux.
+- **Verify on installed desktops.** Check the narrow chat controls with the workspace open and run the new HTML check with each supported system browser.
 - **Tidy.** Split the 958 kB main bundle further and the 3.5 MB outline worker into lazy chunks, and cache the runbook index.
 
 <!-- upgrade-progress:start -->

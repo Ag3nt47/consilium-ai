@@ -36,15 +36,39 @@ export function splitHeadroomText(headroom) {
   return `Smallest margin is ${margin} on ${names} after weights and runtime reserve.`;
 }
 
+const weightGiB = (billions, bits) => billions * 1e9 * bits / 8 / 2 ** 30 * (bits < 16 ? 1.15 : 1);
+
 export function modelFit(devices, bits, overhead, customWeights, preferSplit = false, distribution = "balanced") {
+  const models = MODELS.map(([name, parameters]) => ({ name, weights: weightGiB(parameters, bits) }));
+  if (positive(customWeights) > 0) models.push({ name: "Custom model", weights: positive(customWeights) });
+  return fitWeights(models, devices, overhead, preferSplit, distribution);
+}
+
+// Only the selected Ollama record supplies the parameter count. Model names and
+// file sizes alone do not distinguish quantizations, adapters or mixtures of experts.
+export function ollamaPrecisionFit(model, devices, overhead, preferSplit = false, distribution = "balanced") {
+  const parameters = model?.details?.parameter_size;
+  if (!Number.isSafeInteger(model?.size) || model.size <= 0 || typeof parameters !== "string" || parameters.length > 24) return;
+  const match = /^(\d+(?:\.\d+)?)\s*([MB])$/i.exec(parameters.trim());
+  if (!match) return;
+  const billions = Number(match[1]) * (match[2].toUpperCase() === "M" ? 0.001 : 1);
+  if (billions < 1e-9 || !Number.isSafeInteger(Math.round(billions * 1e9))) return;
+  const level = model.details.quantization_level;
+  const quantization = typeof level === "string" && /^[A-Za-z0-9_.-]{1,32}$/.test(level) ? level : "";
+  const variants = [
+    { name: quantization ? `Installed (${quantization})` : "Installed", weights: model.size / 2 ** 30 },
+    ...[4, 8, 16].map((bits) => ({ name: `${bits}-bit estimate`, weights: weightGiB(billions, bits) })),
+  ];
+  return {
+    parameters: match[1] + match[2].toUpperCase(),
+    rows: fitWeights(variants, devices, overhead, preferSplit, distribution),
+  };
+}
+
+function fitWeights(models, devices, overhead, preferSplit, distribution) {
   const hasMemory = devices.some(({ memory }) => positive(memory) > 0);
   const budgets = weightBudgets(devices, overhead).filter(({ capacity }) => capacity > 0).sort((a, b) => b.capacity - a.capacity);
   const combined = budgets.reduce((sum, { capacity }) => sum + capacity, 0);
-  const models = MODELS.map(([name, parameters]) => ({
-    name,
-    weights: parameters * 1e9 * bits / 8 / 2 ** 30 * (bits < 16 ? 1.15 : 1),
-  }));
-  if (positive(customWeights) > 0) models.push({ name: "Custom model", weights: positive(customWeights) });
 
   return models.map(({ name, weights }) => {
     const single = budgets.filter(({ capacity }) => capacity >= weights);
