@@ -49,5 +49,5 @@ test("docs-search distinguishes a .cts definition from a mention", (t) => {
 
 test("the PowerShell packaged tool keeps the same CommonJS declaration coverage", () => {
   const source = readFileSync(powershellTool, "utf8");
-  assert.match(source, /"\\*\.cts"/);
+  assert.match(source, /"\*\.cts"/);
 });
