@@ -74,3 +74,9 @@ On the computer where you want to work, select the project folder and choose **C
 - The search across computers was tested with two engines and invented packets, not on two physical machines.
 
 Code: `library.rs`, `library_files.rs`, `meaning_files.rs`, `peer_library.rs`, `src/features/library/`. Browser demo: `?library=1`.
+
+## Prepare a folder before the first question
+
+Turn on **Search project files and notes**, select a local folder and choose **Prepare local index**. Wait for the file and passage counts before asking a question about a large project. The scan uses the usual file limits and exclusions. It builds the local word index without contacting an embedding provider or linked computer. It leaves all AI access and sharing choices unchanged.
+
+Concurrent replies share a background scan of the same folder. A reply still has a short time budget and can omit passages when the index is cold, the folder changed or another folder is being read. Preparing the word index does not build semantic vectors.

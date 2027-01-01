@@ -29,6 +29,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+#[path = "library_warm.rs"]
+mod warm;
+static SCANS: OnceLock<Arc<warm::Scans>> = OnceLock::new();
+
 pub const SEARCH: &str = "library";
 pub const PASSAGES: &str = "library_passages";
 /// Told to the window when vaults, ticks or the kept vectors changed.
@@ -223,10 +227,9 @@ fn at_hand(root: &Path, patience: Duration) -> Option<Arc<Folder>> {
             return Some(folder.clone());
         }
     }
-    let (done, wait) = std::sync::mpsc::channel();
-    let own = root.to_path_buf();
-    std::thread::spawn(move || { let _ = done.send(fresh(&own).ok()); });
-    wait.recv_timeout(patience).ok().flatten().or(before.map(|(folder, _)| folder))
+    let scans = SCANS.get_or_init(|| Arc::new(warm::Scans::default()));
+    scans.wait(root, patience, HELD, |path| { let _ = fresh(path); });
+    held(root).map(|(folder, _)| folder).filter(|folder| folder.rules_current())
 }
 
 // Searching.
@@ -705,6 +708,41 @@ pub async fn library_sources(state: State<'_>, conversation: Option<String>) -> 
             .map(|path| FoundVault { name: name_of(&path), path: path.display().to_string() }).collect();
         Ok(Sources { found, sources, model: model().map(|model| model.state()).unwrap_or_default() })
     }).await
+}
+
+/// Prepare local keyword search before the first question, without connecting
+/// to an embedding provider, a linked device or changing any sharing switches.
+#[derive(Debug, Serialize)]
+pub struct Prepared {
+    files: usize,
+    passages: usize,
+    left_out: LeftOut,
+}
+
+fn prepare(engine: &Engine, conversation: Option<&str>, source: &str, expected: &str) -> Result<Prepared, String> {
+    let checked = || {
+        wanted(engine)?;
+        let root = source_folder(engine, conversation, source)?;
+        if root.to_str() != Some(expected) {
+            return Err("The selected folder changed. Select it again.".to_string());
+        }
+        Ok(root)
+    };
+    let root = checked()?;
+    let folder = fresh(&root)?;
+    checked()?;
+    if !folder.rules_current() { return Err("The file exclusions changed. Prepare the folder again.".into()); }
+    Ok(Prepared {
+        files: folder.files.len(),
+        passages: folder.files.values().map(|file| file.passages.len()).sum(),
+        left_out: folder.left_out,
+    })
+}
+
+#[tauri::command]
+pub async fn library_prepare(state: State<'_>, conversation: Option<String>, source: String, expected: String) -> Result<Prepared, String> {
+    let engine = state.engine.clone();
+    crate::ui_request::blocking(move || prepare(&engine, conversation.as_deref(), &source, &expected)).await
 }
 
 #[tauri::command]

@@ -1,0 +1,44 @@
+# Starting a local harness from a linked chat
+
+**Installed verification of #771 is pending.** The automated tests use disposable fixtures. No user data, credentials or log uploads are needed. This procedure is for a tester with two installed copies already linked, called A (original chat) and B (mirror and new local run).
+
+The checker is read-only and offline. Running a harness in the installed app is a separate action. It creates a chat and may use a model or sync messages under the existing settings. Use isolated test profiles with an available chat-only pilot, synthetic notes and a harmless harness. Leave permissions and approvals unchanged. Stop if any step would require more access or prompt for credentials.
+
+## Locate a trial chat locally
+
+Use a trusted copy of `scripts/linked-harness-check.mjs` and Node.js 22 or later on each computer. It has no package dependencies. Run the commands below from the checkout. Replace the quoted placeholders with local values. PROFILE is the app data directory containing `conversations`.
+
+| Platform | Usual profile |
+|---|---|
+| Windows | `%APPDATA%\io.github.ag3nt47.consilium` |
+| macOS | `~/Library/Application Support/io.github.ag3nt47.consilium` |
+| Linux | `$XDG_DATA_HOME/io.github.ag3nt47.consilium` or `~/.local/share/io.github.ag3nt47.consilium` |
+
+For a separate test profile use its actual location, including any `CONSILIUM_DATA` override. Enter the absolute folder path. In the test profile’s `conversations` folder, identify the new pair of files by creation time and the title in the small `.json` file. The common filename before `.json` and `.jsonl` is the local chat ID. The mirrored copy has a `mirrored_at` value. The new run starts as **Local harness**. Use a fresh trial if an ID is ambiguous. Keep IDs, paths, files and screenshots private.
+
+## Run one trial
+
+1. Record each app’s version and OS. On A, open a new local chat. Send one message to a test pilot, for example `LH771-OWNER. Reply with OK only. No tools.` Wait for that message to appear on B in the linked chat. Leave both copies of the original chat otherwise untouched.
+2. On A run the owner check. It returns a trial code beginning with `LH771-RUN-`, derived from the original message ID. Use only the code on B.
+
+   ```sh
+   node scripts/linked-harness-check.mjs owner "PROFILE" "OWNER_ID"
+   ```
+
+3. On B, note the mirrored chat’s switches and approvals. Leave a harmless unsent draft containing `LH771-DRAFT` in the message box. Open **Harnesses** in the mirror and choose a simple custom harness that only replies with OK. Choose an already available chat-only pilot. Confirm the dialog says another computer owns the chat, displays B’s pilot access, and shows B’s expected default project or **Chat files**. Stop if anything differs.
+4. In the harness task field put the trial code from A followed by `Reply with OK only. No tools.` Choose **Run in new local chat** exactly once. Find the new chat on B under Conversations if it did not open immediately. Verify the chosen pilot, local folder and one request. Check the original draft, switches and approvals on B are unchanged. Check the original chat on A has no harness task or result. Normal sync can make the new conversation visible separately.
+5. After sync settles, run the linked check on B. Use `chat` if there was no default project. For a pinned default project use `project` instead. Check the actual folder yourself in the app.
+
+   ```sh
+   node scripts/linked-harness-check.mjs linked "PROFILE" "MIRROR_ID" "RUN_ID" "CODE" chat
+   ```
+
+6. Repeat the owner check on A. Require the same code, all three checks successful, and all the manual observations above. For the other folder mode, use a suitably configured test pair and a fresh source chat. Record any untested mode as pending.
+
+## Interpret the evidence
+
+Exit 0 means the selected local journal checks matched. Exit 1 means the check failed or lacked evidence. Never edit a journal to get a match. The checker reads only the specified chats’ direct, regular metadata and journal files, up to 64 KiB and 1 MiB respectively, with at most 256 events. It requires exactly one human message per chat. It emits fixed messages and the owner trial code. It does not read pairing data, attachments, project contents or settings.
+
+The linked check matches the imported source identity, requires a distinct local chat and checks the first event for the code, a harness flag, one addressed pilot and no attached files or history references. It also checks for the source marker in the run, the run marker in the source and the draft marker anywhere in these journals. A journal cannot establish which button was pressed, prove two physical installations, confirm live approvals or verify the response quality. The code is a correlation aid. Keep the manual checks separate.
+
+Record only versions, OS pair, folder mode, the three check outcomes, and whether the displayed folder, pilot, draft, switches, approvals and chat separation matched. Use **pending** for any observation you could not make.

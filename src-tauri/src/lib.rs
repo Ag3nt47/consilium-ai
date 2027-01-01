@@ -4431,8 +4431,8 @@ pub fn run() {
             project_versions,
             project_tree,
             project_workspace_preview,
-            project_workspace::notes::project_memory_note,
             project_workspace_export,
+            project_workspace::notes::project_memory_note,
             web_panes::web_pane_place,
             web_panes::web_pane_go,
             web_panes::web_pane_close,
@@ -4696,6 +4696,7 @@ pub fn run() {
             // lane: retrieval-proofs
             library::library_sources,
             library::library_search,
+            library::library_prepare,
             library::library_read,
             library::library_show,
             library::library_vault_add,

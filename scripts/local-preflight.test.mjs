@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -66,5 +66,49 @@ test("changed-source preflight selects a bounded worktree scope without staging 
     assert.match(oversized.stderr, /17 changed source files.*current task explicitly/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("preflight stays in the linked AI worktree even when a launcher exports the main checkout", () => {
+  const root = mkdtempSync(join(tmpdir(), "consilium-preflight-worktrees-"));
+  const main = join(root, "main"), copy = join(root, "AI copy");
+  mkdirSync(main);
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
+  const git = (cwd, ...args) => {
+    const result = spawnSync("git", args, { cwd, env: clean, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  try {
+    git(main, "init", "-q");
+    mkdirSync(join(main, "src"));
+    writeFileSync(join(main, "src", "sample.ts"), "export const value = 1;\n");
+    git(main, "add", "src/sample.ts");
+    git(main, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", // consilium-allow-secret-scan (reserved fixture email)
+      "-c", "commit.gpgsign=false", "commit", "-qm", "Source fixture");
+    git(main, "worktree", "add", "-q", "-b", "consilium/scout", copy);
+    writeFileSync(join(copy, "src", "sample.ts"), "export const value = ;\n");
+    git(copy, "add", "src/sample.ts");
+    const before = git(copy, "status", "--porcelain=v1");
+    const env = { ...clean, GIT_CEILING_DIRECTORIES: root, GIT_DIR: join(main, ".git"), GIT_WORK_TREE: main,
+      GIT_INDEX_FILE: join(main, ".git", "index"), GIT_COMMON_DIR: join(main, ".git") };
+    const check = (cwd, file) => spawnSync(process.execPath, [script, "--json", file], { cwd, env, encoding: "utf8" });
+    for (const selection of ["--changed", "sample.ts"]) {
+      const result = check(join(copy, "src"), selection);
+      assert.equal(result.status, 1, result.stderr || result.stdout);
+      const report = JSON.parse(result.stdout);
+      assert.equal(report.syntaxChecked, 1);
+      assert.equal(report.syntaxErrors[0].path, join("src", "sample.ts"));
+    }
+    const elsewhere = check(copy, join(main, "src", "sample.ts"));
+    assert.equal(elsewhere.status, 2);
+    assert.match(elsewhere.stderr, /inside the current Git worktree/);
+    const outside = check(root, "--changed");
+    assert.equal(outside.status, 2);
+    assert.match(outside.stderr, /from a Git worktree/);
+    assert.equal(git(copy, "status", "--porcelain=v1"), before);
+    assert.equal(git(main, "status", "--porcelain=v1"), "");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

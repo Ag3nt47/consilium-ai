@@ -2,6 +2,10 @@
 
 ## 0.6.10
 
+- Check the file revision twice during a Windows edit even when PowerShell cannot load its file hashing command.
+- Prepare a local keyword index before a question. Concurrent AI replies share a scan of the same folder.
+- A delayed wallpaper refresh rechecks the local date. An offline cache can fill a blank display without replacing a working picture.
+- Preflight checks the active Git worktree even when launched with another checkout’s Git variables.
 - Open **Usage → Replay command results** in a local chat to step through saved receipts, play the sequence, filter failures or jump to the original output. Playback runs nothing. It shows only unambiguous matches in the loaded chat.
 - In **Settings → App and updates → Upgrade document progress**, filter unfinished tasks by status. Older local AI, maintenance and reliability checks have their own list because they can overlap the seven plans.
 - The optional prompt benchmark compares builds using the same 600-message conversation. Check latency, builds per second, output buffer size and guard results without calling a provider.

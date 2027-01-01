@@ -26,6 +26,7 @@ import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConv
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
 import { resetAnnouncement, resetsAvailableLabel } from "./reset-forecast.mjs";
 import { BING_MAX_INDEX, formatBingDate, stepWallpaperIndex, wallpaperDayLabel } from "./wallpaper-nav.mjs";
+import { keepWallpaper, watchWallpaper } from "./wallpaper-refresh.mjs";
 import { wifiColor, wifiDetail, wifiLabel } from "./wifi-strength.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { expireReconnectStatus, shouldAnnounceReconnect } from "./reconnect-status";
@@ -3566,40 +3567,14 @@ export default function App() {
   useEffect(() => {
     if (!prefs.bingWallpaper) {
       setWallpaper(null);
+      setWallpaperPeek(null);
       return;
     }
-    let disposed = false;
-    let pending = false;
-    let lastAttempt = -Infinity;
-    let lastDay = "";
-    const refresh = () => {
-      if (pending || document.visibilityState !== "visible") return;
-      const now = new Date();
-      const day = now.toDateString();
-      const elapsed = now.getTime() - lastAttempt;
-      if (day === lastDay && elapsed >= 0 && elapsed < 30 * 60_000) return;
-      lastDay = day;
-      lastAttempt = now.getTime();
-      pending = true;
-      const index = wallpaperIndex;
-      const settle = (status: "ready" | "failed") =>
-        setWallpaperPeek((peek) => (peek && peek.index === index ? { ...peek, status } : peek));
-      api.getDailyWallpaper(index).then((next) => {
-        if (disposed) return;
-        if (next) setWallpaper(next);
-        settle(next ? "ready" : "failed");
-      }).catch(() => { if (!disposed) settle("failed"); }).finally(() => { pending = false; });
-    };
-    refresh();
-    const timer = window.setInterval(refresh, 60_000);
-    window.addEventListener("focus", refresh);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-      window.removeEventListener("focus", refresh);
-      document.removeEventListener("visibilitychange", refresh);
-    };
+    return watchWallpaper(() => api.getDailyWallpaper(wallpaperIndex), (next) => {
+      setWallpaper((current) => keepWallpaper(current, next));
+      setWallpaperPeek((peek) => peek && peek.index === wallpaperIndex
+        ? { ...peek, status: next && !next.fallback ? "ready" : "failed" } : peek);
+    });
   }, [prefs.bingWallpaper, wallpaperRefresh, wallpaperIndex]);
 
   /** Previous/Next in Settings: load the neighbouring archive day and show it in the side card. */
@@ -7745,6 +7720,7 @@ export default function App() {
                   className="btn small-btn"
                   title="Download and apply today's wallpaper from Bing automatically"
                   onClick={() => {
+                    setWallpaperPeek(null);
                     setWallpaperIndex(0);
                     setWallpaperRefresh((request) => request + 1);
                   }}
