@@ -101,10 +101,10 @@ fn finish_off(family: &[Process]) -> usize {
 }
 
 /// The runs an action is about: one box, one AI, or everything in a conversation or everywhere.
-fn chosen(data: &std::path::Path, conversation: Option<&str>, agent: Option<&str>, run: Option<u64>) -> Vec<Arc<Run>> {
+fn chosen(data: &std::path::Path, conversation: Option<&str>, agent: Option<&str>, run: Option<u64>, restart: bool) -> Vec<Arc<Run>> {
     live_runs::all().into_iter().filter(|live| live.data == data && !live.ended())
         .filter(|live| conversation.is_none_or(|id| live.conversation == id))
-        .filter(|live| run.is_none_or(|id| live.id == id) && agent.is_none_or(|id| live.agent == id && live.what == What::Turn))
+        .filter(|live| run.is_none_or(|id| live.id == id) && agent.is_none_or(|id| live.agent == id && (restart || live.what == What::Turn)))
         .collect()
 }
 
@@ -120,11 +120,10 @@ async fn gone(runs: &[Arc<Run>], within: Duration) -> bool {
 /// `agent` or `run` for one, neither for all; without `conversation`, in every conversation.
 pub async fn act(engine: &Arc<Engine>, conversation: Option<&str>, agent: Option<&str>, run: Option<u64>, action: Action) -> Result<Done, String> {
     if action == Action::Restart && run.is_some() { return Err("A command box runs once. Ask the AI for a new one.".into()); }
-    let mut runs = chosen(&engine.data, conversation, agent, run);
+    let mut runs = chosen(&engine.data, conversation, agent, run, action == Action::Restart);
     // Only its own panel can tell a worker's job from the try it is at: ended here, it would be tried again.
     if run.is_some() && runs.iter().any(|run| run.what == What::Beside) { return Err("This is background work. End it in its own panel, or end everything here.".into()); }
-    // A box cannot be started again, so a restart of the AIs leaves it at work.
-    if action == Action::Restart { runs.retain(|run| run.what == What::Turn); }
+    // Restart ends selected background work too; only turns are placed in `again` below.
     let mut done = Done { ended: runs.len(), ..Done::default() };
     let family = if action == Action::Kill {
         let runs = runs.clone();
