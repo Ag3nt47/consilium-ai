@@ -104,6 +104,12 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.14
+
+- [Signal launch requests](docs/MESSAGING_BRIDGE.md) wait for a one-time decision on the desktop. A request expires after 90 seconds. A physical phone trial remains open.
+- Keep a slow clipboard image capture with the draft that requested it. Cancel or switch chats to discard a pending attachment.
+- Reconnect to [long conversations](docs/PAGED_CHATS.md) without processing the full history on every live update.
+
 ### New in 0.6.13
 
 - Check the exact arguments before deciding on an MCP tool call in the [approval inbox](docs/APPROVAL_INBOX.md). A changed or missing call requires a fresh review.
@@ -427,25 +433,25 @@ Changing from one connection to another when a cable is pulled has only been tes
 | Local AIs kept on the request, `BEYOND:` hand-over, retry cap | Built | |
 | Runbooks, packaged tools and rule books | Built | `sandbox-run` has not run a command in a real container. Rule-book answers are marked by key words |
 | The app running a project's checks before a task is done | Built | Runs only with Auto-run on. In Node projects an old failure still counts |
-| Practice run and prompts fitted to Ollama's window | Built | Tested with a scripted conversation, not yet with a real model |
+| Practice run and prompts fitted to Ollama's window | Built | Per-request context tested on Linux with Ollama 0.40 and a 1.7B model. Windows, Mac and GPU trials remain open |
 | Model scout and gold star | Built | Reads NVIDIA cards, AMD on Linux and Apple Silicon; other cards are not measured |
 | Plan and debug modes, project memory | Built | Orchestrator mode is not built: use the task board |
 | Memory Inspector, Agent Roster, voice packs | In the app | Voice packs install outside the repository |
 | Offline fine-tuning from approved traces | Partly | Collector, trainer, evaluation gate and rollback exist; real-model training needs hardware validation. See [local AI training](docs/local-ai-training/README.md) |
 | MCP servers for local and chat-API AIs | Built | Tested with a scripted server and two reference servers, not with a real model writing a call |
 | Speculative decoding for llama.cpp | New in 0.6.0, off at first | No speed-up shown on the test computer; Ollama and LM Studio models cannot be set |
-| Language-server feedback | Not built | |
+| [Offline TypeScript feedback](docs/LANGUAGE_FEEDBACK.md) | Built | Checks selected files locally. Automatic draft checking is optional. Other language servers remain open. |
 
 ### What is next
 
 - **Verify with real accounts and devices.** Most of what is new in 0.6.0 has run only with made-up AIs on Linux: the phone bridges, the gateway's tunnels, the vault on Windows and macOS, and work shared between two computers.
 - **Verify on real hardware.** Re-check the local-AI fixes on an installed build and with larger Qwen and Llama models, run `sandbox-run` in a real container, and measure Intel Arc and AMD-on-Windows cards in the model scout.
-- **Build.** Let AIs see and act inside a web page in the Project Workspace. Run the page check from the app's own check run. Ask Ollama for a context window per request. Add a check-up button for the human in a local AI's council box. Leave off-screen cards undrawn on macOS and Linux.
+- **Build.** Let AIs see and act inside a web page in the Project Workspace. Run the page check from the app's own check run. Add a check-up button for the human in a local AI's council box. Leave off-screen cards undrawn on macOS and Linux.
 - **Fix.** With a card pinned or the workspace open, the buttons of a command box or a material card are squeezed in the narrow chat column. A Node project's check run has no clean baseline; list the checks that count in `.consilium/checks.txt`.
 - **Tidy.** Split the 958 kB main bundle further and the 3.5 MB outline worker into lazy chunks, and cache the runbook index.
 
 <!-- upgrade-progress:start -->
-The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **35 of 123 items verified**. The 88 remaining include 66 partly verified, 21 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
+The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **35 of 123 items verified**. The 88 remaining include 67 partly verified, 20 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
 
 | Plan | Verified | Remaining | Excluded |
 |---|---:|---:|---:|

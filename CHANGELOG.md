@@ -1,11 +1,16 @@
 # Changelog
 
-## 0.6.13
+## 0.6.14
 
+- [Signal launch requests](docs/MESSAGING_BRIDGE.md) wait for a one-time decision on the desktop. A request expires after 90 seconds. A physical phone trial remains open.
+- Keep a slow clipboard image capture with the draft that requested it. Cancel or switch chats to discard a pending attachment.
+- Reconnect to [long conversations](docs/PAGED_CHATS.md) without processing the full history on every live update.
 - Compare [tokens per correct answer](docs/EVALUATION.md) including misses. Discard an outdated evaluation plan if its settings change while it loads.
 - See which computer has the least spare memory after a proposed model split, including devices with no headroom.
 - Separate [Mac installer verification](docs/RELEASE_TIMING.md) from build time and distinguish previews from published runs.
 - Check that the chosen pilot answered the original [linked harness request](docs/LINKED_HARNESS_TRIAL.md) in a disposable trial.
+
+## 0.6.13
 
 - Check the exact arguments before deciding on an MCP tool call in the [approval inbox](docs/APPROVAL_INBOX.md). A changed or missing call requires a fresh review.
 - Suppress command boxes from [structured local replies](docs/SHAPED_REPLY_TRIAL.md) for explicit answer-only requests.

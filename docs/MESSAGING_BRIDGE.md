@@ -110,3 +110,25 @@ Configure only the computers you intend to control. For example, a Windows relay
 `source_ipv4` is the relay's local address on the target's network. The corresponding adapter supplies the local broadcast address. Use the target's wake-capable Ethernet MAC address and test each machine from actual sleep. `power status` shows which configured TCP endpoints accept a connection.
 
 Sleep requires working public-key SSH with the host key already verified and an account permitted to suspend that PC. Limit the relay's SSH key to the fixed `consilium watchdog-signal sleep-local` command. Test individual targets and their wake paths before using `sleep both`. The `both` commands require a Windows target and one Mac or Linux target.
+
+## 6. Ask the desktop to open a tool
+
+With Signal connected, send one of these messages from your primary phone to a configured Consilium group. Send the text alone, without a file.
+
+| Message | What the desktop can do after you click Approve |
+| --- | --- |
+| `launch terminal` | Open an empty terminal |
+| `launch vscode` or `launch code` | Open Visual Studio Code |
+| `launch dashboard` | Bring the Consilium main window to the front |
+
+The live receiver verifies the account, sender, device and group. It reserves the `action:launch:` prefix for the same targets. These requests bypass the AI queue. A pending receipt means that the desktop received the request. It does not confirm a successful launch.
+
+Only the focused main window can approve a request. The desktop allows one pending card for up to 90 seconds from the message timestamp. A new request cannot replace it. A decision consumes the card once, including when the app is missing. Dismissal, expiry, a different active local conversation or a changed Signal configuration prevents the launch. The watchdog cannot recover launch requests from disk. Restarting clears the pending request. No message can supply a command line, folder or URL.
+
+Windows looks for the Windows Terminal app alias and the per-user or machine installation of VS Code. macOS uses Open with the fixed application name. Linux uses the system terminal and looks for Code under /usr/bin or /snap/bin. These applications must already be installed.
+
+### Device acceptance
+
+Send each message to a test group, confirm that the phone gets a pending receipt and check that nothing opens until the desktop decision. Dismiss one card, wait out another and restart with a third outstanding. Each must leave the desktop unchanged. Try a file, an unknown action and a second linked device. No launch should be offered from those inputs. A wrong or unavailable application should leave the chat intact. Record the systems and application versions used. Do not publish phone numbers, group IDs or message envelopes.
+
+Parser tests, an isolated native queue and a browser with simulated desktop events covered the controls. A physical phone and installed desktop trial remains open.
