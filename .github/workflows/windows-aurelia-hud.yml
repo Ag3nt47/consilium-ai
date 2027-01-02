@@ -2,13 +2,18 @@ name: Installed Windows Aurelia storyline
 
 on:
   pull_request:
-    branches: [main, codex/doc7-windows-installed-aurelia-074-consilium-0626]
+    branches: [main, codex/doc7-windows-installed-aurelia-074-consilium-0626, automation/doc7-local-qwen-scene-after-983]
     paths:
       - .github/workflows/windows-aurelia-hud.yml
       - scripts/windows-aurelia-hud.py
+      - scripts/windows-aurelia-reconnect.ps1
       - scripts/windows-aurelia-model.mjs
   workflow_dispatch:
     inputs:
+      reconnect:
+        description: Exercise installed 0.6.27 HUD restart with the scripted provider
+        type: boolean
+        default: false
       live_model:
         description: Generate the deck with the pinned local Qwen model (491 MB)
         type: boolean
@@ -21,11 +26,12 @@ jobs:
   scene:
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
-      (github.ref == 'refs/heads/main' ||
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: windows-latest
     timeout-minutes: 12
     env:
+      RECONNECT: ${{ inputs.reconnect || github.base_ref == 'automation/doc7-local-qwen-scene-after-983' }}
       LIVE_MODEL: ${{ inputs.live_model || github.base_ref == 'codex/doc7-windows-installed-aurelia-074-consilium-0626' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,6 +45,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted Windows required.' }
+          if ($env:LIVE_MODEL -eq 'true' -and $env:RECONNECT -eq 'true') { throw 'Pick one trial mode.' }
           $base = Join-Path $env:RUNNER_TEMP 'hud-proof'
           New-Item -ItemType Directory -Path $base | Out-Null
           $config = Join-Path $env:APPDATA 'consilium/messaging.json'
@@ -58,10 +65,16 @@ jobs:
             }
             Write-Output "Verified $Repo $Tag $Revision $Name SHA256 $Digest"
           }
-          Get-PinnedRelease 'consilium-ai' 'v0.6.26' '5e1733558a97f1fe9a0ccc84707db8e9315d4fbd' 'Consilium-Windows-Setup.exe' '077d501dec7a01d2c9f6c4a7525e0d4e3c88bb8ab8711af680332d3e679ba502'
+          if ($env:RECONNECT -eq 'true') {
+            $version = '0.6.27'
+            Get-PinnedRelease 'consilium-ai' 'v0.6.27' '58c98240b53d1955ecc05ea7d1027f0affad1f79' 'Consilium-Windows-Setup.exe' 'f6fb21bf0a0a59a81040c961241e0a5a514a996ba8e5e8e4edf8c625fcfd68ad'
+          } else {
+            $version = '0.6.26'
+            Get-PinnedRelease 'consilium-ai' 'v0.6.26' '5e1733558a97f1fe9a0ccc84707db8e9315d4fbd' 'Consilium-Windows-Setup.exe' '077d501dec7a01d2c9f6c4a7525e0d4e3c88bb8ab8711af680332d3e679ba502'
+          }
           Get-PinnedRelease 'Aurelia-HUD---Augmentation-Engine' 'v0.7.4' '54c769d4c3bfaa4b05bdf16adcbc540fe45a6fcc' 'aurelia_hud-0.7.4-py3-none-any.whl' 'd3575ced053a6bffc04cdbfd5fd7bd9cc86abccceaf96aeaea9976d5fa0ce8d9'
           $install = Start-Process -FilePath "$base/Consilium-Windows-Setup.exe" -ArgumentList '/S','/UPDATE' -Wait -PassThru
-          if ($install.ExitCode -ne 0 -or (Get-Item $exe).VersionInfo.ProductVersion -ne '0.6.26') { throw 'Installation failed.' }
+          if ($install.ExitCode -ne 0 -or (Get-Item $exe).VersionInfo.ProductVersion -ne $version) { throw 'Installation failed.' }
           python -m venv "$base/venv"
           if ($LASTEXITCODE -ne 0) { throw 'Virtual environment unavailable.' }
           & "$base/venv/Scripts/python.exe" -I -m pip install --disable-pip-version-check --only-binary=:all: "$base/aurelia_hud-0.7.4-py3-none-any.whl" 'PySide6-Essentials==6.10.2' 'websockets==16.0' 'pydantic==2.13.4'
@@ -96,4 +109,5 @@ jobs:
         run: |
           $options = @()
           if ($env:LIVE_MODEL -eq 'true') { $options = @('--live') }
+          if ($env:RECONNECT -eq 'true') { $options = @('--reconnect') }
           & "$env:RUNNER_TEMP/hud-proof/venv/Scripts/python.exe" -I -u scripts/windows-aurelia-hud.py @options

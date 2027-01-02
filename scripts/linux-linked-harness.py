@@ -15,6 +15,7 @@ import sys
 from threading import Thread
 import time
 
+import linked_request_check as request
 import gi
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
@@ -40,7 +41,7 @@ require(env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_ENVIRONMENT") ==
         and env.get("RUNNER_OS") == "Linux" and env.get("GITHUB_REPOSITORY") == "Ag3nt47/consilium-ai"
         and os.geteuid() != 0 and [name for _, name in socket.if_nameindex()] == ["lo"]
         and base.parent == Path(env["RUNNER_TEMP"]).resolve() and base.name.startswith("linked-harness-")
-        and Path.home() == base / "home" and mode in ("chat", "project")
+        and Path.home() == base / "home" and mode in ("chat", "project", "request")
         and env.get("DISPLAY") and env.get("XAUTHORITY") and env.get("DBUS_SESSION_BUS_ADDRESS"),
         "Disposable loopback-only hosted runner required")
 require(re.search(r"window id # 0x[1-9a-f]", command("xprop", "-root", "_NET_SUPPORTING_WM_CHECK"))
@@ -53,9 +54,10 @@ project.mkdir()
 workspace = str(project) if mode == "project" else None
 binary = "/usr/bin/consilium"
 checker = str(Path(__file__).with_name("linked-harness-check.mjs").resolve())
-pilot = "orchid"
-source = "LH771-OWNER. Reply with OK only. No tools."
-draft = "LH771-DRAFT"
+denial_trial = mode == "request"
+pilot = request.PILOT
+source = request.SOURCE if denial_trial else "LH771-OWNER. Reply with OK only. No tools."
+draft = request.DRAFT if denial_trial else "LH771-DRAFT"
 ticket = secrets.token_hex(16)
 peer_key = secrets.token_hex(32)
 calls = []
@@ -88,10 +90,16 @@ class Pilot(BaseHTTPRequestHandler):
                     self.headers.get("Authorization") == "Bearer " + ticket, "Unexpected fixture request")
             body = json.loads(self.rfile.read(size))
             prompt = "\n".join(row["content"] for row in body["messages"])
-            require(body["model"] == pilot and code and code in prompt and "Linden" in prompt
-                    and "LH771-OWNER" not in prompt and draft not in prompt, "Wrong harness context")
+            require(body["model"] == pilot and draft not in prompt, "Wrong pilot or leaked draft")
+            if denial_trial:
+                require(not calls and source in prompt and request.DENIAL not in prompt, "Unexpected pilot turn")
+                answer = request.REQUEST
+            else:
+                require(code and code in prompt and "Linden" in prompt and "LH771-OWNER" not in prompt,
+                        "Wrong harness context")
+                answer = "OK"
             calls.append(pilot)
-            self.send_json({"choices": [{"message": {"role": "assistant", "content": "OK"}}],
+            self.send_json({"choices": [{"message": {"role": "assistant", "content": answer}}],
                             "usage": {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13}})
         except Exception:
             failures.append(True)
@@ -116,14 +124,16 @@ def profile(name, mirror):
     opts.update(GDK_BACKEND="x11", GTK_USE_PORTAL="0", WEBKIT_DISABLE_COMPOSITING_MODE="1",
                 WEBKIT_DISABLE_DMABUF_RENDERER="1", CONSILIUM_SKILLS_DIR=str(data / "skills"),
                 LIBGL_ALWAYS_SOFTWARE="1", LP_NUM_THREADS="1")
-    settings = dict(members=[pilot] if mirror else [], default_access="chat", auto_install_updates=False,
+    with_pilot = not mirror if denial_trial else mirror
+    settings = dict(members=[pilot] if with_pilot else [], default_access="chat", auto_install_updates=False,
                     auto_update_agent_clis=False, auto_update_switchblade=False, auto_continue=False,
                     auto_run_commands=False, auto_local_backup=False, live_replies=False, super_harness=False)
     prefs = {"consilium.prefs": dict(autoUpdate=False, autoApplyUi=False, bingWallpaper=False, effects=False)}
-    if mirror:
+    if mirror and not denial_trial:
         settings["default_workspace"] = workspace
         prefs["consilium.council-harnesses.v1"] = [dict(kind="custom", id="custom:linden", name="Linden",
                                                          agent=pilot, instructions="Reply OK. No tools.")]
+    if with_pilot:
         write(data / "custom-ais.json", [dict(id=pilot, name="Orchid Pilot", model=pilot, local=False,
                                              base_url="http://127.0.0.1:%d/v1" % server.server_port)])
         write(data / "api-keys.json", {pilot: {"key": ticket}})
@@ -150,7 +160,9 @@ def rows(data):
     for path in (data / "conversations").glob("*.jsonl"):
         if re.fullmatch("[0-9a-f-]{36}", path.stem):
             for line in path.read_text().splitlines():
-                yield json.loads(line)
+                event = json.loads(line)
+                require(event["conversation"] == path.stem, "Journal filed under the wrong chat")
+                yield event
 
 
 def meta(data, chat):
@@ -310,37 +322,7 @@ def listening():
         return s.connect_ex(("127.0.0.1", 8470)) == 0
 
 
-os.umask(0o077)
-server = ThreadingHTTPServer(("127.0.0.1", 0), Pilot)
-Thread(target=server.serve_forever, daemon=True).start()
-Atspi.init()
-desktop = Atspi.get_desktop(0)
-context = GLib.MainContext.default()
-try:
-    print("Starting isolated", mode, "trial")
-    owner, left = profile("left", False)
-    linked, right = profile("right", True)
-    command(binary, "new", "Lighthouse fixture", cwd=owner.parent, env=left)
-    command(binary, "say", source, cwd=owner.parent, env=left)
-    owner_id, = [r["conversation"] for r in rows(owner) if r["sender"] == "human" and r["text"] == source]
-    code = owner_check()
-    link(owner, "blue", "amber", [])
-    link(linked, "amber", "blue", ["127.0.0.1:8470"])
-    host, other = launch(owner, left)
-    until("owner listener", listening)
-    client, window = launch(linked, right)
-    print("Verified two separate processes of the installed release and initial owner journal")
-    mirror_id = until("imported owner message", lambda: next((r["conversation"] for r in rows(linked)
-                      if r["sender"] == "human" and r["text"] == source and r.get("source_event")), None), 70)
-    mirror = meta(linked, mirror_id)
-    require(mirror.get("mirrored_at") and owner_id != mirror_id, "Missing linked origin")
-    print("Verified PeerLink delivery into a distinct mirror")
-    x("windowactivate", "--sync", window)
-    until("linked desktop controls", lambda: visible("Chat Selection"))
-    if not visible(source):
-        activate("Chat Selection", "chatselection.*")
-        activate("imported chat", re.escape(norm(mirror["title"])) + ".*")
-    until("mirrored source displayed", lambda: visible(source))
+def run_harness():
     before = check_sources()
     original_switches = switches()
     require(not any(r.get("requests") for chat in before for r in chat), "Unexpected approval in the source")
@@ -368,11 +350,120 @@ try:
     require(result.startswith("Linked journals and pilot reply match.") and owner_check() == code,
             "Final linked or owner check failed")
     print(mode, "passed owner, linked --require-reply and owner recheck. One request, one reply, unchanged draft and sources.")
+
+
+def check_request(decided):
+    require(not any(project.iterdir()) and calls == [pilot] and not failures, "Unexpected project or pilot activity")
+    for profile_path, expected in ((owner, [pilot]), (linked, [])):
+        config = json.loads((profile_path / "council.json").read_text())
+        require(config["members"] == expected and config["default_access"] == "chat"
+                and not config["auto_run_commands"] and not config["auto_continue"]
+                and not config.get("access", {}), "Unexpected pilot access or automation")
+    return request.check(list(rows(owner)), list(rows(linked)), owner_id, mirror_id, decided=decided)
+
+
+def settled(decision):
+    checkpoint = json.loads((linked / "link" / "mirrors.json").read_text())
+    return request.confirmed(checkpoint, owner_id, mirror_id, decision)
+
+
+def denial_button():
+    matches = []
+    for part in controls():
+        if "button" not in part.get_role_name() or norm(part.get_name()) != "denythisrequest":
+            continue
+        # The duplicate shortcut in the Waiting requests tray is never a target.
+        parent = part.get_parent()
+        for _ in range(32):
+            if not parent or norm(parent.get_name()) == "waitingrequests":
+                break
+            if norm(parent.get_name()) == "conversationandexplainability":
+                if part.get_state_set().contains(Atspi.StateType.ENABLED):
+                    matches.append(part)
+                break
+            parent = parent.get_parent()
+    require(len(matches) <= 1, "Ambiguous denial in the mirrored transcript")
+    return matches[0] if matches else None
+
+
+def run_denial():
+    until("imported REQUEST", lambda: any(e["text"] == request.REQUEST for e in rows(linked)))
+    until("mirrored question", lambda: visible(request.QUESTION))
+    check_request(False)
+    field("unsent composer draft", "", draft)
+    button = until("Deny this request in the linked transcript", denial_button)
+    check_request(False)
+    owned()
+    action = button.get_action_iface()
+    require(action and action.get_n_actions() and action.do_action(0), "Deny action was unavailable")
+    print("Activated Deny once in the mirror")
+    until("owner journal decision", lambda: any(e["text"] == request.DENIAL for e in rows(owner)), 60)
+    decision = check_request(True)
+    until("confirmed owner echo", lambda: settled(decision), 70)
+    until("resolved mirror card", lambda: visible(request.DENIAL) and denial_button() is None)
+    until("preserved unsent draft", lambda: any(p.get_state_set().contains(Atspi.StateType.EDITABLE)
+          and value(p) == draft for p in controls()))
+    time.sleep(7)
+    require(check_request(True) == decision and settled(decision), "Decision changed during the quiet period")
+    print("Verified original ask, copied REQUEST, exact mirror denial source, receipt and preserved draft")
+    return decision
+
+
+os.umask(0o077)
+server = ThreadingHTTPServer(("127.0.0.1", 0), Pilot)
+Thread(target=server.serve_forever, daemon=True).start()
+Atspi.init()
+desktop = Atspi.get_desktop(0)
+context = GLib.MainContext.default()
+try:
+    print("Starting isolated", mode, "trial")
+    owner, left = profile("left", False)
+    linked, right = profile("right", True)
+    if denial_trial:
+        command(binary, "new", "Lighthouse fixture", "--folder", project, cwd=owner.parent, env=left)
+        # The installed CLI creates the original ask and tool-free REQUEST before any link exists.
+        subprocess.run([binary, "ask", source], cwd=owner.parent, env=left, check=True, timeout=60,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        command(binary, "new", "Lighthouse fixture", cwd=owner.parent, env=left)
+        command(binary, "say", source, cwd=owner.parent, env=left)
+    owner_id, = [r["conversation"] for r in rows(owner) if r["sender"] == "human" and r["text"] == source]
+    if denial_trial:
+        require(meta(owner, owner_id).get("workspace") == str(project) and calls == [pilot] and not failures,
+                "Expected one chat-only pilot turn in the disposable project")
+        request.messages(list(rows(owner)), owner_id, False)
+        print("Verified installed owner ask and one scripted REQUEST")
+    else:
+        code = owner_check()
+    link(owner, "blue", "amber", [])
+    link(linked, "amber", "blue", ["127.0.0.1:8470"])
+    host, other = launch(owner, left)
+    until("owner listener", listening)
+    client, window = launch(linked, right)
+    print("Verified two separate processes of the installed release and initial owner journal")
+    mirror_id = until("imported owner message", lambda: next((r["conversation"] for r in rows(linked)
+                      if r["sender"] == "human" and r["text"] == source and r.get("source_event")), None), 70)
+    mirror = meta(linked, mirror_id)
+    require(mirror.get("mirrored_at") and owner_id != mirror_id, "Missing linked origin")
+    print("Verified PeerLink delivery into a distinct mirror")
+    x("windowactivate", "--sync", window)
+    until("linked desktop controls", lambda: visible("Chat Selection"))
+    if not visible(source):
+        activate("Chat Selection", "chatselection.*")
+        activate("imported chat", re.escape(norm(mirror["title"])) + ".*")
+    until("mirrored source displayed", lambda: visible(source))
+    if denial_trial:
+        decision = run_denial()
+    else:
+        run_harness()
     for app, win in ((client, window), (host, other)):
         x("windowactivate", "--sync", win)
         require(x("getwindowpid", win) == str(app.pid) and x("getactivewindow") == win, "Wrong quit target")
         x("key", "alt+F4")
         require(app.wait(timeout=25) == 0, "Unexpected app exit")
+    if denial_trial:
+        require(check_request(True) == decision and settled(decision), "Decision changed after shutdown")
+        print("Post-exit verification passed. One denial per journal, one pilot turn, empty project.")
 except Exception:
     if "client" in globals() and client.poll() is None:
         try:
@@ -382,6 +473,7 @@ except Exception:
                 name = norm(item.get_name())
                 match = re.search("chatselection|lighthouse|addnewharness|addanai|linden|runinnewlocalchat|orchidpilot"
                                   "|aiunavailable|couldn’tstarttheharness|chooseapilot|nocouncilaiisready|pilotsetting"
+                                  "|denythisrequest|approvethisrequest|waitingrequests|denied|fixturenote"
                                   "|anothercomputerowns|assignedto|chatonly|defaultproject|addaharnesstothecouncil",
                                   name + norm(value(item)))
                 if match:
