@@ -6548,20 +6548,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A local model server in trouble: it answers every chat request with an error, or
-    /// (`hangs`) takes the request and never answers it.
-    async fn troubled_local_model(hangs: bool) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    /// Fail each chat request, or press Stop while the request is in flight.
+    /// Admission and model probes can take longer than the simulated turn.
+    async fn troubled_local_model(stop_during_chat: Option<(CancellationToken, Duration)>) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else { return };
+                let stop_during_chat = stop_during_chat.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 8192];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let chat = String::from_utf8_lossy(&buf[..n]).starts_with("POST");
-                    if chat && hangs {
+                    let mut request = String::new();
+                    if BufReader::new(&mut socket).read_line(&mut request).await.is_err() { return; }
+                    let chat = request.starts_with("POST /v1/chat/completions ");
+                    if let Some((stop, delay)) = stop_during_chat.filter(|_| chat) {
+                        tokio::time::sleep(delay).await;
+                        stop.cancel();
+                        // Keep the socket open so a disconnect cannot win the race with Stop.
                         tokio::time::sleep(Duration::from_secs(60)).await;
                         return;
                     }
@@ -6650,7 +6654,7 @@ mod tests {
 
         // A server that fails is asked once more, and the turn ends in the error's first line.
         let broken = crate::customai::test_agent(crate::customai::CustomAi {
-            id: "worke".into(), name: "WorkE".into(), base_url: troubled_local_model(false).await, model: "qwen-test".into(),
+            id: "worke".into(), name: "WorkE".into(), base_url: troubled_local_model(None).await, model: "qwen-test".into(),
             local: true, host: None, launcher: None,
         });
         let host = RealHost::new(&engine, &Pending::new(&conv, vec![broken.id.into()], 1));
@@ -6663,18 +6667,15 @@ mod tests {
         assert_eq!((fifth.reply_tokens, fifth.tokens_per_second, fifth.window_tokens), (None, None, None));
 
         // Stopped by the person while the model was working.
+        let stop = CancellationToken::new();
+        let base_url = troubled_local_model(Some((stop.clone(), Duration::ZERO))).await;
         let slow = crate::customai::test_agent(crate::customai::CustomAi {
-            id: "workf".into(), name: "WorkF".into(), base_url: troubled_local_model(true).await, model: "qwen-test".into(),
+            id: "workf".into(), name: "WorkF".into(), base_url, model: "qwen-test".into(),
             local: true, host: None, launcher: None,
         });
         let host = RealHost::new(&engine, &Pending::new(&conv, vec![slow.id.into()], 1));
-        let stop = CancellationToken::new();
-        let pressed = stop.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            pressed.cancel();
-        });
-        let done = council::Host::ask(&host, slow, 1, 1, engine.store.load(&conv).unwrap(), stop).await;
+        let turn = council::Host::ask(&host, slow, 1, 1, engine.store.load(&conv).unwrap(), stop);
+        let done = tokio::time::timeout(Duration::from_secs(30), turn).await.expect("local chat did not stop");
         assert!(matches!(done.map(|done| done.reply), Ok(Err(ref error)) if error == "stopped"));
         let sixth = &logged()[5];
         assert_eq!((sixth.outcome, sixth.requests, sixth.error.clone()), (Outcome::Stopped, 1, None));
@@ -6745,19 +6746,17 @@ mod tests {
         assert!(!text.contains("pager") && !text.contains("loop") && !text.contains("not-a-real-key"), "{text}");
 
         // A server that fails: the turn's line says it ended in an error, and none of the error's words.
-        let done = ask(cloud("turnb", troubled_local_model(false).await), CancellationToken::new()).await.unwrap();
+        let done = ask(cloud("turnb", troubled_local_model(None).await), CancellationToken::new()).await.unwrap();
         assert!(done.reply.is_err(), "a log line never turns a failure into an answer");
         assert_eq!((logged()[1].agent.as_str(), logged()[1].ended), ("turnb", Ended::Error));
         assert!(!std::fs::read_to_string(&log).unwrap().contains("crashed"));
 
         // Stopped by the person while the AI was working.
         let stop = CancellationToken::new();
-        let pressed = stop.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            pressed.cancel();
-        });
-        let done = ask(cloud("turnc", troubled_local_model(true).await), stop).await;
+        // The scorecard must include the time spent waiting for the model.
+        let base_url = troubled_local_model(Some((stop.clone(), Duration::from_millis(1500)))).await;
+        let turn = ask(cloud("turnc", base_url), stop);
+        let done = tokio::time::timeout(Duration::from_secs(30), turn).await.expect("cloud chat did not stop");
         assert!(matches!(done.map(|done| done.reply), Ok(Err(ref error)) if error == "stopped"));
         let third = &logged()[2];
         assert_eq!(third.ended, Ended::Stopped);
