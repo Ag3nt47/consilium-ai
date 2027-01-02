@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   compatibleModelHosts,
+  placementWeights,
   planWholeModelPlacement,
   planWholeModelPlacements,
 } from "../src/model-placement.mjs";
@@ -18,6 +19,45 @@ const hosts = [
   { id: "mac", name: "Mac", availableMemoryGiB: 6, runners: ["llama-server"], os: "macos", local: true },
   { id: "linux", name: "Linux", availableMemoryGiB: 5, runners: ["llama-server"], os: "linux", connected: true },
 ];
+
+const entry = { id: "oak", model: "oak:latest", runner: "ollama" };
+const installed = { name: entry.model, size: 3 * 2 ** 30 };
+
+test("whole-model eligibility follows delayed, changed and cleared Ollama scans", () => {
+  const host = { id: "local", local: true, runners: ["ollama"], availableMemoryGiB: 6 };
+  const edits = new Map();
+  const check = (inventory) => {
+    const input = placementWeights([entry], inventory, edits).get(entry.id);
+    const request = { id: entry.id, runners: [entry.runner], weightsGiB: Number(input), runtimeMemoryGiB: 2 };
+    return [input, planWholeModelPlacement(request, [host]).hostId];
+  };
+  assert.deepEqual(check([]), ["", null]);
+  assert.deepEqual(check([installed]), ["3", "local"]);
+  assert.deepEqual(check([{ ...installed, size: 8 * 2 ** 30 }]), ["8", null]);
+  assert.deepEqual(check([]), ["", null]);
+  assert.equal(edits.size, 0);
+});
+
+test("an explicit weight or cleared field belongs to one AI, runner and model", () => {
+  const edits = new Map([[entry.id, { ...entry, value: "1.25" }]]);
+  const read = (model, inventory = [installed]) => placementWeights([model], inventory, edits).get(model.id);
+  assert.equal(read(entry), "1.25");
+  assert.equal(read(entry, []), "1.25");
+  assert.equal(read({ ...entry, id: "birch" }), "3");
+  assert.equal(read({ ...entry, model: "oak:small" }), "");
+  assert.equal(read({ ...entry, runner: "lm-studio" }), "");
+  edits.get(entry.id).value = "";
+  assert.equal(read(entry), "");
+});
+
+test("ambiguous, mismatched or invalid inventory sizes cannot fill a placement input", () => {
+  const read = (inventory) => placementWeights([entry], inventory, new Map()).get(entry.id);
+  assert.equal(read([installed, { ...installed, size: 1 }]), "");
+  assert.equal(read([{ ...installed, name: "oak" }]), "");
+  for (const size of [0, -1, 2.1, 2 ** 53, Infinity, "1024"]) {
+    assert.equal(read([{ ...installed, size }]), "");
+  }
+});
 
 test("a model is assigned to exactly one compatible whole-model host", () => {
   const placement = planWholeModelPlacement(qwen, hosts);

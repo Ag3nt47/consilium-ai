@@ -1,3 +1,11 @@
+export type PlacementWeightEdit = { model: string; runner: string; value: string };
+
+export function placementWeights(
+  models: readonly { id: string; model: string; runner: string }[],
+  ollamaModels: readonly { name: string; size: number }[],
+  edits: ReadonlyMap<string, PlacementWeightEdit>,
+): Map<string, string>;
+
 export type WholeModelRequest = {
   id: string;
   name?: string;
