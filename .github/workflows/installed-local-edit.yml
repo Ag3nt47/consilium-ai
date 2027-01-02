@@ -1,6 +1,8 @@
 name: Installed local edit
 
 on:
+  push:
+    branches: [codex/doc5-edit-controls-432476a4]
   pull_request:
     paths:
       - .github/workflows/installed-local-edit.yml
@@ -15,7 +17,7 @@ jobs:
   edit:
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
-      (github.ref == 'refs/heads/main' ||
+      ((github.event_name == 'push' && github.ref == 'refs/heads/codex/doc5-edit-controls-432476a4') || github.ref == 'refs/heads/main' ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12

@@ -169,7 +169,9 @@ async function provider(generate) {
       return respond(response, usage);
     } catch (error) {
       state.failures++;
-      console.error("Trial provider refused a request.", error.name);
+      console.error("Trial provider refused a request.", error.name,
+        /^(Missing exact|Unexpected |Expected a keyless|Oversized request|The full installed|Incomplete model)/.test(error.message)
+          ? error.message.slice(0, 80) : "HTTP or inference error");
       send(400, {});
     }
   });
@@ -195,17 +197,20 @@ async function trial(binary, root, generate) {
     save("api-keys.json", { quota: { key: marker } });
     let status = 0;
     try {
-      await promisify(execFile)(binary, ["ask", request, "--new", "--to", "quota", "--folder", project],
+      // Custom names load when the engine opens, after --to is parsed. Let the two-member council route this turn.
+      await promisify(execFile)(binary, ["ask", request, "--new", "--folder", project],
         { cwd: root, env, windowsHide: true, timeout: 155000, maxBuffer: 512 * 1024 });
     } catch (error) { status = error.code || -1; }
     console.log("Installed ask", { status, primary: state.primary, quizzes: state.quizzes, edits: state.edits, failures: state.failures });
     const dir = join(data, "conversations");
+    check(existsSync(dir), "The installed CLI stopped before opening its conversation.");
     const chats = readdirSync(dir).filter(name => name.endsWith(".jsonl"));
     check(chats.length === 1, "Expected one trial conversation.");
     const rows = records(join(dir, chats[0]));
-    console.log("Journal", rows.map(r => [r.seq, r.sender, r.kind, r.text?.length]));
+    console.log("Journal", rows.map(r => [r.seq, r.sender, r.kind, r.text?.length, r.trigger === rows.find(r => r.sender === "human")?.id]));
     check(status === 0 && !state.failures && state.edits === 1 && state.response, "Installed local turn failed.");
     const log = records(join(data, "logs", "local-work.jsonl"));
+    console.log("Local turns", log.map(r => [r.requests, r.boxes_posted, r.outcome, r.window_tokens, r.prompt_tokens, r.reply_tokens]));
     const tool = join(env.CONSILIUM_SKILLS_DIR, "tools", windows ? "edit-file.ps1" : "edit-file.sh");
     const { input, edited } = verifyPending({ rows, log, response: state.response, usage: state.usage, tool });
     const started = join(data, "run-started");
