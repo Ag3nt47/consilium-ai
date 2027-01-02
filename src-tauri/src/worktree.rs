@@ -183,7 +183,9 @@ fn prepare_repo(repo: &Path, copy: &Path, branch: &str) -> Result<(), String> {
         // HEAD (everything it made has been merged or it made nothing). Work in progress is left
         // exactly as the AI left it.
         let clean = git(copy, &["status", "--porcelain"])?.is_empty();
-        let own = git(copy, &["rev-list", "--count", &format!("{head}..HEAD")])?;
+        // Without the separator Git also tries to stat the range as a filename.
+        // On Windows that can exceed MAX_PATH even when the checkout fits.
+        let own = git(copy, &["rev-list", "--count", &format!("{head}..HEAD"), "--"])?;
         if clean && own == "0" {
             git(copy, &["merge", "--ff-only", "--quiet", &head])?;
         }
@@ -442,8 +444,19 @@ mod tests {
         assert_eq!(git(&copy, &["branch", "--show-current"]).unwrap(), name);
         assert_eq!(git(&copy, &["status", "--porcelain"]).unwrap(), "");
         assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "one\n");
-        std::fs::write(copy.join("a.txt"), "pending\n").unwrap();
+        // A clean copy must follow the main checkout, even at this path length.
+        std::fs::write(repo.join("b.txt"), "second\n").unwrap();
+        sh(&repo, &["add", "b.txt"]);
+        sh(&repo, &["commit", "-q", "-m", "add a file"]);
         prepare(&data, &repo, &agent).unwrap();
+        assert_eq!(std::fs::read_to_string(copy.join("b.txt")).unwrap(), "second\n");
+
+        // Leave the same copy alone once it has work in progress.
+        std::fs::write(copy.join("a.txt"), "pending\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "third\n").unwrap();
+        sh(&repo, &["commit", "-q", "-am", "update the second file"]);
+        prepare(&data, &repo, &agent).unwrap();
+        assert_eq!(std::fs::read_to_string(copy.join("b.txt")).unwrap(), "second\n");
         assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "pending\n");
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
         discard(&data, &repo, "release", &agent).unwrap();
