@@ -1,0 +1,81 @@
+name: Installed Windows Consilium appointment provider
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-appointment-hud.yml
+      - scripts/fixtures/appointment-hud/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  appointment:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The Windows appointment selector is on Aurelia PR 15, outside the Python HUD wheel.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Ag3nt47/Aurelia-HUD---Augmentation-Engine
+          ref: e0f0efaefcea1bbfc75909901c63c64fe697f1f9
+          path: candidate
+          sparse-checkout: windows/Aurelia.Hud
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the pinned HUD and the separate native driver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted Windows required.' }
+          $revision = git -C candidate rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $revision -ne 'e0f0efaefcea1bbfc75909901c63c64fe697f1f9') { throw 'Wrong HUD candidate.' }
+          git -C candidate diff --exit-code HEAD -- windows/Aurelia.Hud
+          if ($LASTEXITCODE -ne 0) { throw 'Modified HUD candidate.' }
+          $base = Join-Path $env:RUNNER_TEMP 'appointment-trial'
+          New-Item -ItemType Directory -Path $base | Out-Null
+          dotnet publish candidate/windows/Aurelia.Hud/Aurelia.Hud.csproj -c Release -o "$base/hud"
+          if ($LASTEXITCODE -ne 0) { throw 'HUD build failed.' }
+          dotnet publish scripts/fixtures/appointment-hud/AppointmentTrial.csproj -c Release -o "$base/driver"
+          if ($LASTEXITCODE -ne 0) { throw 'Driver build failed.' }
+          Write-Output "Aurelia Windows source $revision, DLL SHA256 $((Get-FileHash -LiteralPath "$base/hud/Aurelia.Hud.dll").Hash)"
+      - name: Install 0.6.28 and verify consent, outage, local previews and recovery
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = Join-Path $env:RUNNER_TEMP 'appointment-trial'
+          $exe = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          if ((Test-Path $exe) -or (Test-Path "$env:APPDATA/consilium") -or
+              (Get-Process -Name consilium,notepad -ErrorAction SilentlyContinue)) { throw 'Unexpected existing app or profile.' }
+          $repo = 'https://github.com/Ag3nt47/consilium-ai'
+          git fetch --no-tags --depth=1 "$repo.git" refs/tags/v0.6.28
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse 'FETCH_HEAD^{commit}') -ne '2920641fd182a90c4b2633b79651517950455353') { throw 'Tag mismatch.' }
+          $setup = Join-Path $base 'Consilium-Windows-Setup.exe'
+          curl.exe --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 "$repo/releases/download/v0.6.28/Consilium-Windows-Setup.exe" -o $setup
+          if ($LASTEXITCODE -ne 0) { throw 'Installer download failed.' }
+          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+          if ($hash -ne '8221c6743afb87bfc4bdba5a326f1ea460328ba1c814c85cfea815983481d364') { throw 'Installer digest mismatch.' }
+          $install = Start-Process -FilePath $setup -ArgumentList '/S','/UPDATE' -Wait -PassThru
+          if ($install.ExitCode -ne 0 -or (Get-Item $exe).VersionInfo.ProductVersion -ne '0.6.28') { throw 'Installation failed.' }
+          $env:AURELIA_CONSILIUM_PROVIDER_PATH = $exe
+          $env:AURELIA_CONSILIUM_PROVIDER_SHA256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          $env:CONSILIUM_DATA = Join-Path $base 'provider-data'
+          New-Item -ItemType Directory -Path $env:CONSILIUM_DATA | Out-Null
+          Write-Output "Consilium 0.6.28 installer SHA256 $hash, installed executable SHA256 $env:AURELIA_CONSILIUM_PROVIDER_SHA256"
+          & "$base/driver/AppointmentTrial.exe" "$base/hud/Aurelia.Hud.dll" $base
+          if ($LASTEXITCODE -ne 0) { throw 'Native approval and outage checks failed.' }
+          if ((Get-FileHash -LiteralPath $exe).Hash -ne $env:AURELIA_CONSILIUM_PROVIDER_SHA256 -or
+              (Get-ChildItem -Force -Recurse $env:CONSILIUM_DATA) -or
+              (Get-Process -Name consilium,notepad -ErrorAction SilentlyContinue)) { throw 'Unexpected file or process after trial.' }
+          Write-Output 'PASS: installed executable unchanged, empty provider data and normal driver and editor exits.'
