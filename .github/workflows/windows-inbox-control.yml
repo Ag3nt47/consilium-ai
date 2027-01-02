@@ -1,8 +1,14 @@
 name: Installed Windows inbox window control
 
 on:
-  push:
-    branches: [codex/doc1-win-inbox-control-0627]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-inbox-control.yml
+      - scripts/windows-inbox-control.mjs
+      - scripts/windows-inbox-control.ps1
+      - tests/windows-inbox-control.test.mjs
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -11,7 +17,8 @@ jobs:
   approvals:
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
-      github.ref == 'refs/heads/codex/doc1-win-inbox-control-0627'
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: windows-latest
     timeout-minutes: 10
     env:
@@ -50,6 +57,7 @@ jobs:
           }
           Write-Output "Verified installed $env:VERSION from installer SHA256 $env:DIGEST"
           $before = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if ($before -ne 'e33ef1542890b6619fce16240d62d4e748f9e1a083c41dee5d2fbeb40a7931b5') { throw 'Unexpected executable digest.' }
           node scripts/windows-inbox-control.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Native control denial trial failed.' }
           if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $before) { throw 'Installed executable changed.' }
