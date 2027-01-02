@@ -30,7 +30,7 @@ jobs:
           - os: macos-26
             asset: Consilium-macOS.dmg
             sha256: aac519df0bf8c6806ca70b1cc5506fa1eccdc8cd31bfd7212b30786f87f84f91
-            runtime: mac-arm64
+            runtime: mac-arm64-metal
           - os: windows-latest
             asset: Consilium-Windows-Setup.exe
             sha256: 077d501dec7a01d2c9f6c4a7525e0d4e3c88bb8ab8711af680332d3e679ba502
@@ -66,7 +66,7 @@ jobs:
           strictEqual(createHash("sha256").update(readFileSync(ASSET)).digest("hex"), DIGEST);
           console.log("Verified release", VERSION, ASSET, DIGEST);
           NODE
-      - name: Install the pinned CPU runtime and fetch the public model from the handoff trial
+      - name: Install the pinned runtime and fetch the public model from the handoff trial
         shell: bash
         run: |
           set -euo pipefail
