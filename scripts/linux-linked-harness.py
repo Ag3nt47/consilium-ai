@@ -89,6 +89,8 @@ class Pilot(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if poll_trial and self.path.startswith("/mirror-catalog"):
+            failures.append(True)
         if self.path != "/v1/models":
             return self.send_error(404)
         self.send_json({"data": [{"id": pilot}]})
@@ -151,6 +153,8 @@ def profile(name, mirror):
         write(data / "custom-ais.json", [dict(id=pilot, name="Orchid Pilot", model=pilot, local=False,
                                              base_url="http://127.0.0.1:%d/v1" % server.server_port)])
         write(data / "api-keys.json", {pilot: {"key": ticket}})
+    elif poll_trial and mirror:
+        write(data / "custom-ais.json", poll.mirror_catalog(server.server_port))
     write(data / "council.json", settings)
     storage = home / "data" / "io.github.ag3nt47.consilium" / "localstorage"
     storage.mkdir(parents=True)
@@ -510,6 +514,7 @@ def check_poll(finished):
         require(settings["members"] == members and settings["default_access"] == "chat"
                 and not settings["auto_run_commands"] and not settings["auto_continue"]
                 and not settings.get("access"), "Unexpected pilot or grant")
+    poll.check_catalog(linked, server.server_port)
     result = poll.check(rows(owner), rows(linked), owner_id, mirror_id, finished=finished)
     if finished:
         require(all(settled(event["id"]) for event in result[1][2::2]), "Unconfirmed mirror vote")
@@ -519,10 +524,18 @@ def check_poll(finished):
 def run_poll():
     until("imported poll", lambda: any(e["text"] == poll.card(1) for e in rows(linked)))
     until("rendered mirror poll", lambda: visible(poll.TITLE, poll.QUESTIONS[1][0]))
+    # Chat history can arrive before the 1.5 s heartbeat that advertises the
+    # owner's pilot. Allow two periods before the single, non-retried click.
+    time.sleep(3.2)
     initial = check_poll(False)
+    print("Verified mirror catalog with no API keys or council members")
     (root / "present").touch(exist_ok=False)
     activate("Show on HUD", norm("Show " + poll.TITLE + " on the Aurelia HUD"))
-    until("both native votes", lambda: (root / "voted").exists(), 70)
+    until("first HUD vote in mirror", lambda: any(e["text"].startswith(poll.PREFIX) for e in rows(linked)), 30)
+    print("Recorded the first HUD vote in the mirror")
+    until("second poll from owner", lambda: any(e["text"] == poll.card(2) for e in rows(owner)), 40)
+    print("Verified second poll from the owner")
+    until("second native vote", lambda: (root / "voted").exists(), 35)
     until("mirrored acknowledgment", lambda: any(e["text"] == poll.ACK for e in rows(linked)), 50)
     votes = [e["id"] for e in rows(linked) if e["kind"] == "message" and e["text"].startswith(poll.PREFIX)]
     require(len(votes) == 2, "Missing or extra linked votes")

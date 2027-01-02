@@ -1,5 +1,7 @@
 """Reject misdirected, replayed or extra HUD replies even if the other journal looks right."""
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
 
@@ -33,6 +35,32 @@ def histories():
 
 
 class LinkedPoll(unittest.TestCase):
+    def test_mirror_catalog_recognizes_only_the_keyless_nonmember(self):
+        with TemporaryDirectory() as name:
+            root = Path(name)
+            catalog = root / "custom-ais.json"
+            council = root / "council.json"
+            keys = root / "api-keys.json"
+            council.write_text(json.dumps(dict(members=[])))
+            with self.assertRaises(RuntimeError):
+                poll.check_catalog(root, 7123)
+            catalog.write_text(json.dumps(poll.mirror_catalog(7123)))
+            poll.check_catalog(root, 7123)
+            for field, value in [("id", "other"), ("local", True), ("base_url", "http://127.0.0.1:7123/v1")]:
+                entry = poll.mirror_catalog(7123)
+                entry[0][field] = value
+                catalog.write_text(json.dumps(entry))
+                with self.assertRaises(RuntimeError):
+                    poll.check_catalog(root, 7123)
+            catalog.write_text(json.dumps(poll.mirror_catalog(7123)))
+            keys.write_text(json.dumps({poll.PILOT: {}}))
+            with self.assertRaises(RuntimeError):
+                poll.check_catalog(root, 7123)
+            keys.write_text("{}")
+            council.write_text(json.dumps(dict(members=[poll.PILOT])))
+            with self.assertRaises(RuntimeError):
+                poll.check_catalog(root, 7123)
+
     def test_complete_and_incomplete_turns(self):
         left, right, owner, mirror = histories()
         right[1]["trigger"] = right[0]["source_event"]
