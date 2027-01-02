@@ -149,6 +149,22 @@ def run(base):
                 labels.append(norm(Atspi.Text.get_text(api, 0, -1)))
         return all(norm(word) in "".join(labels) for word in expected)
 
+    def progress(count, *labels):
+        # Meter.tsx hides the decorative span from the accessibility tree.
+        # Verify the saved results and the panel's completed-step counts.
+        # When WebKitGTK exposes a numeric meter, also check its value.
+        current = read(job)
+        if sum(step["result"] is not None for step in current["steps"]) != count:
+            return False
+        if not visible(TITLE, "Cold, whole step", "Warm, whole step", *labels):
+            return False
+        meters = [p.get_value_iface() for p in controls() if norm(p.get_name()) == "steps"]
+        for meter in filter(None, meters):
+            if meter.get_maximum_value() == 3 and meter.get_current_value() != count:
+                return False
+        print("Results", count, "of 3. Verified panel timing counts", *labels)
+        return True
+
     def x(*args):
         return cmd("xdotool", *args)
 
@@ -214,17 +230,18 @@ def run(base):
         wait("installed checkpoint", lambda: visible(TITLE, "Continue from step 2 of 3",
              "Continuing resets the attempt count", "reads only", "Go on"))
         press("goon")
-        wait("resumed step and next run", lambda: checkpoint("running", 4))
+        resumed = wait("resumed step and next run", lambda: checkpoint("running", 4))
+        require(resumed["steps"][0] == started["steps"][0] and resumed["steps"][1]["result"] == ANSWERS[1]
+                and resumed["steps"][2]["result"] is None, "Wrong resumed step")
         silent = bound(3)
-        wait("stall countdown", lambda: visible(TITLE, "2 of 3 done", "after 3 minutes without one"))
+        wait("stall countdown", lambda: progress(2, "s (1)", "after 3 minutes without one"))
         print("Worker resumed. Waiting for the real three-minute silence limit.")
         stalled = wait("stall and backoff", lambda: checkpoint("queued", 4), 230)
         require(not silent.exists() and not receipt.exists(), "A silent worker survived cancellation")
         print("Silent child exited. Stall recorded after", stalled["steps"][2]["tries"][0]["took_ms"], "ms")
         done = wait("cold retry", lambda: checkpoint("done", 5))
         verify(started, paused, stalled, done, calls())
-        wait("completed panel", lambda: visible(TITLE, "3 of 3 done", "Cold, whole step",
-             "Warm, whole step", "s (2)", "s (1)"))
+        wait("completed panel", lambda: progress(3, "s (2)", "s (1)", "Remove from the list"))
         time.sleep(6)
         close()
         require(read(job) == done and not receipt.exists() and not (root / "refused").exists()
@@ -247,9 +264,11 @@ def run(base):
         if app and app.poll() is None:
             try:
                 for part in controls():
+                    api = part.get_text_iface()
+                    text_hint = norm(Atspi.Text.get_text(api, 0, -1)) if api else ""
                     match = re.search("workers|goon|springledger|startthejob|cold,whole|stepsandresults|paused"
                                       "|after3minutes|chatselection|continuefromstep|newconversation",
-                                      norm(part.get_name()))
+                                      norm(part.get_name()) + text_hint)
                     if match:
                         print(part.get_role_name(), match.group(0))
             except GLib.Error:
