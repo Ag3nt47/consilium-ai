@@ -63,29 +63,32 @@ $start.WorkingDirectory = $base
 $start.EnvironmentVariables.Clear()
 foreach ($name in @('SystemRoot','windir','ComSpec','PATH','PATHEXT','OS','USERPROFILE','LOCALAPPDATA','APPDATA',
     'TEMP','TMP','ProgramFiles','ProgramFiles(x86)','ProgramW6432','ProgramData','USERNAME','COMPUTERNAME',
-    'HOMEDRIVE','HOMEPATH','SystemDrive','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS')) {
+    'HOMEDRIVE','HOMEPATH','SystemDrive','ALLUSERSPROFILE','PUBLIC','CommonProgramFiles','CommonProgramFiles(x86)','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS')) {
     $value = [Environment]::GetEnvironmentVariable($name)
     if ($value) { $start.EnvironmentVariables[$name] = $value }
 }
+# Give the native updater's inbox Windows PowerShell the standard module path for its CIM launch.
+$start.EnvironmentVariables['PSModulePath'] = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
 $start.EnvironmentVariables['CONSILIUM_DATA'] = $profileDir
 $start.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $base 'webview'
 $start.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = '--force-renderer-accessibility'
-$start.EnvironmentVariables['http_proxy'] = 'http://127.0.0.1:1'
-$start.EnvironmentVariables['https_proxy'] = 'http://127.0.0.1:1'
+# Leave the standard hosted network configuration for Windows CIM and signature checks.
 
 $update = Join-Path $profileDir 'update'
 $next = Join-Path $update 'next'
 [void][IO.Directory]::CreateDirectory($next)
 $payload = Join-Path $next 'consilium.exe'
 $newHash = Copy-PublishedProgram $newSetup '0.6.27' $payload
-if ($oldHash -eq $newHash) { throw 'Expected distinct versions.' }
+if ($newHash -ne 'e33ef1542890b6619fce16240d62d4e748f9e1a083c41dee5d2fbeb40a7931b5') { throw 'Unexpected replacement executable.' }
 [IO.File]::WriteAllText((Join-Path $next 'VERSION'), '0.6.27')
 $log = Join-Path $update 'install.log'
 
 function Get-UpdateButton($App) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $label = 'Update Now ' + [char]0xb7 + ' 0.6.27'
-    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $label)
+    # WebView2 can include the emblem's accessible name in the button name.
+    $names = @($label, "Consilium updates come from GitHub $label", "Consilium updates come from GitHub$label")
+    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
     do {
         Start-Sleep -Milliseconds 300
         $App.Refresh()
@@ -94,7 +97,9 @@ function Get-UpdateButton($App) {
         $root = [Windows.Automation.AutomationElement]::FromHandle($App.MainWindowHandle)
         if ($root.Current.ProcessId -ne $App.Id) { throw 'Unexpected window owner.' }
         foreach ($item in $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
-            if ($item.Current.IsEnabled -and $item.Current.ControlType -eq [Windows.Automation.ControlType]::Button) {
+            $name = ($item.Current.Name -replace '\s+', ' ').Trim()
+            if ($item.Current.IsEnabled -and $names -icontains $name) {
+                Write-Host "Matched $name."
                 return $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
             }
         }
@@ -102,6 +107,16 @@ function Get-UpdateButton($App) {
     throw 'No enabled Update Now control for the staged version.'
 }
 
+# Check availability without creating any helper, handoff or receipt.
+$probe = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+$probe.UseShellExecute = $false
+$probe.EnvironmentVariables.Clear()
+foreach ($key in $start.EnvironmentVariables.Keys) { $probe.EnvironmentVariables[$key] = $start.EnvironmentVariables[$key] }
+$probe.Arguments = '-NoProfile -NonInteractive -Command "if (!(Get-CimClass -ClassName Win32_ProcessStartup -ErrorAction Stop)) { exit 1 }"'
+$timer = [Diagnostics.Stopwatch]::StartNew()
+$test = [Diagnostics.Process]::Start($probe)
+if (!$test.WaitForExit(90000) -or $test.ExitCode -ne 0) { throw 'Native Windows CIM startup probe failed.' }
+Write-Host "Cold PowerShell CIM probe $($timer.ElapsedMilliseconds) ms."
 $app = [Diagnostics.Process]::Start($start)
 $replacement = $null
 try {
@@ -112,7 +127,20 @@ try {
     $click = [DateTimeOffset]::UtcNow
     $button.Invoke()
     Write-Host "Invoked Update Now at $($click.ToString('o'))."
-    if (!$app.WaitForExit(60000)) { throw 'Starting app did not exit.' }
+    if (!$app.WaitForExit(60000)) {
+        Write-Host "Stage remains: $(Test-Path -LiteralPath $next). Native log: $(Test-Path -LiteralPath $log)."
+        if (Test-Path -LiteralPath $log) {
+            Get-Content -LiteralPath $log -Tail 4 | ForEach-Object { Write-Host $_.Substring(0,[Math]::Min(200,$_.Length)) }
+        }
+        $root = [Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+        foreach ($item in $root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+            $label = $item.Current.Name
+            if ($label -match 'Update failed|Windows launcher|Updating|update helper|installer through Windows') {
+                Write-Host $label.Substring(0,[Math]::Min(240,$label.Length))
+            }
+        }
+        throw 'Starting app did not exit.'
+    }
     do {
         Start-Sleep -Milliseconds 200
         if (Test-Path -LiteralPath $log) {
@@ -120,13 +148,14 @@ try {
             if ($lines.Count -ge 2) { break }
         }
     } while ($clock.Elapsed.TotalSeconds -lt 140)
+    Write-Host "Native record count $($lines.Count)."
     if ($lines.Count -ne 2 -or $lines[0] -notmatch '^(\S+) update helper started for attempt ([0-9a-f-]{36}) for pid (\d+)$') {
         throw 'Expected exactly one native update attempt and a confirmation.'
     }
     $helper = [DateTimeOffset]::Parse($Matches[1])
     $nonce = [guid]::Parse($Matches[2]).ToString()
     if ([int]$Matches[3] -ne $app.Id) { throw 'Wrong update parent.' }
-    if ($lines[1] -notmatch '^(\S+) new frontend Ready: frontend confirmed$') { throw 'Replacement not confirmed by the helper.' }
+    if ($lines[1] -notmatch '^(\S+) new frontend Ready: frontend confirmed$') { throw "Replacement not confirmed by the helper. $($lines[1])" }
     $ready = [DateTimeOffset]::Parse($Matches[1])
     if ($helper -lt $click -or $ready -lt $helper -or ($ready - $click).TotalMilliseconds -gt $clock.ElapsedMilliseconds + 1000) {
         throw 'Inconsistent native timestamps.'
