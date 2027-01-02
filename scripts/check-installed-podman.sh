@@ -65,15 +65,24 @@ image=$(podman image inspect localhost/consilium:trial | jq -er '(.[0].Id // .[0
 [[ "$image" =~ ^[a-f0-9]{64}$ ]]
 echo "Imported a local BusyBox image into rootless Podman: $image"
 
-# Give only the tool a PATH without Docker. All commands, including Podman, are real binaries.
-for helper in podman head newuidmap newgidmap crun runc conmon slirp4netns systemctl systemd-run cat sh getent id uname mount umount; do
-  if [[ -x "/usr/bin/$helper" ]]; then ln -s "/usr/bin/$helper" "$root/bin/$helper"; fi
+# Keep all system helpers available to the real engine. Only Docker is absent
+# from the test PATH. Do not move or replace anything on the host.
+binaries=()
+for binary in /usr/bin/*; do
+  if [[ "$binary" != /usr/bin/docker && -f "$binary" && -x "$binary" ]]; then
+    binaries+=("$binary")
+  fi
 done
+ln -s -t "$root/bin" -- "${binaries[@]}"
+[[ "$root/bin/podman" -ef /usr/bin/podman && ! -e "$root/bin/docker" ]]
+# The tool suppresses engine startup errors. Exercise the identical PATH first.
+timeout 30 env PATH="$root/bin" podman info >/dev/null
 run_tool() {
   timeout 60 env PATH="$root/bin" /bin/bash "$tool" --image "$@"
 }
 code=0
 run_tool localhost/consilium:missing 'echo unexpected > marker' > "$root/refusal" || code=$?
+cat "$root/refusal"
 [[ $code == 3 && ! -e marker ]]
 grep -Fq 'is not on this computer' "$root/refusal"
 
@@ -115,7 +124,12 @@ for ((i=0; i<150; i++)); do
   kill -0 "$pending" 2>/dev/null || break
   sleep 0.2
 done
-[[ -s receipt && "$(cat receipt)" == "verified $(cat challenge)" ]]
+if [[ ! -s receipt ]]; then
+  cat "$root/result" >&2
+  echo 'No guest receipt from the installed Podman tool.' >&2
+  exit 1
+fi
+[[ "$(cat receipt)" == "verified $(cat challenge)" ]]
 container=$(podman ps --quiet --no-trunc)
 [[ "$container" =~ ^[a-f0-9]{64}$ ]]
 podman container inspect "$container" | jq --arg source "$project" --arg image "$image" '
