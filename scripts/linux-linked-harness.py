@@ -1,6 +1,7 @@
 """Two published Consilium instances, ephemeral PeerLink records and a scripted chat-only pilot.
 This exercises the real linked-chat UI on one disposable Linux machine. It never pairs devices.
 """
+import fcntl
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -41,7 +42,7 @@ require(env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_ENVIRONMENT") ==
         and env.get("RUNNER_OS") == "Linux" and env.get("GITHUB_REPOSITORY") == "Ag3nt47/consilium-ai"
         and os.geteuid() != 0 and [name for _, name in socket.if_nameindex()] == ["lo"]
         and base.parent == Path(env["RUNNER_TEMP"]).resolve() and base.name.startswith("linked-harness-")
-        and Path.home() == base / "home" and mode in ("chat", "project", "request")
+        and Path.home() == base / "home" and mode in ("chat", "project", "request", "queued-project", "queued-access")
         and env.get("DISPLAY") and env.get("XAUTHORITY") and env.get("DBUS_SESSION_BUS_ADDRESS"),
         "Disposable loopback-only hosted runner required")
 require(re.search(r"window id # 0x[1-9a-f]", command("xprop", "-root", "_NET_SUPPORTING_WM_CHECK"))
@@ -55,6 +56,10 @@ workspace = str(project) if mode == "project" else None
 binary = "/usr/bin/consilium"
 checker = str(Path(__file__).with_name("linked-harness-check.mjs").resolve())
 denial_trial = mode == "request"
+queued_change = mode in ("queued-project", "queued-access")
+# Only the synthetic access-change case starts with Read on empty Chat files.
+# Restrict it to Chat before dispatch. The fixture never offers tools.
+reviewed = "read" if mode == "queued-access" else "chat"
 pilot = request.PILOT
 source = request.SOURCE if denial_trial else "LH771-OWNER. Reply with OK only. No tools."
 draft = request.DRAFT if denial_trial else "LH771-DRAFT"
@@ -85,6 +90,7 @@ class Pilot(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            require(not queued_change, "Blocked harness contacted the pilot")
             size = int(self.headers.get("Content-Length", "0"))
             require(0 < size < 1000000 and self.path == "/v1/chat/completions" and
                     self.headers.get("Authorization") == "Bearer " + ticket, "Unexpected fixture request")
@@ -131,6 +137,7 @@ def profile(name, mirror):
     prefs = {"consilium.prefs": dict(autoUpdate=False, autoApplyUi=False, bingWallpaper=False, effects=False)}
     if mirror and not denial_trial:
         settings["default_workspace"] = workspace
+        settings["default_access"] = reviewed
         prefs["consilium.council-harnesses.v1"] = [dict(kind="custom", id="custom:linden", name="Linden",
                                                          agent=pilot, instructions="Reply OK. No tools.")]
     if with_pilot:
@@ -322,6 +329,85 @@ def listening():
         return s.connect_ex(("127.0.0.1", 8470)) == 0
 
 
+def queued_request():
+    requests = [event for event in rows(linked) if event.get("harness")]
+    require(len(requests) <= 1, "Multiple queued requests")
+    if not requests:
+        return None
+    ask = requests[0]
+    chat = ask["conversation"]
+    binding = json.dumps(["local-harness-v1", chat, pilot, None, reviewed], separators=(",", ":"))
+    require(ask.get("harness_scope") == sha256(binding.encode()).hexdigest() and ask["to"] == [pilot]
+            and meta(linked, chat).get("workspace") is None, "Wrong queued launch settings")
+    return ask
+
+
+def check_blocked(ask):
+    require(not calls and not failures and not any(project.iterdir()), "Unexpected pilot or project activity")
+    require(queued_request() == ask, "Queued request changed")
+    events = [e for e in rows(linked) if e["conversation"] == ask["conversation"]]
+    errors = [e for e in events if e["kind"] == "error"]
+    require([e for e in events if e["kind"] == "message"] == [ask]
+            and not any(e.get("requests") for e in events), "Unexpected answer or approval request")
+    if not errors:
+        return False
+    require(len(errors) == 1 and errors[0]["sender"] == pilot and errors[0].get("trigger") == ask["id"]
+            and errors[0]["text"].endswith("The harness project or pilot access changed. Check Settings and start a new run."),
+            "Expected one settings error for this exact request")
+    return True
+
+
+def submit_queued():
+    # Hold only this fixture's CLI maintenance lease. The installed engine retries
+    # a shared open every 250 ms before its final launch-scope check.
+    lock = Path(right["XDG_DATA_HOME"]) / "io.github.ag3nt47.consilium/cli-maintenance/maintenance.lock"
+    lock.parent.mkdir(exist_ok=True)
+    with lock.open("a+b") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        activate("Run in new local chat", "runinnewlocalchat")
+        ask = until("queued harness request", queued_request)
+        for _ in range(2):
+            subprocess.run(["inotifywait", "-qq", "-e", "open", "-t", "30", lock], check=True, timeout=35)
+        require(not check_blocked(ask), "Error before changing Settings")
+        result = command(node, checker, "linked", linked, mirror_id, ask["conversation"], code, "chat")
+        require(result.startswith("Linked journals match."), "Queued linked journal check failed")
+        path = linked / "council.json"
+        settings = json.loads(path.read_text())
+        require(settings.get("default_workspace") is None and settings["default_access"] == reviewed
+                and not settings.get("access", {}), "Unexpected initial launch settings")
+        if mode == "queued-project":
+            settings["default_workspace"] = str(project)
+        else:
+            settings["access"] = {pilot: "chat"}
+        pending = path.with_suffix(".pending")
+        write(pending, settings)
+        pending.replace(path)
+        require(not check_blocked(ask), "Error before releasing the maintenance lease")
+        print(mode, "verified queued request, repeated lease attempts and changed fixture settings")
+    until("specific settings refusal", lambda: check_blocked(ask))
+    return ask
+
+
+def wait_for_startup():
+    # startup_check::run writes its report to the newest local conversation
+    # after at least ten seconds. Wait for that exact event before selecting
+    # the mirror or taking the immutable source snapshots.
+    initial = check_sources()
+    def startup(row):
+        return (row["kind"] == "system" and row["sender"] == "consilium"
+                and row["text"].startswith("Startup check on ") and not row.get("requests")
+                and not row.get("to") and not row.get("harness") and code not in row["text"]
+                and draft not in row["text"])
+
+    until("owner startup check", lambda: any(startup(row) for row in check_sources()[0]), 85)
+    current = check_sources()
+    require(current[0][:len(initial[0])] == initial[0] and current[1] == initial[1]
+            and all(startup(row) for row in current[0][len(initial[0]):])
+            and sum(map(startup, current[0])) == 1 and owner_check() == code,
+            "Unexpected activity before the harness trial")
+    print("Verified the idle owner startup report before selecting the mirror")
+
+
 def run_harness():
     before = check_sources()
     original_switches = switches()
@@ -334,16 +420,32 @@ def run_harness():
     activate("Linden fixture", "linden(orchidpilot)?")
     destination = ["Default project", workspace] if workspace else ["Without a default project, Chat files"]
     until("displayed pilot, access and folder", lambda: visible("Another computer owns this chat",
-          "Assigned to Orchid Pilot", "Pilot setting", "Chat only", *destination))
-    print("Verified displayed destination, assigned pilot and chat-only access")
+          "Assigned to Orchid Pilot", "Pilot setting", "Read project" if reviewed == "read" else "Chat only", *destination))
+    print("Verified displayed destination, assigned pilot and access", reviewed)
     field("harness task", "", code + ". Reply with OK only. No tools.")
-    activate("Run in new local chat", "runinnewlocalchat")
-    run = until("new local request and pilot reply", run_id, 60)
+    if queued_change:
+        ask = submit_queued()
+    else:
+        activate("Run in new local chat", "runinnewlocalchat")
+        run = until("new local request and pilot reply", run_id, 60)
     until("preserved draft", lambda: any(p.get_state_set().contains(Atspi.StateType.EDITABLE)
           and value(p) == draft for p in controls()))
     time.sleep(5)
-    require(visible(source) and switches() == original_switches and check_sources() == before,
-            "Source selection, switches, approvals or journals changed")
+    after = check_sources()
+    for side, expected, observed in zip(("owner", "mirror"), before, after):
+        if observed != expected:
+            # Never log profile contents, message text, paths, IDs or credentials.
+            print(side, "original events", len(expected), "current events", len(observed),
+                  "new event kinds", [row["kind"] for row in observed if row not in expected])
+            raise RuntimeError(side + " source journal changed")
+    require(switches() == original_switches, "Mirror switches changed")
+    until("original source still displayed", lambda: visible(source), 10)
+    until("unsent draft still displayed", lambda: any(p.get_state_set().contains(Atspi.StateType.EDITABLE)
+          and value(p) == draft for p in controls()), 10)
+    if queued_change:
+        require(check_blocked(ask) and owner_check() == code, "Queued refusal changed")
+        print(mode, "verified one settings refusal, no pilot turn, preserved draft and unchanged sources")
+        return ask
     require(run_id() == run and calls == [pilot] and not failures and not any(project.iterdir()),
             "Unexpected provider or project activity")
     result = command(node, checker, "linked", linked, mirror_id, run, code, mode, "--require-reply")
@@ -448,6 +550,9 @@ try:
     print("Verified PeerLink delivery into a distinct mirror")
     x("windowactivate", "--sync", window)
     until("linked desktop controls", lambda: visible("Chat Selection"))
+    if not denial_trial:
+        wait_for_startup()
+        mirror = meta(linked, mirror_id)
     if not visible(source):
         activate("Chat Selection", "chatselection.*")
         activate("imported chat", re.escape(norm(mirror["title"])) + ".*")
@@ -455,12 +560,15 @@ try:
     if denial_trial:
         decision = run_denial()
     else:
-        run_harness()
+        queued = run_harness()
     for app, win in ((client, window), (host, other)):
         x("windowactivate", "--sync", win)
         require(x("getwindowpid", win) == str(app.pid) and x("getactivewindow") == win, "Wrong quit target")
         x("key", "alt+F4")
         require(app.wait(timeout=25) == 0, "Unexpected app exit")
+    if queued_change:
+        require(check_blocked(queued), "Queued refusal changed after shutdown")
+        print(mode, "post-exit checks passed")
     if denial_trial:
         require(check_request(True) == decision and settled(decision), "Decision changed after shutdown")
         print("Post-exit verification passed. One denial per journal, one pilot turn, empty project.")
