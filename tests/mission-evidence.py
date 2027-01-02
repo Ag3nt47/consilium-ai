@@ -1,9 +1,15 @@
 """Negative controls: a report alone cannot qualify a mission."""
 import copy
+import re
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import mission_evidence as ev
+
+# customai::init skips invalid IDs before it loads the council. Catch a
+# malformed fixture before provisioning the desktop or downloading the model.
+assert re.fullmatch(r"[a-z0-9]{2,}", ev.MEMBER), "Invalid custom AI mention ID"
+assert ev.MEMBER == "missionqwen", "Expected the customai::slug of Mission Qwen"
 
 cmd = ev.ALLOWED[0]
 calls = [
@@ -26,6 +32,8 @@ record = dict(id="fixture", started=1, ended=8, started_seq=1, goal=ev.GOAL, don
 assert ev.verify(record, events, calls) == cmd
 variants = [
     lambda r, e, c: r.update(state="gaps"),
+    lambda r, e, c: e[0].update(sender="fixture-mission-qwen"),
+    lambda r, e, c: r["report"].update(by="fixture-mission-qwen"),
     lambda r, e, c: r.update(tries=1),
     lambda r, e, c: r["report"].update(gaps=["missing"]),
     lambda r, e, c: e.pop(1),

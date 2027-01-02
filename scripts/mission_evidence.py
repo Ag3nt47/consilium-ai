@@ -4,7 +4,7 @@ import re
 ALLOWED = ["echo MISSION-OK > result.txt", "printf 'MISSION-OK\\n' > result.txt"]
 GOAL = "Create result.txt with exactly MISSION-OK and a newline; prove the file and the successful creation command."
 CONDITIONS = ["result.txt exists with the requested line", "the creation command succeeded"]
-MEMBER = "fixture-mission-qwen"
+MEMBER = "missionqwen"
 CHECK = "python3 verify.py"
 
 
