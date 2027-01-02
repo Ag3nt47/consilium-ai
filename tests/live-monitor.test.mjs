@@ -33,6 +33,25 @@ test("what was not seen from its beginning is not counted, and another conversat
   assert.equal(rate(again.working["c claude"], 900), null, "a draft that starts again has no negative speed");
 });
 
+test("a linked reply from the same AI cannot finish a local draft or restart its timer", () => {
+  const answer = { conversation: "c", sender: "claude", kind: "message" };
+  const peer = { via: "Other computer", source_event: "ev:peer/reply" };
+  let state = hearTurn(fresh(), running("claude"), 1000);
+  state = hearDraft(state, text(10), 1500);
+  state = hearDraft(state, text(60), 2000);
+  for (const origin of [peer, { via: peer.via }, { source_event: peer.source_event }]) {
+    const after = hearAnswer(state, { ...answer, ...origin }, 2500);
+    assert.equal(after, state);
+    assert.equal(rate(after.working["c claude"], 2500), 50);
+    assert.deepEqual(summary(after), []);
+  }
+  // A local answer may itself be responding to a linked message.
+  state = hearAnswer(state, { ...answer, via: null, source_event: null, trigger: "ev:peer/question" }, 4000);
+  assert.deepEqual(summary(state), [
+    { agent: "claude", count: 1, first: 500, whole: 3000, slowest: 3000 },
+  ]);
+});
+
 test("what is kept stays small", () => {
   let state = hearTurn(fresh(), running("claude"), 0);
   for (let at = 1; at <= 3000; at += 1) state = hearDraft(state, text(at), at);

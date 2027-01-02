@@ -30,7 +30,9 @@ export function hearDraft(state, draft, now) {
 }
 
 /** A finished answer: not that an AI has read something, passed or failed. One whose beginning was not seen says nothing about time and is left out. */
-export function hearAnswer(state, { conversation, sender, kind }, now) {
+export function hearAnswer(state, { conversation, sender, kind, via, source_event }, now) {
+  // Only local turns start these timers. A linked computer can use the same AI in the same chat.
+  if (via != null || source_event != null) return state;
   const name = key(conversation, sender), was = state.working[name];
   if (!was || kind !== "message") return state;
   const one = { at: now, first: was.first === null ? null : was.first - was.began, whole: now - was.began };

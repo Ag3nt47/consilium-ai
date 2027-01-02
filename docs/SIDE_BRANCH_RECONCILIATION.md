@@ -153,3 +153,19 @@ This candidate is the dependent continuation of [#918](https://github.com/Ag3nt4
 
 Each scope is recorded without promoting a row. Stage 3 remains closed despite seven direct installed checks on all four platforms, because three tools used simulated dependencies. The numbered completion is **46/123 (37.4%)**, older overlapping reviews **65/113**, separate follow-ups **7/8**. Native local execution remains unavailable; exact integrated CI, CodeQL, advisory, WebKit and installed-skill workflow results are required before delivery.
 The repository's progress parser and README checker were replayed with in-memory file adapters; the numbered/review/follow-up counts and rendered README section match. The original privacy rules checked all 22 changed paths with no findings and no new trailing whitespace. Twenty-six isolated assertions exercised combined restored source identity, proof refusal and the symbol span/kind/byte guards (synthetic parser/hash/byte fixtures, not a Node/TypeScript build). All exact side tests still require the combined hosted jobs.
+
+## Dependent 0.6.27 reconciliation after #926
+
+Main is `5e1733558a97f1fe9a0ccc84707db8e9315d4fbd` (0.6.26): #908 is merged after all eight exact CI jobs passed. Main CodeQL and Rust advisories passed; its push CI and versioned installer publication remain gated. #926 extends #918, whose eight exact CI jobs passed. #926's CodeQL, WebKit, advisory and four-platform installed-skill workflow also passed; its exact native CI is still required. This dependent candidate extends #926, preserving the six previously reconciled sides. It is the same planned 0.6.27, not another release; only one verified successor may be merged after 0.6.26 publication and installer checks.
+
+| Side PR | Exact head | CI / CodeQL | Reconciliation |
+| --- | --- | --- | --- |
+| [#910](https://github.com/Ag3nt47/consilium-ai/pull/910) | `0f3274cd09fd0fd9e819586ee3c1d24e0ef15db3` | 53227099522 / 53227098900 | Apply profile argument validation while retaining canonical recovery and current state-read failure guard. |
+| [#911](https://github.com/Ag3nt47/consilium-ai/pull/911) | `9f35172b5ef2d8e199150282ca5e2b4129215871` | 53227171511 / 53227171602 | Exact scene timestamp guard and test. |
+| [#913](https://github.com/Ag3nt47/consilium-ai/pull/913) | `09e76227726ab060b71447eacfbee04f8978545f` | 53227415265 / 53227415178 | Apply single-run-marker guard and test over #912's required-reply checks; exact documentation. |
+| [#916](https://github.com/Ag3nt47/consilium-ai/pull/916) | `a6eff4408a8d40e655a063d24c80c2856c60bc14` | 53228085440 / 53228085435 | Exact staged installer timing and byte-size display, type and test. |
+| [#917](https://github.com/Ag3nt47/consilium-ai/pull/917) | `18b121998d85d7713055a647ea7f3c3872aa5e58` | 53231353052 / 53231353254 | Exact strict split-benchmark metric/layer guards and tests. |
+| [#919](https://github.com/Ag3nt47/consilium-ai/pull/919) | `42645ae75b9a2337ed4d96427baff5b50168fa2b` | 53231645728 / 53231645741 | Exact linked-reply exclusion from local monitor timing, type, tests and documentation. |
+| [#924](https://github.com/Ag3nt47/consilium-ai/pull/924) | `09d66e142e713bc91c3279ec6910bb85fe070335` | 53232469794 / 53232469772 | Exact screenshot late-export discard, tests and documentation. |
+
+Each listed side's eight CI jobs and CodeQL passed before reconciliation. The combined tree takes 17 exact side blobs and reconciles three overlapping source/test paths with unique original-context hunks. The actual profile argument parser and run-marker predicate passed 34 isolated V8 assertions; the older state and reply guards remain. These are not a fresh Node or native test run. No additional upgrade row is promoted until its required evidence exists.

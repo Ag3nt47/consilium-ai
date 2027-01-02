@@ -2,7 +2,7 @@
 // the updater keeps. The rare shapes are the point: a skipped step, a second attempt, no cache.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { byPlatform, duration, findings, middle, releaseRun, updateRow } from "../src/features/release-times/timing.mjs";
+import { byPlatform, duration, findings, latestStagedInstaller, middle, releaseRun, updateRow } from "../src/features/release-times/timing.mjs";
 
 const time = (minute) => new Date(Date.parse("2026-01-10T08:00:00Z") + minute * 60_000).toISOString().replace(".000Z", "Z");
 const build = (platform, runner, began, ended, { save = 1, asked = began, bundle = ended - began - 3 } = {}) => ({
@@ -135,4 +135,29 @@ test("an incomplete publication does not skew the comparison of whole releases",
   const said = findings([releaseRun(partial), measured]).join(" ");
   assert.match(said, /Windows was built last in the one whole run/);
   assert.match(said, /other installers stood ready 2 min before it/);
+});
+
+test("the latest staged installer reports one download's version, size and completion time", () => {
+  const first = { version: "1.0.1", began: 100, loaded: 140, staged: 160, bytes: 80_000_000, failed: false };
+  const next = { version: "1.0.2", began: 200, loaded: 235, staged: 240, bytes: 121_000_000, failed: false };
+  const failed = { version: "1.0.3", began: 300, loaded: 310, staged: null, bytes: 125_000_000, failed: true };
+  const expected = { version: "1.0.2", bytes: 121_000_000, loaded: 235 };
+  // Native history appends attempts. The demo supplies the opposite order.
+  assert.deepEqual(latestStagedInstaller(Object.freeze([first, next, failed])), expected);
+  assert.deepEqual(latestStagedInstaller([failed, next, first]), expected);
+  const retry = { ...next, began: 400, loaded: 450, staged: 470, bytes: 124_000_000 };
+  assert.deepEqual(latestStagedInstaller([first, next, failed, retry]),
+    { version: "1.0.2", bytes: 124_000_000, loaded: 450 });
+});
+
+test("a payload without a valid completed download and staging record is not an installer", () => {
+  const base = { version: "1.0.1", began: 10, loaded: 20, staged: 25, bytes: 90_000_000, failed: false };
+  assert.equal(latestStagedInstaller([]), null);
+  for (const patch of [
+    { bytes: null }, { bytes: 0 }, { bytes: -1 }, { loaded: null }, { loaded: -1 },
+    { loaded: Number.MAX_SAFE_INTEGER, staged: Number.MAX_SAFE_INTEGER },
+    { failed: true }, { staged: null }, { staged: 19 }, { staged: Number.MAX_SAFE_INTEGER },
+  ]) {
+    assert.equal(latestStagedInstaller([{ ...base, ...patch }]), null);
+  }
 });
