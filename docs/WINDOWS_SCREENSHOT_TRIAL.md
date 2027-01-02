@@ -1,9 +1,10 @@
 # Installed Windows screenshot trial
 
 The [Windows screenshot workflow](../.github/workflows/windows-screenshot.yml)
-runs for changes to this fixture in same-repository pull requests to main,
-or by manual dispatch on main. The driver needs a disposable hosted desktop.
-Do not run it on a personal desktop. Only the synthetic pixel test can run
+runs for changes to this fixture in same-repository pull requests to main
+or the original [trial branch](https://github.com/Ag3nt47/consilium-ai/pull/952),
+and by manual dispatch on main. The driver needs a disposable hosted desktop.
+Do not run it on a personal desktop. Only synthetic pixel and cleanup checks run
 without starting the installed app.
 
 The workflow checks the SHA-256 of the published 0.6.25 installer, the
@@ -21,7 +22,12 @@ the desktop behind the app.
    the black rectangle and both strips of uncovered background. Check the
    attachment and executable hashes again and reject any sent message.
 
-The log records counts, dimensions and digests only. No image or profile
+After a normal exit the Windows crash guardian may still hold the profile
+open. The driver allows five seconds of retries to remove the trial folder.
+It never terminates another process. A persistent lock fails the check. If
+an earlier check failed, that error remains visible even when cleanup fails.
+
+The log records stages, counts, dimensions and digests. No image or profile
 is uploaded. A pass covers this Windows build and the hosted virtual display.
 Physical monitors, other platforms and closing the editor during an export
 need separate checks.
