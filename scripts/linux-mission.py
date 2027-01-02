@@ -326,7 +326,7 @@ try:
     until("command palette", lambda: visible("New Conversation", "Control Room"))
     owned()
     x("type", "--delay", "25", "Mission")
-    activate("mission.*")
+    activate("missiongivethecouncilonejob,withacheckedend,areportandundo")
     until("mission dialog", lambda: visible("What should be done?", "Done when", "Start mission", "Auto-run is on"))
     fill_mission()
     require(not calls and not missions.exists() and project_ok(), "Mission started before explicit action")
