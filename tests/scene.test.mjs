@@ -204,6 +204,21 @@ test("a day and a time are checked against the calendar and the clock, as Aureli
   }
 });
 
+test("a zone offset cannot turn an invalid local clock into a valid briefing time", () => {
+  const read = (at) => parseScene(JSON.stringify({
+    type: "SCENE_SPAWN", storyline_id: "s", hypothesis: "Observed.",
+    briefing: { sources: [{ label: "metrics", at }] },
+  }));
+  // Each of these would normalize to the last minute of the UTC day.
+  for (const time of ["24:59:00+01:00", "23:60:00+00:01", "24:59:60+01:00", "23:60:60+00:01"]) {
+    assert.equal(read("2026-12-31T" + time).error, "briefing.sources[0].at is not a date and time with its zone.", time);
+  }
+  for (const at of ["2027-01-01T00:29:60+00:30", "2026-12-31T18:29:60-05:30", "2027-01-01T00:30:00+00:30"]) {
+    assert.equal(read(at).ok, true, at);
+  }
+  assert.equal(read("2027-01-01T00:30:60+00:30").ok, false);
+});
+
 test("an answer from Aurelia is read whole or not at all", () => {
   // Aurelia's own examples of an answer, good and bad, are told apart the way Aurelia does.
   let checked = 0;
