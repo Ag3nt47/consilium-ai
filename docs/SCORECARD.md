@@ -62,6 +62,10 @@ today and the six days before it. **Counted from** is the open conversation's pr
 conversation with the same project folder) or every conversation on this computer. The project
 is the default when the conversation has one.
 
+Changing conversations or time windows hides the previous figures and pauses **Copy summary**
+until the new records arrive. If a read fails, choose **Refresh** to retry. Saving a timing
+preference or clearing the log refreshes the conversation and window you have open when it finishes.
+
 **Task kind** filters the task column and completion comparison, including in Copy summary.
 Times, tokens, command boxes and other turn measurements still cover the whole selected window
 and project. Each kind needs its own five tasks per AI before a share is shown.
@@ -196,6 +200,14 @@ log changes, in the cache the rest of the app uses for files (which always re-re
 changed in the last three seconds). When a cap left something out, the window says how many
 conversations were left out or shortened. **Copy summary** includes both counts when
 applicable. These limits apply to the scan before project and task filters are applied.
+
+## Checking the panel
+
+With the project dependencies, Playwright and its WebKit browser installed, run
+`node scripts/check-scorecard-browser.mjs`. The test renders the React panel with a simulated
+desktop service and an in-memory clipboard. It covers slow, failed and out-of-order reads,
+a retry and a timing preference saved across a project change. The installed app and live
+conversation history need a separate trial.
 
 ## What was verified
 
