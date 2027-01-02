@@ -60,7 +60,7 @@ func expectedPixel(_ x: Int, _ y: Int) -> [Int] {
 }
 func syntheticBitmap() throws -> NSBitmapImageRep {
     guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
-        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, colorSpaceName: .deviceRGB,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
         bytesPerRow: 0, bitsPerPixel: 0) else { throw TrialFailure("Could not create synthetic bitmap") }
     for y in 0..<height {
         for x in 0..<width {
