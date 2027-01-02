@@ -2,7 +2,7 @@ name: Installed Windows Consilium appointment provider
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, codex/doc7-installed-consilium-native-appointment-0628]
     paths:
       - .github/workflows/windows-appointment-hud.yml
       - scripts/fixtures/appointment-hud/**
@@ -50,14 +50,14 @@ jobs:
           dotnet publish scripts/fixtures/appointment-hud/AppointmentTrial.csproj -c Release -o "$base/driver"
           if ($LASTEXITCODE -ne 0) { throw 'Driver build failed.' }
           Write-Output "Aurelia Windows source $revision, DLL SHA256 $((Get-FileHash -LiteralPath "$base/hud/Aurelia.Hud.dll").Hash)"
-      - name: Install 0.6.28 and verify consent, outage, local previews and recovery
+      - name: Install 0.6.28 and verify Share, outage, recovery and Pause by keyboard
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $base = Join-Path $env:RUNNER_TEMP 'appointment-trial'
           $exe = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
           if ((Test-Path $exe) -or (Test-Path "$env:APPDATA/consilium") -or
-              (Get-Process -Name consilium,notepad -ErrorAction SilentlyContinue)) { throw 'Unexpected existing app or profile.' }
+              (Get-Process -Name consilium,notepad,Aurelia.Hud -ErrorAction SilentlyContinue)) { throw 'Unexpected existing app or profile.' }
           $repo = 'https://github.com/Ag3nt47/consilium-ai'
           git fetch --no-tags --depth=1 "$repo.git" refs/tags/v0.6.28
           if ($LASTEXITCODE -ne 0 -or (git rev-parse 'FETCH_HEAD^{commit}') -ne '2920641fd182a90c4b2633b79651517950455353') { throw 'Tag mismatch.' }
@@ -70,6 +70,7 @@ jobs:
           if ($install.ExitCode -ne 0 -or (Get-Item $exe).VersionInfo.ProductVersion -ne '0.6.28') { throw 'Installation failed.' }
           $env:AURELIA_CONSILIUM_PROVIDER_PATH = $exe
           $env:AURELIA_CONSILIUM_PROVIDER_SHA256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if ($env:AURELIA_CONSILIUM_PROVIDER_SHA256 -ne '3bf9c156d52320d803946e68b327d115b75a03448e4c1f6dea32c150d88116e6') { throw 'Unexpected installed program.' }
           $env:CONSILIUM_DATA = Join-Path $base 'provider-data'
           New-Item -ItemType Directory -Path $env:CONSILIUM_DATA | Out-Null
           Write-Output "Consilium 0.6.28 installer SHA256 $hash, installed executable SHA256 $env:AURELIA_CONSILIUM_PROVIDER_SHA256"
