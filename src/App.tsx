@@ -8195,7 +8195,7 @@ export default function App() {
                 <div className="section-label">Keyboard shortcut</div>
             <p className="muted small">
               {quickSummonAvailable
-                ? `Press ${OS === "mac" ? "Command+Option" : "Ctrl+Alt"}+Space to ${prefs.floatingPrompt ? "open a floating prompt. Enter adds text to the current draft for review without sending." : "bring Consilium forward and focus the current draft."}`
+                ? `Press ${OS === "mac" ? "Command+Option+Shift" : "Ctrl+Alt"}+Space to ${prefs.floatingPrompt ? "open a floating prompt. Enter adds text to the current draft for review without sending." : "bring Consilium forward and focus the current draft."}`
                 : "The global quick-summon shortcut is unavailable on this computer."}
             </p>
             {quickSummonAvailable && (
