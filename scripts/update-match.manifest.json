@@ -164,6 +164,7 @@
       "src-tauri/src/runcmd.rs": 12,
       "src-tauri/src/safety.rs": 1,
       "src-tauri/src/scoped_memory.rs": 1,
+      "src-tauri/src/screen_shot.rs": 1,
       "src-tauri/src/searchpath.rs": 10,
       "src-tauri/src/setup.rs": 12,
       "src-tauri/src/signal_chat.rs": 4,
@@ -196,7 +197,7 @@
       "src-tauri/src/windows_powershell.rs": 7,
       "src-tauri/src/windows_update.rs": 15,
       "src-tauri/src/worker_program.rs": 9,
-      "src-tauri/src/worktree.rs": 5
+      "src-tauri/src/worktree.rs": 6
     },
     "osFiles": {
       "src-tauri/src/agent_pool.rs": "OS process-group isolation.",
@@ -259,6 +260,7 @@
       "src-tauri/src/runcmd.rs": "OS shell execution and process-tree guards.",
       "src-tauri/src/safety.rs": "OS home/path normalization.",
       "src-tauri/src/scoped_memory.rs": "Restricts the scoped-memory data directory with native Unix permissions; Windows inherits the private application-data ACL.",
+      "src-tauri/src/screen_shot.rs": "Windows-only test of the native PowerShell PNG writer through the real launcher with a canonical profile path. The screenshot command remains shared.",
       "src-tauri/src/searchpath.rs": "OS PATH resolution (Registry on Windows, login shell on Unix).",
       "src-tauri/src/setup.rs": "Per-OS tool install helpers.",
       "src-tauri/src/signal_chat.rs": "Platform subprocess flags.",
@@ -291,7 +293,7 @@
       "src-tauri/src/windows_powershell.rs": "Resolves protected Windows system executables and launches native administrator consent for fixed scripts.",
       "src-tauri/src/windows_update.rs": "Windows installer reservation and exact native startup confirmation.",
       "src-tauri/src/worker_program.rs": "Windows starts a worker suspended and assigns its private job before execution. Unix waits briefly for the process group to exit before allowing a retry.",
-      "src-tauri/src/worktree.rs": "OS path normalization for git worktrees, and the link to the project's installed packages: a junction on Windows, a symbolic link on macOS and Linux."
+      "src-tauri/src/worktree.rs": "Git creates the same isolated worktree on all platforms. For a .git path over 220 bytes, Windows uses a shorter same-volume argument when available. macOS and Linux keep the original path. Installed packages use a junction on Windows and a symbolic link on macOS and Linux."
     }
   }
 }

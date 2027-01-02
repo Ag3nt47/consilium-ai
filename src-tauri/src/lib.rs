@@ -513,6 +513,17 @@ mod open_app_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn quick_summon_leaves_finder_search_alone() {
+        use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+
+        let finder = Modifiers::SUPER | Modifiers::ALT;
+        let space = |modifiers| Shortcut::new(Some(modifiers), Code::Space);
+        assert_ne!(super::quick_summon_shortcut(true), space(finder));
+        assert_eq!(super::quick_summon_shortcut(true), space(finder | Modifiers::SHIFT));
+        assert_eq!(super::quick_summon_shortcut(false), space(Modifiers::CONTROL | Modifiers::ALT));
+    }
+
+    #[test]
     fn deleting_scopes_by_sequence_so_a_newer_message_is_never_stopped() {
         let dir = std::env::temp_dir().join(format!("delete-scope-{}", uuid::Uuid::new_v4()));
         let store = crate::store::Store::new(dir.clone()).unwrap();
@@ -3817,11 +3828,22 @@ fn quick_summon_available(shortcut: State<QuickSummon>) -> bool {
     shortcut.inner().0
 }
 
-fn register_quick_summon(app: &AppHandle) -> bool {
-    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+fn quick_summon_shortcut(macos: bool) -> tauri_plugin_global_shortcut::Shortcut {
+    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
 
-    let primary = if cfg!(target_os = "macos") { Modifiers::SUPER } else { Modifiers::CONTROL };
-    let shortcut = Shortcut::new(Some(primary | Modifiers::ALT), Code::Space);
+    // macOS can report successful registration while Finder also handles Command+Option+Space.
+    let modifiers = if macos {
+        Modifiers::SUPER | Modifiers::ALT | Modifiers::SHIFT
+    } else {
+        Modifiers::CONTROL | Modifiers::ALT
+    };
+    Shortcut::new(Some(modifiers), Code::Space)
+}
+
+fn register_quick_summon(app: &AppHandle) -> bool {
+    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+    let shortcut = quick_summon_shortcut(cfg!(target_os = "macos"));
     let plugin = tauri_plugin_global_shortcut::Builder::new()
         .with_handler(move |app, pressed, event| {
             if pressed != &shortcut || event.state() != ShortcutState::Pressed {

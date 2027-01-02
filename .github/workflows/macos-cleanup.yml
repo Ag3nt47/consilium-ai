@@ -1,0 +1,79 @@
+name: Installed macOS cleanup
+
+on:
+  pull_request:
+    branches: [main, codex/d4-windows-installed-cleanup, codex/d4-mac-cleanup-after-946, codex/d4-mac-dialog-opener-after-971]
+    paths:
+      - .github/workflows/macos-cleanup.yml
+      - scripts/cleanup-trial.mjs
+      - scripts/macos-cleanup-trial.mjs
+      - scripts/macos-cleanup.swift
+      - tests/cleanup-trial.test.mjs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: macos-26
+    timeout-minutes: 12
+    env:
+      VERSION: '0.6.25'
+      COMMIT: 8c0c26dcc73dbc199ee519ff398061283bbc83b9
+      DIGEST: 17f5f5a270e4a1d2f2c01835808e6b58d962dfa748f099cf39378050cc93b151
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check receipt rejections
+        run: node --test tests/cleanup-trial.test.mjs
+      - name: Check the installed Mac cleanup workflow against two late changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == macOS ]]
+          [[ "$(uname -m)" == arm64 && "$(sysctl -in sysctl.proc_translated)" != 1 ]]
+          [[ ! -e "$HOME/Library/Application Support/consilium/messaging.json" &&
+             ! -e "$HOME/Library/Application Support/Consilium/messaging.json" &&
+             ! -e /Applications/Consilium.app ]]
+          scratch="$(mktemp -d "$RUNNER_TEMP/consilium-mac-cleanup.XXXXXXXX")"
+          mount="$scratch/mount"
+          mounted=false
+          cleanup() {
+            if [[ "$mounted" == true ]]; then hdiutil detach "$mount" || return 1; fi
+            rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
+          swiftc scripts/macos-cleanup.swift -o "$scratch/cleanup-driver"
+          "$scratch/cleanup-driver" --preflight
+          # Fetch the public tag without credentials and verify its exact commit.
+          git fetch --depth=1 --no-tags https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$VERSION"
+          [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$COMMIT" ]]
+          dmg="$scratch/Consilium-macOS.dmg"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/Consilium-macOS.dmg" -o "$dmg"
+          digest="$(shasum -a 256 < "$dmg")"
+          [[ "${digest%% *}" == "$DIGEST" ]]
+          mkdir "$mount"
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
+          mounted=true
+          ditto "$mount/Consilium.app" "$scratch/Consilium.app"
+          exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$scratch/Consilium.app/Contents/Info.plist")"
+          [[ -n "$exe" && "$exe" != */* ]]
+          binary="$scratch/Consilium.app/Contents/MacOS/$exe"
+          lipo "$binary" -verify_arch arm64 x86_64
+          [[ "$("$binary" --version)" == "consilium $VERSION" ]]
+          hash="$(shasum -a 256 < "$binary")"
+          echo "Verified published v$VERSION universal installer and arm64 executable."
+          node scripts/macos-cleanup-trial.mjs "$scratch" "$binary"
+          [[ "$(shasum -a 256 < "$binary")" == "$hash" ]]
+          echo "Verified unchanged installed executable SHA256 ${hash%% *}."

@@ -89,8 +89,15 @@ pub(crate) fn offered(data: Option<&Path>) -> Vec<Blueprint> {
     all
 }
 
+/// Compare role names as the Agent Shed does when creating, changing or retiring
+/// a role. Keep the approved spelling on the blueprint and in the receipt.
+pub(crate) fn role_key(role: &str) -> String {
+    role.to_lowercase()
+}
+
 pub(crate) fn built_in(role: &str) -> bool {
-    blueprints().iter().any(|blueprint| blueprint.role.eq_ignore_ascii_case(role))
+    let key = role_key(role);
+    blueprints().iter().any(|blueprint| role_key(&blueprint.role) == key)
 }
 
 pub(crate) fn check(blueprint: &Blueprint) -> Result<(), String> {
@@ -1007,9 +1014,10 @@ pub(crate) async fn delegate(
         }
         let request = request?;
         let workspace = conversation_workspace(&engine, conversation)?;
+        let key = role_key(request.role.trim());
         let blueprint = offered(Some(&engine.data))
             .into_iter()
-            .find(|blueprint| blueprint.role.eq_ignore_ascii_case(request.role.trim()))
+            .find(|blueprint| role_key(&blueprint.role) == key)
             .ok_or("Use one of the built-in specialist roles, or one that is in use in the Agent Shed.")?;
         let provider = choose_provider(
             &engine,

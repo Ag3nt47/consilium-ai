@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.29
+
+- Keep Windows screenshot capture and saving compatible with admitted extended paths; preserve approved crop and cover before an image is attached.
+- Prevent Finder from consuming the Mac quick-summon chord and test lost acknowledgements across conversations without duplicating a draft.
+- Enforce native sandbox limits on macOS and retain isolated, digest-pinned installer trials for command tools, clipboard, cleanup, audits and source outlines.
+- Scope scorecard reads and copies to the selected project and window; strengthen delegated checkout path handling and preserve existing authorization boundaries.
+- Record verified installed Agent Shed, local optimization and rollback, approval inbox, clipboard, cleanup, environment audit and actual Aurelia storyline evidence; track outstanding physical-device, live account and platform checks separately.
+
 ## 0.6.28
 
 - Keep cancelled clipboard images out of conversation storage, including delayed native writes.

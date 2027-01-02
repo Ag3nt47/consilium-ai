@@ -132,3 +132,13 @@ The Git blobs for `chat_commands.rs`, all seven files in
 `src-tauri/src/deconstruct/`, the panel, `map.mjs` and its Node test
 matched across `v0.6.24`, main `8c0c26dc` and candidate `c8a5229d`.
 Only the 0.6.24 package ran in this trial.
+
+## Installed Linux image selection
+
+On January 2, 2027 the [installed trial](https://github.com/Ag3nt47/consilium-ai/actions/runs/53288626125/job/165027695527) ran the published 0.6.26 DEB on Ubuntu 24.04 with WebKitGTK 2.52.6. The [workflow](../.github/workflows/linux-deconstruct-images.yml) checks the release commit, package digest, installed version and executable digest. The [driver](../scripts/linux-deconstruct-images.py) uses the installed window on a disposable display, with no Council members and only loopback networking.
+
+1. The Control Room mapped two HTML pages. Choosing only `index.html` showed one file by default. **Include referenced images** added one PNG, JPEG, GIF and WebP file. The PNG was referenced twice and counted once.
+2. Replacing the GIF with a different image of the same size invalidated the preview. No approval request or output folder appeared. **Refresh preview** produced a new list. The driver independently checked the request's folder, selection, five files, four images, 693 bytes, digest and complete approval text before pressing **Approve** once.
+3. The folder contained the selected HTML page, the four reviewed images and `REASSEMBLY.md`. Each copied input matched its reviewed bytes and had no execute bits. The app left out the other page and its image, a bad header, an oversized image, a symbolic link, a secret-named image and an unsupported binary file. The source and output checks passed again after the window closed.
+
+This covers the four supported raster formats. Other binary formats remain outside the copy. The trial did not ask the Council to rebuild the project for another purpose.

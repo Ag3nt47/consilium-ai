@@ -1,6 +1,10 @@
 # Starting a local harness from a linked chat
 
-**Installed verification of #771 is pending.** The automated tests use disposable fixtures. No user data, credentials or log uploads are needed. This procedure is for a tester with two installed copies already linked, called A (original chat) and B (mirror and new local run).
+**Verification on two linked computers is pending.** The [Linux trial](https://github.com/Ag3nt47/consilium-ai/actions/runs/53287491466/job/165024156018) on January 2, 2027 used the published 0.6.26 DEB and two isolated profiles on one hosted Ubuntu 24.04 machine. It exercised #771 with real PeerLink traffic over loopback and a scripted chat-only pilot. No personal data, accounts or device pairing were involved.
+
+Both **Chat files** and a **default project** passed. Each trial verified the dialog's destination, pilot and access, then ran the harness once. The owner check, linked check with `--require-reply` and final owner check passed. Each new chat had one request and one reply. The unsent draft stayed in the mirror, the source journals and switches stayed unchanged, and neither source gained an approval request. The test did not exercise a changed destination or access level while queued.
+
+The [workflow](../.github/workflows/linux-linked-harness.yml) verifies the tag commit, package digest and installed executable, then runs the [desktop trial](../scripts/linux-linked-harness.py) with only loopback available. It tests the pinned release. To check two computers, use the steps below with two installed copies already linked, called A (original chat) and B (mirror and new local run).
 
 The checker is read-only and offline. Running a harness in the installed app is a separate action. It creates a chat and may use a model or sync messages under the existing settings. Use isolated test profiles with an available chat-only pilot, synthetic notes and a harmless harness. Leave permissions and approvals unchanged. Stop if any step would require more access or prompt for credentials.
 
@@ -52,3 +56,7 @@ Record only versions, OS pair, folder mode, the three check outcomes, and whethe
 On an updated worker, open a disposable chat with **Chat files** selected. Start a harmless local run while the pilot is busy. Change the default to a disposable project before dispatch. The request should stop and ask you to check settings. Verify no project context or request went to the pilot. Repeat after restarting the worker and with a changed pilot access setting. Restore the original choices before running the unchanged control.
 
 The local journal stores a fingerprint of the selection. Linked peers receive neither the fingerprint nor the folder path through this field. Older workers can read the journal but cannot enforce this check. The automated tests use isolated records. A linked installation trial is still required.
+
+### Installed synthetic queued controls (2027-01-02)
+
+The [installed Linux 0.6.26 trial](https://github.com/Ag3nt47/consilium-ai/actions/runs/53307769424/job/165087805315) on [#998](https://github.com/Ag3nt47/consilium-ai/pull/998) used two unprivileged disposable profiles in a loopback-only namespace on one Ubuntu host. Changing Chat files to a default project and changing pilot access from Read to Chat while the request was queued each produced one refusal tied to that submitted request and zero pilot turns. Both refusals preserved the original source journals, unsent draft and switches. Unchanged Chat files and project controls each produced one request and one scripted reply; the mirror REQUEST denial remained one denial per journal, one pilot turn and an untouched project after exit. The separate general CI and CodeQL passed. This is not a two-physical-computer trial and does not complete the Settings row.

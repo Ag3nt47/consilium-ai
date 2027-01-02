@@ -1,0 +1,48 @@
+name: Native page-check browser
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/page-check-browser.yml
+      - docs/local-skills/tools/page-check.sh
+      - tests/page-check.test.mjs
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/page-check-browser.yml
+      - docs/local-skills/tools/page-check.sh
+      - tests/page-check.test.mjs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Run the checked-out production script with the real browser
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CONSILIUM_TEST_PAGE_BROWSER="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          test -x "$CONSILIUM_TEST_PAGE_BROWSER"
+          "$CONSILIUM_TEST_PAGE_BROWSER" --version
+          node --test tests/page-check.test.mjs

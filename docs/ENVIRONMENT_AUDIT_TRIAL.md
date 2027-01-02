@@ -81,3 +81,8 @@ This is Linux production CLI and synthetic Git evidence only. Installed
 Windows and macOS audits and current-build installed-app acceptance are
 still open. The fixture hook demonstrates one specific side effect, not
 complete proof that Git status on an arbitrary untrusted project is inert.
+
+## Installed Windows Settings trial
+
+See the [Windows audit trial](WINDOWS_ENVIRONMENT_AUDIT.md) for the separate
+installed desktop check. A pass requires the hosted Windows job.

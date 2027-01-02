@@ -78,3 +78,27 @@ for rejection cases with synthetic events.
 Installed Windows and macOS checks remain open. Repeat the steps on both
 systems and record the package versions, observed decisions and disk checks
 before changing the [Document 4 status](UPGRADE_STATUS.md).
+
+## Disposable Windows runner
+
+The [Windows workflow](../.github/workflows/windows-cleanup.yml) pins the
+published 0.6.25 installer by SHA-256 and checks its installed product
+version. It runs on a GitHub-hosted Windows desktop for changes to this
+fixture in same-repository pull requests to main, or by manual dispatch on
+main. The release contains the same cleanup and approval implementation as
+0.6.26. The trial exercises that published binary only.
+
+The [driver](../scripts/windows-cleanup-trial.mjs) uses the same synthetic
+Git repositories, journal and disk checks as the interactive trial. It
+launches the app with an empty Council and a new WebView profile. Windows
+UI Automation checks the two reasons for keeping copies, selects four rows,
+observes the stale selection refusal and checks the cleared boxes on refresh.
+Before approval, the driver compares the saved action with the exact four
+items and revisions and checks that no answer has arrived. After both late
+changes it selects the matching question in **Waiting for you**. After the
+app closes normally, Git, disk and the journal must agree with the table
+above. The workflow logs the result and executable digest. No desktop data
+or project files are uploaded.
+
+A passing run establishes the Windows result for that installer. It cannot
+establish the result on macOS or for a later release.

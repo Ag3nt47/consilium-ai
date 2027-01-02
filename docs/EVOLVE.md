@@ -23,3 +23,13 @@ discards the result even if the program printed an earlier warm-up score.
 A run stops when you press Stop, turn the switch off or close Consilium, or when the freeze controls end the answer it waits for. An AI over its spending limit is not asked. What it had measured stays in the list.
 
 Code: `src-tauri/src/evolve.rs`, `src-tauri/src/candidate.rs`, `src/features/evolve/`. Tests: `evolve_tests.rs`, `candidate_tests.rs`, `tests/evolve.test.mjs`.
+
+## Installed Linux real-model trial
+
+On 2027-01-02 the [native installed trial](https://github.com/Ag3nt47/consilium-ai/actions/runs/53316390508/job/165114829464) on [#1013](https://github.com/Ag3nt47/consilium-ai/pull/1013) at `8c6c84fb2da190ea1ad80f9713b06c3d640f3d15` verified the public 0.6.27 tag, installed DEB and executable. The workflow compared five engine and two panel source files against that published tag; all seven also match 0.6.28 main and the current staged evidence stack. The runner used a disposable unprivileged Linux desktop, a private loopback-only provider and a synthetic Git project. Qwen2.5-Coder-0.5B-Instruct Q4_K_M ran on CPU in a fresh context for each request. A response grammar allowed only a bounded constant change, including regressions and duplicates; the model selected the value and returned its text unchanged to Consilium.
+
+* Denied run: no model calls, checks, measurements or branch.
+* Approved run: nine real model responses (4,576 tokens) over three rounds, four distinct versions measured three times each, and five alternating pairs of final measurements (22 total). Unchanged correctness checks protected all 840 input records and their order. The starting width 2 produced 420 packets; width 8 produced 105 packets, both with zero spread. This is a 75% reduction in the fixture's packet count, not a measured runtime speedup.
+* Native review showed the exact unmerged diff. Separate approval merged the reviewed branch with the expected two parents. Normal exit left a clean checkout, unchanged checks, no remote/tag/release and unchanged installed executable. Negative controls refused altered trial and merge evidence.
+
+This satisfies the outstanding real-model run for Phase 18; it does not establish broader model quality, unrestricted edits or a secure execution sandbox. The independent harness still needs its exact general CI and CodeQL before integration.
