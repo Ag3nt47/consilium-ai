@@ -146,12 +146,14 @@ def value(node):
 
 def matching(label, node):
     name = (node.get_name() or "").strip()
-    if name == label:
+    # WebKitGTK exposes the sidebar button with its CSS text-transform applied.
+    # Keep the complete accessible name and compare exported data byte-for-byte.
+    if name.casefold() == label.casefold():
         return True
     if label == "Source file" and name in ("Choose File", "Choose File…", "Browse…"):
         return True
     return not name and node.get_role_name() in ("paragraph", "static", "text", "label", "alert",
-                                                "push button", "toggle button") and value(node) == label
+                                                "push button", "toggle button") and value(node).casefold() == label.casefold()
 
 
 def control(label, editor=False):
