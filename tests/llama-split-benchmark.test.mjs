@@ -51,6 +51,14 @@ if (split && fault?.startsWith("missing:")) {
   rows.push({ ...rows[0], n_prompt: 1 });
 } else if (split && fault === "non-boolean-repack") {
   rows[0].repack = 0;
+} else if (split && fault === "boolean-speed") {
+  rows[0].avg_ts = true;
+} else if (split && fault === "array-speed") {
+  rows[1].avg_ts = [5];
+} else if (split && fault === "negative-deviation") {
+  rows[1].stddev_ts = -1;
+} else if (split && fault === "extra-layer") {
+  console.error("load_tensors: layer 033 assigned to device RPC1, is_swa = 0");
 }
 for (let layer = 0; layer <= 32; layer++) {
   const device = split
@@ -219,6 +227,16 @@ test("aggregation rejects missing and unsuccessful evidence before writing a rep
 test("aggregation rejects saved command, raw output, and configuration mismatches", (t) => {
   const scenarios = [
     {
+      expected: /invalid generation measurement/,
+      mutate({ output }) {
+        const path = join(output, "split", "stdout.json");
+        const rows = JSON.parse(readFileSync(path, "utf8"));
+        // Coercing "5" to 5 would still match the previously validated result.
+        rows[1].avg_ts = String(rows[1].avg_ts);
+        writeFileSync(path, JSON.stringify(rows));
+      },
+    },
+    {
       expected: /saved command does not match the current configuration/,
       mutate({ output }) {
         const path = join(output, "split", "command.json");
@@ -302,6 +320,23 @@ test("live mode rejects additional measurement rows", (t) => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /must report exactly two measurement rows/);
 });
+
+for (const [resultFault, expected] of [
+  ["boolean-speed", /invalid prompt measurement/],
+  ["array-speed", /invalid generation measurement/],
+  ["negative-deviation", /invalid generation standard deviation/],
+  ["extra-layer", /layers outside the plan/],
+]) {
+  test(`split evidence rejects ${resultFault} before writing a result`, (t) => {
+    const { directory, config } = workspace(t, { resultFault });
+    const output = join(directory, "output");
+    const result = invoke("--config", config, "--run", "--case", "split", "--output", output);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, expected);
+    assert.equal(existsSync(join(output, "split", "validated.json")), false);
+    assert.equal(existsSync(join(output, "report.json")), false);
+  });
+}
 
 test("live mode requires repack to be a JSON boolean", (t) => {
   const { directory, config } = workspace(t, { resultFault: "non-boolean-repack" });
