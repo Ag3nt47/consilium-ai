@@ -128,6 +128,10 @@ func run() throws {
     }
     switch stage {
     case "review":
+        // The desktop needs its own active model after the CLI standby exits.
+        let power: Item = try waitFor("Turn On Qwen") { try button(scan(main), "Turn On Qwen") }
+        try press(power)
+        let _: Item = try waitFor("powered Qwen") { try button(scan(main), "Turn Off Qwen") }
         let inbox: Item = try waitFor("one waiting item") { try button(scan(main), "Waiting for you 1") }
         try press(inbox)
         let open: Item = try waitFor("single command") {

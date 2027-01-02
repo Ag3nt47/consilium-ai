@@ -123,6 +123,9 @@ try:
     require(window.isdigit(), "Expected one installed window")
     x("windowactivate", "--sync", window)
     if stage == "review":
+        # CLI standby is process-local. Switch on this same loopback model in the desktop.
+        press("Turn On Qwen", lambda: find("Turn On Qwen"))
+        until("powered Qwen", lambda: find("Turn Off Qwen"))
         press("Waiting for you 1", lambda: find("Waiting for you 1"))
         until("one waiting command", lambda: "1waitingin1conversation" in "".join(fields()))
         press("Review command", lambda: find("Review command"))

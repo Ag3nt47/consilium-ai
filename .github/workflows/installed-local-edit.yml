@@ -61,7 +61,8 @@ jobs:
           git fetch --no-tags --depth=1 https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$VERSION"
           [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == 5e1733558a97f1fe9a0ccc84707db8e9315d4fbd ]]
           git diff --exit-code FETCH_HEAD HEAD -- src-tauri/src/{local_edit,cli,skills,runcmd,repair_receipt,approvals}.rs \
-            src/{ApprovalInbox,ApprovalReview}.tsx docs/local-skills/tools/edit-file.{ps1,sh}
+            src-tauri/src/{lib,engine,council,switched,localpower,rulebooks}.rs \
+            src/{App,localpower,ApprovalInbox,ApprovalReview}.tsx docs/local-skills/tools/edit-file.{ps1,sh}
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
             "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/$ASSET" -o "$ASSET"
           node --input-type=module <<'NODE'

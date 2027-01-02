@@ -91,6 +91,15 @@ $window = Wait-EditControl 'installed window' {
     }
 }
 if ($Stage -eq 'review') {
+    # The CLI's standby model starts switched off in a fresh desktop.
+    Press-EditControl (Wait-EditControl 'Turn On Qwen' {
+        $item = Find-EditElement (Read-EditWindow) 'Turn On Qwen' $buttonType
+        if ($item -and $item.Current.IsEnabled) { return $item }
+    })
+    [void](Wait-EditControl 'powered Qwen' {
+        $item = Find-EditElement (Read-EditWindow) 'Turn Off Qwen' $buttonType
+        $item -and $item.Current.IsEnabled
+    })
     $open = Wait-EditControl 'one waiting item' {
         $view = Read-EditWindow
         foreach ($label in @('Waiting for you 1', 'Waiting for you1')) {
