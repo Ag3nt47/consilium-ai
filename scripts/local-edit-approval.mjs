@@ -169,12 +169,26 @@ export async function reviewAndApprove({ binary, root, env, earlier, original, e
       "Qwen receipt reply and empty inbox. Edited SHA256", hash(edited));
   } catch (error) {
     // Never print the transcript, paths or an accessibility tree on failure.
-    console.log("Desktop evidence", { starts: existsSync(started) ? readdirSync(started).length : 0,
-      receipts: existsSync(receipts) ? readdirSync(receipts).length : 0, changed: reader(target) === edited,
-      messages: journal().filter(row => row.kind === "message").length, receiptCalls: state.receiptCalls,
-      providerFailures: state.failures });
+    try {
+      console.log("Desktop evidence", { starts: existsSync(started) ? readdirSync(started).length : 0,
+        receipts: existsSync(receipts) ? readdirSync(receipts).length : 0, changed: reader(target) === edited,
+        messages: journal().filter(row => row.kind === "message").length, receiptCalls: state.receiptCalls,
+        providerFailures: state.failures });
+    } catch {
+      console.warn("Desktop evidence unavailable during cleanup.");
+    }
     throw error;
   } finally {
-    if (alive()) app.kill();
+    if (alive()) {
+      // The failed trial still owns this process. Let Windows release its profile
+      // handles before deleting the fixture. Preserve the initial driver failure.
+      try {
+        const closed = once(app, "exit");
+        app.kill();
+        await Promise.race([closed, delay(5000, null, { ref: false })]);
+      } catch {
+        console.warn("Desktop cleanup could not confirm exit.");
+      }
+    }
   }
 }
