@@ -9,6 +9,7 @@ on:
     paths:
       - .github/workflows/installed-skills.yml
       - scripts/check-installed-skills.mjs
+      - scripts/check-installed-sandbox.sh
       - scripts/check-aurelia-provider.mjs
       - src-tauri/tests/fixtures/aurelia_wire/**
   pull_request:
@@ -16,6 +17,7 @@ on:
     paths:
       - .github/workflows/installed-skills.yml
       - scripts/check-installed-skills.mjs
+      - scripts/check-installed-sandbox.sh
       - scripts/check-aurelia-provider.mjs
       - src-tauri/tests/fixtures/aurelia_wire/**
   workflow_dispatch:
@@ -37,18 +39,18 @@ jobs:
         include:
           - os: ubuntu-22.04
             asset: Consilium-Linux-amd64.deb
-            sha256: 770178878151d2c7d17b15f7ef5dd45b26201c791b433f1436070bd56ea37f75
+            sha256: 4ca4c8663dc870ca86590c68c98dbac7047aa43ada6098cc9b10aaa49156f612
           - os: macos-26
             asset: Consilium-macOS.dmg
-            sha256: d09af696d108b668d18361d694b9657947e3a4c70250c58e96acb9729e19b859
+            sha256: 17f5f5a270e4a1d2f2c01835808e6b58d962dfa748f099cf39378050cc93b151
           - os: macos-26-intel
             asset: Consilium-macOS.dmg
-            sha256: d09af696d108b668d18361d694b9657947e3a4c70250c58e96acb9729e19b859
+            sha256: 17f5f5a270e4a1d2f2c01835808e6b58d962dfa748f099cf39378050cc93b151
           - os: windows-latest
             asset: Consilium-Windows-Setup.exe
-            sha256: e64383145aebb87dff3e1945f57db50258337f7b1573e043b4c94e247965a3f0
+            sha256: d4db8f78decedbc836959bc11966eb0e5e69a03628cebca65e19828fa70a2517
     env:
-      VERSION: '0.6.24'
+      VERSION: '0.6.25'
       ASSET: ${{ matrix.asset }}
       DIGEST: ${{ matrix.sha256 }}
     steps:
@@ -83,6 +85,8 @@ jobs:
           sudo apt-get install -y "./$ASSET"
           [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
           CONSILIUM_DATA="$RUNNER_TEMP/consilium-provider-acceptance" node scripts/check-aurelia-provider.mjs /usr/bin/consilium
+          bash -n scripts/check-installed-sandbox.sh
+          bash scripts/check-installed-sandbox.sh /usr/bin/consilium
           node scripts/check-installed-skills.mjs /usr/bin/consilium
       - name: Install the app from the DMG and check the packaged tools
         if: runner.os == 'macOS'
