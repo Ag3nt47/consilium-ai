@@ -136,6 +136,12 @@ func run() throws {
         env["RUNNER_OS"] == "macOS", "Disposable hosted macOS runner required")
     try require(AXIsProcessTrusted(), "Accessibility permission unavailable; no permission was changed")
     let args = CommandLine.arguments
+    #if DELAYED_CLIPBOARD
+    if args.count == 2 && args[1] == "--delayed-owner" {
+        try runDelayedOwner()
+        return
+    }
+    #endif
     if args.count == 2 && args[1] == "--preflight" {
         print("Hosted Accessibility preflight passed")
         return
@@ -151,6 +157,9 @@ func run() throws {
     let root = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(root, 0.5)
     try require(app.isActive || app.activate(options: []), "Could not activate fixture app")
+    #if DELAYED_CLIPBOARD
+    try cancelDelayedImage(root, pid: pid, profile: profile)
+    #endif
     let button = try waitButton(root, "Attach clipboard image", timeout: 90)
     print("Found the native clipboard image control")
     let priorDraft = try exactButtons(root, "Remove clipboard-1.png")

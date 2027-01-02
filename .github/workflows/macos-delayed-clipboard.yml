@@ -1,0 +1,155 @@
+name: Installed Mac delayed clipboard check
+
+# Disposable acceptance child of the verified Mac driver. This branch never publishes.
+on:
+  push:
+    branches: [codex/d2-mac-delayed-clipboard-892]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  clipboard:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      github.ref == 'refs/heads/codex/d2-mac-delayed-clipboard-892'
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      SOURCE: f079207e9883a550cca5fb29bb74c3d5d2fd0a52
+      PARENT: 8c0c26dcc73dbc199ee519ff398061283bbc83b9
+      VERSION: '0.6.25'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Verify the exact repaired source, successful CI and native fixture
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == macOS ]]
+          [[ "$(uname -m)" == arm64 && "$(sysctl -in sysctl.proc_translated)" != 1 ]]
+          [[ "$(git -C driver rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git -C source rev-parse HEAD)" == "$SOURCE" ]]
+          [[ "$(git -C source rev-parse HEAD^)" == "$PARENT" ]]
+          [[ "$(git -C source rev-parse "refs/tags/v$VERSION^{commit}")" == "$PARENT" ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/53208874809" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$SOURCE" '
+              .head_sha == $sha and .head_repository.full_name == $repo and
+              .event == "pull_request" and .path == ".github/workflows/ci.yml" and
+              .status == "completed" and .conclusion == "success"'
+      - name: Build the Accessibility driver and test the receipt checks
+        working-directory: driver
+        run: |
+          set -euo pipefail
+          node scripts/check-secrets.mjs
+          node --test tests/macos-clipboard-receipt.test.mjs
+          swiftc scripts/macos-clipboard-trial.swift -o "$RUNNER_TEMP/normal-driver"
+          cp scripts/macos-clipboard-trial.swift "$RUNNER_TEMP/main.swift"
+          swiftc -D DELAYED_CLIPBOARD "$RUNNER_TEMP/main.swift" scripts/macos-delayed-clipboard.swift -o "$RUNNER_TEMP/with-delay"
+          "$RUNNER_TEMP/with-delay" --preflight
+          git diff --quiet HEAD --
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: source/src-tauri
+          key: ${{ hashFiles('source/.cargo/config.toml') }}
+          save-if: false
+      - name: Package only the unmodified candidate for this desktop
+        working-directory: source
+        run: |
+          set -euo pipefail
+          node scripts/check-secrets.mjs
+          npm ci
+          node scripts/update-match.mjs
+          npm run app:build -- --bundles dmg
+          git diff --quiet HEAD --
+          [[ "$(git rev-parse HEAD)" == "$SOURCE" ]]
+      - name: Cancel an outstanding native read, then accept a different image
+        timeout-minutes: 8
+        working-directory: driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ ! -e "$HOME/Library/Application Support/consilium/messaging.json" &&
+             ! -e "$HOME/Library/Application Support/Consilium/messaging.json" &&
+             ! -e /Applications/Consilium.app ]]
+          scratch="$(mktemp -d "$RUNNER_TEMP/consilium-mac-clipboard.XXXXXXXX")"
+          mount="$scratch/mount"
+          app=""
+          mounted=false
+          cleanup() {
+            if [[ -n "$app" ]]; then
+              kill "$app" 2>/dev/null || true
+              wait "$app" 2>/dev/null || true
+            fi
+            if [[ "$mounted" == true ]]; then hdiutil detach "$mount" || return 1; fi
+            rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
+          cp "$RUNNER_TEMP/with-delay" "$scratch/clipboard-driver"
+          dmg="../source/src-tauri/target/release/bundle/dmg/Consilium_${VERSION}_aarch64.dmg"
+          [[ -f "$dmg" && -s "$dmg" && ! -L "$dmg" ]]
+          digest="$(shasum -a 256 < "$dmg")"
+          echo "Exact candidate $SOURCE, arm64 DMG SHA256 ${digest%% *}."
+          mkdir "$mount"
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
+          mounted=true
+          ditto "$mount/Consilium.app" "$scratch/Consilium.app"
+          exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$scratch/Consilium.app/Contents/Info.plist")"
+          [[ -n "$exe" && "$exe" != */* ]]
+          binary="$scratch/Consilium.app/Contents/MacOS/$exe"
+          lipo "$binary" -verify_arch arm64
+          cmp "$mount/Consilium.app/Contents/MacOS/$exe" "$binary"
+          [[ "$("$binary" --version)" == "consilium $VERSION" ]]
+          hash="$(shasum -a 256 < "$binary")"
+          echo "Verified installed version $VERSION from the candidate DMG."
+          export CONSILIUM_DATA="$scratch/profile"
+          mkdir -p "$CONSILIUM_DATA/conversations"
+          printf '%s\n' '{"members":[],"local_joined":[],"auto_install_updates":false,"auto_update_agent_clis":false,"auto_update_switchblade":false,"auto_continue":false,"auto_run_commands":false,"auto_local_backup":false}' > "$CONSILIUM_DATA/council.json"
+          printf '%s\n' '[]' > "$CONSILIUM_DATA/custom-ais.json"
+          id="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+          node --input-type=module - "$CONSILIUM_DATA" "$id" <<'NODE'
+          import { writeFileSync } from "node:fs";
+          import { join } from "node:path";
+          const [profile,id] = process.argv.slice(2);
+          const dir = join(profile, "conversations");
+          const now = Date.now();
+          writeFileSync(join(dir,id+".json"), JSON.stringify({ id, title:"Clipboard fixture",created:now,updated:now }), { flag:"wx" });
+          writeFileSync(join(dir,id+".jsonl"), "", { flag:"wx" });
+          NODE
+          (cd "$scratch" && exec "$binary" > "$scratch/desktop.log" 2>&1) &
+          app=$!
+          "$scratch/clipboard-driver" "$app" "$CONSILIUM_DATA" "$id" "$scratch/receipt.json"
+          for _ in $(seq 1 60); do
+            if ! kill -0 "$app" 2>/dev/null; then break; fi
+            sleep 0.5
+          done
+          if kill -0 "$app" 2>/dev/null; then
+            echo "::error::The isolated app did not quit normally."
+            exit 1
+          fi
+          wait "$app"
+          app=""
+          node scripts/macos-clipboard-receipt.mjs "$CONSILIUM_DATA" "$id" "$scratch/receipt.json"
+          [[ "$(shasum -a 256 < "$binary")" == "$hash" ]]
+          [[ "$(shasum -a 256 < "$dmg")" == "$digest" ]]
+          git diff --quiet HEAD --
+          echo "Verified unchanged installed executable SHA256 ${hash%% *}."
