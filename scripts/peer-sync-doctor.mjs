@@ -303,21 +303,28 @@ export async function startIfNeeded(report, { platform = process.platform, env =
   return { attempted: true, started: false, detail: "Consilium was launched, but PeerLink did not start within 10 seconds" };
 }
 
-function args(argv) {
+export function parseDoctorArgs(argv) {
   const options = { dataDir: null, json: false, repair: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--json") options.json = true;
     else if (arg === "--repair") options.repair = true;
-    else if (arg === "--data") options.dataDir = argv[++index];
-    else throw new Error(`Unknown option: ${arg}`);
+    else if (arg === "--data") {
+      // An incomplete override must never let repair fall back to the default profile.
+      if (options.dataDir !== null) throw new Error("Specify --data only once.");
+      const dir = argv[++index];
+      if (!dir?.trim() || dir.startsWith("-")) {
+        throw new Error("--data requires a directory. Use ./ before a name that starts with a dash.");
+      }
+      options.dataDir = dir;
+    } else throw new Error(`Unknown option: ${arg}`);
   }
   return options;
 }
 
 async function main() {
-  const options = args(process.argv.slice(2));
-  const report = inspectDurableState(path.resolve(options.dataDir || defaultDataDir()));
+  const options = parseDoctorArgs(process.argv.slice(2));
+  const report = inspectDurableState(path.resolve(options.dataDir ?? defaultDataDir()));
   // Read-only on the queue: a closed listener doesn't prove no app owns the profile, and the
   // engine already drops stale sync frames when it reconnects (link.rs drop_stale_reconcile_frames).
   const repair = options.repair ? await startIfNeeded(report) : null;
