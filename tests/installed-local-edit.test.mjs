@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { verifyPending, withTrialCleanup } from "../scripts/check-installed-local-edit.mjs";
+import { verifyPending, withFreshCompletion, withTrialCleanup } from "../scripts/check-installed-local-edit.mjs";
 import { verifyApproved, verifyExecution } from "../scripts/local-edit-approval.mjs";
 
 function proof(win) {
@@ -137,4 +137,55 @@ test("profile removal cannot mask an earlier desktop failure or skip model dispo
     assert.deepEqual(attempts, ["files", "inference", "runtime"]);
   }
   assert.equal(warning.mock.callCount(), 4);
+});
+
+test("each edit and receipt releases its own completion, sequence and context before returning", async t => {
+  t.mock.method(console, "log", () => {});
+  const order = [];
+  const model = { async createContext(options) {
+    assert.deepEqual(options, { contextSize: 8192, batchSize: 256, threads: 2, sequences: 1 });
+    const sequence = { async dispose() { await Promise.resolve(); order.push("sequence"); } };
+    return { getSequence: () => sequence, async dispose() { await Promise.resolve(); order.push("context"); } };
+  } };
+  class Completion {
+    constructor({ contextSequence }) { this.sequence = contextSequence; }
+    dispose() { order.push("completion"); }
+  }
+  const seen = new Set();
+  for (const turn of ["edit", "receipt"]) {
+    const result = await withFreshCompletion(model, Completion, async completion => {
+      assert.ok(!seen.has(completion.sequence));
+      seen.add(completion.sequence);
+      order.push(turn);
+      return { turn };
+    });
+    assert.deepEqual(result, { turn });
+    assert.deepEqual(order.splice(0), [turn, "completion", "sequence", "context"]);
+  }
+});
+
+test("an asynchronous sequence disposal failure fails the turn and still closes its context", async t => {
+  t.mock.method(console, "log", () => {});
+  t.mock.method(console, "warn", () => {});
+  const generation = Error("generation");
+  const disposal = Error("sequence");
+  for (const first of [null, generation]) {
+    const order = [];
+    const model = { async createContext() {
+      return {
+        getSequence: () => ({ async dispose() {
+          await Promise.resolve();
+          order.push("sequence");
+          throw disposal;
+        } }),
+        dispose() { order.push("context"); },
+      };
+    } };
+    class Completion { dispose() { order.push("completion"); } }
+    await assert.rejects(withFreshCompletion(model, Completion, async () => {
+      if (first) throw first;
+      return "generated";
+    }), error => error === (first ?? disposal));
+    assert.deepEqual(order, ["completion", "sequence", "context"]);
+  }
 });
