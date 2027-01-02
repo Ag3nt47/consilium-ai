@@ -175,7 +175,7 @@ func run() throws {
     let focus = NSWindow(contentRect: NSRect(x: 20, y: 20, width: 220, height: 90),
                          styleMask: [.titled], backing: .buffered, defer: false)
     focus.title = "Shortcut focus fixture"
-    focus.makeKeyAndOrderFront(nil)
+    // Wait to order the fixture window until Consilium is minimized.
 
     // A plain RunLoop wait does not dispatch AppKit activation and key-window
     // events for this standalone helper. Keep its event queue moving.
@@ -224,12 +224,24 @@ func run() throws {
               found.isFinishedLaunching else { return nil }
         return found
     }
-    try require(app.isActive || app.activate(options: []), "Cannot activate the installed app")
     func window(_ title: String) -> Control? {
         let windows = read(root, "AXWindows") as? [Control] ?? []
         return windows.first { text($0, "AXTitle") == title }
     }
     let main: Control = try waitFor("main window") { window("Consilium") }
+    // Launch Services can still be switching windows when isFinishedLaunching
+    // becomes true. Use the exact app as target and verify observed focus.
+    func activateInstalledApp() throws {
+        if !app.isActive {
+            if #available(macOS 14.0, *) { helper.yieldActivation(to: app) }
+            _ = app.activate(options: [])
+            _ = AXUIElementPerformAction(main, kAXRaiseAction as CFString)
+        }
+        let _: Bool = try waitFor("installed app foreground") {
+            app.isActive && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? true : nil
+        }
+    }
+    try activateInstalledApp()
     func button(_ label: String) throws -> Control {
         try waitFor(label) { try find(main, role: "AXButton", label: label) }
     }
@@ -334,7 +346,7 @@ func run() throws {
         try require(AXUIElementSetAttributeValue(main, "AXMinimized" as CFString, kCFBooleanFalse) == .success,
                     "Cannot restore after Escape")
     }
-    try require(app.isActive || app.activate(options: []), "Cannot activate after Escape")
+    try activateInstalledApp()
     try confirmMain(draft)
     print("Re-summon kept the same note. Escape preserved the main draft")
 
