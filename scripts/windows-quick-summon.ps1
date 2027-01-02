@@ -322,8 +322,8 @@ try {
     Assert-Chat $digest
     Open-Control 'Settings'
     Open-Control 'App and updates'
-    $label = 'Use a floating prompt for quick summon'
-    $check = Wait-For 'floating preference' { Find-Control $label ([Windows.Automation.ControlType]::CheckBox) }
+    $preferenceName = 'Use a floating prompt for quick summon'
+    $check = Wait-For 'floating preference' { Find-Control $preferenceName ([Windows.Automation.ControlType]::CheckBox) }
     $toggle = $check.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
     if ($toggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::Off) { throw 'Expected default shortcut.' }
     $toggle.Toggle()
