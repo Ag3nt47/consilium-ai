@@ -1,5 +1,5 @@
 // Hosted Windows only. Load the published output of the unmodified Aurelia candidate.
-// Operate its native menu and dialog. Do not manufacture wire frames or returned cards.
+// Exercise registered shortcuts and the native consent dialog on a disposable runner.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -25,6 +25,22 @@ internal static class Trial
 
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+
+    // Observe the real WM_HOTKEY on the HUD's message window. Never consume or post it.
+    private sealed class ShortcutReceipt(IntPtr target, Keys key) : IMessageFilter
+    {
+        public int Count { get; private set; }
+        public bool PreFilterMessage(ref Message message)
+        {
+            long chord = message.LParam.ToInt64();
+            if (message.Msg == 0x0312 && message.HWnd == target && message.WParam == new IntPtr(1) &&
+                (chord & 0x000f) == 7 && ((chord >> 16) & 0xffff) == (int)key)
+                Count++;
+            return false;
+        }
+    }
 
     // A private job counts even short-lived children. Start Notepad before joining it.
     [StructLayout(LayoutKind.Sequential)]
@@ -126,6 +142,43 @@ internal static class Trial
         SetForegroundWindow(window);
         await WaitFor("Initial editor focus", () => GetForegroundWindow() == window);
         object? Field(string name) => hud.GetType().GetField(name, Hidden)!.GetValue(hud);
+        async Task Press(Keys key)
+        {
+            var shortcut = (NativeWindow)Field(key == Keys.F10 ? "shareShortcut" : "hotkey")!;
+            Require((key == Keys.F10 || key == Keys.F12) && shortcut.Handle != IntPtr.Zero &&
+                shortcut.GetType().GetProperty("Registered")!.GetValue(shortcut) is true,
+                "The HUD did not register the requested shortcut.");
+            void CheckEditor()
+            {
+                Require(!editor.HasExited && GetForegroundWindow() == window &&
+                    GetWindowThreadProcessId(window, out var pid) != 0 && pid == (uint)editor.Id,
+                    "Only the synthetic Notepad window may receive keyboard input.");
+            }
+
+            var receipt = new ShortcutReceipt(shortcut.Handle, key);
+            Application.AddMessageFilter(receipt);
+            try
+            {
+                CheckEditor();
+                try
+                {
+                    foreach (var modifier in new[] { Keys.ControlKey, Keys.Menu, Keys.ShiftKey })
+                        keybd_event((byte)modifier, 0, 0, UIntPtr.Zero);
+                    CheckEditor();
+                    keybd_event((byte)key, 0, 0, UIntPtr.Zero);
+                }
+                finally
+                {
+                    foreach (var released in new[] { key, Keys.ShiftKey, Keys.Menu, Keys.ControlKey })
+                        keybd_event((byte)released, 0, 2, UIntPtr.Zero);
+                }
+                await WaitFor("Registered shortcut " + key, () => receipt.Count > 0);
+                Require(receipt.Count == 1, "Duplicate shortcut delivery.");
+                Console.WriteLine($"PASS: HUD received Ctrl+Alt+Shift+{key} from the foreground editor.");
+            }
+            finally { Application.RemoveMessageFilter(receipt); }
+        }
+
         var toggle = (ToolStripMenuItem)Field("toggle")!;
         Require(toggle.Text == "Enable HUD", "Expected a paused HUD.");
         toggle.PerformClick();
@@ -140,8 +193,7 @@ internal static class Trial
             Console.WriteLine("Testing " + stage);
             Require(!editor.HasExited && GetForegroundWindow() == window && Field("shareAttempt") is null,
                 "Wrong editor or previous attempt still pending.");
-            // Invoke the production shortcut handler without registering machine-wide hotkeys.
-            hud.GetType().GetMethod("ShareAppointment", Hidden)!.Invoke(hud, null);
+            await Press(Keys.F10);
             Form? Dialog() => Application.OpenForms.Cast<Form>()
                 .SingleOrDefault(f => f.GetType().Name == "AppointmentShareDialog" && f.Visible);
             await WaitFor("Share dialog for " + stage, () => Dialog() != null);
@@ -191,17 +243,28 @@ internal static class Trial
             AppDomain.CurrentDomain.FirstChanceException -= Observe;
             Environment.SetEnvironmentVariable(ShaSetting, digest);
         }
-        toggle.PerformClick();
+        await Press(Keys.F12);
+        await WaitFor("Emergency pause", () => toggle.Text == "Enable HUD");
         Require(Cards().Length == 0 && Field("displayedShare") == null && Settled(2), "Pause left a card or process.");
         Console.WriteLine("PASS: HUD paused with no cards or provider left.");
+        await Press(Keys.F10);
+        Require(toggle.Text == "Enable HUD" && Field("shareAttempt") is null && Field("displayedShare") is null &&
+            !Application.OpenForms.Cast<Form>().Any(f => f.Visible && f.Modal) && Cards().Length == 0 && Settled(2),
+            "Paused HUD accepted sharing.");
+        Console.WriteLine("PASS: Share while paused opened no dialog, card or provider.");
     }
 
     [STAThread]
     private static int Main(string[] args)
     {
-        Require(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted" &&
+        Require(OperatingSystem.IsWindows() && Environment.UserInteractive &&
+            Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
+            Environment.GetEnvironmentVariable("RUNNER_OS") == "Windows" &&
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted" &&
             Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") == "Ag3nt47/consilium-ai" &&
-            args.Length == 2 && Process.GetProcessesByName("notepad").Length == 0, "Clean hosted desktop required.");
+            args.Length == 2 && Process.GetProcessesByName("notepad").Length == 0 &&
+            Process.GetProcessesByName("consilium").Length == 0 && Process.GetProcessesByName("Aurelia.Hud").Length == 0,
+            "Clean hosted desktop required.");
         string exe = Path.GetFullPath(Environment.GetEnvironmentVariable("AURELIA_CONSILIUM_PROVIDER_PATH")!);
         string digest = Environment.GetEnvironmentVariable(ShaSetting)!;
         Require(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(exe))) == digest, "Installed file changed.");
@@ -213,7 +276,7 @@ internal static class Trial
         Application.EnableVisualStyles();
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
         var assembly = Assembly.LoadFrom(args[0]);
-        using var hud = (ApplicationContext)Activator.CreateInstance(assembly.GetType("Hud", true)!, new object[] { false })!;
+        using var hud = (ApplicationContext)Activator.CreateInstance(assembly.GetType("Hud", true)!, new object[] { true })!;
         using var editor = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "notepad.exe"))
             { UseShellExecute = false, ArgumentList = { file } })!;
         bool passed = false;
