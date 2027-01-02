@@ -56,10 +56,12 @@ fn list_in(directory: &Path) -> Result<Vec<String>, String> {
 
 #[tauri::command]
 pub async fn read_runbook(id: String) -> Result<String, String> {
-    read_in(&directory()?, &id)
+    // Keep the local viewer readable even when the original file needs repair.
+    let bytes = read_bytes(&directory()?, &id)?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
-fn read_in(directory: &Path, id: &str) -> Result<String, String> {
+fn read_bytes(directory: &Path, id: &str) -> Result<Vec<u8>, String> {
     if !valid_id(id) {
         return Err("Invalid runbook name.".into());
     }
@@ -75,7 +77,21 @@ fn read_in(directory: &Path, id: &str) -> Result<String, String> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err("Runbook exceeds 16 KiB.".into());
     }
-    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+    Ok(bytes)
+}
+
+/// A handoff must not silently replace invalid bytes in the text the person approves.
+fn read_in(directory: &Path, id: &str) -> Result<String, String> {
+    let bytes = read_bytes(directory, id)?;
+    let body = std::str::from_utf8(&bytes)
+        .map_err(|_| format!("Save runbook {id} as UTF-8 before handing it over."))?
+        .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+    if body.is_empty() || body.contains('\0') {
+        return Err(format!(
+            "Runbook {id} must contain nonempty plain text without NUL characters."
+        ));
+    }
+    Ok(body.to_owned())
 }
 
 /// The runbooks there are, for a handoff.
@@ -90,6 +106,31 @@ pub(crate) fn text(id: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoffs_require_plain_utf8_and_preserve_a_literal_replacement_character() {
+        let directory =
+            std::env::temp_dir().join(format!("consilium-runbooks-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("guide.md");
+        let read = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            read_in(&directory, "guide")
+        };
+        let valid = read("  # Café \u{fffd} 世界\n".as_bytes());
+        let invalid = [
+            read(b"# Guide \xff"),
+            read(b"Cut off \xe2\x82"),
+            read(b"Before\0after"),
+            read(b" \r\n\t"),
+            read(b""),
+            read("\u{feff}  ".as_bytes()),
+        ];
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(directory).unwrap();
+        assert_eq!(valid.unwrap(), "# Café \u{fffd} 世界");
+        assert!(invalid.iter().all(Result::is_err), "{invalid:?}");
+    }
 
     #[test]
     fn lists_names_and_validates_reads() {
