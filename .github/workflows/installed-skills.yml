@@ -9,6 +9,8 @@ on:
     paths:
       - .github/workflows/installed-skills.yml
       - scripts/check-installed-skills.mjs
+      - scripts/check-installed-ci-status.mjs
+      - tests/installed-ci-status.test.mjs
       - scripts/check-aurelia-provider.mjs
       - src-tauri/tests/fixtures/aurelia_wire/**
   pull_request:
@@ -16,12 +18,16 @@ on:
     paths:
       - .github/workflows/installed-skills.yml
       - scripts/check-installed-skills.mjs
+      - scripts/check-installed-ci-status.mjs
+      - tests/installed-ci-status.test.mjs
       - scripts/check-aurelia-provider.mjs
       - src-tauri/tests/fixtures/aurelia_wire/**
   workflow_dispatch:
 
 permissions:
   contents: read
+  checks: read
+  actions: read
 
 jobs:
   installed:
@@ -37,18 +43,18 @@ jobs:
         include:
           - os: ubuntu-22.04
             asset: Consilium-Linux-amd64.deb
-            sha256: 770178878151d2c7d17b15f7ef5dd45b26201c791b433f1436070bd56ea37f75
+            sha256: b3b154d28e01e424e47925dd83c7e82c6b849b79b08bc5399c25f7e06e9370ff
           - os: macos-26
             asset: Consilium-macOS.dmg
-            sha256: d09af696d108b668d18361d694b9657947e3a4c70250c58e96acb9729e19b859
+            sha256: aac519df0bf8c6806ca70b1cc5506fa1eccdc8cd31bfd7212b30786f87f84f91
           - os: macos-26-intel
             asset: Consilium-macOS.dmg
-            sha256: d09af696d108b668d18361d694b9657947e3a4c70250c58e96acb9729e19b859
+            sha256: aac519df0bf8c6806ca70b1cc5506fa1eccdc8cd31bfd7212b30786f87f84f91
           - os: windows-latest
             asset: Consilium-Windows-Setup.exe
-            sha256: e64383145aebb87dff3e1945f57db50258337f7b1573e043b4c94e247965a3f0
+            sha256: 077d501dec7a01d2c9f6c4a7525e0d4e3c88bb8ab8711af680332d3e679ba502
     env:
-      VERSION: '0.6.24'
+      VERSION: '0.6.26'
       ASSET: ${{ matrix.asset }}
       DIGEST: ${{ matrix.sha256 }}
     steps:
@@ -116,3 +122,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Installed provider check failed.' }
           node scripts/check-installed-skills.mjs $app.FullName
           if ($LASTEXITCODE -ne 0) { throw 'Installed skills check failed.' }
+      - name: Read actual check status and log on installed Unix tools
+        if: runner.os != 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            binary=/usr/bin/consilium
+          else
+            app="$HOME/Applications/Consilium.app"
+            name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+            [[ -n "$name" && "$name" != */* ]]
+            binary="$app/Contents/MacOS/$name"
+          fi
+          node scripts/check-installed-ci-status.mjs "$binary" "$VERSION"
+      - name: Read actual check status and log with installed Windows PowerShell
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $app = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe')
+          if ($app.VersionInfo.ProductVersion -ne $env:VERSION) { throw 'Installed version mismatch.' }
+          node scripts/check-installed-ci-status.mjs $app.FullName $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'Installed CI-status acceptance failed.' }

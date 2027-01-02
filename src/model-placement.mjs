@@ -6,6 +6,21 @@ const finitePositive = (value) => {
   return Number.isFinite(number) && number > 0 ? number : 0;
 };
 
+// Keep the current inventory separate from explicit edits, including a cleared input.
+// A name common to two runners or multiple reported sizes cannot identify the weights.
+export function placementWeights(models, ollamaModels, edits) {
+  const sizes = new Map();
+  for (const { name, size } of ollamaModels) {
+    const valid = !sizes.has(name) && Number.isSafeInteger(size) && size > 0;
+    sizes.set(name, valid ? String(size / 2 ** 30) : "");
+  }
+  return new Map(models.map(({ id, runner, model }) => {
+    const edit = edits.get(id);
+    if (edit && edit.model === model && edit.runner === runner) return [id, edit.value];
+    return [id, runner === "ollama" ? sizes.get(model) ?? "" : ""];
+  }));
+}
+
 function normalizedSet(values) {
   return new Set((values ?? []).map(normalized).filter(Boolean));
 }

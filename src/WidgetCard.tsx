@@ -670,7 +670,7 @@ class DrawGuard extends Component<{ fallback: ReactNode; children: ReactNode }, 
   render() { return this.state.failed ? this.props.fallback : this.props.children; }
 }
 
-const OFF_HUD = { on: false, version: 0, note: "", snapshot: false };
+const OFF_HUD = { on: false, version: 0, note: "", snapshot: false, replaced: false };
 const BADGES: Record<Widget["state"], string> = { loading: "Loading", partial: "Still arriving", ready: "", stale: "Out of date", error: "Failed" };
 const THEME_NAMES: Record<ThemeOverride, string> = { app: "App theme", light: "Light", dark: "Dark" };
 
@@ -785,7 +785,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   useSyncExternalStore(subscribeHud, readHud);
   const conversation = hubConversation;
   const onHud = conversation && !away && !replaced ? cardHud.status(conversation, widget.id) : OFF_HUD;
-  const canSend = !away && !replaced && !elsewhere && !cell && aureliaLink.ready();
+  const canSend = !away && !replaced && !onHud.replaced && !elsewhere && !cell && aureliaLink.ready();
   const offerHud = conversation && canSend && (!onHud.on || onHud.snapshot) && cardWindow(widget).ok;
   const sendModelSnapshot = widget.type === "model" && conversation && canSend && !locked && !recording
     && !(onHud.snapshot && onHud.version === widget.version)
@@ -800,7 +800,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   const minimized = !staged && !cell && sentBack.has(`${widget.id}@${widget.version}`);
   const closed = !staged && (elsewhere || (minimized ? !(kept || hover) : collapsed));
   const interactive = ["poll", "form", "diff", "approval"].includes(widget.type);
-  const point = interactive && !away && !cell && !closed && onHud.on && aureliaLink.hudOpen()
+  const point = interactive && !away && !cell && !closed && onHud.on && !onHud.replaced && aureliaLink.hudOpen()
     && onHud.version === widget.version && (widget.type !== "approval" || (!answer && !locked));
   const targets = useCardFocus(cardHud, point ? conversation : null, widget.id, widget.version);
   useEffect(() => {
@@ -834,7 +834,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
           {onHud.snapshot && !elsewhere && !cell && (
             <span className="genui-badge" data-chat-hint="Aurelia received a still image. Send another snapshot to update it.">Snapshot sent · v{onHud.version}</span>
           )}
-          {onHud.on && !onHud.snapshot && !elsewhere && !cell && (
+          {onHud.on && !onHud.snapshot && !onHud.replaced && !elsewhere && !cell && (
             <span className="genui-badge" data-chat-hint="Aurelia is showing this card as a window. A newer version changes it there; closing it there ends that.">
               {!aureliaLink.hudOpen() ? "Sent to Aurelia" : onHud.version === widget.version ? "On the HUD" : `On the HUD: v${onHud.version}`}
             </span>

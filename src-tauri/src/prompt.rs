@@ -144,12 +144,21 @@ fn git_capture_until(
     keep: usize,
     deadline: Instant,
 ) -> Option<(ExitStatus, GitOutput)> {
+    capture_git_command(Command::new("git"), workspace, args, keep, deadline)
+}
+
+fn capture_git_command(
+    mut cmd: Command,
+    workspace: &Path,
+    args: &[&str],
+    keep: usize,
+    deadline: Instant,
+) -> Option<(ExitStatus, GitOutput)> {
     if Instant::now() >= deadline {
         return None;
     }
     #[cfg(test)]
     GIT_CAPTURE_COUNT.set(GIT_CAPTURE_COUNT.get() + 1);
-    let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(workspace)
         .args(args)
@@ -218,10 +227,25 @@ pub fn git_summary(workspace: &Path) -> Option<String> {
 
 /// Read tracked project state for the local audit without starting a repository fsmonitor hook.
 pub(crate) fn audit_git_summary(workspace: &Path) -> Option<String> {
-    let status = git_output(workspace, &[
+    audit_git_status(Command::new("git"), workspace)
+}
+
+fn audit_git_status(mut git: Command, workspace: &Path) -> Option<String> {
+    // Inherited Git paths can override -C and report another checkout next to
+    // this project's dependencies. Only the audit child drops these settings.
+    for key in [
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_IMPLICIT_WORK_TREE",
+    ] {
+        git.env_remove(key);
+    }
+    let args = [
         "-c", "core.fsmonitor=false", "status", "--short", "--branch", "--untracked-files=no",
-    ], PEER_STATUS_BYTES)?;
-    Some(summary_from_status(workspace, &status))
+    ];
+    let (exit, status) = capture_git_command(
+        git, workspace, &args, PEER_STATUS_BYTES, Instant::now() + GIT_COMMAND_TIMEOUT,
+    )?;
+    exit.success().then(|| summary_from_status(workspace, &status))
 }
 
 fn workspace_status(workspace: &Path) -> Option<GitOutput> {
@@ -2188,6 +2212,47 @@ mod tests {
         assert_eq!(first, system("claude", &ctx));
         assert!(!first.contains("LINKED COMPUTERS"));
         assert!(!first.contains("checked"));
+    }
+
+    #[test]
+    fn audited_git_status_uses_the_project_checkout_and_index() {
+        let root = std::env::temp_dir().join(format!("consilium-audit-{}", uuid::Uuid::new_v4()));
+        let project = root.join("project");
+        let foreign = root.join("foreign");
+        let git = || {
+            let mut cmd = Command::new("git");
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                    cmd.env_remove(key);
+                }
+            }
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", root.join("empty-config"))
+                .env("LC_ALL", "C");
+            cmd
+        };
+        for (path, branch) in [(&project, "selected"), (&foreign, "elsewhere")] {
+            std::fs::create_dir_all(path).unwrap();
+            assert!(git().current_dir(path)
+                .args(["init", "-q", "--template=", "--initial-branch", branch])
+                .status().unwrap().success());
+        }
+        std::fs::write(project.join("tracked.txt"), "staged\n").unwrap();
+        assert!(git().current_dir(&project).args(["add", "tracked.txt"]).status().unwrap().success());
+        let index = project.join(".git/index");
+        let original = std::fs::read(&index).unwrap();
+        let alternate = foreign.join(".git/index");
+        let mut redirected = git();
+        redirected.env("GIT_DIR", foreign.join(".git")).env("GIT_WORK_TREE", &foreign);
+        let mut reindexed = git();
+        reindexed.env("GIT_INDEX_FILE", &alternate);
+        for cmd in [git(), redirected, reindexed] {
+            let report = audit_git_status(cmd, &project).unwrap();
+            assert_eq!(report, "project · selected · 1 changed");
+        }
+        assert_eq!(std::fs::read(index).unwrap(), original);
+        assert!(!alternate.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

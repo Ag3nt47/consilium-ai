@@ -212,3 +212,34 @@ test("the CLI reads tracked Git status without invoking a configured fsmonitor h
   assert.deepEqual(readFileSync(index), originalIndex);
   assert.deepEqual(readFileSync(config), originalConfig);
 });
+
+test("the audit ignores an inherited Git checkout and alternate index", t => {
+  const { root, audit } = project(t);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  Object.assign(env, {
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "empty-config"), LC_ALL: "C",
+  });
+  const git = (cwd, settings, ...args) => execFileSync("git", args, {
+    cwd, env: settings, encoding: "utf8", timeout: 10_000,
+  });
+  const foreign = join(root, "foreign");
+  mkdirSync(foreign);
+  git(root, env, "init", "--template=", "--initial-branch=selected");
+  git(foreign, env, "init", "--template=", "--initial-branch=elsewhere");
+  writeFileSync(join(root, "tracked.txt"), "staged\n");
+  git(root, env, "add", "tracked.txt");
+  const index = join(root, ".git", "index");
+  const original = readFileSync(index);
+  const alternate = join(foreign, ".git", "index");
+  const redirected = { ...env, GIT_DIR: join(foreign, ".git"), GIT_WORK_TREE: foreign };
+  const reindexed = { ...env, GIT_INDEX_FILE: alternate };
+  const status = ["--no-optional-locks", "status", "--porcelain=v1", "--branch", "--untracked-files=no"];
+  // Positive controls prove that neither inherited environment sees the staged file.
+  assert.match(git(root, redirected, ...status), /^## .*elsewhere\r?\n$/);
+  assert.match(git(root, reindexed, ...status), /^## .*selected\r?\n$/);
+  for (const settings of [env, redirected, reindexed]) {
+    assert.match(audit(settings), /^Repository: .*selected \(1 tracked changes\)$/m);
+  }
+  assert.deepEqual(readFileSync(index), original);
+  assert.equal(existsSync(alternate), false);
+});

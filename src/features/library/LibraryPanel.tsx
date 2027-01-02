@@ -287,7 +287,7 @@ function Copies({ ctx, data }: { ctx: FeatureContext; data: Sources }) {
       <div className="library-ask">
         <SourceChoice data={data} value={source?.id ?? ""} onChange={setChosen} />
         <label className="library-source"><span>With</span><select value={peer.node_id} onChange={(event) => setNode(event.target.value)}>{there.map((one) => <option key={one.node_id} value={one.node_id}>{one.name}</option>)}</select></label>
-        <label className="library-source"><span>Folder there</span><select value={picked} disabled={!folders.data?.length} onChange={(event) => setFolder(event.target.value)}>{(folders.data ?? []).map((name) => <option key={name}>{name}</option>)}</select></label>
+        <label className="library-source"><span>Folder there</span><select value={picked} disabled={!folders.data?.length} onChange={(event) => setFolder(event.target.value)}>{(folders.data ?? []).map((name) => <option key={name} value={name}>{name}</option>)}</select></label>
         <button type="button" className="btn primary" disabled={!source || !picked || state.busy} onClick={() => void run()}>{state.busy ? "Comparing…" : "Compare"}</button>
       </div>
       {folders.error && <p className="kit-error" role="alert">{peer.name}: {folders.error}</p>}

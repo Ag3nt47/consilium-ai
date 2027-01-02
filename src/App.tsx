@@ -2962,9 +2962,11 @@ export default function App() {
   const [pending, setPending] = useState<Attachment[]>([]);
   const clipboardRead = useRef<symbol | null>(null);
   const [readingClipboard, setReadingClipboard] = useState(false);
+  const [savingClipboard, setSavingClipboard] = useState(false);
   const discardClipboardRead = useCallback(() => {
     clipboardRead.current = null;
     setReadingClipboard(false);
+    setSavingClipboard(false);
   }, []);
   const [dropping, setDropping] = useState(false);
   const [targets, setTargets] = useState<string[]>(["gpt", "claude"]);
@@ -5040,8 +5042,18 @@ export default function App() {
     const active = () => clipboardRead.current === request && conversation === currentRef.current;
     try {
       if (IN_APP) {
-        const attachment = await api.attachClipboardImage(conversation);
-        if (active()) {
+        const read = await api.attachClipboardImage(conversation);
+        // Older engines return the saved attachment. New ones hold the PNG
+        // in memory until the originating draft accepts this exact request.
+        let attachment: Attachment | null;
+        if (typeof read === "string") {
+          const save = active();
+          if (save) setSavingClipboard(true);
+          attachment = await api.finishClipboardImage(conversation, read, save);
+        } else {
+          attachment = read;
+        }
+        if (attachment && active()) {
           setPending((previous) => [...previous, attachment]);
           setError(null);
         }
@@ -5097,6 +5109,7 @@ export default function App() {
   useLayoutEffect(() => {
     discardClipboardRead();
     setPending([]);
+    return () => { clipboardRead.current = null; };
   }, [current, discardClipboardRead]);
 
   const availableReplyAuthors = () => members.filter(a =>
@@ -7415,8 +7428,8 @@ export default function App() {
             <div className="attachments pending">
               {readingClipboard && (
                 <span className="attachment">
-                  <span role="status">Attaching clipboard image…</span>
-                  <button className="link" onClick={discardClipboardRead} aria-label="Cancel clipboard attachment">×</button>
+                  <span role="status">{savingClipboard ? "Saving clipboard image…" : "Attaching clipboard image…"}</span>
+                  {!savingClipboard && <button className="link" onClick={discardClipboardRead} aria-label="Cancel clipboard attachment">×</button>}
                 </span>
               )}
               {pending.map((a) => (

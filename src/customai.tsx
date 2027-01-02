@@ -97,6 +97,7 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
 
   async function scanOllama(customUrl?: string) {
     const scan = ++ollamaScan.current;
+    setOllamaModels([]);
     setProbingOllama(true);
     try {
       const target = customUrl ?? (url.trim() ? url.trim() : undefined);
@@ -133,9 +134,8 @@ export function CustomAiForm({ onAdded, onError, availableGiB }: { onAdded: (id:
     try {
       const id = await api.addCustomAi(name, url, model, local, local ? "" : key);
       setKey("");
-      setPreset(-1);
+      changeService("", local, -1);
       setName("");
-      setUrl("");
       setModel("");
       setPlacementRevision((revision) => revision + 1);
       onAdded(id);

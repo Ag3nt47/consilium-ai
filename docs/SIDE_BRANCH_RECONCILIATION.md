@@ -186,3 +186,26 @@ Exact main 0.6.26 `5e1733558a97f1fe9a0ccc84707db8e9315d4fbd` push [CI 5323876322
 
 Five original heads passed all eight CI jobs and CodeQL; #881 and #895 both had seven successful jobs and CodeQL, with Intel cancelled in the latest attempt. They are not described as fully green; require exact integrated native CI. Combined source takes 17 exact side blobs and applies six path-specific adaptations; overlap is checked without discarding newer changes. The progress ledger records actual published 0.6.25 Windows clipboard, Linux Docker and Linux/Windows real-browser receipts plus both macOS browser failures. Their independent test workflows still require full integration verification. No row promoted, and Stage 3 remains closed. Native local execution is unavailable.
 The actual current ledger/parser and README agree at 46/123 numbered, 65/113 older, 7/8 follow-ups. All 126 staged board labels were unique and matched their exact IDs after the #895 lookup normalization. Forty-two targeted V8 assertions exercised the combined doctor parser and launch guard, linked reply-origin predicate, and dependency audit function with synthetic inputs; the repository privacy rules found no findings in the 25 changed paths. These are source replays, not a fresh Node, Rust or desktop execution.
+
+## 0.6.28 dependent integration, 2027-01-02 UTC
+
+Main [58c98240](https://github.com/Ag3nt47/consilium-ai/commit/58c98240b53d1955ecc05ea7d1027f0affad1f79) contains #944 with the exact tested tree `f87cf22902a367cc1f9752746a753da5d2cc4555`. Previous [v0.6.26](https://github.com/Ag3nt47/consilium-ai/releases/tag/v0.6.26) is published at `5e1733558a97f1fe9a0ccc84707db8e9315d4fbd`; all six versioned release jobs and the published asset digest/installer receipts passed. No next main version before the 0.6.27 push CI and versioned publication succeed.
+
+This dependent candidate retains eight independently verified side heads by ancestry. Exact Git blobs are reused when main still has the original base blob. Unique-context application preserves #921 dependency-request handling in the environment audit and #911/#920 scene timestamp/offline checks in the HUD guide. The installed workflow retains the same-repository fork guard, expanded appointment fixture and both platforms' error gates; its three package pins now match the published 0.6.26 assets, and emitted ci-status source blobs are unchanged from 0.6.25. Scope:
+
+| Side | Head | Exact original gates |
+| --- | --- | --- |
+| [#892](https://github.com/Ag3nt47/consilium-ai/pull/892) | `f079207e9883` | Card reveal WebKit 53208874770, CodeQL 53208874752, CI 53208874809 passed |
+| [#927](https://github.com/Ag3nt47/consilium-ai/pull/927) | `c83bf5c0aa43` | CodeQL 53239243861, CI 53239243977 passed |
+| [#928](https://github.com/Ag3nt47/consilium-ai/pull/928) | `1cd1e96b9792` | CodeQL 53239361325, CI 53239361260 passed |
+| [#929](https://github.com/Ag3nt47/consilium-ai/pull/929) | `e66be163a48d` | CI 53239502747, CodeQL 53239502609 passed |
+| [#939](https://github.com/Ag3nt47/consilium-ai/pull/939) | `4b43b12fa355` | Installed skill checks 53245211004, CI 53245210973, CodeQL 53245210971 passed |
+| [#941](https://github.com/Ag3nt47/consilium-ai/pull/941) | `948a4a23d5e7` | CI 53245689749, CodeQL 53245689735 and installed 53245689706 passed |
+| [#942](https://github.com/Ag3nt47/consilium-ai/pull/942) | `d6611b4f8b59` | CI 53246131295, CodeQL 53246131300 passed |
+| [#943](https://github.com/Ag3nt47/consilium-ai/pull/943) | `9b11e0e12882` | CI 53246424789, CodeQL 53246424734 passed |
+
+The installed 0.6.25 appointment and CI-status cases pass all four platform/architecture jobs, but use synthetic appointment data and a read-only workflow identity; the failure log fell back to its exact link. The Windows audit, cleanup and MCP acceptance are recorded as scoped evidence from their actual installed jobs, not as merged trial sources or full row closures. Combined CI, CodeQL, WebKit where triggered, advisories, installed checks and the preceding release remain mandatory. The ledger remains 46/123; no incomplete row was promoted.
+
+### Dependent Agent Shed evidence closure
+
+Independent [#965](https://github.com/Ag3nt47/consilium-ai/pull/965) at `59bcc17a73d12c7744e8b00b46b23c93bd2ab28e` passed its [actual installed Windows 0.6.26 delegated-role acceptance](https://github.com/Ag3nt47/consilium-ai/actions/runs/53263278016/job/164946934371). This is a real packaged app and native approval UI, with a scripted loopback provider and disposable Git project, not real AI account use. The exact published v0.6.26 native lifecycle tests passed on all three CI operating systems. The previously missing condition in Phase 24 is satisfied; this dependent documentation change promotes only that canonical row and regenerates the README: 47/123, Document 1 26/61. It is not a competing version or main push; the prevailing candidate still needs its exact release and CI gates. #965 general CI/CodeQL and unrelated advanced Unicode/long-path acceptance remain separate.
