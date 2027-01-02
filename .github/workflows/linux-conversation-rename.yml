@@ -1,0 +1,90 @@
+name: Installed Linux conversation rename
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/linux-conversation-rename.yml
+      - scripts/linux-conversation-rename.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  conversation-rename:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      # Pin the release commit and DEB digest; independently hash its extracted executable.
+      VERSION: '0.6.28'
+      COMMIT: 2920641fd182a90c4b2633b79651517950455353
+      DIGEST: 8d4ad3bfacedd0848bee50ce212faeb52bcc50961bdf84a8dafe3d7ee72c8747
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Compile the native rename trial
+        run: /usr/bin/python3 -m py_compile scripts/linux-conversation-rename.py
+      - name: Install the verified Linux release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
+          [[ ! -e /usr/bin/consilium && ! -e "$HOME/.config/consilium" ]]
+          git fetch --depth=1 --no-tags https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$VERSION"
+          [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$COMMIT" ]]
+          deb=Consilium-Linux-amd64.deb
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/$deb" -o "$deb"
+          echo "$DIGEST  $deb" | sha256sum --check
+          dpkg-deb --extract "$deb" "$RUNNER_TEMP/rename-release"
+          hash="$(sha256sum "$RUNNER_TEMP/rename-release/usr/bin/consilium" | cut -d' ' -f1)"
+          echo "$hash  /usr/bin/consilium" > "$RUNNER_TEMP/conversation-rename.sha256"
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y "./$deb" dbus-x11 gir1.2-atspi-2.0 python3-gi at-spi2-core \
+            xauth xdotool xfwm4 x11-utils xvfb gsettings-desktop-schemas iproute2
+          [[ "$(dpkg-query -W -f='${Status} ${Version}' consilium)" == "install ok installed $VERSION" ]]
+          [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
+          echo "Verified Consilium $VERSION from $COMMIT. DEB SHA256 $DIGEST"
+          echo "Installed executable SHA256 $hash"
+          sha256sum --check "$RUNNER_TEMP/conversation-rename.sha256"
+          dpkg-query -W libwebkit2gtk-4.1-0 libgtk-3-0t64
+      - name: Verify native manual and agent renames across two restarts
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          fixture="$(mktemp -d "$RUNNER_TEMP/conversation-rename-XXXXXXXX")"
+          trap 'rm -rf -- "$fixture"' EXIT
+          mkdir "$fixture"/{home,runtime,tmp}
+          # Bring up loopback only. Drop root before any checked-out code, UI or fixture runs.
+          sudo unshare --net -- /bin/sh -ec '
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups /usr/bin/env -i \
+              PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$3/home" XDG_RUNTIME_DIR="$3/runtime" TMPDIR="$3/tmp" \
+              GITHUB_ACTIONS="$4" RUNNER_OS="$5" RUNNER_ENVIRONMENT="$6" GITHUB_REPOSITORY="$7" RUNNER_TEMP="$8" \
+              GSETTINGS_BACKEND=memory GTK_USE_PORTAL=0 /bin/bash -euo pipefail -s -- "$3"
+          ' -- "$(id -u)" "$(id -g)" "$fixture" \
+            "$GITHUB_ACTIONS" "$RUNNER_OS" "$RUNNER_ENVIRONMENT" "$GITHUB_REPOSITORY" "$RUNNER_TEMP" <<'ISOLATED'
+          umask 077
+          test "$(id -u)" != 0
+          xvfb-run -a -s '-screen 0 1460x1100x24 -dpi 96 -nolisten tcp' dbus-run-session -- bash -euo pipefail -s -- "$1" <<'TRIAL'
+          gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+            --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>'
+          xfwm4 --compositor=off &
+          wm=$!
+          trap 'kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true' EXIT
+          for pass in {1..60}; do
+            kill -0 "$wm"
+            if xprop -root _NET_SUPPORTING_WM_CHECK | grep -Eq 'window id # 0x[1-9a-f]'; then break; fi
+            sleep 0.25
+          done
+          /usr/bin/python3 -u scripts/linux-conversation-rename.py "$1"
+          TRIAL
+          ISOLATED
+          sha256sum --check "$RUNNER_TEMP/conversation-rename.sha256"
