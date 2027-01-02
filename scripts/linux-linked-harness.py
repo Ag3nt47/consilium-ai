@@ -346,7 +346,9 @@ try:
     require(not any(r.get("requests") for chat in before for r in chat), "Unexpected approval in the source")
     field("unsent composer draft", "", draft)
     activate("Add", "addanai,deviceorharness")
-    activate("Add New Harnesses", "(?:🧰)?addnewharnesses")
+    # WebKitGTK includes the button's <small> description in its accessible name.
+    activate("Add New Harnesses", "(?:🧰)?addnewharnesses"
+             "(?:addaworkfloworapptothecouncilandchooseacloudorlocalaitorunit\\.)?")
     activate("Linden fixture", "linden(orchidpilot)?")
     destination = ["Default project", workspace] if workspace else ["Without a default project, Chat files"]
     until("displayed pilot, access and folder", lambda: visible("Another computer owns this chat",
@@ -378,9 +380,13 @@ except Exception:
             print("Accessible nodes", len(items), "completion count", len(calls))
             for item in items:
                 name = norm(item.get_name())
-                match = re.search("chatselection|lighthouse|addnewharness|addanai|linden|runinnewlocalchat|orchidpilot", name)
+                match = re.search("chatselection|lighthouse|addnewharness|addanai|linden|runinnewlocalchat|orchidpilot"
+                                  "|aiunavailable|couldn’tstarttheharness|chooseapilot|nocouncilaiisready|pilotsetting"
+                                  "|anothercomputerowns|assignedto|chatonly|defaultproject|addaharnesstothecouncil",
+                                  name + norm(value(item)))
                 if match:
-                    print(item.get_role_name(), match.group(0))
+                    print(item.get_role_name(), match.group(0), "label length", len(name),
+                          "enabled", item.get_state_set().contains(Atspi.StateType.ENABLED))
                 if item.get_state_set().contains(Atspi.StateType.EDITABLE):
                     print("Editable", item.get_role_name(), "multiline",
                           item.get_state_set().contains(Atspi.StateType.MULTI_LINE))
