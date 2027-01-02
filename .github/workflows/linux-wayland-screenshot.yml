@@ -41,7 +41,7 @@ jobs:
           echo "$DIGEST  $deb" | sha256sum --check
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y "./$deb" dbus-x11 gir1.2-atspi-2.0 python3-gi \
-            at-spi2-core python3-pil gsettings-desktop-schemas iproute2 sway swaybg grim
+            at-spi2-core libatk-adaptor python3-pil gsettings-desktop-schemas iproute2 sway swaybg grim wtype
           [[ "$(dpkg-query -W -f='${Status} ${Version}' consilium)" == "install ok installed $VERSION" ]]
           [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
           [[ -z "$(dpkg --verify grim)" ]]
