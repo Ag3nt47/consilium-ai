@@ -1,0 +1,112 @@
+name: Installed Linux wallpaper refresh
+
+on:
+  push:
+    branches: [automation/doc2-linux-wallpaper-archive-2920641f]
+
+permissions:
+  contents: read
+
+jobs:
+  wallpaper:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      github.ref == 'refs/heads/automation/doc2-linux-wallpaper-archive-2920641f'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [reconnect, archive]
+    env:
+      TRIAL: ${{ matrix.trial }}
+      VERSION: '0.6.27'
+      COMMIT: 58c98240b53d1955ecc05ea7d1027f0affad1f79
+      DIGEST: 33ec87ff6e7ee18ff212dfda5195de32f383cc8f2b2fe481b9ca7ee1aba5e3c7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check the watcher and archive controls
+        run: |
+          for zone in UTC America/New_York Asia/Riyadh Asia/Kathmandu; do
+            TZ="$zone" node --test tests/wallpaper-refresh.test.mjs tests/wallpaper-nav.test.mjs
+          done
+          /usr/bin/python3 -m py_compile scripts/linux-wallpaper-refresh.py
+      - name: Install the verified Linux release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
+          [[ ! -e /usr/bin/consilium && ! -e "$HOME/.config/consilium" ]]
+          git fetch --depth=1 --no-tags https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$VERSION"
+          [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$COMMIT" ]]
+          deb=Consilium-Linux-amd64.deb
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/$deb" -o "$deb"
+          echo "$DIGEST  $deb" | sha256sum --check
+          dpkg-deb --extract "$deb" "$RUNNER_TEMP/release"
+          hash="$(sha256sum "$RUNNER_TEMP/release/usr/bin/consilium" | cut -d' ' -f1)"
+          echo "$hash  /usr/bin/consilium" > "$RUNNER_TEMP/installed.sha256"
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y "./$deb" dbus-x11 gir1.2-atspi-2.0 python3-gi python3-pil at-spi2-core \
+            xauth xdotool xfwm4 x11-utils xvfb gsettings-desktop-schemas iproute2
+          sha256sum --check "$RUNNER_TEMP/installed.sha256"
+          [[ "$(dpkg-query -W -f='${Status} ${Version}' consilium)" == "install ok installed $VERSION" ]]
+          [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
+          echo "Installed Consilium $VERSION from $COMMIT, DEB $DIGEST, binary $hash"
+          dpkg-query -W libwebkit2gtk-4.1-0 libgtk-3-0t64
+      - name: Check the installed app on a clean disposable display
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          fixture="$(mktemp -d "$RUNNER_TEMP/wallpaper-XXXXXXXX")"
+          trap 'rm -rf -- "$fixture"' EXIT
+          mkdir "$fixture"/{home,runtime,tmp}
+          launch=(/usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$fixture/home" XDG_RUNTIME_DIR="$fixture/runtime"
+            TMPDIR="$fixture/tmp" GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_OS="$RUNNER_OS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT"
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" RUNNER_TEMP="$RUNNER_TEMP" GSETTINGS_BACKEND=memory GTK_USE_PORTAL=0
+            xvfb-run -a -s '-screen 0 1460x1100x24 -dpi 96 -nolisten tcp' dbus-run-session -- bash -euo pipefail -s -- "$fixture" "$TRIAL")
+          if [[ "$TRIAL" == reconnect ]]; then
+            # Only this private namespace gets a synthetic default route. No uplink or DNS.
+            launch=(sudo unshare --net -- /bin/sh -ec '
+              /usr/sbin/ip link set lo up
+              /usr/sbin/ip link add wp0 type veth peer name wp1
+              /usr/sbin/ip link set wp1 up
+              /usr/sbin/ip link set wp0 up
+              /usr/sbin/ip addr add 192.0.2.1/30 dev wp0
+              (
+                for n in $(seq 1 480); do
+                  if [ -f "$3/reconnect" ]; then
+                    /usr/sbin/ip route add default dev wp0
+                    exit 0
+                  fi
+                  sleep 0.25
+                done
+                exit 1
+              ) </dev/null &
+              uid=$1 gid=$2
+              shift 3
+              exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups "$@"
+            ' -- "$(id -u)" "$(id -g)" "$fixture" "${launch[@]}")
+          fi
+          "${launch[@]}" <<'DESKTOP'
+          test "$(id -u)" != 0
+          gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+            --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>'
+          xfwm4 --compositor=off &
+          wm=$!
+          trap 'kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true' EXIT
+          for pass in {1..60}; do
+            kill -0 "$wm"
+            if xprop -root _NET_SUPPORTING_WM_CHECK | grep -Eq 'window id # 0x[1-9a-f]'; then break; fi
+            sleep 0.25
+          done
+          /usr/bin/python3 -u scripts/linux-wallpaper-refresh.py "$1" "$2"
+          DESKTOP
+          sha256sum --check "$RUNNER_TEMP/installed.sha256"
