@@ -213,9 +213,9 @@ def in_scope(part, name):
     return False
 
 
-def activate(pattern, scope=None, count=1):
+def activate(pattern, scope=None, count=1, role=None):
     def find():
-        matches = [p for p in controls() if ("button" in p.get_role_name() or "menu item" in p.get_role_name())
+        matches = [p for p in controls() if (p.get_role_name() == role if role else ("button" in p.get_role_name() or "menu item" in p.get_role_name()))
                    and re.fullmatch(pattern, norm(p.get_name())) and (not scope or in_scope(p, scope))
                    and p.get_state_set().contains(Atspi.StateType.ENABLED)]
         require(len(matches) <= count, "Ambiguous control")
@@ -322,7 +322,9 @@ try:
     until("usage", lambda: visible("Token Usage", "Scorecard"))
     watched = [board, *(m.with_suffix(".jsonl") for m in chats.values())]
     before = {p: sha256(p.read_bytes()).hexdigest() for p in watched}
-    activate("scorecard")
+    # WebKit exposes aria-haspopup=dialog buttons as combo boxes; the installed
+    # Token Usage control was observed with the exact name SCORECARD and this role.
+    activate("scorecard", role="combo box")
     until("scorecard", lambda: visible("Figures for each AI in this council", "Counted from", "Copy summary", "6 of 9 finished"))
     copied("project", "all")
     select(2, 1) # Code
