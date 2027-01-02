@@ -2,7 +2,7 @@ name: Windows portable update timing
 
 on:
   pull_request:
-    branches: [main, automation/windows-portable-verified-590617c2]
+    branches: [main, automation/windows-portable-verified-590617c2, automation/doc2-public-portable-timing-after-1007-20270102]
     paths:
       - .github/workflows/windows-portable-update.yml
       - scripts/windows-portable-update.ps1
@@ -40,7 +40,7 @@ jobs:
         shell: powershell
         env:
           # Keep ordinary main PRs on the fixed pair when a newer release appears.
-          TRIAL_LATEST: ${{ github.base_ref == 'automation/windows-portable-verified-590617c2' || inputs.public_latest == true }}
+          TRIAL_LATEST: ${{ github.base_ref == 'automation/windows-portable-verified-590617c2' || github.base_ref == 'automation/doc2-public-portable-timing-after-1007-20270102' || inputs.public_latest == true }}
         run: |
           if ($env:TRIAL_LATEST -eq 'true') {
             ./scripts/windows-portable-update.ps1 -MeasureLatest

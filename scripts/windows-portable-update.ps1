@@ -153,6 +153,50 @@ function Get-UpdateButton($App) {
     throw 'No enabled Update Now control for the staged version.'
 }
 
+# Startup guardian and updater use the same WMI launcher. Wait for an
+# observable end to guardian startup, outside the click-to-confirmation clock.
+function Wait-StartupGuardian($App) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $watchdog = Join-Path $profileDir 'watchdog'
+    $ticks = $App.StartTime.ToUniversalTime().Ticks
+    $coverage = Join-Path $watchdog "crash-$($App.Id)-$ticks.coverage.json"
+    $source = 'consilium-guardian-' + [guid]::NewGuid().ToString('N')
+    $timeout = "Windows crash recovery: the Windows launcher didn't answer within 20 seconds"
+    try {
+        [void](Register-ObjectEvent -InputObject $App -EventName ErrorDataReceived -SourceIdentifier $source)
+        $App.BeginErrorReadLine()
+        do {
+            if ($App.HasExited) { throw 'Starting application exited during guardian startup.' }
+            $lines = @(Get-Event -SourceIdentifier $source -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.SourceEventArgs.Data })
+            if (Test-Path -LiteralPath $coverage -PathType Leaf) {
+                # The guardian publishes this atomically only after the native arm handshake.
+                $record = Get-Content -LiteralPath $coverage -Raw | ConvertFrom-Json
+                if ($record.watched_pid -ne $App.Id -or $record.watched_ticks -ne $ticks -or
+                    $record.helper_pid -le 0 -or $lines -ccontains $timeout) { throw 'Unexpected guardian coverage.' }
+                $guardian = Get-Process -Id $record.helper_pid
+                if ($guardian.StartTime.ToUniversalTime().Ticks -ne $record.helper_ticks) { throw 'Guardian process changed.' }
+                $outcome = 'confirmed armed'
+            } elseif ($lines -ccontains $timeout) {
+                # start_windows_helper kills and waits for the launcher before reporting this error.
+                $outcome = 'launcher exited after native timeout, coverage unconfirmed'
+            } else {
+                Start-Sleep -Milliseconds 200
+                continue
+            }
+            if (@(Get-ChildItem -LiteralPath $watchdog -Filter 'crash-*-launch.ps1' -File).Count) {
+                throw 'Startup launcher file still present.'
+            }
+            Write-Host "Pre-click guardian wait $($timer.ElapsedMilliseconds) ms, $outcome."
+            return
+        } while ($timer.Elapsed.TotalSeconds -lt 45)
+        throw 'Could not confirm the end of guardian startup. No update requested.'
+    } finally {
+        Unregister-Event -SourceIdentifier $source -ErrorAction SilentlyContinue
+        Remove-Event -SourceIdentifier $source -ErrorAction SilentlyContinue
+    }
+}
+
 # Check availability without creating any helper, handoff or receipt.
 $probe = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
 $probe.UseShellExecute = $false
@@ -163,9 +207,11 @@ $timer = [Diagnostics.Stopwatch]::StartNew()
 $test = [Diagnostics.Process]::Start($probe)
 if (!$test.WaitForExit(90000) -or $test.ExitCode -ne 0) { throw 'Native Windows CIM startup probe failed.' }
 Write-Host "Cold PowerShell CIM probe $($timer.ElapsedMilliseconds) ms."
+if ($MeasureLatest) { $start.RedirectStandardError = $true }
 $app = [Diagnostics.Process]::Start($start)
 $replacement = $null
 try {
+    if ($MeasureLatest) { Wait-StartupGuardian $app }
     $button = Get-UpdateButton $app
     if ((Test-Path -LiteralPath $log) -or (Get-FileHash -LiteralPath $payload).Hash -ne $newHash -or
         (Get-FileHash -LiteralPath $exe).Hash -ne $oldHash) { throw 'Stage changed before the click.' }
