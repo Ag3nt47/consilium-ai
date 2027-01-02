@@ -1,0 +1,101 @@
+name: Local model worktree validation
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/worktree-model.yml
+      - src-tauri/src/worktree_model_tests.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            archive: ubuntu-x64.tar.gz
+            digest: 23c55e08d2424e0098284d7b00275288badd139feb5f4f3c1bf60fd0a33d1534
+          - os: macos-26
+            archive: macos-arm64.tar.gz
+            digest: 9f56472b2394f98b449166ddb14e32801e3f81f54226136259038b36a5da2c29
+          - os: windows-latest
+            archive: win-cpu-x64.zip
+            digest: 015a0fb80b5a0883db5b9ba499af0f7dc70c17085b065d64bc748b3fa4f97829
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Verify the pinned runtime and Qwen2.5-Coder 0.5B Instruct Q4_K_M
+        shell: python
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          import hashlib, os, pathlib, subprocess, tempfile, zipfile
+          env = os.environ
+          if env["RUNNER_ENVIRONMENT"] != "github-hosted":
+              raise RuntimeError("This trial needs a disposable hosted runner")
+          root = pathlib.Path(tempfile.mkdtemp(dir=env["RUNNER_TEMP"]))
+          def download(url, path, limit, expected):
+              subprocess.run(["curl", "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
+                              "--fail", "--silent", "--show-error", "--location", "--max-time", "240",
+                              "--max-filesize", str(limit), "-o", str(path), url], check=True)
+              digest = hashlib.sha256()
+              with path.open("rb") as stream:
+                  for chunk in iter(lambda: stream.read(1048576), b""):
+                      digest.update(chunk)
+              if digest.hexdigest() != expected:
+                  raise RuntimeError("Trial input digest mismatch")
+              print(path.name, path.stat().st_size, expected)
+          package = root / ("llama-b12621-bin-" + env["ARCHIVE"])
+          download("https://github.com/ggml-org/llama.cpp/releases/download/b12621/" + package.name,
+                   package, 32000000, env["DIGEST"])
+          if os.name == "nt":
+              with zipfile.ZipFile(package) as bundle:
+                  bundle.extractall(root)
+          else:
+              subprocess.run(["tar", "-xzf", str(package), "-C", str(root)], check=True)
+          binary, = root.rglob("llama-completion.exe" if os.name == "nt" else "llama-completion")
+          weights = root / "qwen.gguf"
+          download("https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/"
+                   "ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+                   weights, 491400064, "1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32")
+          with open(env["GITHUB_ENV"], "a", encoding="utf-8") as out:
+              print("WORKTREE_LLAMA=" + str(binary), file=out)
+              print("WORKTREE_GGUF=" + str(weights), file=out)
+              print("CONSILIUM_SKILLS_DIR=" + str(root / "skills"), file=out)
+      - name: Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          key: ${{ hashFiles('.cargo/config.toml') }}
+          save-if: 'false'
+      - run: npm ci
+      - run: npm run build
+      - name: Run the native council, editors and task preflight
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib repair_feedback::tests::worktree_model::two_local_writers_in_linked_worktrees \
+            -- --exact --ignored --nocapture | tee worktree-trial.log
+          grep -F 'Verified linked worktrees: four Qwen edits, one collision notice, one author-only repair, unassigned fault retained' worktree-trial.log

@@ -164,3 +164,6 @@ async fn a_receipt_requires_success_exact_contents_and_one_writer_from_the_commi
     pending.finish(&folder.0, &success("data.json"));
     assert!(load().author("data.json", Some("{}\n"), "[\n").is_none(), "mixed authors");
 }
+
+#[path = "worktree_model_tests.rs"]
+mod worktree_model;
