@@ -380,3 +380,61 @@ test("a replacement, close, disconnect or focus in another card clears the old h
   assert.equal(hud.focused(conversation, "store", 2), null);
   assert.equal(hud.point(conversation, "store", 2, "mem", true), false);
 });
+
+test("an approval that reuses a displayed ID and version cannot share its pointer or answer", async () => {
+  const first = envelope("gate", "approval", 1, { action: "Check the build", risk: "low" });
+  const next = envelope("gate", "approval", 1, { action: "Publish the build", risk: "high" });
+  const { state, hud, from, sync } = bench([said("e1", "claude", fence(first))]);
+  const displayed = card(first);
+  displayed.origin = { eventId: "e1", source: JSON.stringify(first) };
+  hud.show(conversation, displayed);
+  const frame = { type: "SYNC_FOCUS", storyline_id: state.sent[0].storyline_id, source_window: "gate", focus_key: "approve_once" };
+  const selected = () => hud.focused(conversation, "gate", 1);
+  hud.receive(frame);
+  sync();
+  assert.equal(selected(), "approve_once", "the original message stays interactive");
+
+  state.events.push(said("e2", "claude", fence(next)));
+  sync();
+  assert.equal(selected(), null, "the earlier approval must not highlight the new one");
+  assert.equal(hud.point(conversation, "gate", 1, "approve_once", true), false);
+  hud.receive(frame);
+  assert.equal(selected(), null);
+  const blocked = hud.status(conversation, "gate");
+  assert.ok(blocked.replaced);
+  assert.match(blocked.note, /earlier card/i);
+  hud.receive(from("gate", "approve_once", 1));
+  await settle();
+  assert.deepEqual(state.lines, []);
+  assert.deepEqual(hud.status(conversation, "gate"), blocked);
+  assert.equal(state.sent.length, 1, "the replacement is not sent automatically");
+
+  state.events.push(said("e3", "claude", fence({ ...next, version: 2 })));
+  sync();
+  assert.deepEqual(hud.status(conversation, "gate"), { on: true, version: 2, note: "" });
+  hud.receive(from("gate", "reject", 2));
+  await settle();
+  assert.deepEqual(state.lines, ['WIDGET-ACTION: {"action":"reject","payload":{},"version":2,"widget_id":"gate"}']);
+});
+
+test("a changed source or message at the same version requires closing the earlier HUD card", () => {
+  const poll = envelope("store", "poll", 1, POLL);
+  for (const [id, replacement] of [
+    ["e1", { ...poll, title: "A different poll" }],
+    ["e2", poll],
+  ]) {
+    const { state, hud, sync } = bench([said("e1", "claude", fence(poll))]);
+    const displayed = card(poll);
+    displayed.origin = { eventId: "e1", source: JSON.stringify(poll) };
+    hud.show(conversation, displayed);
+    state.events = [said(id, "claude", fence(replacement))];
+    sync();
+    sync();
+    assert.ok(hud.status(conversation, "store").replaced);
+    assert.equal(hud.show(conversation, card(replacement)).ok, false);
+    assert.equal(state.sent.length, 1);
+    hud.receive({ type: "WINDOW_CLOSED", storyline_id: state.sent[0].storyline_id, window_id: "store" });
+    assert.equal(hud.show(conversation, card(replacement)).ok, true);
+    assert.deepEqual(hud.status(conversation, "store"), { on: true, version: 1, note: "" });
+  }
+});

@@ -27,7 +27,7 @@
 
 import { cardAnswer, cardStoryline, cardWindow, sceneFromCard } from "./card-scene.mjs";
 import { snapshotScene } from "./diagram-hud.mjs";
-import { parseWidget } from "./genui.mjs";
+import { currentWidget, parseWidget } from "./genui.mjs";
 import { isSceneFocus, readUserAction, toWire, wireStoryline } from "./scene.mjs";
 
 /** An answer names the version it was given in, so the last few versions sent are kept to read it against. */
@@ -36,6 +36,7 @@ const KEPT_VERSIONS = 8;
 const KEPT_NOTES = 200;
 /** The refusals that are about the card itself. A pointer sent too fast is not. */
 const REFUSALS = ["invalid_message", "too_many_storylines", "not_owner"];
+const REPLACED = "Aurelia has an earlier card with the same version. Close its window on the HUD before showing this card.";
 const UNSENT = "An answer given on the HUD was not sent";
 
 // Scene v1 names these targets by ID, never by a field value or the text of a change.
@@ -117,6 +118,7 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
      */
     show(conversation, card) {
       const wire = wireOf(conversation, card.id);
+      if (shown.get(wire)?.replaced) return { ok: false, reason: REPLACED };
       const sent = hand(conversation, card);
       if (sent.ok) {
         const entry = { conversation, storyline: cardStoryline(card.id), id: card.id, version: card.version, cards: new Map([[card.version, card]]), behind: 0, note: "" };
@@ -136,6 +138,7 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
       if (!made.ok) return made;
       const wire = wireOf(conversation, card.id);
       const previous = shown.get(wire);
+      if (previous?.replaced) return { ok: false, reason: REPLACED };
       if (previous && previous.version > card.version) return { ok: false, reason: "A newer version is already on the HUD." };
       if (!send(toWire(made.scene, conversation))) return { ok: false, reason: "Aurelia is not running." };
       if (previous) forgetFocus(previous);
@@ -156,7 +159,19 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
       for (const [wire, entry] of shown) {
         if (entry.snapshot || entry.conversation !== conversation) continue;
         const newest = index.latest.get(entry.id)?.version ?? 0;
-        if (newest <= entry.version || newest === entry.behind) continue;
+        // Focus frames carry no message ID. If another card reused this version, even
+        // matching keys may now mean different choices. Keep the old window separate.
+        if (newest === entry.version) {
+          const displayed = entry.cards.get(newest);
+          const replaced = !!displayed.origin?.eventId && !currentWidget(index, displayed);
+          if (replaced !== !!entry.replaced) {
+            forgetFocus(entry);
+            entry.replaced = replaced;
+            changed = true;
+          }
+          continue;
+        }
+        if (newest < entry.version || newest === entry.behind) continue;
         const source = index.sources.get(`${entry.id}@${newest}`);
         const parsed = source === undefined ? { ok: false, error: "its source is not in the newest messages." } : parseWidget(source);
         // An action is for the exact message shown, even when a later card reuses its ID and version.
@@ -166,7 +181,7 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
         if (sent.ok) {
           entry.cards.set(newest, parsed.widget);
           if (entry.cards.size > KEPT_VERSIONS) entry.cards.delete(entry.cards.keys().next().value);
-          Object.assign(entry, { version: newest, behind: 0, note: "" });
+          Object.assign(entry, { version: newest, behind: 0, replaced: false, note: "" });
         } else {
           // Tried once. The next version is tried when it comes.
           Object.assign(entry, { behind: newest, note: `The HUD still shows version ${entry.version}. Version ${newest} was not sent: ${sent.reason}` });
@@ -191,7 +206,7 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
       const wire = wireOf(conversation, id);
       const entry = shown.get(wire);
       if (!entry || entry.conversation !== conversation || entry.id !== id || entry.version !== version
-        || entry.behind || typeof active !== "boolean" || !hasTarget(entry, key)) return false;
+        || entry.behind || entry.replaced || typeof active !== "boolean" || !hasTarget(entry, key)) return false;
       const current = outgoing?.entry === entry && outgoing.key === key;
       if (active === current) return false;
       if (!send({ type: "SYNC_FOCUS", storyline_id: wire, source_window: id, focus_key: key, active })) return false;
@@ -209,7 +224,7 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
       // A card that has gone still owns its storyline's last messages (the resolve after a close).
       if (!entry) return gone.has(wire);
       if (frame.type === "SYNC_FOCUS") {
-        if (!entry.behind && isSceneFocus(frame) && frame.source_window === entry.id && hasTarget(entry, frame.focus_key)) {
+        if (!entry.behind && !entry.replaced && isSceneFocus(frame) && frame.source_window === entry.id && hasTarget(entry, frame.focus_key)) {
           if (frame.active !== false) highlight({ entry, key: frame.focus_key });
           else if (incoming?.entry === entry && incoming.key === frame.focus_key) highlight(null);
         }
@@ -231,7 +246,7 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
           const kept = Math.max(...entry.cards.keys());
           Object.assign(entry, { behind: entry.version, version: kept, note: `The HUD still shows version ${kept}. Aurelia refused the newer one: ${why}` });
         }
-      } else if (frame.type === "USER_ACTION" && !entry.snapshot) {
+      } else if (frame.type === "USER_ACTION" && !entry.snapshot && !entry.replaced) {
         answer(entry, frame);
       }
       onChange();
@@ -242,6 +257,7 @@ export function createCardHud({ send, dispatch, captionsOnly = () => false, onCh
     status(conversation, cardId) {
       const wire = wireOf(conversation, cardId);
       const entry = shown.get(wire);
+      if (entry?.replaced) return { on: true, version: entry.version, replaced: true, note: REPLACED };
       if (entry?.snapshot) return { on: true, version: entry.version, snapshot: true, note: "" };
       return entry ? { on: true, version: entry.version, note: entry.note } : { on: false, version: 0, note: gone.get(wire) ?? "" };
     },
