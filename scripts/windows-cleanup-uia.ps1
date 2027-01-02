@@ -14,7 +14,15 @@ if ($Step -eq 'close') {
     exit 0
 }
 
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CleanupFocus {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+}
+'@
 $descendants = [Windows.Automation.TreeScope]::Descendants
 $button = [Windows.Automation.ControlType]::Button
 $checkbox = [Windows.Automation.ControlType]::CheckBox
@@ -65,7 +73,22 @@ function Press([string]$Pattern, $Scope = $null) {
         $matchesFound = @(Find-Controls $button $Scope | Where-Object { $_.Current.Name -match $Pattern -and $_.Current.IsEnabled })
         if ($matchesFound.Count -eq 1) { return $matchesFound[0] }
     } "one enabled button matching $Pattern"
-    $control.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $invoke = $null
+    if ($control.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+        $invoke.Invoke()
+        return
+    }
+    # WebView2 can expose the Control Room dialog opener without InvokePattern.
+    # Never send a keystroke to a different target, or for the approval itself.
+    if ($Scope -or $Step -eq 'approve') { throw "Cannot invoke the scoped control $Pattern." }
+    [void][CleanupFocus]::SetForegroundWindow($window)
+    $control.SetFocus()
+    [void](Wait-Until {
+        $focused = [Windows.Automation.AutomationElement]::FocusedElement
+        $focused -and [Windows.Automation.Automation]::Compare($control, $focused) -and
+            [CleanupFocus]::GetForegroundWindow() -eq $window
+    } "focus on the installed $Pattern control")
+    [Windows.Forms.SendKeys]::SendWait('{ENTER}')
 }
 
 function Find-Choice([string]$Name) {
