@@ -2,10 +2,12 @@ name: Installed Linux linked harness
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, codex/settings-linked-harness-desktops-0626]
     paths:
       - .github/workflows/linux-linked-harness.yml
       - scripts/linux-linked-harness.py
+      - scripts/linked_request_check.py
+      - tests/linked-request-check.py
       - scripts/linked-harness-check.mjs
       - tests/linked-harness-check.test.mjs
   workflow_dispatch:
@@ -29,6 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -38,6 +41,7 @@ jobs:
         run: |
           node --test tests/linked-harness-check.test.mjs
           /usr/bin/python3 -m py_compile scripts/linux-linked-harness.py
+          PYTHONPATH=scripts /usr/bin/python3 tests/linked-request-check.py
       - name: Install the verified Linux release
         shell: bash
         run: |
@@ -59,7 +63,7 @@ jobs:
           echo 'dce826ed94bc19cacb001b9e6ecd7595b02c8a360712e901a8ab6f086e226dfa  /usr/bin/consilium' > "$RUNNER_TEMP/linked-harness.sha256"
           sha256sum --check "$RUNNER_TEMP/linked-harness.sha256"
           dpkg-query -W libwebkit2gtk-4.1-0 libgtk-3-0t64
-      - name: Run two isolated installed profiles in both destination modes
+      - name: Run two isolated installed profiles for mirror denial and both harness destinations
         shell: bash
         run: |
           set -euo pipefail
@@ -78,7 +82,7 @@ jobs:
             "$GITHUB_ACTIONS" "$RUNNER_OS" "$RUNNER_ENVIRONMENT" "$GITHUB_REPOSITORY" "$RUNNER_TEMP" <<'ISOLATED'
           umask 077
           test "$(id -u)" != 0
-          for mode in chat project; do
+          for mode in request chat project; do
             xvfb-run -a -s '-screen 0 1460x1100x24 -dpi 96 -nolisten tcp' dbus-run-session -- bash -euo pipefail -s -- "$1" "$2" "$mode" <<'TRIAL'
           gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
             --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>'
