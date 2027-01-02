@@ -3760,6 +3760,12 @@ don't repeat changes that are already made.",
             }
             let mut c = cursor.lock().unwrap();
             let ((messages, last), mark) = self.sent_elsewhere_since(conv, *c, marks.get(conv));
+            // A local send waiting for Stop is absent from messages but included in last.
+            // Check after reading so a Stop that began during this scan cannot move its
+            // recovery cursor past that send before the sender hands it to the late scan.
+            if council.stopping() {
+                continue;
+            }
             let mut all = true;
             let mut stopped_receipts = None;
             for m in messages {
@@ -9868,6 +9874,61 @@ mod tests {
                 .filter(|event| event.sender == "human" && event.text == "second").count(), 1);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stopping_watcher_leaves_the_new_local_request_for_the_late_scan() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let folder = crate::test_support::temp("stop-local-watch");
+        std::fs::write(folder.0.join("council.json"), r#"{"members":["gpt"]}"#).unwrap();
+        // Step the old turn and its Stop explicitly. Only the recovered turn runs on its own.
+        let run = Arc::new(AtomicBool::new(false));
+        let enabled = run.clone();
+        let app = Arc::new(Engine::open(&folder.0, Arc::new(Quiet), Box::new(move |task| {
+            if enabled.load(Ordering::SeqCst) { tokio::spawn(task); }
+        })).unwrap().with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
+        let conv = app.store.create("Stop before local admission").unwrap().id;
+        let targets = vec!["gpt".into()];
+        let (suggestion, report) = queued_peer_receipt(&app, &conv);
+        let receipt = app.send_with_delivery_context(
+            &conv, &report, vec![], targets.clone(), 1, Some("Mac"), Some("ev:peer/stop-local-watch".into()),
+            DeliveryContext { trigger: Some(suggestion), signal_group: None },
+        ).unwrap();
+        let old = app.running.lock().unwrap()[&conv].clone();
+        assert!(app.stop_by_person(&conv).unwrap());
+        assert!(old.council.stop_record_pending());
+        assert!(!old.token.is_cancelled());
+
+        // Pause a local send just after saving it and marking it as ours, before admit.
+        app.let_go(&conv);
+        let request = app.store.append_human_with_context(
+            &conv, targets.clone(), "second", vec![], None, None, DeliveryContext::default(),
+        ).unwrap();
+        app.mine.lock().unwrap().insert(request.id.clone());
+        let mut watch = WatchState::default();
+        app.watch_once(false, &mut watch);
+        assert_eq!(*old.cursor.lock().unwrap(), receipt.seq, "advanced during receipt persistence");
+        tokio::time::timeout(Duration::from_secs(5), old.council.complete_stop(WATCH_EVERY)).await.unwrap();
+        assert!(old.token.is_cancelled());
+        assert!(app.store.stopped_peer_receipts(&conv).unwrap().contains(&receipt.id));
+        app.watch_once(false, &mut watch);
+        assert_eq!(*old.cursor.lock().unwrap(), receipt.seq, "advanced after cancellation");
+
+        // Admission now finds the lease held by recovery and leaves the request for its scan.
+        assert!(app.stop_and_wait_for(&conv, Duration::ZERO, Some(&old.turn)).await);
+        let stopped = app.journal.pending(&conv).unwrap();
+        assert!(stopped.stopped);
+        app.admit(request.clone(), targets, 1, false).unwrap();
+        assert!(!app.mine.lock().unwrap().contains(&request.id));
+        run.store(true, Ordering::SeqCst);
+        app.resume_stopped_late_scan(stopped, old.lock).unwrap();
+        until_scoped_replies_settled(&app, &conv, &[&request]).await;
+        let events = app.store.load(&conv).unwrap();
+        let replies: Vec<_> = events.iter()
+            .filter(|e| e.sender == "gpt" && e.kind == "message" && e.source_event.is_none())
+            .map(|e| e.trigger.as_deref()).collect();
+        assert_eq!(replies, [Some(request.id.as_str())]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

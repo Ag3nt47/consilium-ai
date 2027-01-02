@@ -776,6 +776,11 @@ impl Council {
         self.shared.stop_record_pending.load(Ordering::Acquire)
     }
 
+    pub(crate) fn stopping(&self) -> bool {
+        // Stop clears the pending flag only after cancelling the token.
+        self.stop_record_pending() || self.shared.cancel.is_cancelled()
+    }
+
     /// Persist receipt cancellations before the worker token can report a completed Stop.
     fn record_and_cancel_stop(&self) -> Result<(), String> {
         let s = &self.shared;
