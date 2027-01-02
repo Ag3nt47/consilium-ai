@@ -46,9 +46,30 @@ test("a typed limit is read as it was meant or not at all", () => {
 test("every vote is put into words with its unit", () => {
   assert.equal(voteValue({ voter: "right_answers", value: 0.875 }), "88%");
   assert.equal(voteValue({ voter: "plan_left", value: 41 }), "41% left");
-  assert.equal(voteValue({ voter: "cost", value: 5900.4 }), "5,900 tokens");
-  assert.equal(voteValue({ voter: "cost", value: 0.0123 }), "0.0123");
+  assert.equal(voteValue({ voter: "cost", value: 5900.4, cost_unit: "tokens" }), "5,900 tokens");
+  assert.equal(voteValue({ voter: "cost", value: 0.0123, cost_unit: "money" }), "0.0123 at saved prices");
   assert.equal(voteValue({ voter: "speed", value: 2300 }), "2.3 s");
+});
+
+test("the ballot records the cost unit even for a small token count or a large price", () => {
+  const cost = (value, cost_unit) => voteValue({ voter: "cost", value, cost_unit });
+  assert.equal(cost(12.5, "money"), "12.50 at saved prices");
+  assert.equal(cost(7, "tokens"), "7 tokens");
+  assert.equal(cost(7, "money"), "7.00 at saved prices");
+  assert.equal(cost(0, "tokens"), "0 tokens");
+  assert.equal(cost(0, "money"), "0.00 at saved prices");
+  assert.equal(cost(0.0000001, "money"), "<0.000001 at saved prices");
+});
+
+test("a saved routing decision without a known cost unit never guesses from the value", () => {
+  for (const value of [0, 0.00004, 9, 10, 5900.4]) {
+    const vote = { voter: "cost", value };
+    assert.equal(voteValue(vote), value + " (unit not recorded)");
+    assert.equal(voteValue({ ...vote, cost_unit: "unknown" }), value + " (unit not recorded)");
+  }
+  for (const value of [null, NaN, -1, Infinity]) {
+    assert.equal(voteValue({ voter: "cost", value, cost_unit: "tokens" }), "Not reported");
+  }
 });
 
 const snake = (name) => name.replace(/(?<!^)([A-Z])/g, "_$1").toLowerCase();

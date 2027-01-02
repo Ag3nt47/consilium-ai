@@ -20,6 +20,7 @@
 // is one `WIDGET-ACTION:` line to the AI that drew the widget (`actionLine`). An AI updates a
 // widget by posting the same `widget_id` again with a higher `version`.
 
+import { matchesReplyOrigin } from "./reply-origin.mjs";
 import { extraWidgetTypes } from "./cards/index.mjs";
 import { animeSheets, celChecks } from "./cel-check.mjs";
 export { animeSheets };
@@ -1234,10 +1235,7 @@ export function indexWidgets(events) {
       const key = `${action.widget_id}@${action.version}`;
       if (action.recipient) {
         const owner = latest.get(action.widget_id);
-        if (!owner || owner.version !== action.version || owner.sender !== action.recipient.agent) continue;
-        // The same message has a different local ID on each linked computer.
-        const source = owner.sourceEvent?.split("/")[1] ?? owner.eventId;
-        if (source !== action.recipient.event) continue;
+        if (!owner || owner.version !== action.version || !matchesReplyOrigin(owner, action.recipient, event)) continue;
       }
       sent.set(key, [...(sent.get(key) ?? []), { ...action, at: event.ts }]);
       continue;

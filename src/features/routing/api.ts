@@ -1,13 +1,15 @@
 import { command } from "../backend";
 
 export type Voter = "right_answers" | "your_ratings" | "cost" | "speed" | "plan_left";
-export interface Vote { voter: Voter; weight: number; value: number; points: number }
+export interface Vote { voter: Voter; weight: number; value: number; cost_unit?: "tokens" | "money"; points: number }
 export interface Candidate { agent: string; score: number; votes: Vote[]; below_floor: boolean }
 export interface Election { kind: string; weight: "light" | "normal" | "heavy"; candidates: Candidate[]; abstained: Voter[]; chosen: string[]; decided: boolean; why: string }
 export interface Decision { ts: number; conversation: string; what: string; agents: string[]; why: string; ballot?: Election | null }
 
 // Invented for the browser demo.
-const vote = (voter: Voter, weight: number, value: number, points: number): Vote => ({ voter, weight, value, points });
+const vote = (voter: Voter, weight: number, value: number, points: number): Vote => ({
+  voter, weight, value, points, ...(voter === "cost" ? { cost_unit: "tokens" as const } : {}),
+});
 const election = (kind: string, weight: Election["weight"], decided = true): Election => ({
   kind, weight, decided, chosen: decided ? ["claude"] : ["claude", "gpt"], abstained: decided ? ["your_ratings"] : ["right_answers", "your_ratings", "cost", "speed"],
   why: decided ? `A ${weight} request about ${kind} work: 71 of 100 points for the first, 29 for the best one left out.` : "Not every AI has 3 judged answers for this kind of work yet, so nobody was left out.",

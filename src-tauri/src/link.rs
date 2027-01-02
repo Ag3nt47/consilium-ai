@@ -6222,11 +6222,41 @@ mod tests {
 
     #[tokio::test]
     async fn a_blocked_outgoing_write_does_not_block_incoming_messages() {
-        use tokio::io::AsyncReadExt;
-        // Every byte crosses a one-byte pipe, so on a busy machine each step can take seconds.
-        // The limits only stop a hang: what the test checks is the order things happen in. Two
-        // seconds was too little for a loaded macOS runner and failed a release run.
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{DuplexStream, ReadBuf};
+        // Observe a genuine pending partial write without requiring a separate wake for every
+        // byte. On loaded runners, a one-byte pipe can let the unchanged session idle watchdog
+        // close the connection while this ordering test is still driving the transport.
         const PATIENCE: Duration = Duration::from_secs(30);
+        struct ObservedWrite {
+            stream: DuplexStream,
+            blocked: Arc<Notify>,
+            partial: bool,
+        }
+        impl AsyncRead for ObservedWrite {
+            fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for ObservedWrite {
+            fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+                let this = self.get_mut();
+                let result = Pin::new(&mut this.stream).poll_write(cx, buf);
+                match &result {
+                    Poll::Ready(Ok(n)) => this.partial = *n > 0 && *n < buf.len(),
+                    Poll::Pending if this.partial => this.blocked.notify_one(),
+                    _ => {}
+                }
+                result
+            }
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+            }
+        }
 
         let dir = std::env::temp_dir().join(format!("link-duplex-{}", uuid::Uuid::new_v4()));
         let (local, received) = node(&dir, "local");
@@ -6242,8 +6272,11 @@ mod tests {
         ).unwrap();
         let line = seal(&remote_id, &key, &inbound).unwrap() + "\n";
 
-        let (stream, mut remote_stream) = tokio::io::duplex(1);
-        let stream: LinkStream = Box::new(stream);
+        let (stream, mut remote_stream) = tokio::io::duplex(64);
+        let blocked = Arc::new(Notify::new());
+        let stream: LinkStream = Box::new(ObservedWrite {
+            stream, blocked: blocked.clone(), partial: false,
+        });
         let (read, write) = tokio::io::split(stream);
         let evidence = memory_evidence("020000000001", "020000000002");
         let token = CancellationToken::new();
@@ -6255,10 +6288,8 @@ mod tests {
                 evidence, None, session_token, None,
             ).await
         });
-        // Prove that a write has started, then leave that direction blocked.
-        let mut first_byte = [0];
-        tokio::time::timeout(PATIENCE, remote_stream.read_exact(&mut first_byte))
-            .await.unwrap().unwrap();
+        // Do not consume any outbound bytes until we observe a partial write actually pending.
+        tokio::time::timeout(PATIENCE, blocked.notified()).await.unwrap();
         tokio::time::timeout(PATIENCE, remote_stream.write_all(line.as_bytes()))
             .await.unwrap().unwrap();
         let delivered = tokio::time::timeout(PATIENCE, async {
@@ -6267,8 +6298,7 @@ mod tests {
             }
         }).await.is_ok();
         let resumed = delivered && tokio::time::timeout(PATIENCE, async {
-            let stream = AsyncReadExt::chain(std::io::Cursor::new(first_byte), remote_stream);
-            let mut reader = BufReader::new(stream);
+            let mut reader = BufReader::new(remote_stream);
             let mut got_outbound = false;
             let mut got_ack = false;
             while !got_outbound || !got_ack {

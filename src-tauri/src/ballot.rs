@@ -69,6 +69,14 @@ impl Voter {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostUnit {
+    #[default]
+    Tokens,
+    Money,
+}
+
 /// What is known about one AI for one kind of work.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Known {
@@ -78,6 +86,7 @@ pub(crate) struct Known {
     pub rated: u32,
     /// For one task on average: tokens, or money when every candidate has a price.
     pub cost: Option<f64>,
+    pub cost_unit: CostUnit,
     pub ms: Option<f64>,
     pub plan_left: Option<u8>,
 }
@@ -102,6 +111,9 @@ pub struct Vote {
     pub weight: u32,
     /// What the voter knows about this AI.
     pub value: f64,
+    /// Preserve what this comparison used even if prices change after the decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_unit: Option<CostUnit>,
     /// Points out of the number of the other candidates.
     pub points: f64,
 }
@@ -159,7 +171,8 @@ pub(crate) fn elect(kind: Kind, weight: Weight, known: &[(String, Known)]) -> El
             let value = mine.value(voter).expect("a voter that votes knows everyone");
             let points = known.iter().filter(|(other, _)| other != agent)
                 .map(|(_, other)| points(voter, value, other.value(voter).expect("and this one"))).sum();
-            Vote { voter, weight: voter.weight(weight), value, points }
+            let cost_unit = (voter == Voter::Cost).then_some(mine.cost_unit);
+            Vote { voter, weight: voter.weight(weight), value, cost_unit, points }
         }).collect();
         let won: f64 = votes.iter().map(|vote| vote.points * f64::from(vote.weight)).sum();
         Candidate {
@@ -216,6 +229,7 @@ pub(crate) fn known(engine: &Engine, kind: Kind, agents: &[String]) -> Vec<(Stri
         (agent.clone(), Known {
             right: judged.iter().filter(|outcome| outcome.verdict == Verdict::Right).count() as u32, judged: judged.len() as u32,
             good: tally.good, rated: tally.of, cost,
+            cost_unit: if priced { CostUnit::Money } else { CostUnit::Tokens },
             ms: average(same.iter().map(|outcome| outcome.ms as f64).collect()),
             plan_left: crate::usage::capacity(&usage, agent, now),
         })
@@ -281,6 +295,40 @@ mod tests {
 
     fn two(a: Known, b: Known) -> Vec<(String, Known)> {
         vec![("claude".into(), a), ("gpt".into(), b)]
+    }
+
+    #[test]
+    fn cost_votes_record_money_only_when_every_candidate_has_a_price() {
+        for (both, unit, expected) in [(false, "tokens", 110.0), (true, "money", 12.5)] {
+            let bench = crate::test_support::temp_engine("");
+            let engine = &bench.engine;
+            let ids = ["claude".to_string(), "gpt".to_string()];
+            for agent in &ids {
+                for number in 0..3 {
+                    crate::evals::keep(&engine.data, &outcome(agent, Skill::Reason, number, Verdict::Right));
+                }
+            }
+            // The fixture reads 100 tokens and writes 10. At these prices the task costs 12.50.
+            let price = crate::limits::Price { read: 100_000.0, written: 250_000.0 };
+            let mut limits = crate::limits::Limits::default();
+            limits.prices.insert("claude".into(), price);
+            if both {
+                limits.prices.insert("gpt".into(), price);
+            }
+            std::fs::write(engine.data.join("limits.json"), serde_json::to_vec(&limits).unwrap()).unwrap();
+            crate::features::set(&engine.data, crate::limits::SWITCH, true).unwrap();
+
+            let result = elect(Kind::Reason, Weight::Normal, &super::known(engine, Kind::Reason, &ids));
+            assert_eq!(result.candidates.len(), 2);
+            for candidate in &result.candidates {
+                let votes = serde_json::to_value(&candidate.votes).unwrap();
+                let votes = votes.as_array().unwrap();
+                let cost = votes.iter().find(|vote| vote["voter"] == "cost").unwrap();
+                assert_eq!(cost["cost_unit"].as_str(), Some(unit));
+                assert_eq!(cost["value"].as_f64(), Some(expected));
+                assert!(votes.iter().filter(|vote| vote["voter"] != "cost").all(|vote| vote.get("cost_unit").is_none()));
+            }
+        }
     }
 
     #[test]

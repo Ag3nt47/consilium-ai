@@ -32,6 +32,11 @@ Results of the suite are kept for an AI, not for its model: after you choose ano
 run the suite again. **Try a message**
 shows the votes for any text without sending it.
 
+Each cost vote keeps the unit used when the decision was made. With spending limits on
+and a saved price for every candidate, the value is the average cost per task in your
+currency. Otherwise it is the average number of tokens. Older decisions that saved only
+a number show “unit not recorded” even if you have since added prices.
+
 ## Compare a recorded choice
 
 When routing is on, **Decisions** also records the AI chosen for a completion check. If the

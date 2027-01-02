@@ -104,3 +104,22 @@ test("one reply per deck survives reopening and ignores quotes or command output
     assert.deepEqual((await route(api(answered(body)), picked)).to, ["gpt"]);
   }
 });
+
+test("reopening a linked deck only counts receipts for its own computer", async () => {
+  const picked = choice([remote]);
+  const { line } = await route(api([remote]), picked, []);
+  const saved = { ...other, sender: "human", text: line };
+  const replay = receipt => route(api([remote, receipt]), picked, []);
+  const another = { ...saved, text: line.replace("node-b", "node-c").replace("@gpt-office-mac", "@gpt-laptop") };
+  assert.equal((await replay(another)).line, line, "the same AI and event ID on another peer are distinct");
+  await assert.rejects(replay(saved), /already answered/);
+
+  // A reply made at the deck's home has a local handle, even after sync.
+  const home = { ...first, id: "remote1" };
+  const local = await route(api([home]), choice([home]));
+  const imported = { ...saved, via: "Office Mac", source_event: "ev:node-b/click", text: local.line };
+  await assert.rejects(replay(imported), /already answered/);
+  assert.equal((await replay({ ...imported, source_event: "ev:node-c/click" })).line, line);
+  assert.equal((await replay({ ...saved, text: local.line })).line, line);
+  await assert.rejects(route(api([home, saved]), choice([home])), /already answered/);
+});

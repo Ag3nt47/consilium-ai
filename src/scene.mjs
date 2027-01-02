@@ -26,6 +26,7 @@
 import SCHEMA from "./aurelia-scene-schema.mjs";
 import { closedFences } from "./genui.mjs";
 import { orderConversationEvents } from "./conversation-events.mjs";
+import { matchesReplyOrigin } from "./reply-origin.mjs";
 import { replyRecipient } from "./widget-reply.mjs";
 
 export const SCENE_PROTOCOL = "aurelia.scene/1";
@@ -386,8 +387,7 @@ export function indexScenes(events) {
         const deck = stories.get(choice.storyline_id)?.windows.get(choice.window);
         if (deck?.origin && deck.rows.some(row => row.key === choice.action_id)) {
           const { recipient } = JSON.parse(text.slice(SCENE_ACTION_PREFIX.length));
-          const source = deck.origin.sourceEvent?.split("/")[1] ?? deck.origin.eventId;
-          if (!recipient || (recipient.agent === deck.origin.sender && recipient.event === source)) deck.answered = true;
+          if (recipient === undefined || matchesReplyOrigin(deck.origin, recipient, event)) deck.answered = true;
         }
       }
     }
