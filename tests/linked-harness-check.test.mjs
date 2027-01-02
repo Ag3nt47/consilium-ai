@@ -1,10 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkTrial } from "../scripts/linked-harness-check.mjs";
+
+function launchScope(chat, pilot, workspace = null, access = "chat") {
+  const fields = ["local-harness-v1", chat, pilot, workspace, access];
+  return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+}
 
 function trial(t) {
   const dir = mkdtempSync(join(tmpdir(), "harness-private-"));
@@ -103,7 +108,7 @@ test("the reply check needs one locally triggered message from the selected pilo
   const strict = [...after, "--require-reply"];
   assert.equal(checkTrial(after).ok, true);
   assert.equal(checkTrial(strict).ok, false);
-  const first = { ...request, id: randomUUID() };
+  const first = { ...request, id: randomUUID(), harness_scope: launchScope(run, request.to[0]) };
   const note = { sender: "consilium", kind: "system", text: "Working", seen: [first.id], id: randomUUID() };
   const reply = { sender: first.to[0], text: "OK", trigger: first.id, seen: [first.id] };
   write(run, {}, first, note, reply);
@@ -124,6 +129,39 @@ test("the reply check needs one locally triggered message from the selected pilo
   assert.equal(checkTrial(strict).ok, false);
   write(run, {}, first, { ...note, seen: [note.id] }, reply);
   assert.equal(checkTrial(strict).ok, false);
+});
+
+test("reply evidence requires this local launch, destination and Chat access", (t) => {
+  const { after, run, request, write } = trial(t);
+  const first = { ...request, id: randomUUID() };
+  const pilot = first.to[0];
+  const reply = { sender: pilot, text: "OK", trigger: first.id };
+  for (const [mode, workspace] of [["chat", null], ["project", "C:\\private\\café\\東京"]]) {
+    const args = [...after.slice(0, -1), mode];
+    const strict = [...args, "--require-reply"];
+    const scope = launchScope(run, pilot, workspace);
+    write(run, { workspace }, { ...first, harness_scope: scope }, reply);
+    assert.equal(checkTrial(strict).ok, true);
+
+    // An ordinary local harness has the same message shape without a launch record.
+    write(run, { workspace }, first, reply);
+    assert.equal(checkTrial(args).ok, true);
+    assert.equal(checkTrial(strict).ok, false);
+    for (const wrong of [
+      null, [scope], "private-invalid",
+      launchScope(randomUUID(), pilot, workspace),
+      launchScope(run, "other-pilot", workspace),
+      launchScope(run, pilot, "private-other-folder"),
+      launchScope(run, pilot, workspace, "read"),
+    ]) {
+      write(run, { workspace }, { ...first, harness_scope: wrong }, reply);
+      const result = checkTrial(strict);
+      assert.equal(result.ok, false);
+      assert.match(result.message, /local launch/);
+      assert.doesNotMatch(result.message, /private|[a-f0-9]{20}/);
+      assert.ok(!result.message.includes(run));
+    }
+  }
 });
 
 test("the trial rejects draft leaks outside the message body and ambiguous event identities", (t) => {

@@ -74,7 +74,13 @@ function sourceCode({ meta, human, events, saved }, linked) {
   return RUN + createHash("sha256").update("consilium/771/" + (linked ? origin : human.id)).digest("hex").slice(0, 20);
 }
 
-function checkReply(events, human) {
+function checkReply(events, human, workspace) {
+  // An ordinary harness run can also have the same request and reply.
+  // Match engine.rs::harness_scope for this chat-only linked launch.
+  const launch = JSON.stringify(["local-harness-v1", human.conversation, human.to[0], workspace ?? null, "chat"]);
+  requireTrial(human.harness_scope === createHash("sha256").update(launch).digest("hex"),
+    "Expected a saved local launch matching this chat, pilot, folder and Chat access.");
+
   // A valid request alone does not show that its chosen pilot answered.
   // Restrict this stronger check to the simple, one-response trial.
   const earlier = new Set();
@@ -117,7 +123,7 @@ function verify(args) {
     && !saved.includes(SOURCE) && events.every((e) => e === human || !e.harness),
   "Expected one fresh local harness request, one pilot and no source marker, references or attachments.");
   if (requireReply) {
-    checkReply(events, human);
+    checkReply(events, human, meta.workspace);
     return "Linked journals and pilot reply match. Recheck the owner journal and complete the manual observations.";
   }
   return "Linked journals match. Recheck the owner journal and complete the manual observations.";
