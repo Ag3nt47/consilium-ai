@@ -51,6 +51,19 @@ test("clipboard acceptance binds the visible draft and every pixel to one unsent
   for (const changes of [{ pixels_checked: 1270 }, { width: 40 }, { draft_shown: false }]) {
     await assert.rejects(check(changes), /differs/);
   }
+  for (const phase of ["control", "candidate"]) {
+    const late = phase === "control" ? 1 : 0;
+    const receipt = { ...evidence, phase, draft_shown: late === 0, delay_ms: 2001,
+      cancellation_before_reply: true, late_draft: false, late_files: late };
+    const verify = (overrides = {}) => verifyClipboardChat(data, id, { ...receipt, ...overrides }, phase);
+    assert.equal((await verify()).late_files, late);
+    for (const bad of [{ delay_ms: 1999 }, { delay_ms: 25001 }, { delay_ms: "2001" }, { late_files: 1 - late },
+      { cancellation_before_reply: false }, { late_draft: true }, { draft_shown: late !== 0 },
+      { phase: "other" }, { pixels_checked: 1270 }, { png_sha256: "wrong" }]) await assert.rejects(verify(bad));
+    await assert.rejects(verifyClipboardChat(data, id, receipt));
+    await assert.rejects(verifyClipboardChat(data, id, evidence, phase));
+  }
+  await assert.rejects(verifyClipboardChat(data, id, evidence, "unknown"));
   await writeFile(file, "replaced");
   await assert.rejects(check(), /differs/);
   await writeFile(file, body);

@@ -1,0 +1,146 @@
+name: Installed Windows delayed clipboard check
+
+# Disposable acceptance child of the verified Windows driver. This branch never publishes.
+on:
+  push:
+    branches: [codex/d2-windows-delayed-clipboard-892]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  clipboard:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      github.ref == 'refs/heads/codex/d2-windows-delayed-clipboard-892'
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [control, candidate]
+    runs-on: windows-latest
+    timeout-minutes: 65
+    env:
+      SOURCE: f079207e9883a550cca5fb29bb74c3d5d2fd0a52
+      PARENT: 8c0c26dcc73dbc199ee519ff398061283bbc83b9
+      VERSION: '0.6.25'
+      CONTROL_DIGEST: d4db8f78decedbc836959bc11966eb0e5e69a03628cebca65e19828fa70a2517
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Require a fresh desktop, the exact source, the public parent and successful candidate CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted Windows required.' }
+          $config = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'consilium/messaging.json'
+          $exe = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          if ((Test-Path -LiteralPath $config) -or (Test-Path -LiteralPath $exe)) { throw 'Existing profile or installation.' }
+          if ((git -C driver rev-parse HEAD) -cne $env:GITHUB_SHA -or
+              (git -C source rev-parse HEAD) -cne $env:SOURCE -or
+              (git -C source rev-parse 'HEAD^') -cne $env:PARENT -or
+              (git -C source rev-parse "refs/tags/v$env:VERSION^{commit}") -cne $env:PARENT) { throw 'Source mismatch.' }
+          $ci = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/53208874809" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $ci.head_sha -cne $env:SOURCE -or
+              $ci.head_repository.full_name -cne $env:GITHUB_REPOSITORY -or $ci.event -cne 'pull_request' -or
+              $ci.path -cne '.github/workflows/ci.yml' -or $ci.status -cne 'completed' -or
+              $ci.conclusion -cne 'success') { throw 'Missing candidate CI receipt.' }
+      - run: node scripts/check-secrets.mjs
+        working-directory: driver
+      - run: node --test tests/windows-candidate-ui-smoke.test.mjs
+        working-directory: driver
+      - name: Compile the delayed renderer and parse the native driver
+        working-directory: driver
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -Path (Resolve-Path -LiteralPath 'scripts/windows-delayed-clipboard.cs').Path -ReferencedAssemblies 'System.dll','System.Windows.Forms.dll','System.Drawing.dll'
+          $null = [scriptblock]::Create((Get-Content -LiteralPath 'scripts/windows-candidate-uia.ps1' -Raw))
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        if: matrix.phase == 'candidate'
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.phase == 'candidate'
+        with:
+          workspaces: source/src-tauri
+          key: ${{ hashFiles('source/.cargo/config.toml') }}
+          save-if: false
+      - if: matrix.phase == 'candidate'
+        run: node scripts/check-secrets.mjs
+        working-directory: source
+      - if: matrix.phase == 'candidate'
+        run: npm ci
+        working-directory: source
+      - if: matrix.phase == 'candidate'
+        run: node scripts/update-match.mjs
+        working-directory: source
+      - if: matrix.phase == 'candidate'
+        run: npm run app:build -- --bundles nsis
+        working-directory: source
+      - name: Verify the installed executable, Cancel during a native read, and check the final chat
+        timeout-minutes: 9
+        env:
+          CONSILIUM_DELAYED_CLIPBOARD: ${{ matrix.phase }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git -C source diff --quiet HEAD --
+          if ($LASTEXITCODE -ne 0 -or (git -C source rev-parse HEAD) -cne $env:SOURCE) { throw 'Candidate changed.' }
+          git -C driver diff --quiet HEAD --
+          if ($LASTEXITCODE -ne 0 -or (git -C driver rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Driver changed.' }
+          $exe = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          if (Test-Path -LiteralPath $exe) { throw 'An installation appeared before the check.' }
+          if ($env:CONSILIUM_DELAYED_CLIPBOARD -ceq 'control') {
+            $commit = $env:PARENT
+            $setup = Join-Path $env:RUNNER_TEMP 'Consilium-Windows-Setup.exe'
+            curl.exe --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 "https://github.com/Ag3nt47/consilium-ai/releases/download/v$env:VERSION/Consilium-Windows-Setup.exe" -o $setup
+            if ($LASTEXITCODE -ne 0) { throw 'Windows control download failed.' }
+            $digest = $env:CONTROL_DIGEST
+          } elseif ($env:CONSILIUM_DELAYED_CLIPBOARD -ceq 'candidate') {
+            $commit = $env:SOURCE
+            $setup = (Resolve-Path -LiteralPath "source/src-tauri/target/release/bundle/nsis/Consilium_$($env:VERSION)_x64-setup.exe").Path
+            $digest = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+            $built = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'source/src-tauri/target/release/consilium.exe').Path)
+          } else { throw 'Invalid verification phase.' }
+          if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $digest) { throw 'Incorrect installer digest.' }
+          $process = Start-Process -FilePath $setup -ArgumentList '/S','/UPDATE' -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $env:VERSION) {
+            throw 'Installation or version check failed.'
+          }
+          $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if ($commit -ceq $env:SOURCE -and $actual -ne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($built))) {
+            # Tauri changes the first package-type marker during NSIS packaging.
+            $offset = [Text.Encoding]::Latin1.GetString($built).IndexOf('__TAURI_BUNDLE_TYPE_VAR_UNK', [StringComparison]::Ordinal)
+            if ($offset -lt 0) { throw 'Missing Tauri bundle marker.' }
+            $nsis = [Text.Encoding]::ASCII.GetBytes('__TAURI_BUNDLE_TYPE_VAR_NSS')
+            [Array]::Copy($nsis, 0, $built, $offset, $nsis.Length)
+            if ($actual -ne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($built))) {
+              throw 'Installed candidate differs from the build beyond the NSIS marker.'
+            }
+          }
+          Write-Output "Installed $env:VERSION from $commit, installer SHA256 $digest, executable SHA256 $actual"
+          $receipt = Join-Path $env:RUNNER_TEMP 'clipboard-receipt.json'
+          node driver/scripts/windows-candidate-ui-smoke.mjs --exe $exe --case clipboard-image --candidate-commit $commit --receipt $receipt
+          if ($LASTEXITCODE -ne 0) { throw 'Native clipboard trial failed.' }
+          if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $digest -or
+              (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $actual) { throw 'Package changed.' }
+          $proof = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+          if ($proof.candidate_commit -cne $commit -or $proof.phase -cne $env:CONSILIUM_DELAYED_CLIPBOARD -or
+              $proof.executable_sha256 -ne $actual -or $proof.status -cne 'passed') { throw 'Receipt identity mismatch.' }
+          Get-Content -LiteralPath $receipt -Raw

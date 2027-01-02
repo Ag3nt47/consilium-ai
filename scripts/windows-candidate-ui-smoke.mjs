@@ -78,7 +78,17 @@ export async function seedClipboardChat(data) {
 }
 
 // Read the final state after normal exit, independent of the UI Automation driver.
-export async function verifyClipboardChat(data, id, evidence) {
+export async function verifyClipboardChat(data, id, evidence, phase) {
+  const delayed = {};
+  if (phase !== undefined) {
+    assert(["control", "candidate"].includes(phase), "Unknown clipboard test phase");
+    assert(Number.isSafeInteger(evidence.delay_ms) && evidence.delay_ms >= 2000 && evidence.delay_ms <= 25000,
+      "Delayed image timing out of bounds");
+    Object.assign(delayed, {
+      phase, cancellation_before_reply: true, delay_ms: evidence.delay_ms, late_draft: false,
+      late_files: phase === "control" ? 1 : 0,
+    });
+  }
   const dir = join(data, "conversations");
   const entries = await readdir(dir);
   assert.deepEqual(entries.filter(file => file.endsWith(".jsonl")), [id + ".jsonl"], "Unexpected chat journals");
@@ -92,7 +102,7 @@ export async function verifyClipboardChat(data, id, evidence) {
   const file = join(folder, files[0]);
   const digest = await sha256(file);
   assert.deepEqual(evidence, {
-    draft_shown: true, png_sha256: digest, width: 41, height: 31, pixels_checked: 1271,
+    ...delayed, draft_shown: phase !== "control", png_sha256: digest, width: 41, height: 31, pixels_checked: 1271,
   }, "The saved PNG or visible draft differs from the UI check");
   return { ...evidence, png_bytes: (await stat(file)).size, chat_messages: 0 };
 }
@@ -666,7 +676,7 @@ async function main() {
     await stop();
     if (clipboard) {
       await readFixtureCouncil(data, []);
-      evidence = await verifyClipboardChat(data, chat, evidence);
+      evidence = await verifyClipboardChat(data, chat, evidence, process.env.CONSILIUM_DELAYED_CLIPBOARD);
     }
     assert.equal(await sha256(exe), executableHash, "Candidate executable changed during acceptance");
     receipt = {

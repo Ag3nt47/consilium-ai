@@ -231,12 +231,50 @@ function Test-ClipboardImage {
                 $bitmap.SetPixel($x, $y, $pixel)
             }
         }
-        [Windows.Forms.Clipboard]::SetImage($bitmap)
-        try {
-            Activate-Button 'Attach clipboard image'
-            [void](Wait-For { Find-Button $remove } 'pending clipboard-1.png in the draft')
-        } finally {
-            [Windows.Forms.Clipboard]::Clear()
+        $mode = $env:CONSILIUM_DELAYED_CLIPBOARD
+        if ($mode) {
+            if ($mode -notin @('control','candidate')) { throw 'Unknown delayed clipboard test.' }
+            Add-Type -Path (Join-Path $PSScriptRoot 'windows-delayed-clipboard.cs') -ReferencedAssemblies 'System.dll','System.Windows.Forms.dll','System.Drawing.dll'
+            $stream = [IO.MemoryStream]::new()
+            try {
+                # The fixed build must reject a picture that differs from the accepted retry.
+                if ($mode -eq 'candidate') { $bitmap.SetPixel(0, 0, [Drawing.Color]::Lime) }
+                $bitmap.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+                $bitmap.SetPixel(0, 0, $red)
+                $owner = [DelayedClipboard]::new($stream.ToArray())
+            } finally { $stream.Dispose() }
+            try {
+                $owner.CheckIdle()
+                Activate-Button 'Attach clipboard image'
+                $owner.WaitForRequest()
+                $cancelButton = Wait-For {
+                    $control = Find-Button 'Cancel clipboard attachment'
+                    if ($control -and $control.Current.IsEnabled) { $control }
+                } 'native pending image cancellation' 8
+                Activate-Element $cancelButton
+                [void](Wait-For {
+                    $attach = Find-Button 'Attach clipboard image'
+                    $attach -and $attach.Current.IsEnabled -and !(Find-Button 'Cancel clipboard attachment')
+                } 'native cancellation before rendering' 6)
+                $owner.ConfirmCancelled()
+                $delay = $owner.DelayMilliseconds
+                if ($delay -lt 2000 -or $delay -gt 25000) { throw 'Unexpected delayed image timing.' }
+                Start-Sleep -Milliseconds 3000
+                if (Find-Button $remove) { throw 'Cancelled image appeared in the draft.' }
+                $late = @(Get-ChildItem -LiteralPath $chats -File -Recurse -Filter '*.png').Count
+                $expected = if ($mode -eq 'candidate') { 0 } else { 1 }
+                if ($late -ne $expected) { throw "Expected $expected delayed files and found $late." }
+                Write-Host "Native $mode cancellation verified before the reply at $delay ms. Late PNGs: $late."
+            } finally { $owner.Dispose() }
+        }
+        if ($mode -ne 'control') {
+            [Windows.Forms.Clipboard]::SetImage($bitmap)
+            try {
+                Activate-Button 'Attach clipboard image'
+                [void](Wait-For { Find-Button $remove } 'pending clipboard-1.png in the draft')
+            } finally {
+                [Windows.Forms.Clipboard]::Clear()
+            }
         }
         $files = @(Get-ChildItem -LiteralPath $chats -File -Recurse -Filter '*-clipboard-1.png')
         if ($files.Count -ne 1) { throw 'Expected a single saved clipboard PNG.' }
@@ -266,7 +304,11 @@ function Test-ClipboardImage {
             } finally {
                 $sha.Dispose()
             }
-            return @{ draft_shown = $true; png_sha256 = $hash; width = $saved.Width; height = $saved.Height; pixels_checked = $count }
+            $proof = @{ draft_shown = ($mode -ne 'control'); png_sha256 = $hash; width = $saved.Width; height = $saved.Height; pixels_checked = $count }
+            if ($mode) {
+                $proof += @{ cancellation_before_reply = $true; delay_ms = $delay; late_files = $late; late_draft = $false; phase = $mode }
+            }
+            return $proof
         } finally {
             if ($saved) { $saved.Dispose() }
             $stream.Dispose()
