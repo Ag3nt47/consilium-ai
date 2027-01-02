@@ -11,8 +11,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { fingerprint, pageFingerprint } from "./backend-fingerprint.mjs";
 
-const [binary, mode, candidate] = process.argv.slice(2);
-assert.ok(!candidate || candidate === "--local-ui", "Use --local-ui only with a trusted fresh production build");
+const [binary, mode, variant, ...extra] = process.argv.slice(2);
+assert.ok(!extra.length && [undefined, "--default", "--local-ui"].includes(variant),
+  "Choose --default or use --local-ui only with a trusted fresh production build");
+const candidate = variant === "--local-ui";
+const floating = variant !== "--default";
 const { DISPLAY, XAUTHORITY } = process.env;
 assert.ok(process.platform === "linux" && isAbsolute(binary || "") && mode === "--isolated-x11" &&
   DISPLAY && XAUTHORITY, "Pass /absolute/path/to/consilium --isolated-x11 on a disposable Xvfb display");
@@ -30,7 +33,7 @@ const dir = name => {
 };
 const data = dir("profile");
 const env = {
-  PATH: "/usr/bin:/bin", LANG: "C.UTF-8", DISPLAY, XAUTHORITY, GDK_BACKEND: "x11",
+  HOME: dir("home"), PATH: "/usr/bin:/bin", LANG: "C.UTF-8", DISPLAY, XAUTHORITY, GDK_BACKEND: "x11",
   XDG_CONFIG_HOME: dir("config"), XDG_CACHE_HOME: dir("cache"), XDG_RUNTIME_DIR: dir("runtime"),
   XDG_DATA_HOME: dir("data"), XDG_STATE_HOME: dir("state"), TMPDIR: dir("temp"),
   CONSILIUM_DATA: data, CONSILIUM_SKILLS_DIR: join(data, "skills"),
@@ -128,7 +131,7 @@ try {
   const db = new DatabaseSync(join(storage, "tauri_localhost_0.localstorage"));
   db.exec("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB NOT NULL ON CONFLICT FAIL)");
   db.prepare("INSERT INTO ItemTable VALUES(?, ?)").run("consilium.prefs", Buffer.from(JSON.stringify({
-    autoUpdate: false, autoApplyUi: false, bingWallpaper: false, effects: false, floatingPrompt: true,
+    autoUpdate: false, autoApplyUi: false, bingWallpaper: false, effects: false, floatingPrompt: floating,
   }), "utf16le"));
   db.close();
   writeFileSync(join(data, "council.json"), JSON.stringify({ members: [], auto_install_updates: false,
@@ -151,8 +154,16 @@ try {
   owned(main);
   assert.match(x("getwindowgeometry", main), /Geometry: 1240x820\b/);
   const chats = join(data, "conversations");
-  const events = () => readdirSync(chats).filter(file => file.endsWith(".jsonl")).flatMap(file =>
-    readFileSync(join(chats, file), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)));
+  const logs = () => readdirSync(chats).filter(file => file.endsWith(".jsonl"));
+  await until("chat journal", () => logs().length > 0, 45_000);
+  const originalLogs = logs();
+  assert.equal(originalLogs.length, 1, "Expected one disposable chat");
+  const events = () => {
+    assert.deepEqual(logs(), originalLogs, "The original chat must stay selected");
+    const rows = readFileSync(join(chats, originalLogs[0]), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+    assert.ok(rows.every(row => row.conversation === originalLogs[0].slice(0, -6)), "Unexpected chat identity");
+    return rows;
+  };
   await until("startup check", () => events().some(e => e.kind === "system" && /startup check/i.test(e.text)), 45_000);
   if (candidate) assert.equal(readFileSync(join(data, "ui/backend.txt"), "utf8"), fingerprint());
   await delay(1200);
@@ -166,10 +177,13 @@ image = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, 38, 25)
 image.fill(0x229955ff)
 clip.set_image(image)`);
   click(1206, 744);
-  const files = () => readdirSync(chats, { recursive: true }).filter(path => path.endsWith("-clipboard-1.png"));
+  const files = () => readdirSync(chats, { recursive: true }).filter(path => path.includes(".files/"));
   await until("synthetic attachment", () => files().length === 1);
   const path = files()[0];
+  assert.equal(path.split("/")[0], originalLogs[0].replace(/\.jsonl$/, ".files"));
+  assert.match(path, /\.files\/[0-9a-f]{8}-clipboard-1\.png$/);
   const bytes = readFileSync(join(chats, path));
+  assert.equal(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
   assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [38, 25]);
   picture.kill();
   console.log("Unsent draft and synthetic PNG ready.");
@@ -182,58 +196,80 @@ clip.set_image(image)`);
     await until("minimized Consilium with focus elsewhere", () =>
       x("getactivewindow") === otherId && run("xprop", "-id", main, "WM_STATE").includes("Iconic"));
   }
-  await minimize();
-  const first = await summon();
-  type("Discard");
-  key("shift+Return");
-  type("this");
-  x("windowactivate", otherId);
-  await until("other application focus", () => x("getactivewindow") === otherId);
-  assert.equal(await summon(), first);
-  await copied(first, text => text === "Discard\nthis", "preserved multiline note");
-  key("Escape");
-  await until("editor dismissal", () => !quick());
-  x("windowactivate", main);
-  await until("main activation", () => x("getactivewindow") === main);
-  await draft(original);
-  console.log("Re-summoning and Escape preserved both drafts as expected.");
-  let expected = original;
-  for (const hold of [true, false]) {
+  if (!floating) {
+    // Move focus away before minimizing. Read back without clicking the composer.
+    x("windowactivate", main);
+    await until("main activation before default shortcut", () => x("getactivewindow") === main);
+    await draft(original);
+    key("Tab");
     await minimize();
-    const editor = await summon();
-    type("Cedar");
+    key("ctrl+alt+space");
+    await until("default summon restored the minimized app", () =>
+      x("getactivewindow") === main && run("xprop", "-id", main, "WM_STATE").includes("Normal"));
+    await copied(main, value => value === original, "shortcut focused the original draft");
+    assert.equal(quick(), null);
+    console.log("Default shortcut restored the window and focused the unchanged draft.");
+  } else {
+    await minimize();
+    const first = await summon();
+    type("Discard");
     key("shift+Return");
-    type("Birch");
-    await copied(editor, text => text === note, "multiline input");
-    if (hold) {
-      x("keydown", "Return");
-      try { await delay(2400); } finally { x("keyup", "Return"); }
-    } else {
-      key("Return");
+    type("this");
+    x("windowactivate", otherId);
+    await until("other application focus", () => x("getactivewindow") === otherId);
+    assert.equal(await summon(), first);
+    await copied(first, text => text === "Discard\nthis", "preserved multiline note");
+    key("Escape");
+    await until("editor dismissal", () => !quick());
+    x("windowactivate", main);
+    await until("main activation", () => x("getactivewindow") === main);
+    await draft(original);
+    console.log("Re-summoning and Escape preserved both drafts as expected.");
+    let expected = original;
+    for (const hold of [true, false]) {
+      await minimize();
+      const editor = await summon();
+      type("Cedar");
+      key("shift+Return");
+      type("Birch");
+      await copied(editor, text => text === note, "multiline input");
+      if (hold) {
+        x("keydown", "Return");
+        try {
+          await delay(2400);
+          owned(editor);
+          assert.equal(quick(), editor, "Held Enter closed the editor before release");
+        } finally { x("keyup", "Return"); }
+      } else {
+        key("Return");
+      }
+      await until("confirmed transfer and restored main window", () => !quick() && x("getactivewindow") === main);
+      expected += "\n\n" + note;
+      assert.ok(events().every(event => event.kind === "system"), "Enter sent a draft into chat");
+      await draft(expected);
+      console.log(hold ? "Held Enter added one note." : "A new identical note added a second copy.");
     }
-    await until("confirmed transfer and restored main window", () => !quick() && x("getactivewindow") === main);
-    expected += "\n\n" + note;
-    assert.ok(events().every(event => event.kind === "system"), "Enter sent a draft into chat");
-    await draft(expected);
-    console.log(hold ? "Held Enter added one note." : "A new identical note added a second copy.");
+    click(525, 615);
+    await delay(350);
+    await copied(main, value => value.includes("clipboard-1.png"), "attachment still displayed");
+    assert.deepEqual(files(), [path]);
+    assert.deepEqual(readFileSync(join(chats, path)), bytes);
+    await summon();
+    x("windowactivate", main);
+    await until("main activation before quit", () => x("getactivewindow") === main);
   }
-  click(525, 615);
-  await delay(350);
-  await copied(main, value => value.includes("clipboard-1.png"), "attachment still displayed");
-  assert.deepEqual(files(), [path]);
-  assert.deepEqual(readFileSync(join(chats, path)), bytes);
-  await summon();
-  x("windowactivate", main);
-  await until("main activation before quit", () => x("getactivewindow") === main);
   owned(main);
   key("alt+F4");
-  await until("app shutdown with editor open", () => !alive(app));
+  await until("app shutdown", () => !alive(app));
   assert.equal(app.exitCode, 0);
   assert.ok(!quick());
   if (candidate) assert.equal(JSON.parse(readFileSync(join(live, "ui.json"), "utf8")).page, pageFingerprint(live));
   assert.ok(events().length && events().every(event => event.kind === "system"), "A note entered chat");
   assert.ok(alive(other));
-  console.log("Attachment preserved. Quit closed the editor. No chat messages sent.");
+  assert.deepEqual(files(), [path]);
+  assert.deepEqual(readFileSync(join(chats, path)), bytes);
+  console.log("The original 38 × 25 PNG survived shutdown. No chat messages sent.");
+  if (floating) console.log("Quit closed the open floating editor.");
 } finally {
   for (const child of children.reverse()) {
     if (!alive(child)) continue;
