@@ -279,11 +279,19 @@ async function main() {
     await verify(binary, pin);
     console.log("Installed executable unchanged after exit.");
   } finally {
+    console.log("Cleanup started.");
     rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+    console.log("Trial files removed.");
     await context.dispose();
+    console.log("Inference context disposed.");
     await model.dispose();
+    console.log("Qwen model disposed.");
     await llama.dispose();
+    console.log("Llama runtime disposed.");
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.once("exit", code => console.log("Node exit event", code));
+  await main();
+}
