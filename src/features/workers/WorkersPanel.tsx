@@ -6,7 +6,7 @@ import { Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Meter, Section,
 import type { PanelProps } from "../registry";
 import { actOnJob, startJob, workersView, type Act, type End, type Job, type Status } from "./api";
 import { latencies, type Latency } from "./latency.mjs";
-import { sameCheckpoint, workerCheckpoint } from "./recovery.mjs";
+import { sameCheckpoint, workerCheckpoint, workerSelection } from "./recovery.mjs";
 
 const STATUS: Record<Status, [Tone, string]> = {
   queued: ["info", "Waiting to start"], running: ["busy", "Working"], paused: ["warn", "Paused"], needs_you: ["warn", "Needs you"], done: ["good", "Done"], stopped: ["off", "Stopped"],
@@ -77,7 +77,7 @@ export function WorkersPanel({ ctx, onClose }: PanelProps) {
   const { on } = useCapability("workers");
   const { data, error, refresh } = useEngine(() => workersView(), "workers/changed");
   const [title, setTitle] = useState("");
-  const [chosen, setChosen] = useState("");
+  const [chosen, setChosen] = useState<string | null>(null);
   const [steps, setSteps] = useState("");
   const [stall, setStall] = useState("10");
   const [starting, setStarting] = useState(false);
@@ -90,9 +90,10 @@ export function WorkersPanel({ ctx, onClose }: PanelProps) {
     return () => window.clearInterval(timer);
   }, [working, refresh]);
   const nameOf = (id: string) => ctx.agents.find((agent) => agent.id === id)?.name ?? id;
-  const worker = data?.workers.find((one) => one.id === chosen) ?? data?.workers.find((one) => one.may_read);
+  const { worker, selected } = workerSelection(data?.workers, chosen);
+  if (selected !== chosen) setChosen(selected);
   const list = steps.split(/\n\s*\n/).map((step) => step.trim()).filter(Boolean);
-  // A refresh can replace the selected worker or change its access without a select event.
+  // A refresh can remove the selected worker or change its access without a select event.
   // Reset both opt-ins before rendering that target, keeping the person's draft intact.
   const target = JSON.stringify([ctx.conversation, ctx.workspace, worker?.id, worker?.may_read, worker?.may_edit, on]);
   const defaults = { target, edit: false, again: false };
@@ -141,15 +142,17 @@ export function WorkersPanel({ ctx, onClose }: PanelProps) {
           <label className="workers-wide">Steps, with an empty line between two of them<textarea rows={5} disabled={starting} value={steps} onChange={(event) => setSteps(event.target.value)} /></label>
           <div className="workers-line">
             <label>Done by <select disabled={starting} value={worker?.id ?? ""} onChange={(event) => setChosen(event.target.value)}>
+              {!worker && <option value="" disabled>Choose an AI</option>}
               {data?.workers.map((one) => <option key={one.id} value={one.id} disabled={!one.may_read}>{one.name}{one.may_read ? "" : " (may not read your project)"}</option>)}
             </select></label>
             <label><input type="checkbox" checked={mayEdit} disabled={starting || !worker?.may_edit} onChange={(event) => setOptions({ ...options, edit: event.target.checked })} /> It may edit files in the project folder</label>
           </div>
           <div className="workers-line">
             <label>Ends a run after <input type="number" min={3} max={14} required disabled={starting} value={stall} onChange={(event) => setStall(event.target.value)} /> minutes without a sign of life</label>
-            <label><input type="checkbox" checked={options.again} disabled={starting} onChange={(event) => setOptions({ ...options, again: event.target.checked })} /> Goes on by itself after Consilium restarts</label>
+            <label><input type="checkbox" checked={options.again} disabled={starting || !worker} onChange={(event) => setOptions({ ...options, again: event.target.checked })} /> Goes on by itself after Consilium restarts</label>
           </div>
-          <p className="kit-note">It works in the project folder of the open conversation, and says there when it is done. {worker?.keeps_sessions ? "Later steps go on with its session, so they start warm." : "This AI cannot keep a session, so each step starts cold and is told what the ones before it brought."}</p>
+          {worker ? <p className="kit-note">It works in the project folder of the open conversation, and says there when it is done. {worker.keeps_sessions ? "Later steps go on with its session, so they start warm." : "This AI cannot keep a session, so each step starts cold and is told what the ones before it brought."}</p> :
+            data && <p className="kit-note" role="status">Choose a Council AI with permission to read this project before starting.</p>}
           {!ctx.conversation && <p className="kit-note">Open a conversation first.</p>}
           <div className="kit-row"><button type="submit" className="btn primary" disabled={!ready || starting}>{list.length < 2 ? "Start the job" : `Start ${list.length} steps`}</button></div>
           {failed && <p className="kit-error" role="alert">{failed}</p>}

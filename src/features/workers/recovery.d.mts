@@ -1,4 +1,4 @@
-import type { Job } from "./api";
+import type { Job, Worker } from "./api";
 
 export function workerCheckpoint(job?: Job): {
   settling: boolean;
@@ -7,3 +7,7 @@ export function workerCheckpoint(job?: Job): {
   mayHaveEdits: boolean;
 } | null;
 export function sameCheckpoint(before: Job, after?: Job): boolean;
+export function workerSelection(workers: Worker[] | undefined, chosen: string | null): {
+  worker: Worker | undefined;
+  selected: string | null;
+};

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { latencies } from "../src/features/workers/latency.mjs";
-import { sameCheckpoint, workerCheckpoint } from "../src/features/workers/recovery.mjs";
+import { sameCheckpoint, workerCheckpoint, workerSelection } from "../src/features/workers/recovery.mjs";
 
 const attempt = (at, end, warm = false) => ({ at, end, warm, first_ms: at, took_ms: at * 2 });
 function job() {
@@ -74,4 +74,29 @@ test("a restarted edit job resumes only its persisted unfinished step", () => {
   assert.equal(sameCheckpoint(snapshot, { ...restored, conversation: "another-chat" }), false);
   restored.steps[1].result = "verified";
   assert.equal(workerCheckpoint(restored).number, null);
+});
+
+test("the first readable worker stays selected when the Council order changes", () => {
+  const first = { id: "first", may_read: true }, second = { id: "second", may_read: true };
+  const loading = workerSelection(undefined, null);
+  assert.equal(loading.selected, null);
+  const initial = workerSelection([{ id: "chat", may_read: false }, first, second], loading.selected);
+  assert.equal(initial.worker, first);
+  assert.equal(initial.selected, first.id);
+  const renamed = { ...first, name: "New label" };
+  assert.equal(workerSelection([second, renamed], initial.selected).worker, renamed);
+  assert.equal(workerSelection([first, second], second.id).worker, second);
+});
+
+test("losing a chosen worker or read access leaves the draft waiting for a new choice", () => {
+  const first = { id: "first", may_read: true }, second = { id: "second", may_read: true };
+  for (const roster of [[], [second], [{ ...first, may_read: false }, second]]) {
+    const missing = workerSelection(roster, first.id);
+    assert.equal(missing.worker, undefined);
+    assert.equal(missing.selected, "");
+    assert.equal(workerSelection([first, second], missing.selected).worker, undefined);
+  }
+  const empty = workerSelection([], null);
+  assert.equal(empty.selected, "");
+  assert.equal(workerSelection([second], empty.selected).worker, undefined);
 });
