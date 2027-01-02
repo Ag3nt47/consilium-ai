@@ -1,3 +1,5 @@
+import { distinctReviewAgents } from "./peer-review-proof.mjs";
+
 // Compare a snapshot of a shared chat in memory. A pasted receipt is untrusted data.
 // It is never written to the journal, passed to an AI or used as approval evidence.
 const VERSION = 3;
@@ -109,7 +111,8 @@ function proofFields(type, event, received, origin) {
   if (!item || !index(item.index) || !["request", "command"].includes(item.kind)
       || (item.kind === "command" && proof.action !== "deny")
       || typeof item.digest !== "string" || !HEX.test(item.digest)
-      || ![item.sender, proof.reviewer, proof.invitation].every(field => typeof field === "string" && field)) throw bad();
+      || !distinctReviewAgents(item.sender, proof.reviewer)
+      || typeof proof.invitation !== "string" || !proof.invitation) throw bad();
   return [proof.action, proof.invitation, proof.reviewer, source(item.event_id),
     item.index, item.kind, item.sender, item.digest];
 }

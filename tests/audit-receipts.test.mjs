@@ -199,3 +199,18 @@ test("wrong peers, wrong direction, unrelated chats and malformed snapshots fail
   await assert.rejects(createAuditReceipt(there([received(event), received(event)])), /repeated/);
   await assert.rejects(createAuditReceipt(there(Array.from({ length: 4097 }, (_, i) => received(message(i, "m"))))), /limit/);
 });
+
+test("a matched audit review requires separate agents on both sides", async () => {
+  const imported = data => ({
+    ...received(review(data)), text: "Peer cloud review outcome: " + JSON.stringify({
+      ...data, quote: "example", item: { ...data.item, event_id: "ev:workstation/event-7" },
+    }),
+  });
+  const valid = await createAuditReceipt(there([imported(proof)]));
+  assert.equal((await compareAuditReceipt(here([review(proof)]), valid)).proofDetails, 1);
+  for (const reviewer of [proof.item.sender, "human", "consilium", " "]) {
+    const invalid = { ...proof, reviewer };
+    await assert.rejects(createAuditReceipt(there([imported(invalid)])), /proof details/);
+    await assert.rejects(compareAuditReceipt(here([review(invalid)]), valid), /proof details/);
+  }
+});
