@@ -63,10 +63,12 @@ $start.WorkingDirectory = $base
 $start.EnvironmentVariables.Clear()
 foreach ($name in @('SystemRoot','windir','ComSpec','PATH','PATHEXT','OS','USERPROFILE','LOCALAPPDATA','APPDATA',
     'TEMP','TMP','ProgramFiles','ProgramFiles(x86)','ProgramW6432','ProgramData','USERNAME','COMPUTERNAME',
-    'HOMEDRIVE','HOMEPATH','SystemDrive','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS')) {
+    'HOMEDRIVE','HOMEPATH','SystemDrive','ALLUSERSPROFILE','PUBLIC','CommonProgramFiles','CommonProgramFiles(x86)','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS')) {
     $value = [Environment]::GetEnvironmentVariable($name)
     if ($value) { $start.EnvironmentVariables[$name] = $value }
 }
+# Give the native updater's inbox Windows PowerShell the standard module path for its CIM launch.
+$start.EnvironmentVariables['PSModulePath'] = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
 $start.EnvironmentVariables['CONSILIUM_DATA'] = $profileDir
 $start.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $base 'webview'
 $start.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = '--force-renderer-accessibility'
@@ -106,6 +108,16 @@ function Get-UpdateButton($App) {
     throw 'No enabled Update Now control for the staged version.'
 }
 
+# Check availability without creating any helper, handoff or receipt.
+$probe = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+$probe.UseShellExecute = $false
+$probe.EnvironmentVariables.Clear()
+foreach ($key in $start.EnvironmentVariables.Keys) { $probe.EnvironmentVariables[$key] = $start.EnvironmentVariables[$key] }
+$probe.Arguments = '-NoProfile -NonInteractive -Command "if (!(Get-CimClass -ClassName Win32_ProcessStartup -ErrorAction Stop)) { exit 1 }"'
+$timer = [Diagnostics.Stopwatch]::StartNew()
+$test = [Diagnostics.Process]::Start($probe)
+if (!$test.WaitForExit(90000) -or $test.ExitCode -ne 0) { throw 'Native Windows CIM startup probe failed.' }
+Write-Host "Cold PowerShell CIM probe $($timer.ElapsedMilliseconds) ms."
 $app = [Diagnostics.Process]::Start($start)
 $replacement = $null
 try {
@@ -116,7 +128,20 @@ try {
     $click = [DateTimeOffset]::UtcNow
     $button.Invoke()
     Write-Host "Invoked Update Now at $($click.ToString('o'))."
-    if (!$app.WaitForExit(60000)) { throw 'Starting app did not exit.' }
+    if (!$app.WaitForExit(60000)) {
+        Write-Host "Stage remains: $(Test-Path -LiteralPath $next). Native log: $(Test-Path -LiteralPath $log)."
+        if (Test-Path -LiteralPath $log) {
+            Get-Content -LiteralPath $log -Tail 4 | ForEach-Object { Write-Host $_.Substring(0,[Math]::Min(200,$_.Length)) }
+        }
+        $root = [Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+        foreach ($item in $root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+            $label = $item.Current.Name
+            if ($label -match 'Update failed|Windows launcher|Updating|update helper|installer through Windows') {
+                Write-Host $label.Substring(0,[Math]::Min(240,$label.Length))
+            }
+        }
+        throw 'Starting app did not exit.'
+    }
     do {
         Start-Sleep -Milliseconds 200
         if (Test-Path -LiteralPath $log) {
