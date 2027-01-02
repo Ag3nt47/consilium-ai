@@ -389,7 +389,20 @@ def submit_queued():
 
 
 def run_harness():
+    # The owner can append a system event roughly ten seconds after startup.
+    # Observe both idle journals before interacting. Keep every event in the
+    # baseline and reject any change once the UI trial starts.
+    initial = check_sources()
+    start = time.monotonic()
+    until("idle desktop startup", lambda: time.monotonic() - start >= 13)
     before = check_sources()
+    for original, current in zip(initial, before):
+        require(current[:len(original)] == original and all(
+            row["kind"] == "system" and row["sender"] == "consilium" and not row.get("requests")
+            and not row.get("harness") and code not in row["text"] and draft not in row["text"]
+            for row in current[len(original):]), "Unexpected activity before the harness trial")
+    print("Idle startup system events on owner and mirror", [len(b) - len(a) for a, b in zip(initial, before)])
+    require(owner_check() == code and visible(source), "Original chat changed before the trial")
     original_switches = switches()
     require(not any(r.get("requests") for chat in before for r in chat), "Unexpected approval in the source")
     field("unsent composer draft", "", draft)
