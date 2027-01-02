@@ -6,11 +6,15 @@ on:
     paths:
       - .github/workflows/installed-sandbox.yml
       - scripts/check-installed-sandbox.sh
+      - docs/local-skills/tools/sandbox-run.*
+      - tests/sandbox-run.test.mjs
   push:
     branches: [main]
     paths:
       - .github/workflows/installed-sandbox.yml
       - scripts/check-installed-sandbox.sh
+      - docs/local-skills/tools/sandbox-run.*
+      - tests/sandbox-run.test.mjs
   workflow_dispatch:
 
 permissions:
@@ -46,3 +50,22 @@ jobs:
       - name: Run the installed sandbox-run script against a local Docker image
         shell: bash
         run: env -i PATH=/usr/bin:/bin /bin/bash scripts/check-installed-sandbox.sh
+      - name: Test the checkout Bash arguments with stand-in engines
+        run: node --test tests/sandbox-run.test.mjs
+      - name: Run the checkout Bash tool separately against a local Docker image
+        shell: bash
+        run: env -i PATH=/usr/bin:/bin /bin/bash scripts/check-installed-sandbox.sh --source
+
+  windows-source:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the checkout Windows PowerShell arguments with stand-in engines
+        run: node --test tests/sandbox-run.test.mjs

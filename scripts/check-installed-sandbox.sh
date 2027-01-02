@@ -2,6 +2,16 @@
 # Run with env -i PATH=/usr/bin:/bin on a disposable Linux host with a local Docker daemon.
 set -euo pipefail
 umask 077
+if [[ $# == 0 ]]; then
+  echo 'Checking the installed script emitted by the published DEB.'
+  source_tool=
+elif [[ $# == 1 && "$1" == --source ]]; then
+  echo 'Checking the source checkout only. This is a separate run from the installed script.'
+  source_tool="$PWD/docs/local-skills/tools/sandbox-run.sh"
+else
+  echo 'Usage: bash scripts/check-installed-sandbox.sh [--source]' >&2
+  exit 2
+fi
 root=$(mktemp -d /tmp/consilium-sandbox.XXXXXXXXXX)
 project="$root/test project"
 export HOME="$root/home" TMPDIR="$root/tmp" LANG=C.UTF-8 USER=fixture
@@ -20,17 +30,23 @@ cleanup() {
   if [[ "$cleanup_failed" != 0 ]]; then exit 1; fi
 }
 trap cleanup EXIT
-trap 'echo "Installed sandbox check failed on line $LINENO" >&2' ERR
+trap 'echo "Sandbox check failed on line $LINENO" >&2' ERR
 
 mkdir "$HOME" "$TMPDIR" "$CONSILIUM_DATA" "$DOCKER_CONFIG" "$project"
 cd "$project"
-printf '%s\n' '{"auto_install_updates":false,"members":[]}' > "$CONSILIUM_DATA/council.json"
-timeout 30 /usr/bin/consilium new "Offline sandbox fixture" >/dev/null
-tool="$CONSILIUM_SKILLS_DIR/tools/sandbox-run.sh"
-[[ -s "$tool" && -f "$tool" && ! -L "$tool" ]]
-# Match the Bash tool embedded at the pinned release. Never run a checkout substitute.
-[[ "$(git hash-object "$tool")" == fad84f5194056a861f03a556ddc3690954297e8b ]]
-sha256sum /usr/bin/consilium "$tool" /bin/busybox | sed 's|  .*/|  |'
+if [[ -n "$source_tool" ]]; then
+  tool=$source_tool
+  [[ -s "$tool" && -f "$tool" && ! -L "$tool" ]]
+  sha256sum "$tool" /bin/busybox | sed 's|  .*/|  |'
+else
+  printf '%s\n' '{"auto_install_updates":false,"members":[]}' > "$CONSILIUM_DATA/council.json"
+  timeout 30 /usr/bin/consilium new "Offline sandbox fixture" >/dev/null
+  tool="$CONSILIUM_SKILLS_DIR/tools/sandbox-run.sh"
+  [[ -s "$tool" && -f "$tool" && ! -L "$tool" ]]
+  # Match the Bash tool embedded at the pinned release. Never run a checkout substitute.
+  [[ "$(git hash-object "$tool")" == fad84f5194056a861f03a556ddc3690954297e8b ]]
+  sha256sum /usr/bin/consilium "$tool" /bin/busybox | sed 's|  .*/|  |'
+fi
 
 # Build a scratch image from one local executable, with a user that owns just our fixture.
 mkdir -p "$root/fs/bin"
@@ -61,13 +77,19 @@ test "$1" = /sys/class/net/lo
 while read -r field value rest; do
   case "$field" in
     CapEff:) effective=$value ;;
+    CapPrm:) permitted=$value ;;
     CapBnd:) bounding=$value ;;
     NoNewPrivs:) restricted=$value ;;
   esac
 done < /proc/self/status
 test "$effective" = 0000000000000000
+test "$permitted" = 0000000000000000
 test "$bounding" = 0000000000000000
 test "$restricted" = 1
+{
+  read -r header
+  if read -r route; then exit 1; fi
+} < /proc/net/route
 read -r nonce < challenge
 printf 'verified %s\n' "$nonce" > receipt
 attempts=30
@@ -99,7 +121,7 @@ wait "$pending"
 pending=
 grep -Fxq 'RESULT: exit 0 (in the sandbox).' "$root/result"
 echo 'Docker confirmed one writable project mount, no network, 512 PIDs and 4 GiB.'
-echo 'The guest returned the challenge with loopback only, zero effective and bounding capabilities and NoNewPrivs=1.'
+echo 'The guest returned the challenge with loopback only, no IPv4 routes, zero effective, permitted and bounding capabilities and NoNewPrivs=1.'
 
 code=0
 timeout 30 bash "$tool" --image "$image" 'exit 23' > "$root/failure" || code=$?
