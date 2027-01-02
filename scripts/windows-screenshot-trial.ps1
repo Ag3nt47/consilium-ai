@@ -28,6 +28,18 @@ function Test-Picture($Picture, [int]$Width, [int]$Height) {
     return $black
 }
 
+# The detached crash guardian can hold profile\watchdog briefly after a clean
+# GUI exit. Retry only the isolated directory removal, never the UI actions.
+function Invoke-TrialRemoval([scriptblock]$Remove, [int]$Attempts = 26) {
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        try { & $Remove; return }
+        catch {
+            if ($attempt -eq $Attempts) { throw }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
 if ($TestOnly) {
     $image = [Drawing.Bitmap]::new(30,24)
     $paint = [Drawing.Graphics]::FromImage($image)
@@ -51,6 +63,20 @@ if ($TestOnly) {
         }
     } finally { $image.Dispose() }
     Write-Output 'Verified reference crop and four deliberate failures.'
+    $probe = @{ tries=0 }
+    Invoke-TrialRemoval {
+        $probe.tries++
+        if ($probe.tries -lt 3) { throw 'Temporary profile lock.' }
+    } 3
+    if ($probe.tries -ne 3) { throw 'Did not retry the temporary profile lock.' }
+    $probe.tries = 0
+    try {
+        Invoke-TrialRemoval { $probe.tries++; throw 'Persistent profile lock.' } 2
+        throw 'Ignored a persistent profile lock.'
+    } catch {
+        if ($_.Exception.Message -ne 'Persistent profile lock.' -or $probe.tries -ne 2) { throw }
+    }
+    Write-Output 'Verified retries for transient and persistent removal failures.'
     return
 }
 
@@ -119,7 +145,7 @@ function Invoke-Control([string]$Name, [string[]]$Keys = @('{ENTER}')) {
         }
     }
     $control.SetFocus()
-    [void](Wait-For 'focus in installed app' {
+    [void](Wait-For "focus on $Name in installed app" {
         [Trial.Window]::GetForegroundWindow() -eq $window -and
             [Windows.Automation.AutomationElement]::FocusedElement.Current.Name -eq $Name
     } 5)
@@ -161,6 +187,7 @@ $display = [Windows.Forms.SystemInformation]::VirtualScreen
 $width,$height = $display.Width,$display.Height
 $backdrop = [Windows.Forms.Form]::new()
 $app = $null
+$receipt = $null
 try {
     $backdrop.FormBorderStyle = 'None'
     $backdrop.StartPosition = 'Manual'
@@ -189,6 +216,7 @@ try {
     if (!(Test-Path -LiteralPath $raw) -or @(Get-ChildItem -LiteralPath $raw -Force).Count -or (Test-Path -LiteralPath $folder)) {
         throw 'Raw capture retained or attachment saved before Add.'
     }
+    Write-Host 'Verified window hide and return, editor dimensions and raw file removal.'
     Invoke-Control 'Cut to'
     Invoke-Control $stage @('{LEFT}','{ENTER}')
     [void](Wait-For 'committed cut' { Find-Control 'Undo' })
@@ -203,6 +231,7 @@ try {
     }
     $remove = 'Remove ' + $file.Name.Substring(9)
     [void](Wait-For 'unsent draft attachment' { Find-Control $remove })
+    Write-Host 'Verified one unsent screenshot attachment in the composer.'
     $png = (Get-TrialHash $file.FullName)
     if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) { throw 'Abnormal exit.' }
 
@@ -226,17 +255,30 @@ try {
     try {
         if ($picture.RawFormat.Guid -ne [Drawing.Imaging.ImageFormat]::Png.Guid) { throw 'Expected a PNG.' }
         $black = Test-Picture $picture $width $height
-        @{
+        $receipt = @{
             version=$env:VERSION; commit=$env:COMMIT; executable_sha256=$installed; png_sha256=$png
             display=@($width,$height); crop=@($picture.Width,$picture.Height); opaque_black=$black
             pixels_checked=$picture.Width * $picture.Height; chat_messages=0; draft_shown=$true
         } | ConvertTo-Json -Compress
     } finally { $picture.Dispose() }
 } finally {
-    $backdrop.Dispose()
-    if ($app -and !$app.HasExited) {
-        [void]$app.CloseMainWindow()
-        [void]$app.WaitForExit(15000)
+    try {
+        $backdrop.Dispose()
+        if ($app -and !$app.HasExited) {
+            [void]$app.CloseMainWindow()
+            [void]$app.WaitForExit(15000)
+        }
+        if (!$app -or $app.HasExited) {
+            Invoke-TrialRemoval {
+                if (Test-Path -LiteralPath $base) {
+                    Remove-Item -LiteralPath $base -Force -Recurse -ErrorAction Stop
+                }
+            }
+        }
+    } catch {
+        # Preserve the first failed assertion if the desktop also failed to close.
+        if ($null -ne $receipt) { throw }
+        Write-Warning 'Trial cleanup also failed. The runner will discard the isolated desktop.'
     }
-    if (!$app -or $app.HasExited) { Remove-Item -LiteralPath $base -Force -Recurse }
 }
+Write-Output $receipt

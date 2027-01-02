@@ -2,7 +2,7 @@ name: Installed Windows screenshot
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, codex/d2-windows-screenshot-trial]
     paths:
       - .github/workflows/windows-screenshot.yml
       - scripts/windows-screenshot-trial.ps1
