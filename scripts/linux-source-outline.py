@@ -191,7 +191,10 @@ def activate(label):
 
 
 def field(label, before, after):
-    node = wait(label, lambda: control(label, editor=True))
+    # WebKitGTK includes the current textarea content in its enclosing label.
+    # Accept only the entire expected label, with or without that exact value.
+    node = wait(label, lambda: control(label, editor=True) or
+                (control(label + " " + before, editor=True) if before else None))
     focus(node)
     require(value(node) == before, "Incorrect initial value for " + label)
     x("key", "ctrl+a")
