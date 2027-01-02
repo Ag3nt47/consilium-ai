@@ -335,9 +335,11 @@ function Assert-Source([string]$Hash) {
 }
 function Assert-Download {
     $copies = @(Get-ChildItem -LiteralPath $downloads -Filter 'edited-widget*' -Force)
-    if ($copies.Count -ne 1 -or $copies[0].FullName -cne $download -or $copies[0].Length -ne 106 -or
-        (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $editedHash) {
-        throw 'Expected one byte-exact, separate text file.'
+    if ($copies.Count -ne 1) { throw "Expected one download, found $($copies.Count)." }
+    if ($copies[0].FullName -cne $download) { throw 'Downloaded file name changed.' }
+    if ($copies[0].Length -ne 106) { throw "Unexpected download size $($copies[0].Length)." }
+    if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $editedHash) {
+        throw 'Downloaded content differs from the edited fixture.'
     }
 }
 
@@ -373,8 +375,22 @@ try {
     Assert-Copy 'Copy edited file' $edited
     Assert-Source $originalHash
     Open-Control 'Download edited copy'
-    [void](Wait-For 'the downloaded UTF-8 file' {
-        (Test-Path -LiteralPath $download -PathType Leaf) -and (Get-Item -LiteralPath $download).Length -eq 106
+    # WebView2 may expose the destination before completing the transfer.
+    # Require a released file that stays byte-exact beyond the panel's 1 s
+    # blob URL lifetime before exercising stale export and closing the app.
+    $settled = [Diagnostics.Stopwatch]::new()
+    [void](Wait-For 'a stable, exclusively readable UTF-8 download' {
+        try {
+            $stream = [IO.File]::Open($download, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+            try { $length = $stream.Length } finally { $stream.Dispose() }
+        } catch [IO.IOException] {
+            $settled.Reset()
+            return $false
+        }
+        if ($length -ne 106) { $settled.Reset(); return $false }
+        Assert-Download
+        $settled.Start()
+        $settled.ElapsedMilliseconds -ge 2000
     })
     Assert-Download
     Assert-Source $originalHash
@@ -394,6 +410,8 @@ try {
     if ([OutlineWindow]::GetClipboardSequenceNumber() -ne $before -or [OutlineWindow]::CountClipboardFormats() -ne 0) {
         throw 'Stale export changed the clipboard.'
     }
+    Assert-Download
+    Write-Output 'Stale copy refused with no clipboard change or extra download before exit.'
     if (!$app.CloseMainWindow() -or !$app.WaitForExit(20000) -or $app.ExitCode -ne 0) { throw 'Unexpected shutdown.' }
     Assert-Source $laterHash
     Assert-Download
