@@ -130,6 +130,18 @@ def observe(root, title):
         try:
             check(QThread.currentThread() == app.thread() and app.platformName() == "windows", "Native Windows Qt required")
             check(time.monotonic() < deadline, "HUD deadline")
+            if (root / "abort").exists():
+                app.quit()
+                return
+            if not (root / "owner.json").exists():
+                # On Windows the venv python.exe may start the base interpreter as a child.
+                # Compare the bus PID with the actual Qt interpreter, and tie both to Popen.
+                identity = json.loads((root / "hud" / "scene-bus.json").read_text(encoding="utf-8"))
+                check(identity["pid"] == os.getpid(), "SceneBus is not owned by the Qt interpreter")
+                staged = root / "owner.tmp"
+                staged.write_text(json.dumps([os.getpid(), os.getppid()]), encoding="ascii")
+                staged.rename(root / "owner.json")
+                print("Verified discovery PID inside the native Qt process.")
             if state["clicked"]:
                 if (root / "finish").exists():
                     state["done"] = True
@@ -282,10 +294,13 @@ def trial(root):
 
     try:
         hud = subprocess.Popen([sys.executable, "-I", "-u", __file__, "--hud", title], cwd=root, env=env)
-        wait("HUD discovery", lambda: (data / "scene-bus.json").is_file(), 35)
+        wait("HUD discovery", lambda: (root / "owner.json").is_file(), 35)
+        pid, parent = json.loads((root / "owner.json").read_text(encoding="ascii"))
+        check(hud.pid in (pid, parent), "HUD process is unrelated to the started interpreter")
+        print("Interpreter via venv launcher:", hud.pid != pid)
         discovery = json.loads((data / "scene-bus.json").read_text(encoding="utf-8"))
         check(discovery["url"] == "ws://127.0.0.1:8765" and discovery["protocol"] == "aurelia.scene/1"
-              and discovery["pid"] == hud.pid,
+              and discovery["pid"] == pid,
               "Unexpected bus endpoint")
         subprocess.run([str(exe), "ask", "Show the Willow choices", "--new", "--folder", str(project)],
                        cwd=root, env=env, check=True, timeout=35, stdout=subprocess.DEVNULL)
@@ -316,6 +331,12 @@ def trial(root):
     finally:
         server.shutdown()
         server.server_close()
+        if hud and hud.poll() is None:
+            (root / "abort").touch()
+            try:
+                hud.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                pass
         for process in (app, hud):
             if process and process.poll() is None:
                 process.terminate()
