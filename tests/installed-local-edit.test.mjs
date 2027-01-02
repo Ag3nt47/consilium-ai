@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { verifyPending } from "../scripts/check-installed-local-edit.mjs";
-import { verifyApproved } from "../scripts/local-edit-approval.mjs";
+import { verifyApproved, verifyExecution } from "../scripts/local-edit-approval.mjs";
 
 function proof(win) {
   const tool = win ? "C:\\fixture\\tools\\edit-file.ps1" : "/fixture/tools/edit-file.sh";
@@ -75,6 +75,16 @@ function approved() {
     receipt: { path: hash("widget.ts"), before: hash(original), after: hash(edited) },
   };
 }
+
+test("a native result proves execution but leaves the model response outstanding", () => {
+  const data = approved();
+  data.rows.pop();
+  delete data.reply;
+  verifyExecution(data);
+  assert.throws(() => verifyApproved(data), assert.AssertionError);
+  data.rows[3].to = [];
+  assert.throws(() => verifyExecution(data), assert.AssertionError);
+});
 
 test("the desktop ties the reviewed command, persisted result, exact bytes and Qwen receipt answer together", () => {
   verifyApproved(approved());
