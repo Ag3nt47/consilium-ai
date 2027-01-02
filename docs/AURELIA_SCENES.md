@@ -356,9 +356,34 @@ Six kinds of card (chart, table, vote, form, diff and approval) reached the real
 drawn without a display, updated in place and accepted clicks. A browser at the Windows
 app origin also exercised the button, update and answer against that HUD.
 
+### Windows storyline trial
+
+On January 2, 2027, two hosted Windows runs verified the release tags and SHA-256
+digests for Consilium 0.6.26 and Aurelia 0.7.4. The installed Aurelia storyline
+process hosted its own bus. Consilium's installed CLI received a scene through a
+loopback provider, and the desktop app sent it to Aurelia.
+
+The [scripted control](https://github.com/Ag3nt47/consilium-ai/actions/runs/53288532379/job/165027402633)
+offered **Summarize** and **Expand**. In the [local model run](https://github.com/Ag3nt47/consilium-ai/actions/runs/53294683018/job/165046697103),
+Qwen2.5-Coder 0.5B Instruct Q4_K_M generated the entire fenced scene on CPU.
+The [model driver](https://github.com/Ag3nt47/consilium-ai/blob/b07ab25f20f2aa8b9fcd15cf232c4437281e0a16/scripts/windows-aurelia-model.mjs)
+passed the synthetic user request with a short test instruction. A grammar fixed
+the structure and identifiers, limited the button verbs and bounded the text.
+Qwen supplied the question and labels. The driver had no scripted fallback.
+
+The [Qwen trial](https://github.com/Ag3nt47/consilium-ai/blob/b07ab25f20f2aa8b9fcd15cf232c4437281e0a16/scripts/windows-aurelia-hud.py)
+checked the response digest, matched the complete scene to the saved message
+and compared the question and both labels with the rendered deck.
+
+In each run the driver clicked both options on a visible 278 × 125 Qt action deck.
+Only the first reached the original chat, event and author as a `SCENE-ACTION`.
+The provider acknowledged it once with a scripted reply. Both runs logged a
+Windows recovery launcher timeout. Both apps exited normally, the project stayed
+empty and the final journal check found no duplicate.
+
 ## Not yet verified
 
-- An installed app with the full HUD on a physical desktop, including how cards look.
-- The installed Windows or macOS client against the bus. The Node test sets both supported origins explicitly; the actual installed webview header on macOS remains to be observed.
-- An AI writing a scene from the guidance in a live conversation.
-- Replies to cards authored on a linked computer in the installed app.
+- Scene generation using Consilium's ordinary guidance alone.
+- Disconnecting and reconnecting the installed Windows HUD with the newer socket checks.
+- Cards on a physical desktop and replies to cards or scenes from a linked author.
+- The installed macOS webview's connection to the bus and its actual origin header.

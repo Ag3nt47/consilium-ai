@@ -536,7 +536,7 @@ Changing from one connection to another when a cable is pulled has only been tes
 - **Tidy.** Split the 958 kB main bundle further and the 3.5 MB outline worker into lazy chunks, and cache the runbook index.
 
 <!-- upgrade-progress:start -->
-The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **51 of 123 items verified**. The 72 remaining include 55 partly verified, 16 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
+The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **52 of 123 items verified**. The 71 remaining include 54 partly verified, 16 in progress, 0 next and 1 deferred. Excluded items do not count toward the total.
 
 | Plan | Verified | Remaining | Excluded |
 |---|---:|---:|---:|
@@ -546,14 +546,14 @@ The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **51 of 123 items verifi
 | 4. Consilium app improvements | 33% (3/9) | 6 | 0 |
 | 5. Off-line AI development | 33% (2/6) | 4 | 0 |
 | 6. Fourth consilium update (1) | 40% (2/5) | 3 | 0 |
-| 7. Aurelia | 30% (3/10) | 7 | 0 |
+| 7. Aurelia | 40% (4/10) | 6 | 0 |
 <!-- upgrade-progress:end -->
 
 ### Aurelia
 
 Aurelia is the appointment heads-up display that Consilium is being taught to serve. Its Windows prototype has a reticle, semantic hover, an OCR fallback and an appointment workflow. Consilium's side is a provider that returns only approved Calendar, Map and Contact cards. The provider from [#585](https://github.com/Ag3nt47/consilium-ai/pull/585) is packaged. [Installed 0.6.24 checks](https://github.com/Ag3nt47/consilium-ai/actions/runs/53213086161) verified the published installer and executable version on Linux, Windows and both Mac architectures, then exercised synthetic appointments over local pipes. Live Council hand-off and installed HUD provider selection and outage remain open. The ledger's Document 7 has each part's status.
 
-While Aurelia is running on the same computer, an AI can also write a `scene`: a few linked windows that Aurelia opens beside what you are looking at and tells you in order. Aurelia draws it; Consilium checks the scene, hands it over and shows a chip in the chat ([how it works](docs/AURELIA_SCENES.md)). An [installed Linux 0.6.22 trial](docs/INSTALLED_WORKFLOW_TRIAL.md) connected to Aurelia's real SceneBus and delivered a scripted scene to a simulated HUD. Actual installed Windows HUD rendering, speech and a live AI-written scene remain open.
+An AI can write a [scene](docs/AURELIA_SCENES.md) while Aurelia is running on the same computer. Consilium checks it, sends it to Aurelia and shows a chip in chat. Aurelia draws the linked windows and tells the story in order. An [installed Linux 0.6.22 trial](docs/INSTALLED_WORKFLOW_TRIAL.md) connected to Aurelia's real SceneBus and delivered a scripted scene to a simulated HUD. In a [hosted Windows trial](docs/AURELIA_SCENES.md#windows-storyline-trial), local Qwen generated a scene with constrained decoding. Consilium 0.6.26 sent it to Aurelia 0.7.4. Clicking both options on the visible HUD returned only the first choice to the original chat and author. Speech and recovery after a HUD disconnect still need testing.
 
 ### Split inference over Ethernet
 
