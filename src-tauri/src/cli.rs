@@ -46,7 +46,7 @@ Options:
   -c, --conversation C   which conversation: a number from `consilium list`, an id, or words
                          from its title (default: the most recent one)
       --new              start a new conversation
-      --to NAMES         who is asked: gpt, claude, gemini, comma-separated, or all (default: all)
+      --to NAMES         who is asked: built-in or custom @mention IDs, comma-separated, or all (default: all)
       --discuss N        let them discuss, up to N answers each (default: one answer each)
       --folder PATH      the conversation's project folder (\".\" for this one)
   -a, --attach FILE      attach a file to the message (ask, say; repeat for more): documents,
@@ -57,7 +57,7 @@ Options:
 @name in a message also asks that AI. The app and the terminal share conversations, council,
 memory and settings, and can be used at the same time.";
 
-const CHAT_HELP: &str = "  /to NAMES       who is asked: gpt, claude, gemini, comma-separated, or all
+const CHAT_HELP: &str = "  /to NAMES       who is asked: built-in or custom @mention IDs, comma-separated, or all
   /discuss N      let them discuss, up to N answers each; /ask for one answer each
   /stop           stop the AIs (Ctrl-C does too)
   /say TEXT       add a message without asking any AI
@@ -146,6 +146,14 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         i += 1;
     }
     Ok(o)
+}
+
+/// CLI argument resolution must see the same catalogue that the engine will use. Load only
+/// the read-only custom catalogue before parsing: a misspelled target must still fail before
+/// opening the engine, touching a conversation, or contacting a provider.
+fn parse_for_profile(args: &[String], data: &std::path::Path) -> Result<Opts, String> {
+    crate::customai::init(data.join("custom-ais.json"));
+    parse(args)
 }
 
 /// Agent ids from a list like "gpt, Claude" or "all" (all = every council member: an empty list
@@ -553,14 +561,14 @@ pub fn main(args: Vec<String>) -> i32 {
             Err(error) => fail(&error),
         };
     }
-    let opts = match parse(&args[1..]) {
+    let Some(data) = crate::data_dir() else { return fail("couldn't find this computer's app data folder") };
+    let opts = match parse_for_profile(&args[1..], &data) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("consilium: {e}");
             return 2;
         }
     };
-    let Some(data) = crate::data_dir() else { return fail("couldn't find this computer's app data folder") };
     let paint = Paint::new();
     let term = Arc::new(Term { paint, conversation: Mutex::new(String::new()), thinking: Mutex::new(vec![]) });
     let code = rt.block_on(async {
@@ -1255,6 +1263,45 @@ mod tests {
         assert!(parse(&args("--bogus")).is_err());
         assert!(parse(&args("-c")).is_err(), "an option without its value");
         assert_eq!(parse(&args("-- --not-an-option")).unwrap().words, ["--not-an-option"]);
+    }
+
+    // The custom catalogue is a process-wide OnceLock. Run this in a fresh test process,
+    // as the normal terminal executable starts, without affecting parallel engine tests.
+    #[tokio::test]
+    async fn cli_resolves_saved_custom_ids_before_engine_open() {
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "cli::tests::isolated_cli_target_catalogue", "--ignored", "--nocapture"])
+            .env("CONSILIUM_CLI_TARGET_FIXTURE", "isolated")
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(60), child.output()).await.unwrap().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("cli targets verified"));
+    }
+
+    #[test]
+    #[ignore = "run in a fresh process by cli_resolves_saved_custom_ids_before_engine_open"]
+    fn isolated_cli_target_catalogue() {
+        if std::env::var("CONSILIUM_CLI_TARGET_FIXTURE").as_deref() != Ok("isolated") { return; }
+        let home = crate::test_support::temp("cli-target-catalogue");
+        let path = home.0.join("custom-ais.json");
+        let saved = serde_json::json!([
+            {"id":"localfixture","name":"Local Fixture","base_url":"http://127.0.0.1:9/v1","model":"fixture","local":true},
+            {"id":"invalidfixture","name":"Invalid Fixture","base_url":"http://example.invalid/v1","local":true}
+        ]);
+        let bytes = serde_json::to_vec_pretty(&saved).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        assert!(parse(&args("--to localfixture")).is_err(), "cold lookup reproduces the original failure");
+        let selected = parse_for_profile(&args("hello --to @LocalFixture,gpt,LOCALFIXTURE"), &home.0).unwrap();
+        assert_eq!(selected.to, Some(vec!["localfixture".to_string(), "gpt".to_string()]));
+        assert_eq!(selected.words, ["hello"]);
+        assert_eq!(agent_ids("LOCALFIXTURE").unwrap(), vec!["localfixture".to_string()]);
+        assert!(parse_for_profile(&args("--to invalidfixture"), &home.0).is_err());
+        assert!(parse_for_profile(&args("--to localfixture,missingfixture"), &home.0).is_err());
+        assert_eq!(parse_for_profile(&args("--to all"), &home.0).unwrap().to, Some(vec![]));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&home.0).unwrap().count(), 1, "parsing must not initialize an engine or write a key");
+        println!("cli targets verified");
     }
 
     fn meta(id: &str, title: &str) -> ConversationMeta {
