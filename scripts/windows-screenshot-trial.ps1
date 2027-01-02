@@ -122,17 +122,57 @@ function Wait-For([string]$What, [scriptblock]$Read, [int]$Seconds = 30) {
     throw "Timed out waiting for $What."
 }
 
+# Query the stage by the displayed dimensions. A provider's long accessible
+# name can include more instructions. Keep its actual name for the focus check.
+function Find-Editor {
+    $root = [Windows.Automation.AutomationElement]::FromHandle($window)
+    $items = $root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+    foreach ($item in $items) {
+        $name = $item.Current.Name
+        if ($name -match '^Picture of the screen, ([0-9]+) by ([0-9]+)\.') {
+            if ([int]$Matches[1] -ne $width -or [int]$Matches[2] -ne $height) {
+                throw "The editor received $($Matches[1]) by $($Matches[2]), expected $width by $height."
+            }
+            if ($item.Current.IsEnabled) { return $item }
+        }
+    }
+}
+
 function Find-Control([string]$Name) {
+    if ($Name -like 'Picture of the screen,*') { return (Find-Editor) }
     $root = [Windows.Automation.AutomationElement]::FromHandle($window)
     $match = [Windows.Automation.PropertyCondition]::new(
         [Windows.Automation.AutomationElement]::NameProperty, $Name, [Windows.Automation.PropertyConditionFlags]::IgnoreCase)
-    if ($Name -notlike 'Picture of the screen,*') {
-        $button = [Windows.Automation.PropertyCondition]::new(
-            [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
-        $match = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@($match,$button))
-    }
+    $button = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+    $match = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@($match,$button))
     $item = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $match)
     if ($item -and $item.Current.IsEnabled) { return $item }
+}
+
+# Only report known labels and error categories. Never dump the UI tree or an image.
+function Write-EditorState {
+    $root = [Windows.Automation.AutomationElement]::FromHandle($window)
+    $items = $root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+    Write-Host "Window returned on a $width by $height desktop with $($items.Count) accessible elements."
+    foreach ($item in $items) {
+        $name = $item.Current.Name
+        if ($name -in @('Picture of the screen','Take the picture','Take another','Cut to','Cover','Mark','Undo',
+            'Add to the message','No picture yet.','Screenshot','Put Consilium away first')) {
+            Write-Host "$name enabled=$($item.Current.IsEnabled)"
+        }
+        if ($name -match '^Picture of the screen, ([0-9]+) by ([0-9]+)') {
+            Write-Host "Editor dimensions $($Matches[1]) by $($Matches[2]), enabled=$($item.Current.IsEnabled)"
+        }
+        if ($name -match 'could not take a picture|nowhere to go|image cannot be decoded|encodingerror') {
+            Write-Host 'The capture dialog reports a capture or decoding failure.'
+            foreach ($tag in @('Windows','PowerShell','Add-Type','DllImport','user32','SetProcessDPIAware',
+                'CopyFromScreen','Bitmap','System.Drawing','denied','parameter','parser','exception','invalid',
+                'Cannot find','not recognized','image cannot be decoded','EncodingError')) {
+                if ($name -match [regex]::Escape($tag)) { Write-Host "Diagnostic keyword $tag" }
+            }
+        }
+    }
 }
 
 function Invoke-Control([string]$Name, [string[]]$Keys = @('{ENTER}')) {
@@ -211,8 +251,14 @@ try {
     Invoke-Control 'Take the picture'
     [void](Wait-For 'native hide' { ![Trial.Window]::IsWindowVisible($window) } 5)
     [void](Wait-For 'native return' { [Trial.Window]::IsWindowVisible($window) })
-    $stage = "Picture of the screen, $width by $height. Arrow keys place a part, with Shift they size it, Enter applies it."
-    [void](Wait-For 'full desktop in the editor' { Find-Control $stage })
+    try {
+        [void](Wait-For 'editor toolbar' { Find-Control 'Cut to' })
+        $editor = Wait-For 'full desktop in the editor' { Find-Editor }
+        $stage = $editor.Current.Name
+    } catch {
+        try { Write-EditorState } catch { Write-Warning 'Could not read editor controls.' }
+        throw
+    }
     if (!(Test-Path -LiteralPath $raw) -or @(Get-ChildItem -LiteralPath $raw -Force).Count -or (Test-Path -LiteralPath $folder)) {
         throw 'Raw capture retained or attachment saved before Add.'
     }
