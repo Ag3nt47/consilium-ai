@@ -1,4 +1,4 @@
-name: Installed Linux preflight
+name: Installed Linux preflight and workers
 
 on:
   pull_request:
@@ -6,6 +6,9 @@ on:
       - .github/workflows/linux-preflight.yml
       - scripts/linux_preflight.py
       - tests/linux-preflight.py
+      - scripts/linux_worker.py
+      - scripts/worker_pilot.py
+      - tests/linux-worker.py
   workflow_dispatch:
 
 permissions:
@@ -18,6 +21,10 @@ jobs:
       ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [preflight, worker]
     timeout-minutes: 12
     env:
       # Published Linux package from release job 165026005623.
@@ -30,7 +37,9 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Check the receipt verifier
-        run: PYTHONPATH=scripts /usr/bin/python3 tests/linux-preflight.py
+        run: |
+          PYTHONPATH=scripts /usr/bin/python3 tests/linux-preflight.py
+          PYTHONPATH=scripts /usr/bin/python3 tests/linux-worker.py
       - name: Verify and install the published desktop
         shell: bash
         run: |
@@ -40,13 +49,15 @@ jobs:
           git fetch --depth=1 --no-tags https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$VERSION"
           [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$COMMIT" ]]
           git diff --exit-code "$COMMIT" HEAD -- src-tauri/src/{preflight,background,turn_hooks,file_check,work_check}.rs
+          git diff --exit-code "$COMMIT" HEAD -- src-tauri/src/{workers,worker_program,agents,provider_session}.rs src/features/workers/latency.mjs
           deb=Consilium-Linux-amd64.deb
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
             "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/$deb" -o "$deb"
           echo "$DIGEST  $deb" | sha256sum --check
           dpkg-deb --extract "$deb" "$RUNNER_TEMP/preflight-package"
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y "./$deb" dbus-x11 xauth xdotool xfwm4 x11-utils xvfb iproute2
+          sudo apt-get install --no-install-recommends -y "./$deb" dbus-x11 xauth xdotool xfwm4 x11-utils xvfb iproute2 \
+            gir1.2-atspi-2.0 python3-gi at-spi2-core gsettings-desktop-schemas
           [[ "$(dpkg-query -W -f='${Status} ${Version}' consilium)" == "install ok installed $VERSION" ]]
           cmp "$RUNNER_TEMP/preflight-package/usr/bin/consilium" /usr/bin/consilium
           sha256sum /usr/bin/consilium
@@ -54,6 +65,8 @@ jobs:
           echo "Verified Consilium $VERSION from $COMMIT. DEB SHA256 $DIGEST"
       - name: Verify the installed scheduler in isolated Git projects
         shell: bash
+        env:
+          TRIAL_KIND: ${{ matrix.trial }}
         run: |
           set -euo pipefail
           umask 077
@@ -66,12 +79,16 @@ jobs:
             exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups /usr/bin/env -i \
               PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$3/home" XDG_RUNTIME_DIR="$3/runtime" TMPDIR="$3/tmp" \
               GITHUB_ACTIONS="$4" RUNNER_OS="$5" RUNNER_ENVIRONMENT="$6" GITHUB_REPOSITORY="$7" RUNNER_TEMP="$8" \
-              GSETTINGS_BACKEND=memory GTK_USE_PORTAL=0 /bin/bash -euo pipefail -s -- "$3"
+              GSETTINGS_BACKEND=memory GTK_USE_PORTAL=0 /bin/bash -euo pipefail -s -- "$3" "$9"
           ' -- "$(id -u)" "$(id -g)" "$fixture" "$GITHUB_ACTIONS" "$RUNNER_OS" "$RUNNER_ENVIRONMENT" \
-            "$GITHUB_REPOSITORY" "$RUNNER_TEMP" <<'ISOLATED'
+            "$GITHUB_REPOSITORY" "$RUNNER_TEMP" "$TRIAL_KIND" <<'ISOLATED'
           umask 077
           test "$(id -u)" != 0
-          xvfb-run -a -s '-screen 0 1460x1100x24 -dpi 96 -nolisten tcp' dbus-run-session -- bash -euo pipefail -s -- "$1" <<'TRIAL'
+          xvfb-run -a -s '-screen 0 1460x1100x24 -dpi 96 -nolisten tcp' dbus-run-session -- bash -euo pipefail -s -- "$1" "$2" <<'TRIAL'
+          if [[ "$2" == worker ]]; then
+            gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+              --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>'
+          fi
           xfwm4 --compositor=off &
           wm=$!
           trap 'kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true' EXIT
@@ -80,7 +97,11 @@ jobs:
             if xprop -root _NET_SUPPORTING_WM_CHECK | grep -Eq 'window id # 0x[1-9a-f]'; then break; fi
             sleep 0.25
           done
-          /usr/bin/python3 -u scripts/linux_preflight.py "$1"
+          case "$2" in
+            preflight) /usr/bin/python3 -u scripts/linux_preflight.py "$1" ;;
+            worker) /usr/bin/python3 -u scripts/linux_worker.py "$1" ;;
+            *) exit 2 ;;
+          esac
           TRIAL
           ISOLATED
           cmp "$RUNNER_TEMP/preflight-package/usr/bin/consilium" /usr/bin/consilium
