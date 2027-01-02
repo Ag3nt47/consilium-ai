@@ -78,11 +78,18 @@ def verify(chat, log, state, calls, first=None):
                 and not record["ended"] and record["after"] < question["seq"], "Round advanced without desktop")
         return record["id"], list(log)
     round_id, prior = first
-    require(log[:len(prior)] == prior and record["id"] == round_id and record["after"] == len(prior),
-            "Round identity, boundary or earlier replies changed on restart")
+    require(log[:len(prior)] == prior and record["id"] == round_id,
+            "Round identity or earlier replies changed on restart")
     require(len(steps) == len(notes) == 1 and steps[0]["to"] == list(MEMBERS)
-            and steps[0]["seq"] == len(prior) + 1 < answers[2]["seq"] < answers[3]["seq"] < notes[0]["seq"]
+            and steps[0]["seq"] < answers[2]["seq"] < answers[3]["seq"] < notes[0]["seq"]
             and notes[0]["sender"] == steps[0]["sender"] == "consilium", "Missing or duplicated vote step")
+    # council_rounds::step saves the last sequence before hand_back appends
+    # the vote request. Only passive local notes may follow the CLI snapshot
+    # before that boundary. In particular, no vote receipt can precede the request.
+    boundary = steps[0]["seq"] - 1
+    require(record["after"] == boundary >= len(prior) and all(
+        e["kind"] == "system" and not e.get("to") and not e.get("usage") and not e.get("trigger")
+        for e in log[len(prior):boundary]), "Invalid vote boundary or unexpected activity before voting")
     votes = [vote(event["text"]) for event in answers[2:]]
     expected = [dict(number=i, by=who, text="", points=votes.count(i)) for i, who in enumerate(MEMBERS, 1)]
     winner = next((item["by"] for item in expected if item["points"] > len(MEMBERS) // 2), None)

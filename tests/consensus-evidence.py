@@ -81,6 +81,28 @@ for a in range(3):
             rejects(ev.verify, chat, broken, final, posted, first)
         rejects(ev.verify, chat, log, final, posted + posted[-1:], first)
         rejects(ev.verify, chat, log[:-1], final, posted, first)
+
+        # The installed desktop recorded one status before the vote request
+        # and one between replies. The CLI snapshot still ends at sequence 5.
+        resumed = deepcopy(log)
+        for seq in (6, 11):
+            resumed.insert(seq - 1, dict(id=f"status-{seq}", conversation=chat, sender="consilium",
+                                         kind="system", text="Local status", to=[]))
+        for seq, event in enumerate(resumed, 1):
+            event["seq"] = seq
+        restarted = dict(final, over=[dict(done, after=6)])
+        assert ev.verify(chat, resumed, restarted, posted, first) == ([a, b], summary)
+        for boundary in (5, 7):
+            rejects(ev.verify, chat, resumed, dict(final, over=[dict(done, after=boundary)]), posted, first)
+        for change in [dict(to=members), dict(text=ev.STEP), dict(usage={"total_tokens": 1}),
+                       dict(trigger="1"), dict(sender="wren"), dict(via="peer")]:
+            broken = deepcopy(resumed)
+            broken[5].update(change)
+            rejects(ev.verify, chat, broken, restarted, posted, first)
+        broken = deepcopy(resumed)
+        broken[5], broken[7] = broken[7], broken[5]
+        broken[5]["seq"], broken[7]["seq"] = 6, 8
+        rejects(ev.verify, chat, broken, restarted, posted, first)
 for bad in ["VOTE: 3\nWHY: bad.", "VOTE: 1", "VOTE: 1, 2\nWHY: Bad.", "VOTE: 1\nWHY: Yes.\nVOTE: 2"]:
     rejects(ev.vote, bad)
 print("Verified all nine vote pairs, including abstentions, and rejected altered prompts, journals and tallies.")
