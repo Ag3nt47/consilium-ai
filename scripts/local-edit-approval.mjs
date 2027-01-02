@@ -136,7 +136,7 @@ export async function reviewAndApprove({ binary, root, env, earlier, original, e
     console.log("Desktop reviewed the bound edit. Source untouched, automatic approval off, no starts.");
     state.readyForReceipt = true;
     await interact("run");
-    const limit = Date.now() + 165000;
+    const limit = Date.now() + 23000;
     while (!state.receipt || !journal().some(row => row.kind === "message" && row.text === state.receipt)) {
       check(alive() && !state.failures && Date.now() < limit, "Missing Qwen response to the approved command.");
       await delay(250);
@@ -155,6 +155,16 @@ export async function reviewAndApprove({ binary, root, env, earlier, original, e
       receipts: existsSync(receipts) ? readdirSync(receipts).length : 0, changed: reader(target) === edited,
       messages: journal().filter(row => row.kind === "message").length, receiptCalls: state.receiptCalls,
       providerFailures: state.failures });
+    const cfg = JSON.parse(reader(join(data, "council.json")));
+    console.log("Configured", cfg.members.includes("qwen"), cfg.local_joined?.includes("qwen"), state.quizzes, state.primary);
+    for (const row of journal().slice(earlier.length)) {
+      const txt = row.text || "";
+      const tags = ["local", "unavailable", "uninstalled", "disabled", "offline", "on hold", "stop", "no longer", "quota", "blocked", "installed", "waiting", "you", "unknown", "timeout", "continue", "active", "check", "answer", "not running", "power", "paused", "replied", "closed", "available", "error", "failed", "succeeded", "api", "key", "model", "server", "unreachable", "approval", "held", "manual", "finished", "rule", "ready", "command", "qwen"].filter(key => txt.toLowerCase().includes(key));
+      console.log("Post-review", JSON.stringify([row.seq, row.kind, row.sender, row.trigger===id, row.to?.includes("qwen"), txt.length, tags, txt.includes(output), txt.includes("(command ref " + id + "#0)"), /^Ran command from Qwen's message/.test(txt)]));
+    }
+    const receipt = JSON.parse(reader(join(receipts, readdirSync(receipts)[0])));
+    console.log("Repair", receipt.path===hash("widget.ts"), receipt.before===normalized(original), receipt.after===normalized(edited));
+    await interact("close");
     throw error;
   } finally {
     if (alive()) app.kill();
