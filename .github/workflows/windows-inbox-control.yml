@@ -1,0 +1,56 @@
+name: Installed Windows inbox window control
+
+on:
+  push:
+    branches: [codex/doc1-win-inbox-control-0627]
+
+permissions:
+  contents: read
+
+jobs:
+  approvals:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      github.ref == 'refs/heads/codex/doc1-win-inbox-control-0627'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      # Update these together only after verifying the published Windows asset and tag.
+      VERSION: '0.6.27'
+      COMMIT: 58c98240b53d1955ecc05ea7d1027f0affad1f79
+      DIGEST: f6fb21bf0a0a59a81040c961241e0a5a514a996ba8e5e8e4edf8c625fcfd68ad
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check receipt rejections
+        run: node --test tests/approval-inbox.test.mjs tests/approval-review.test.mjs tests/computer-control.test.mjs tests/windows-inbox-control.test.mjs
+      - name: Install the published Windows package and exercise the native approval inbox
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted Windows required.' }
+          git fetch --quiet --depth=1 --no-tags https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$env:VERSION"
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse 'FETCH_HEAD^{commit}') -ne $env:COMMIT) { throw 'Unexpected tag.' }
+          $config = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'consilium/messaging.json'
+          $exe = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          if ((Test-Path -LiteralPath $config) -or (Test-Path -LiteralPath $exe)) { throw 'Unexpected existing profile or installation.' }
+          $setup = Join-Path $env:RUNNER_TEMP 'Consilium-Windows-Setup.exe'
+          curl.exe --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 "https://github.com/Ag3nt47/consilium-ai/releases/download/v$env:VERSION/Consilium-Windows-Setup.exe" -o $setup
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $env:DIGEST) {
+            throw 'Windows release download or digest check failed.'
+          }
+          $process = Start-Process -FilePath $setup -ArgumentList '/S', '/UPDATE' -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $env:VERSION) {
+            throw 'Installation or version check failed.'
+          }
+          Write-Output "Verified installed $env:VERSION from installer SHA256 $env:DIGEST"
+          $before = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          node scripts/windows-inbox-control.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Native control denial trial failed.' }
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $before) { throw 'Installed executable changed.' }
+          Write-Output "PASS Windows inbox denial for v$env:VERSION ($env:COMMIT), executable SHA256 $before"
