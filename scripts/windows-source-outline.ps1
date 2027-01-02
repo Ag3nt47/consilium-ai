@@ -19,6 +19,15 @@ public static class OutlineWindow {
     [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr child);
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiThread info);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int length);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowLong(IntPtr hwnd, int index);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint message, IntPtr size, string text,
+        uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint message, IntPtr size, [Out] System.Text.StringBuilder text,
+        uint flags, uint timeout, out IntPtr result);
     [StructLayout(LayoutKind.Sequential)]
     struct GuiThread {
         public int size, flags;
@@ -36,7 +45,30 @@ public static class OutlineWindow {
         if (thread == 0 || !GetGUIThreadInfo(thread, ref info) || info.active != dialog ||
             !IsChild(dialog, info.focus) || GetClassName(info.focus, name, name.Capacity) == 0 ||
             name.ToString() != "Edit") return IntPtr.Zero;
+        const int GWL_STYLE = -16, ES_PASSWORD = 0x20, ES_READONLY = 0x800;
+        int style = GetWindowLong(info.focus, GWL_STYLE);
+        if (style == 0 || (style & (ES_PASSWORD | ES_READONLY)) != 0 ||
+            !IsWindowEnabled(info.focus) || !IsWindowVisible(info.focus) ||
+            GetWindowThreadProcessId(info.focus, out owner) != thread) return IntPtr.Zero;
         return info.focus;
+    }
+    // The file dialog's inner Edit can lack a UI Automation ValuePattern.
+    // Use bounded Unicode messages to that HWND only, without touching the clipboard.
+    public static void SetFileName(IntPtr field, IntPtr dialog, IntPtr main, int pid, string path) {
+        const uint WM_SETTEXT = 0x000c, WM_GETTEXT = 0x000d;
+        const uint flags = 0x0002 | 0x0020; // SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT
+        IntPtr result;
+        if (field == IntPtr.Zero || FocusedEdit(dialog, main, pid) != field)
+            throw new InvalidOperationException("Lost the file name field.");
+        if (SendMessageTimeout(field, WM_SETTEXT, IntPtr.Zero, path, flags, 3000, out result) == IntPtr.Zero ||
+            result != new IntPtr(1)) throw new InvalidOperationException("Could not set the file name.");
+        // Leave room for an extra character so a longer path cannot match by truncation.
+        var actual = new System.Text.StringBuilder(path.Length + 2);
+        if (FocusedEdit(dialog, main, pid) != field ||
+            SendMessageTimeout(field, WM_GETTEXT, new IntPtr(actual.Capacity), actual, flags, 3000, out result) == IntPtr.Zero ||
+            result.ToInt64() != path.Length || !String.Equals(actual.ToString(), path, StringComparison.Ordinal) ||
+            FocusedEdit(dialog, main, pid) != field)
+            throw new InvalidOperationException("Could not confirm the exact path in the focused file name field.");
     }
     public static bool OwnedBy(IntPtr target, IntPtr main, int pid) {
         uint owner;
@@ -75,12 +107,19 @@ if ((Get-Utf8Hash $source) -ne $originalHash -or (Get-Utf8Hash $edited) -ne $edi
 
 if ($TestOnly) {
     if ([OutlineWindow]::OwnedBy([IntPtr]::Zero, [IntPtr]::Zero, $PID)) { throw 'Accepted a missing window.' }
+    $refused = $false
+    try { [OutlineWindow]::SetFileName([IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, $PID, 'widget.ts') }
+    catch [Management.Automation.MethodInvocationException] {
+        if ($_.Exception.InnerException.Message -cne 'Lost the file name field.') { throw }
+        $refused = $true
+    }
+    if (!$refused) { throw 'Accepted a missing file name field.' }
     if (!(Test-ClipboardText $outline $outline) -or !(Test-ClipboardText ($edited.Replace($lf, [Environment]::NewLine)) $edited) -or
         $outline.Split([char]10).Count -ne 5) { throw 'Windows text conversion failed.' }
     foreach ($wrong in @($source, $changed, $edited.TrimEnd(), ($edited + $lf), $edited.Replace([char]0xe9, 'e'))) {
         if (Test-ClipboardText $wrong $edited) { throw 'Accepted a changed declaration, encoding or newline.' }
     }
-    Write-Output 'Both documented digests, missing-window refusal, LF/CRLF controls and five negative cases passed.'
+    Write-Output 'Both documented digests, missing-window and missing-field refusals, LF/CRLF controls and five negative cases passed.'
     return
 }
 
@@ -192,14 +231,7 @@ function Select-Source {
         $focused = [OutlineWindow]::FocusedEdit($handle, $main, $app.Id)
         if ($focused -ne [IntPtr]::Zero) { return $focused }
     }
-    $nameField = [Windows.Automation.AutomationElement]::FromHandle($fieldHandle)
-    $value = $nameField.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
-    if ($nameField.Current.IsPassword -or $value.Current.IsReadOnly -or
-        [OutlineWindow]::FocusedEdit($handle, $main, $app.Id) -ne $fieldHandle) { throw 'Unexpected file field.' }
-    $value.SetValue($inputFile)
-    [void](Wait-For 'synthetic path' { $value.Current.Value -ceq $inputFile })
-    if ($value.Current.Value -cne $inputFile -or
-        [OutlineWindow]::FocusedEdit($handle, $main, $app.Id) -ne $fieldHandle) { throw 'Lost the file name before accepting.' }
+    [OutlineWindow]::SetFileName($fieldHandle, $handle, $main, $app.Id, $inputFile)
     [Windows.Forms.SendKeys]::SendWait('{ENTER}')
     [void](Wait-For 'file accepted by WebView2' {
         [OutlineWindow]::GetForegroundWindow() -eq $main -and (Find-Control 'Build outline')
