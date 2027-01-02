@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][int]$AppId,
     [Parameter(Mandatory)][long]$Window,
-    [Parameter(Mandatory)][ValidateSet('Offline', 'Ready', 'Show')][string]$Phase
+    [Parameter(Mandatory)][ValidateSet('Offline', 'Ready', 'Show', 'Poll')][string]$Phase,
+    [ValidatePattern('^Willow [0-9a-f]{8}$')][string]$PollTitle
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,13 +32,18 @@ $app = Get-Process -Id $AppId
 if ($app.Path -ne (Join-Path $env:LOCALAPPDATA 'Consilium\consilium.exe')) { throw 'Unexpected process.' }
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $target = $null
+$expected = 'Show in Aurelia'
+if ($Phase -eq 'Poll') {
+    if (!$PollTitle) { throw 'Missing trial poll title.' }
+    $expected = "Show $PollTitle on the Aurelia HUD"
+}
 do {
     $app.Refresh()
     if ($app.HasExited -or $app.MainWindowHandle.ToInt64() -ne $Window) { throw 'Lost original window.' }
     try {
         $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Window)
         $offline = Find-SceneButton $root 'Look for Aurelia'
-        $present = Find-SceneButton $root 'Show in Aurelia'
+        $present = Find-SceneButton $root $expected
         if ($Phase -eq 'Offline' -and $offline -and !$present -and $offline.Current.IsEnabled) {
             Write-Output 'Verified Look for Aurelia while offline. No retry button was pressed.'
             exit 0
@@ -56,9 +62,10 @@ if ($Phase -eq 'Ready') {
     Write-Output 'Verified automatic reconnect. Show in Aurelia is available.'
     exit 0
 }
-if ($Phase -ne 'Show' -or $target.Current.Name -cne 'Show in Aurelia' -or !$target.Current.IsEnabled) {
+if ($Phase -notin 'Show', 'Poll' -or $target.Current.Name -cne $expected -or !$target.Current.IsEnabled) {
     throw 'Unexpected action.'
 }
 # This is the only invocation. Never retry a click with an uncertain result.
+if ($Phase -eq 'Poll') { New-Item -ItemType File -Path (Join-Path $fixture 'present') | Out-Null }
 $target.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-Write-Output 'Invoked Show in Aurelia once in the original Consilium window.'
+Write-Output "Invoked $expected once in the original Consilium window."
