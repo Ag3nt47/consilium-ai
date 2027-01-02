@@ -41,6 +41,27 @@ requests in the conversation your phone is connected to.
 
 `src-tauri/src/approvals.rs` makes the list. It only reads.
 
+## Installed inbox checks
+
+The inbox lists four kinds of work. Each installed trial used disposable chats and exercised the action available for that kind.
+
+| Item | Installed check | Result |
+|---|---|---|
+| Command | [Linux 0.6.22](INSTALLED_WORKFLOW_TRIAL.md#waiting-for-you-and-the-live-terminal) | The oldest of two chats came first. Denying one command reduced the count. The other ran once after approval and its receipt named the source message and box. |
+| MCP tool | [Windows 0.6.25](https://github.com/Ag3nt47/consilium-ai/actions/runs/53250545716/job/164906574869) | The dialogs showed both sets of arguments. The count fell from two to one to zero. A local test server received only the approved echo. |
+| Request | [Windows 0.6.26](https://github.com/Ag3nt47/consilium-ai/actions/runs/53263278016/job/164946934371) | The inbox showed the proposed chat-only role before it existed. Approving the matching request added the role and cleared the inbox. A scripted local member then delegated one task to it. |
+| Window control | [Windows 0.6.27](https://github.com/Ag3nt47/consilium-ai/actions/runs/53294056107/job/165044775258) | From Willow, the inbox showed Amber's exact inspection request and offered only **Close** and **Show in chat**. The latter opened the source card. **Deny** cleared the count and wrote one denial for that message and box. Both original messages were unchanged, with no start records or automatic approvals. |
+
+The [0.6.27 check](https://github.com/Ag3nt47/consilium-ai/pull/988) also retested the drawer overlap found in 0.6.22.
+With **Live terminal** open, the centre of the inbox's **Close** button lay inside the drawer's screen area.
+Windows UI Automation identified the inbox button at that point. Activating it closed only the inbox.
+All 21 focused checks passed. On the [0.6.27 source](https://github.com/Ag3nt47/consilium-ai/actions/runs/53262610679),
+six inbox tests passed on each of Windows, Linux and Intel macOS, including the oldest-first limit and counts across chats.
+
+Window control stays in the source conversation. The test selected no window and granted no access.
+It verifies navigation and refusal only. The native picker, consent and execution, a macOS desktop repeat,
+live-provider MCP use and phone behavior remain outside these installed checks.
+
 ## Review a Night shift job
 
 Open **Review changes** to compare a finished job side by side. **Show Git patch** switches
