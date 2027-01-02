@@ -8,6 +8,8 @@ Keeps specialised agents beside the built-in ones. An agent is a role, its instr
 
 Creating, changing, retiring, bringing back and purging each put a card into the chat and happen once, after your yes. An AI can propose an agent, a change or a retirement in an `agent-proposal` fence, which becomes such a card. It cannot propose a purge. If the agent changed after you were asked, the yes does nothing.
 
+Delegation uses the same name matching as the shed. For example, `RÉSUMÉ` and `Résumé` select the same approved role. `Resume` is a different name. Repeating the same task for that role with different capitalization in the same user turn uses no additional provider call.
+
 The last eight versions are kept. A purge deletes them all from the shed and leaves the name, the number of versions and the time. Results of work it already did stay in the chats and in the Agent Roster.
 
 The shed holds 64 agents and lives in `agent-shed.json` in the data folder.
