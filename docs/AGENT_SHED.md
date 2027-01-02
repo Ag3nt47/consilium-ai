@@ -12,6 +12,12 @@ The last eight versions are kept. A purge deletes them all from the shed and lea
 
 The shed holds 64 agents and lives in `agent-shed.json` in the data folder.
 
+### Installed delegated-role acceptance (0.6.26)
+
+The [Windows hosted acceptance](https://github.com/Ag3nt47/consilium-ai/actions/runs/53263278016/job/164946934371) on Jan 2, 2027 UTC installed the published 0.6.26 Windows setup from tag `5e1733558a97f1fe9a0ccc84707db8e9315d4fbd` (digest `077d501dec7a01d2c9f6c4a7525e0d4e3c88bb8ab8711af680332d3e679ba502`). The executable remained unchanged across the trial (SHA-256 `2093d007b9c5b655149e1dfcb4e4c8884e55462ebb06dc68b2b5d25b69dade35`). A synthetic local Council member proposed a chat-only role; the native Windows inbox showed the exact pending proposal with no role saved before the person's simulated explicit button approval. It subsequently delegated one task in a fresh CLI process to the approved role. The specialist read a new project-specific tag in a separate clean Git worktree, returned the project-specific answer and recorded 17 tokens. The parent acknowledged the report. The checker verified one task and approval, separate worktree and unchanged executable. Four focused grader checks passed. Seven original lifecycle/role discovery, invalid-proposal and stale-approval tests passed in the [exact v0.6.26 push CI](https://github.com/Ag3nt47/consilium-ai/actions/runs/53238763223) on Windows, Ubuntu and Intel macOS.
+
+This verifies the original Phase 24 condition: an approved custom role completed a delegated task from start to finish in an actual installed application. The provider was scripted and local, not a live AI account. The trial does not establish linked registry sync, macOS GUI approval, accented role names or long-path Windows worktrees; the original local-only registry/purge history semantics remain in effect. The trial sources are in [#965](https://github.com/Ag3nt47/consilium-ai/pull/965), whose broader general CI is separate.
+
 ## Getting to know a new AI
 
 When an AI joins the council, the panel marks it as new. Nothing is asked until you press the button, because the questions use its allowance. It is asked up to four short questions, with no access to files:
