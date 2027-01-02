@@ -249,6 +249,25 @@ async function trial(binary, root, generate) {
   }
 }
 
+// Attempt every cleanup step. A secondary profile-lock error must not hide a
+// failed assertion, and a cleanup failure alone must still fail the trial.
+export async function withTrialCleanup(run, steps) {
+  const errors = [];
+  try { await run(); }
+  catch (error) { errors.push(error); }
+  console.log("Cleanup started.");
+  for (const [label, clean] of steps) {
+    try {
+      await clean();
+      console.log(label);
+    } catch (error) {
+      console.warn("Cleanup failed", label, error?.code ?? error?.name);
+      errors.push(error);
+    }
+  }
+  if (errors.length) throw errors[0];
+}
+
 async function main() {
   const { GITHUB_ACTIONS, RUNNER_ENVIRONMENT, GITHUB_REPOSITORY, RUNNER_TEMP } = process.env;
   check(GITHUB_ACTIONS === "true" && RUNNER_ENVIRONMENT === "github-hosted" &&
@@ -272,7 +291,7 @@ async function main() {
   const contextOptions = { contextSize: windowTokens, batchSize: 256, threads: 2, sequences: 1 };
   const context = await model.createContext(contextOptions);
   const root = realpathSync(mkdtempSync(join(RUNNER_TEMP, "edit-proof-")));
-  try {
+  await withTrialCleanup(async () => {
     // Qwen samples the entire diff. Constrain the protocol and allow a real choice of replacement.
     const start = 'EDIT: widget.ts\n<<<<<<< SEARCH\n' + old + '\n=======\nexport const shade = "';
     const end = '";\n>>>>>>> REPLACE';
@@ -304,17 +323,12 @@ async function main() {
     });
     await verify(binary, pin);
     console.log("Installed executable unchanged after exit.");
-  } finally {
-    console.log("Cleanup started.");
-    rmSync(root, { recursive: true, force: true, maxRetries: 4 });
-    console.log("Trial files removed.");
-    await context.dispose();
-    console.log("Inference context disposed.");
-    await model.dispose();
-    console.log("Qwen model disposed.");
-    await llama.dispose();
-    console.log("Llama runtime disposed.");
-  }
+  }, [
+    ["Trial files removed.", () => rmSync(root, { recursive: true, force: true, maxRetries: windows ? 12 : 4 })],
+    ["Inference context disposed.", () => context.dispose()],
+    ["Qwen model disposed.", () => model.dispose()],
+    ["Llama runtime disposed.", () => llama.dispose()],
+  ]);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

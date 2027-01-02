@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { verifyPending } from "../scripts/check-installed-local-edit.mjs";
+import { verifyPending, withTrialCleanup } from "../scripts/check-installed-local-edit.mjs";
 import { verifyApproved, verifyExecution } from "../scripts/local-edit-approval.mjs";
 
 function proof(win) {
@@ -120,4 +120,21 @@ test("refuse incomplete, altered or replayed desktop approval evidence", () => {
     mutate(data);
     assert.throws(() => verifyApproved(data), assert.AssertionError, String(mutate));
   }
+});
+
+test("profile removal cannot mask an earlier desktop failure or skip model disposal", async t => {
+  t.mock.method(console, "log", () => {});
+  const warning = t.mock.method(console, "warn", () => {});
+  const driver = Error("desktop");
+  const locked = Object.assign(Error("profile"), { code: "EPERM" });
+  for (const first of [driver, null]) {
+    const attempts = [];
+    await assert.rejects(withTrialCleanup(async () => { if (first) throw first; }, [
+      ["files", () => { attempts.push("files"); throw locked; }],
+      ["inference", async () => { attempts.push("inference"); throw Error("dispose"); }],
+      ["runtime", async () => { attempts.push("runtime"); }],
+    ]), error => error === (first ?? locked));
+    assert.deepEqual(attempts, ["files", "inference", "runtime"]);
+  }
+  assert.equal(warning.mock.callCount(), 4);
 });

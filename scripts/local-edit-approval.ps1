@@ -85,6 +85,18 @@ function Press-EditControl($Button) {
     $Button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
+# Only the model power card has aria-pressed. WebView2 exposes this button
+# through TogglePattern. Approval and Run once remain exact Invoke actions.
+function Read-QwenPower([string]$Label, [Windows.Automation.ToggleState]$Expected) {
+    $item = Find-EditElement (Read-EditWindow) $Label $buttonType
+    if (!$item -or !$item.Current.IsEnabled) { return }
+    [object]$power = $null
+    if ($item.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$power) -and
+        $power.Current.ToggleState -eq $Expected) {
+        return $power
+    }
+}
+
 $window = Wait-EditControl 'installed window' {
     if ($app.MainWindowHandle -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq 'Consilium') {
         $app.MainWindowHandle
@@ -92,14 +104,16 @@ $window = Wait-EditControl 'installed window' {
 }
 if ($Stage -eq 'review') {
     # The CLI's standby model starts switched off in a fresh desktop.
-    Press-EditControl (Wait-EditControl 'Turn On Qwen' {
-        $item = Find-EditElement (Read-EditWindow) 'Turn On Qwen' $buttonType
-        if ($item -and $item.Current.IsEnabled) { return $item }
-    })
+    $toggle = Wait-EditControl 'Turn On Qwen with power off' {
+        Read-QwenPower 'Turn On Qwen' ([Windows.Automation.ToggleState]::Off)
+    }
+    [void](Read-EditWindow)
+    Write-Host 'Switching on Qwen once'
+    $toggle.Toggle()
     [void](Wait-EditControl 'powered Qwen' {
-        $item = Find-EditElement (Read-EditWindow) 'Turn Off Qwen' $buttonType
-        $item -and $item.Current.IsEnabled
+        Read-QwenPower 'Turn Off Qwen' ([Windows.Automation.ToggleState]::On)
     })
+    Write-Host 'Confirmed Qwen power is on'
     $open = Wait-EditControl 'one waiting item' {
         $view = Read-EditWindow
         foreach ($label in @('Waiting for you 1', 'Waiting for you1')) {
