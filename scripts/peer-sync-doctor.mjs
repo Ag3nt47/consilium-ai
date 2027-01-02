@@ -337,7 +337,7 @@ export function inspectDurableState(dataDir) {
     invalidOutbox,
     queueHealth,
     ...inbox,
-    stateReadFailed: Boolean(config.error || outbox.error || mirrors.error || inbox.inboxRecords === null),
+    stateReadFailed: Boolean(config.error || outbox.error || pendingFilingMarkers === null || inbox.inboxRecords === null),
     mirrorCount,
     pendingFilingMarkers,
     recentFilingStall: recentFilingStall(dataDir, warnings),
