@@ -2,11 +2,18 @@ name: Windows portable update timing
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, automation/windows-portable-verified-590617c2]
     paths:
       - .github/workflows/windows-portable-update.yml
       - scripts/windows-portable-update.ps1
+      - scripts/windows-portable-release.mjs
+      - tests/windows-portable-release.test.mjs
   workflow_dispatch:
+    inputs:
+      public_latest:
+        description: 'Time public lookup and download while 0.6.28 is latest, then the portable 0.6.27 to 0.6.28 update'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,6 +30,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check pinned Windows release selection
+        run: node --test tests/windows-portable-release.test.mjs
       - name: Measure a native portable update between published Windows builds
         shell: powershell
-        run: ./scripts/windows-portable-update.ps1
+        env:
+          # Keep ordinary main PRs on the fixed pair when a newer release appears.
+          TRIAL_LATEST: ${{ github.base_ref == 'automation/windows-portable-verified-590617c2' || inputs.public_latest == true }}
+        run: |
+          if ($env:TRIAL_LATEST -eq 'true') {
+            ./scripts/windows-portable-update.ps1 -MeasureLatest
+          } else {
+            ./scripts/windows-portable-update.ps1
+          }

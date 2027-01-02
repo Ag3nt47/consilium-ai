@@ -1,4 +1,5 @@
 # Hosted-only native portable update. No update source, release receipt or account is supplied.
+param([switch]$MeasureLatest)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:RUNNER_OS -ne 'Windows' -or !$env:RUNNER_TEMP -or $env:GITHUB_REPOSITORY -ne 'Ag3nt47/consilium-ai') {
@@ -12,13 +13,25 @@ $base = Join-Path $env:RUNNER_TEMP ('consilium-update-' + [guid]::NewGuid())
 [void](New-Item -ItemType Directory -Path $base)
 $exe = Join-Path $base 'consilium.exe'
 
-function Get-VerifiedSetup([string]$Version, [string]$Commit, [string]$Digest) {
+function Get-VerifiedSetup([string]$Version, [string]$Commit, [string]$Digest, $Discovery = $null) {
     git fetch --quiet --no-tags --depth=1 https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$Version"
     if ($LASTEXITCODE -ne 0 -or (git rev-parse 'FETCH_HEAD^{commit}') -ne $Commit) { throw 'Release tag changed.' }
     $setup = Join-Path $base "setup-$Version.exe"
-    curl.exe --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 "https://github.com/Ag3nt47/consilium-ai/releases/download/v$Version/Consilium-Windows-Setup.exe" -o $setup
+    $url = "https://github.com/Ag3nt47/consilium-ai/releases/download/v$Version/Consilium-Windows-Setup.exe"
+    if ($null -ne $Discovery) {
+        if ($Discovery.url -cne $url) { throw 'Discovery and release tag disagree.' }
+        $url = $Discovery.url
+    }
+    $transfer = [Diagnostics.Stopwatch]::StartNew()
+    curl.exe -q --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 120 --retry 3 $url -o $setup
+    $transfer.Stop()
     if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $Digest) {
         throw 'Installer download failed or its published digest changed.'
+    }
+    if ($null -ne $Discovery) {
+        $length = (Get-Item -LiteralPath $setup).Length
+        if ($length -ne $Discovery.size) { throw 'Installer size differs from public metadata.' }
+        Write-Host "Runner download of $length bytes including redirects and retries took $($transfer.ElapsedMilliseconds) ms."
     }
     Write-Host "Verified $Version at $Commit, NSIS SHA256 $Digest"
     return $setup
@@ -36,11 +49,36 @@ function Copy-PublishedProgram([string]$Setup, [string]$Version, [string]$Target
     return $hash
 }
 
-# Verify both immutable pins before running either installer.
-$oldSetup = Get-VerifiedSetup '0.6.26' '5e1733558a97f1fe9a0ccc84707db8e9315d4fbd' '077d501dec7a01d2c9f6c4a7525e0d4e3c88bb8ab8711af680332d3e679ba502'
-$newSetup = Get-VerifiedSetup '0.6.27' '58c98240b53d1955ecc05ea7d1027f0affad1f79' 'f6fb21bf0a0a59a81040c961241e0a5a514a996ba8e5e8e4edf8c625fcfd68ad'
-$oldHash = Copy-PublishedProgram $oldSetup '0.6.26' $exe
-if ($oldHash -ne '2093d007b9c5b655149e1dfcb4e4c8884e55462ebb06dc68b2b5d25b69dade35') { throw 'Unexpected starting executable.' }
+# Verify both immutable installer pins before running either one. Keep the
+# original fixed pair available independently of which version is latest.
+$stable = @{
+    version='0.6.27'; commit='58c98240b53d1955ecc05ea7d1027f0affad1f79'
+    digest='f6fb21bf0a0a59a81040c961241e0a5a514a996ba8e5e8e4edf8c625fcfd68ad'
+    program='e33ef1542890b6619fce16240d62d4e748f9e1a083c41dee5d2fbeb40a7931b5'
+}
+$from = @{
+    version='0.6.26'; commit='5e1733558a97f1fe9a0ccc84707db8e9315d4fbd'
+    digest='077d501dec7a01d2c9f6c4a7525e0d4e3c88bb8ab8711af680332d3e679ba502'
+    program='2093d007b9c5b655149e1dfcb4e4c8884e55462ebb06dc68b2b5d25b69dade35'
+}
+$to = $stable
+if ($MeasureLatest) { $from = $stable }
+$oldSetup = Get-VerifiedSetup $from.version $from.commit $from.digest
+if ($MeasureLatest) {
+    # This anonymous request belongs to the runner. Never create update-source.json
+    # or a release receipt, and never send a token to the app or the public API.
+    $result = node (Join-Path $PSScriptRoot 'windows-portable-release.mjs')
+    if ($LASTEXITCODE -ne 0) { throw 'Public release discovery failed.' }
+    $to = $result | ConvertFrom-Json
+    if ($to.version -cne '0.6.28' -or $to.lookupMs -lt 0) { throw 'Unexpected public release measurement.' }
+    Write-Host "Runner public latest lookup and metadata validation took $($to.lookupMs) ms for $($to.version)."
+    $newSetup = Get-VerifiedSetup $to.version $to.commit $to.digest $to
+} else {
+    $newSetup = Get-VerifiedSetup $to.version $to.commit $to.digest
+}
+$oldHash = Copy-PublishedProgram $oldSetup $from.version $exe
+if ($oldHash -ne $from.program) { throw 'Unexpected starting executable.' }
+$targetVersion = $to.version
 
 $profileDir = Join-Path $base 'profile'
 $chats = Join-Path $profileDir 'conversations'
@@ -51,7 +89,15 @@ $settings = Join-Path $profileDir 'council.json'
 $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 $meta = @{ id=$id; title='Portable update fixture'; created=$now; updated=$now }
 [IO.File]::WriteAllText((Join-Path $chats "$id.json"), ($meta | ConvertTo-Json))
-[IO.File]::WriteAllText($journal, '')
+$journalText = ''
+if ($MeasureLatest) {
+    $message = @{
+        id=[guid]::NewGuid().ToString(); conversation=$id; seq=1; ts=$now
+        sender='human'; kind='message'; text='Keep this synthetic note across the portable update.'
+    }
+    $journalText = ($message | ConvertTo-Json -Compress) + [Environment]::NewLine
+}
+[IO.File]::WriteAllText($journal, $journalText)
 [IO.File]::WriteAllText((Join-Path $profileDir 'custom-ais.json'), '[]')
 [IO.File]::WriteAllText($settings, (@{
     members=@(); local_joined=@(); auto_install_updates=$false; auto_update_agent_clis=$false
@@ -78,14 +124,14 @@ $update = Join-Path $profileDir 'update'
 $next = Join-Path $update 'next'
 [void][IO.Directory]::CreateDirectory($next)
 $payload = Join-Path $next 'consilium.exe'
-$newHash = Copy-PublishedProgram $newSetup '0.6.27' $payload
-if ($newHash -ne 'e33ef1542890b6619fce16240d62d4e748f9e1a083c41dee5d2fbeb40a7931b5') { throw 'Unexpected replacement executable.' }
-[IO.File]::WriteAllText((Join-Path $next 'VERSION'), '0.6.27')
+$newHash = Copy-PublishedProgram $newSetup $targetVersion $payload
+if (!$MeasureLatest -and $newHash -ne $stable.program) { throw 'Unexpected replacement executable.' }
+[IO.File]::WriteAllText((Join-Path $next 'VERSION'), $targetVersion)
 $log = Join-Path $update 'install.log'
 
 function Get-UpdateButton($App) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    $label = 'Update Now ' + [char]0xb7 + ' 0.6.27'
+    $label = 'Update Now ' + [char]0xb7 + ' ' + $targetVersion
     # WebView2 can include the emblem's accessible name in the button name.
     $names = @($label, "Consilium updates come from GitHub $label", "Consilium updates come from GitHub$label")
     $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
@@ -161,7 +207,7 @@ try {
         throw 'Inconsistent native timestamps.'
     }
     $receipt = Get-Content -Raw -LiteralPath (Join-Path $profileDir "watchdog\startup-$nonce\ready.json") | ConvertFrom-Json
-    if ($receipt.nonce -ne $nonce -or $receipt.build.version -ne '0.6.27' -or $receipt.process.pid -eq $app.Id -or
+    if ($receipt.nonce -ne $nonce -or $receipt.build.version -ne $targetVersion -or $receipt.process.pid -eq $app.Id -or
         $receipt.data.Replace('\\?\','') -ne $profileDir -or $receipt.process.exe.Replace('\\?\','') -ne $exe) {
         throw 'Startup receipt does not identify this profile and replacement.'
     }
@@ -179,9 +225,20 @@ try {
     } while ($wait.Elapsed.TotalSeconds -lt 30)
     if (!$child.MainWindowHandle.ToInt64() -or $child.MainWindowTitle -ne 'Consilium' -or $left.Count -or
         (Test-Path -LiteralPath $next) -or (Get-FileHash -LiteralPath $exe).Hash -ne $newHash -or
-        (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne '0.6.27') { throw 'Window, program or cleanup check failed.' }
+        (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $targetVersion) { throw 'Window, program or cleanup check failed.' }
     $saved = Get-Content -Raw -LiteralPath (Join-Path $chats "$id.json") | ConvertFrom-Json
     if ($saved.id -ne $id -or $saved.title -ne $meta.title -or !(Test-Path -LiteralPath $journal)) { throw 'Conversation lost.' }
+    if ((Test-Path -LiteralPath (Join-Path $profileDir 'update-source.json')) -or
+        (Get-FileHash -LiteralPath $installed).Hash -ne $newHash) { throw 'Unexpected source or changed installed reference.' }
+    if ($MeasureLatest) {
+        $original = @(Get-Content -LiteralPath $journal -Encoding UTF8 | ForEach-Object {
+            $_ | ConvertFrom-Json
+        } | Where-Object { $_.id -eq $message.id })
+        if ($original.Count -ne 1 -or $original[0].text -cne $message.text -or $original[0].conversation -ne $id -or
+            $original[0].sender -cne 'human' -or $original[0].kind -cne 'message' -or
+            $original[0].seq -ne 1 -or $original[0].ts -ne $now) { throw 'Original journal message changed.' }
+        Write-Host 'Verified exactly one unchanged synthetic message by ID, chat, sequence, time, sender, kind and text.'
+    }
     Write-Host "Verified new process, window, conversation and cleanup. Native confirmation at $($ready.ToString('o'))."
     Write-Host "Click to helper $([int]($helper - $click).TotalMilliseconds) ms, click to frontend confirmation $([int]($ready - $click).TotalMilliseconds) ms."
 } finally {
