@@ -140,11 +140,30 @@ def visible(*labels):
     # outside the modal from its accessibility tree. Copy the rendered page
     # in this private Xvfb session. Never log, save or reuse the clipboard.
     owned()
+    # SettingsNav initially focuses its empty search field. Ctrl+A there
+    # selects only the query. Move focus without activating or changing the day.
+    previous = find("‹previous", ("push button",))
+    require(len(previous) <= 1, "Ambiguous Previous button")
+    if not previous:
+        return False
+    button = previous[0]
+    if not button.get_state_set().contains(Atspi.StateType.FOCUSED):
+        component = button.get_component_iface()
+        require(component and component.grab_focus(), "Cannot focus Previous")
+        return False  # let WebKit deliver the focus change before selecting
+    owned()
     marker = "empty-selection-" + str(time.monotonic_ns())
     subprocess.run(["xsel", "--clipboard", "--input"], input=marker, text=True, check=True, timeout=3)
-    x("key", "--clearmodifiers", "ctrl+a", "ctrl+c")
-    time.sleep(0.12)
-    selected = command("xsel", "--clipboard", "--output")
+    try:
+        x("key", "--clearmodifiers", "ctrl+a")
+        time.sleep(0.08)
+        owned()
+        x("key", "--clearmodifiers", "ctrl+c")
+        time.sleep(0.12)
+        owned()
+        selected = command("xsel", "--clipboard", "--output")
+    finally:
+        command("xsel", "--clipboard", "--clear")
     if selected == marker:
         return False
     words = norm(selected)

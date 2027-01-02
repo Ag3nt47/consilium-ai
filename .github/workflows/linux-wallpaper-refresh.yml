@@ -1,8 +1,13 @@
 name: Installed Linux wallpaper refresh
 
 on:
-  push:
-    branches: [automation/doc2-linux-wallpaper-archive-2920641f]
+  pull_request:
+    paths:
+      - .github/workflows/linux-wallpaper-refresh.yml
+      - scripts/linux-wallpaper-refresh.py
+      - tests/wallpaper-refresh.test.mjs
+      - tests/wallpaper-nav.test.mjs
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -11,7 +16,8 @@ jobs:
   wallpaper:
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
-      github.ref == 'refs/heads/automation/doc2-linux-wallpaper-archive-2920641f'
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
