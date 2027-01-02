@@ -1,8 +1,6 @@
 name: Installed Windows Aurelia storyline
 
 on:
-  push:
-    branches: [codex/doc7-windows-installed-aurelia-074-consilium-0626]
   pull_request:
     branches: [main]
     paths:
@@ -18,7 +16,6 @@ jobs:
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
       (github.ref == 'refs/heads/main' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/codex/doc7-windows-installed-aurelia-074-consilium-0626') ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: windows-latest
     timeout-minutes: 10
