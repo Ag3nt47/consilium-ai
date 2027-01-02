@@ -78,14 +78,17 @@ $next = Join-Path $update 'next'
 [void][IO.Directory]::CreateDirectory($next)
 $payload = Join-Path $next 'consilium.exe'
 $newHash = Copy-PublishedProgram $newSetup '0.6.27' $payload
-if ($oldHash -eq $newHash) { throw 'Expected distinct versions.' }
+if ($newHash -ne 'e33ef1542890b6619fce16240d62d4e748f9e1a083c41dee5d2fbeb40a7931b5') { throw 'Unexpected replacement executable.' }
 [IO.File]::WriteAllText((Join-Path $next 'VERSION'), '0.6.27')
 $log = Join-Path $update 'install.log'
 
 function Get-UpdateButton($App) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $label = 'Update Now ' + [char]0xb7 + ' 0.6.27'
-    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $label)
+    # WebView2 can include the emblem's accessible name in the button name.
+    $names = @($label, "Consilium updates come from GitHub $label", "Consilium updates come from GitHub$label")
+    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+    $observed = @{}
     do {
         Start-Sleep -Milliseconds 300
         $App.Refresh()
@@ -94,7 +97,12 @@ function Get-UpdateButton($App) {
         $root = [Windows.Automation.AutomationElement]::FromHandle($App.MainWindowHandle)
         if ($root.Current.ProcessId -ne $App.Id) { throw 'Unexpected window owner.' }
         foreach ($item in $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
-            if ($item.Current.IsEnabled -and $item.Current.ControlType -eq [Windows.Automation.ControlType]::Button) {
+            $name = ($item.Current.Name -replace '\s+', ' ').Trim()
+            if ($name -match 'Update' -and !$observed.ContainsKey($name)) {
+                $observed[$name] = $true
+                Write-Host "Update control: $name, enabled $($item.Current.IsEnabled)"
+            }
+            if ($item.Current.IsEnabled -and $names -ccontains $name) {
                 return $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
             }
         }
@@ -120,13 +128,14 @@ try {
             if ($lines.Count -ge 2) { break }
         }
     } while ($clock.Elapsed.TotalSeconds -lt 140)
+    Write-Host "Native record count $($lines.Count)."
     if ($lines.Count -ne 2 -or $lines[0] -notmatch '^(\S+) update helper started for attempt ([0-9a-f-]{36}) for pid (\d+)$') {
         throw 'Expected exactly one native update attempt and a confirmation.'
     }
     $helper = [DateTimeOffset]::Parse($Matches[1])
     $nonce = [guid]::Parse($Matches[2]).ToString()
     if ([int]$Matches[3] -ne $app.Id) { throw 'Wrong update parent.' }
-    if ($lines[1] -notmatch '^(\S+) new frontend Ready: frontend confirmed$') { throw 'Replacement not confirmed by the helper.' }
+    if ($lines[1] -notmatch '^(\S+) new frontend Ready: frontend confirmed$') { throw "Replacement not confirmed by the helper. $($lines[1])" }
     $ready = [DateTimeOffset]::Parse($Matches[1])
     if ($helper -lt $click -or $ready -lt $helper -or ($ready - $click).TotalMilliseconds -gt $clock.ElapsedMilliseconds + 1000) {
         throw 'Inconsistent native timestamps.'

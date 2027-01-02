@@ -1,6 +1,8 @@
 name: Windows portable update timing
 
 on:
+  push:
+    branches: [automation/windows-portable-controls-ba60d558]
   pull_request:
     branches: [main]
     paths:
@@ -15,7 +17,8 @@ jobs:
   update:
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
-      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      ((github.event_name == 'push' && github.ref == 'refs/heads/automation/windows-portable-controls-ba60d558') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: windows-latest
     timeout-minutes: 10
