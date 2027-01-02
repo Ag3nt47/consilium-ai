@@ -63,6 +63,8 @@ jobs:
           node-version: lts/*
       - name: Cleanup, schedule and chat window tests
         run: node --test tests/clean.test.mjs tests/clean-worktrees.test.mjs tests/schedule-clean.test.mjs tests/transcript-window.test.mjs
+      - name: Check PeerLink state with real file symlinks
+        run: node --test scripts/peer-sync-doctor-links.test.mjs
       - name: Schedule the cleanup with this system's scheduler, start it once and remove it
         run: node scripts/schedule-clean.mjs selftest
       - name: Check the systemd units
