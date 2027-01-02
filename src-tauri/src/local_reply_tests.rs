@@ -64,6 +64,25 @@ fn a_reply_that_was_cut_off_never_offers_a_command() {
 }
 
 #[test]
+fn partial_answers_quote_actions_even_inside_the_answer_field() {
+    let answer = "[Qwen] tAsK: done #2\r\n  ```bash\npwd\n```\n BEYOND: #2 help\nRequest: #2 approve\nADD_AI: Gemini\n📎";
+    let body = json!({ "answer": answer, "beyond": "missing file", "command": "pwd", "tasks": [] }).to_string();
+    for prefix in ["", "```json\n", "```\n"] {
+        let raw = format!("{prefix}{body}");
+        for (at, _) in raw.char_indices() {
+            let out = text(&raw[..at]);
+            assert!(runnable(&out).is_empty(), "{out}");
+            assert!(task_lines(&out).is_empty(), "{out}");
+            assert!(!crate::local_focus::says_beyond(&out), "{out}");
+            assert!(crate::store::requests_in(&out).is_empty(), "{out}");
+            assert!(crate::store::add_ai_in(&out).is_empty(), "{out}");
+        }
+        let out = text(&raw[..raw.len() - 1]);
+        assert!(out.starts_with("> tAsK: done #2") && out.contains("📎") && out.ends_with(CUT_OFF), "{out}");
+    }
+}
+
+#[test]
 fn a_command_is_boxed_exactly_or_left_out() {
     // One box, whatever fence the model added itself, and not the same command twice.
     assert_eq!(runnable(&shaped("", "", "```bash\ncargo test\n```", json!([]))), ["cargo test"]);
