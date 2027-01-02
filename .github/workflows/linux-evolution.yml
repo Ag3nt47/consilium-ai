@@ -1,0 +1,109 @@
+name: Installed Linux optimization trial
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/linux-evolution.yml
+      - scripts/linux-evolution.py
+      - scripts/evolution-model.mjs
+      - scripts/evolution_evidence.py
+      - tests/evolution-evidence.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  evolution:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: '0.6.27'
+      COMMIT: 58c98240b53d1955ecc05ea7d1027f0affad1f79
+      DIGEST: 33ec87ff6e7ee18ff212dfda5195de32f383cc8f2b2fe481b9ca7ee1aba5e3c7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check Git fixture, receipt verifier and model driver
+        run: |
+          /usr/bin/python3 -I tests/evolution-evidence.py
+          /usr/bin/python3 -m py_compile scripts/linux-evolution.py
+          node --check scripts/evolution-model.mjs
+      - name: Install the verified Linux release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
+          [[ ! -e /usr/bin/consilium && ! -e "$HOME/.config/consilium/messaging.json" ]]
+          git fetch --depth=1 --no-tags https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$VERSION"
+          [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$COMMIT" ]]
+          git diff --exit-code "$COMMIT" HEAD -- src-tauri/src/{candidate,evolve,night_copy,work_check,feature_approval}.rs src/features/evolve/{EvolvePanel.tsx,runs.mjs}
+          deb=Consilium-Linux-amd64.deb
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/$deb" -o "$deb"
+          echo "$DIGEST  $deb" | sha256sum --check
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y "./$deb" dbus-x11 gir1.2-atspi-2.0 python3-gi at-spi2-core \
+            xauth xdotool xfwm4 x11-utils xvfb gsettings-desktop-schemas iproute2
+          [[ "$(dpkg-query -W -f='${Status} ${Version}' consilium)" == "install ok installed $VERSION" ]]
+          [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
+          echo "Verified Consilium $VERSION from $COMMIT. DEB SHA256 $DIGEST"
+          echo '6463b9c94207da93c7f90ac83437e7ccbc9595d5516b4a1dcc77a546f10d2caf  /usr/bin/consilium' > "$RUNNER_TEMP/evolution.sha256"
+          sha256sum --check "$RUNNER_TEMP/evolution.sha256"
+      - name: Prepare the pinned CPU runtime and public Qwen model
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          base="$RUNNER_TEMP/evolution-runtime"
+          mkdir "$base"
+          npm install --prefix "$base" --no-save --ignore-scripts --omit=optional --no-audit --no-fund --package-lock=false \
+            node-llama-cpp@3.22.5 @node-llama-cpp/linux-x64@3.22.5
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 --max-time 165 \
+            --max-filesize 491400064 -o "$base/qwen.gguf" \
+            'https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf'
+          echo "1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32  $base/qwen.gguf" | sha256sum --check
+      - name: Exercise a denied run, Qwen variations, repeated measurements and separate local merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          fixture="$(mktemp -d "$RUNNER_TEMP/evolution-XXXXXXXX")"
+          trap 'rm -rf -- "$fixture"' EXIT
+          mkdir "$fixture"/{home,runtime,tmp}
+          # Only loopback exists. Drop privileges before running the app or any fixture code.
+          sudo unshare --net -- /bin/sh -ec '
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups /usr/bin/env -i \
+              PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$3/home" XDG_RUNTIME_DIR="$3/runtime" TMPDIR="$3/tmp" \
+              GITHUB_ACTIONS="$5" RUNNER_OS="$6" RUNNER_ENVIRONMENT="$7" GITHUB_REPOSITORY="$8" RUNNER_TEMP="$9" \
+              GSETTINGS_BACKEND=memory GTK_USE_PORTAL=0 /bin/bash -euo pipefail -s -- "$3" "$4"
+          ' -- "$(id -u)" "$(id -g)" "$fixture" "$(command -v node)" \
+            "$GITHUB_ACTIONS" "$RUNNER_OS" "$RUNNER_ENVIRONMENT" "$GITHUB_REPOSITORY" "$RUNNER_TEMP" <<'ISOLATED'
+          umask 077
+          test "$(id -u)" != 0
+          xvfb-run -a -s '-screen 0 1460x1100x24 -dpi 96 -nolisten tcp' dbus-run-session -- bash -euo pipefail -s -- "$1" "$2" <<'TRIAL'
+          gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+            --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>'
+          xfwm4 --compositor=off &
+          wm=$!
+          trap 'kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true' EXIT
+          for pass in {1..60}; do
+            kill -0 "$wm"
+            if xprop -root _NET_SUPPORTING_WM_CHECK | grep -Eq 'window id # 0x[1-9a-f]'; then break; fi
+            sleep 0.25
+          done
+          /usr/bin/python3 -u scripts/linux-evolution.py "$1" "$2"
+          TRIAL
+          ISOLATED
+          sha256sum --check "$RUNNER_TEMP/evolution.sha256"
