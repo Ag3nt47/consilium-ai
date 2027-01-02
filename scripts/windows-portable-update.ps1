@@ -88,7 +88,6 @@ function Get-UpdateButton($App) {
     # WebView2 can include the emblem's accessible name in the button name.
     $names = @($label, "Consilium updates come from GitHub $label", "Consilium updates come from GitHub$label")
     $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
-    $observed = @{}
     do {
         Start-Sleep -Milliseconds 300
         $App.Refresh()
@@ -98,11 +97,8 @@ function Get-UpdateButton($App) {
         if ($root.Current.ProcessId -ne $App.Id) { throw 'Unexpected window owner.' }
         foreach ($item in $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
             $name = ($item.Current.Name -replace '\s+', ' ').Trim()
-            if ($name -match 'Update' -and !$observed.ContainsKey($name)) {
-                $observed[$name] = $true
-                Write-Host "Update control: $name, enabled $($item.Current.IsEnabled)"
-            }
-            if ($item.Current.IsEnabled -and $names -ccontains $name) {
+            if ($item.Current.IsEnabled -and $names -icontains $name) {
+                Write-Host "Matched $name."
                 return $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
             }
         }
