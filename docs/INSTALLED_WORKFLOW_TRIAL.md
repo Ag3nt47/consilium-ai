@@ -110,3 +110,28 @@ In a separate profile with live replies enabled, two requests reached the real
 with 1,712 and 1,543 input tokens. Both server processes ended before logging the
 first text chunk. Consilium reported a connection error. A successful run must still
 show a partial answer before completion and check that only the final reply persists.
+
+## Windows MCP inbox trial
+
+The [hosted Windows workflow](../.github/workflows/windows-mcp-approvals.yml)
+installs the published 0.6.25 package after checking its SHA-256. It runs in
+a disposable GitHub-hosted session when the trial files change on a pull
+request from this repository. It can also be run manually on main.
+
+The fixture gives the app a fresh profile with no Council members and two
+synthetic chat journals. The saved MCP switch matches only the local test
+server and its exact arguments. The installed client starts that server over
+stdio, lists its tools and checks the requests. The driver opens **Waiting for
+you** through Windows UI Automation. It checks the title, server, tool and
+arguments in each review before denying Amber and choosing **Run once** for
+Willow. Neither choice may enable automatic approvals.
+
+A passing run requires an empty inbox, a normal exit, no tool call before
+**Run once**, one server call in total, exactly one start record and the two
+matching decisions in their source conversations. The result must contain the
+approved echo and refer to the original box. The job prints hashes and
+synthetic observations and uploads no profiles.
+
+This covers the installed client with a previously enabled test server.
+It leaves server enrollment, live model requests, window control, macOS and
+the newer 0.6.26 JSON-RPC changes for separate checks.

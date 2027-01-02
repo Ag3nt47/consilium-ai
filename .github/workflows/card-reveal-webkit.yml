@@ -9,6 +9,9 @@ on:
       - "vite.config.ts"
       - "scripts/check-card-reveal-webkit.mjs"
       - "scripts/check-workspace-renderer-browser.mjs"
+      - "scripts/check-scorecard-browser.mjs"
+      - "src/Scorecard.tsx"
+      - "src/scorecard-figures.mjs"
       - "src/App.tsx"
       - "src/CardReveal.tsx"
       - "src/ChatQuickHints.tsx"
@@ -74,6 +77,11 @@ jobs:
           CONSILIUM_PLAYWRIGHT_MODULE: ${{ runner.temp }}/consilium-playwright/node_modules/playwright/index.mjs
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/consilium-webkit-browsers
         run: node scripts/check-workspace-renderer-browser.mjs
+      - name: Verify scorecard reads stay with the chosen conversation and window
+        env:
+          CONSILIUM_PLAYWRIGHT_MODULE: ${{ runner.temp }}/consilium-playwright/node_modules/playwright/index.mjs
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/consilium-webkit-browsers
+        run: node scripts/check-scorecard-browser.mjs
       - uses: actions/upload-artifact@v7
         if: always()
         with:

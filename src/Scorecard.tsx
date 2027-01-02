@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, type AgentInfo } from "./api";
 import { useCapability } from "./features/capabilities";
 import { wrappedFocusIndex } from "./feature-request.mjs";
@@ -38,28 +38,36 @@ export function Scorecard({ conversation, members, agents, selected = [], onClos
   const [window, setWindow] = useState<ScorecardWindowId>("7d");
   const [taskKind, setTaskKind] = useState("all");
   const [scope, setScope] = useState<Scope>("project");
-  const [report, setReport] = useState<ScorecardReport | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [revision, setRevision] = useState(0);
+  const request = useMemo(() => ({ conversation, window, revision }), [conversation, window, revision]);
+  const [result, setResult] = useState<{ request: typeof request; report: ScorecardReport | null; error?: string }>();
+  // Hide the previous figures during the very render that changes the labels, before the effect runs.
+  const current = result?.request === request ? result : null;
+  const report = current?.report ?? null;
+  const loading = !current;
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
-  // An answer for a window the person has since left must not replace the one they chose.
-  const asked = useRef(0);
 
-  const load = useCallback(async () => {
-    const mine = ++asked.current;
-    setLoading(true);
+  // A delayed timing change should refresh whichever conversation and window are open now.
+  function refresh() {
+    setRevision((n) => n + 1);
+  }
+
+  useEffect(() => {
+    let active = true;
     setError("");
-    try {
-      const next = await api.scorecard(conversation, windowStart(window));
-      if (mine === asked.current) setReport(next);
-    } catch (cause) {
-      if (mine === asked.current) setError(`Couldn't build the scorecard: ${cause}`);
-    } finally {
-      if (mine === asked.current) setLoading(false);
+    async function readReport() {
+      try {
+        const next = await api.scorecard(request.conversation, windowStart(request.window));
+        if (active) setResult({ request, report: next });
+      } catch (cause) {
+        if (active) setResult({ request, report: null, error: `Couldn't build the scorecard: ${cause}` });
+      }
     }
-  }, [conversation, window]);
-  useEffect(() => { void load(); }, [load]);
+    void readReport();
+    return () => { active = false; };
+  }, [request]);
 
   const names = Object.fromEntries(agents.map((agent) => [agent.id, agent.name]));
   // A historical decision may name an AI that has since left this council.
@@ -95,7 +103,7 @@ export function Scorecard({ conversation, members, agents, selected = [], onClos
     try {
       await api.setCloudTurnLog(on);
       setNote(on ? "Cloud AIs' turns are timed again from now on." : "Cloud AIs' turns are no longer timed. The lines already kept stay until you clear them.");
-      await load();
+      refresh();
     } catch (cause) {
       setError(`Couldn't update setting: ${cause}`);
     }
@@ -107,7 +115,7 @@ export function Scorecard({ conversation, members, agents, selected = [], onClos
     try {
       await api.clearCloudTurnLog();
       setNote("The timing log was cleared.");
-      await load();
+      refresh();
     } catch (cause) {
       setError(`Couldn't clear the timing log: ${cause}`);
     }
@@ -295,8 +303,9 @@ export function Scorecard({ conversation, members, agents, selected = [], onClos
             {read.logs_shortened > 0 && ` Only the newest part of ${read.logs_shortened.toLocaleString()} very long conversation${read.logs_shortened === 1 ? "" : "s"} was read.`}
           </p>
         )}
+        {current?.error && <p className="error small" role="alert">{current.error}</p>}
         {error && <p className="error small" role="alert">{error}</p>}
-        {note && !error && <p className="muted small" role="status">{note}</p>}
+        {note && !error && !current?.error && <p className="muted small" role="status">{note}</p>}
         {confirmClear ? (
           <div className="row end" role="alertdialog" aria-label="Clear the timing log">
             <span className="small">Delete every timed cloud turn from this computer? This cannot be undone.</span>
@@ -305,7 +314,7 @@ export function Scorecard({ conversation, members, agents, selected = [], onClos
           </div>
         ) : (
           <div className="row end">
-            <button type="button" className="btn ghost small-btn" aria-disabled={loading} onClick={() => { if (!loading) void load(); }}>
+            <button type="button" className="btn ghost small-btn" aria-disabled={loading} onClick={() => { if (!loading) refresh(); }}>
               {loading ? "Reading…" : "Refresh"}
             </button>
             <button type="button" className="btn ghost small-btn" aria-disabled={!report} onClick={() => { if (report) void copy(); }}>
