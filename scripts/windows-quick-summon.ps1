@@ -27,6 +27,27 @@ public static class SummonDesktop {
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct Point { public int x, y; }
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref Point point);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+
+    // Windows may leave a minimized window foreground. Only the empty test
+    // form in this PowerShell process can receive a focus click.
+    public static void FocusForm(IntPtr window) {
+        RequireOwner(window, Process.GetCurrentProcess().Id);
+        var point = new Point { x = 24, y = 24 };
+        Point actual;
+        if (!IsWindowVisible(window) || !ClientToScreen(window, ref point) || WindowFromPoint(point) != window ||
+            !SetCursorPos(point.x, point.y) || !GetCursorPos(out actual) || WindowFromPoint(actual) != window)
+            throw new InvalidOperationException("The test form does not own the target point.");
+        mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+        mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+    }
+
     public static void RequireOwner(IntPtr window, int pid) {
         uint owner;
         if (window == IntPtr.Zero || pid < 1 || GetWindowThreadProcessId(window, out owner) == 0 || owner != pid)
@@ -88,6 +109,12 @@ if ($TestOnly) {
     try {
         [SummonDesktop]::RequireFocus([IntPtr]::Zero, $PID)
         throw 'Missing window accepted.'
+    } catch {
+        if ($_.Exception.GetBaseException().Message -ne 'Window identity changed.') { throw }
+    }
+    try {
+        [SummonDesktop]::FocusForm([IntPtr]::Zero)
+        throw 'Missing focus target accepted.'
     } catch {
         if ($_.Exception.GetBaseException().Message -ne 'Window identity changed.') { throw }
     }
@@ -184,17 +211,24 @@ function Get-Prompt {
     }
 }
 function Send-Shortcut([bool]$Minimize) {
-    # WebView startup can bring main forward again after the initial minimize.
     # Establish both preconditions before sending exactly one global shortcut.
+    $focusAttempt = @{ clicked = $false }
     [void](Wait-For 'test form in front and minimized app' {
         if (![SummonDesktop]::IsIconic($main)) {
             if ($Minimize) { [void][SummonDesktop]::ShowWindowAsync($main, 6) }
             return $false
         }
         if ([SummonDesktop]::GetForegroundWindow() -ne $other.Handle) {
-            $other.BringToFront()
-            $other.Activate()
-            [void][SummonDesktop]::SetForegroundWindow($other.Handle)
+            if (!$focusAttempt.clicked) {
+                $other.BringToFront()
+                $other.Activate()
+                [void][SummonDesktop]::SetForegroundWindow($other.Handle)
+                [Windows.Forms.Application]::DoEvents()
+                if ([SummonDesktop]::GetForegroundWindow() -ne $other.Handle) {
+                    [SummonDesktop]::FocusForm($other.Handle)
+                    $focusAttempt.clicked = $true
+                }
+            }
             return $false
         }
         Start-Sleep -Milliseconds 150
@@ -305,6 +339,9 @@ $start.EnvironmentVariables['https_proxy'] = 'http://127.0.0.1:1'
 
 $other = [Windows.Forms.Form]::new()
 $other.Text = 'Shortcut focus fixture'
+$other.StartPosition = 'Manual'
+$other.SetBounds(16,16,210,115)
+$other.TopMost = $true
 $remove = 'Remove clipboard-1.png'
 $draft = 'Alder draft'
 $note = 'Cedar' + [char]10 + 'Birch'
