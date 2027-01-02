@@ -31,6 +31,13 @@ def matches(size, pixels, width=WIDTH, height=HEIGHT):
             pixels == (GREEN * width + BLUE * width) * height)
 
 
+def matches_button(name, label):
+    # Netrunner uppercases .btn text. Explicit Remove labels must still
+    # identify the exact case-sensitive name saved by this conversation.
+    return name == label or (label in ("Screenshot", "Take the picture", "Cut to", "Cover", "Add to the message")
+                             and name == label.upper())
+
+
 def self_test():
     row = GREEN + GREEN + BLUE + BLUE
     require(matches((4, 2), row * 2, 2, 2), "Reference failed")
@@ -39,6 +46,11 @@ def self_test():
                        ((4, 2), row * 2 + GREEN), ((4, 2), (row * 2)[:-1] + b"\x00")):
         require(not matches(size, data, 2, 2), "Bad capture accepted")
     print("Verified the reference and rejected wrong dimensions, missing or swapped outputs, extra bytes and changed alpha.")
+    for label in ("Screenshot", "Take the picture", "Cut to", "Cover", "Add to the message"):
+        require(matches_button(label, label) and matches_button(label.upper(), label)
+                and not matches_button(label.upper() + " EXTRA", label), "Wrong button label")
+    require(not matches_button("REMOVE SCREEN.PNG", "Remove screen.png"), "Changed filename accepted")
+    print("Verified the five button labels in original and uppercase form and rejected suffixes and a changed filename.")
 
 
 def pixels_match(data):
@@ -223,9 +235,7 @@ def run(root, stack):
             if describe and (name in ("Screenshot", "Add Button/Feature", "Attach clipboard image", "Take the picture")
                              or "screenshot" in name.lower() or description == "Take a picture of the screen for this message"):
                 print("Fixture match", role, len(name), "enabled", node.get_state_set().contains(Atspi.StateType.ENABLED))
-            matches_label = name == label or (label == "Screenshot" and not name
-                                              and description == "Take a picture of the screen for this message")
-            if "button" in role and matches_label and node.get_state_set().contains(Atspi.StateType.ENABLED):
+            if "button" in role and matches_button(name, label) and node.get_state_set().contains(Atspi.StateType.ENABLED):
                 found.append(node)
             nodes.extend(children(node))
         raise RuntimeError("Accessibility tree limit")
