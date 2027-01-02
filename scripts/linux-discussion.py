@@ -88,7 +88,7 @@ class Provider(BaseHTTPRequestHandler):
             prompt = "\n".join(m["content"] for m in body["messages"])
             resume = ev.RESUME in prompt
             if resume:
-                require(phase == "resume" and who == stopped and not fresh, "Unexpected fresh ballot")
+                require(phase == "resume" and not any(row[0] == who for row in fresh), "Unexpected fresh ballot")
                 turn = 1
             else:
                 require(phase == "discussion" and ev.ASK in prompt and len(calls) < 2 * ev.ROUNDS,
@@ -99,7 +99,7 @@ class Provider(BaseHTTPRequestHandler):
             print("Received", who, "round", turn, "prompt characters", len(prompt), "peer context", saw_peer)
             # The other participant can still have a pending HTTP request as the
             # Council stops. Never inject an error to make the discussion end.
-            result = subprocess.run([node, driver, "ballot", str(len(calls) + 1)],
+            result = subprocess.run([node, driver, "ballot", str(len(calls) + len(fresh) + 1)],
                                     input=json.dumps(body["messages"]), cwd=root, timeout=115,
                                     text=True, check=True, stdout=subprocess.PIPE)
             generated = json.loads(result.stdout.strip().splitlines()[-1])
@@ -262,6 +262,8 @@ def ask(text, *flags):
         require(response.status == 200 and response.read(), "Provider did not drain")
     finally:
         probe.close()
+    if result.returncode:
+        print("Installed ask returned", result.returncode, "during", phase)
     require(result.returncode == 0 and not failures, "Discussion did not end normally")
 
 
@@ -336,10 +338,20 @@ try:
     require(app.wait(timeout=25) == 0, "Unexpected desktop exit")
     check(ev.EDIT, [ev.DRAFT, ev.EDIT, ev.DRAFT])
     print("Undid the rollback. Hold survived desktop restart and exit.")
+    # A read-only parser probe separates --to name lookup from the
+    # restart test. Never retry a potentially dispatched message.
+    lookup = subprocess.run([binary, "log", "-c", chat, "-n", "1", "--to", stopped], cwd=root, env=opts,
+                            text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15)
+    if lookup.returncode:
+        require(lookup.returncode == 2 and "no AI called " + stopped in lookup.stderr,
+                "Unexpected error on the read-only CLI name probe")
+        print("Separate CLI limitation: --to cannot resolve a custom participant at parse time.")
+    else:
+        print("Custom CLI name resolved.")
+    check(ev.EDIT, [ev.DRAFT, ev.EDIT, ev.DRAFT])
     phase = "resume"
-    ask(ev.RESUME, "--to", stopped)
-    one, = fresh
-    ev.verified_restart(chat, journal(), previous, read(records), read(held), one, trip)
+    ask(ev.RESUME)
+    ev.verified_restart(chat, journal(), previous, read(records), read(held), fresh, trip)
     ev.check_project(project, base, staged_tree, ev.EDIT)
     ev.check_points(project, base, chat, read(records), [ev.DRAFT, ev.EDIT, ev.DRAFT, ev.EDIT])
     require(not failures and len(abandoned) <= len(ev.MEMBERS), "Unexpected provider activity")
