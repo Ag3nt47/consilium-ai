@@ -1,4 +1,4 @@
-name: Installed Linux optimization trial
+name: Installed Linux Qwen trials
 
 on:
   pull_request:
@@ -8,13 +8,20 @@ on:
       - scripts/evolution-model.mjs
       - scripts/evolution_evidence.py
       - tests/evolution-evidence.py
+      - scripts/linux-discussion.py
+      - scripts/discussion_evidence.py
+      - tests/discussion-evidence.py
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  evolution:
+  trial:
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [evolution, discussion]
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
       ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
@@ -22,6 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
+      TRIAL: ${{ matrix.case }}
       VERSION: '0.6.27'
       COMMIT: 58c98240b53d1955ecc05ea7d1027f0affad1f79
       DIGEST: 33ec87ff6e7ee18ff212dfda5195de32f383cc8f2b2fe481b9ca7ee1aba5e3c7
@@ -37,7 +45,8 @@ jobs:
       - name: Check Git fixture, receipt verifier and model driver
         run: |
           /usr/bin/python3 -I tests/evolution-evidence.py
-          /usr/bin/python3 -m py_compile scripts/linux-evolution.py
+          /usr/bin/python3 -I tests/discussion-evidence.py
+          /usr/bin/python3 -m py_compile scripts/linux-evolution.py scripts/linux-discussion.py
           node --check scripts/evolution-model.mjs
       - name: Install the verified Linux release
         shell: bash
@@ -48,6 +57,7 @@ jobs:
           git fetch --depth=1 --no-tags https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$VERSION"
           [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$COMMIT" ]]
           git diff --exit-code "$COMMIT" HEAD -- src-tauri/src/{candidate,evolve,night_copy,work_check,feature_approval}.rs src/features/evolve/{EvolvePanel.tsx,runs.mjs}
+          git diff --exit-code "$COMMIT" HEAD -- src-tauri/src/{council,oscillation,restore,held}.rs src/features/loop-breaker/LoopBreakerPanel.tsx
           deb=Consilium-Linux-amd64.deb
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
             "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/$deb" -o "$deb"
@@ -73,11 +83,12 @@ jobs:
             --max-filesize 491400064 -o "$base/qwen.gguf" \
             'https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf'
           echo "1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32  $base/qwen.gguf" | sha256sum --check
-      - name: Exercise a denied run, Qwen variations, repeated measurements and separate local merge
+      - name: Run the installed ${{ matrix.case }} trial with fresh Qwen contexts
         shell: bash
         run: |
           set -euo pipefail
           umask 077
+          [[ $TRIAL == evolution || $TRIAL == discussion ]]
           fixture="$(mktemp -d "$RUNNER_TEMP/evolution-XXXXXXXX")"
           trap 'rm -rf -- "$fixture"' EXIT
           mkdir "$fixture"/{home,runtime,tmp}
@@ -86,10 +97,10 @@ jobs:
             /usr/sbin/ip link set lo up
             exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups /usr/bin/env -i \
               PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$3/home" XDG_RUNTIME_DIR="$3/runtime" TMPDIR="$3/tmp" \
-              GITHUB_ACTIONS="$5" RUNNER_OS="$6" RUNNER_ENVIRONMENT="$7" GITHUB_REPOSITORY="$8" RUNNER_TEMP="$9" \
+              GITHUB_ACTIONS="$5" RUNNER_OS="$6" RUNNER_ENVIRONMENT="$7" GITHUB_REPOSITORY="$8" RUNNER_TEMP="$9" TRIAL="${10}" \
               GSETTINGS_BACKEND=memory GTK_USE_PORTAL=0 /bin/bash -euo pipefail -s -- "$3" "$4"
           ' -- "$(id -u)" "$(id -g)" "$fixture" "$(command -v node)" \
-            "$GITHUB_ACTIONS" "$RUNNER_OS" "$RUNNER_ENVIRONMENT" "$GITHUB_REPOSITORY" "$RUNNER_TEMP" <<'ISOLATED'
+            "$GITHUB_ACTIONS" "$RUNNER_OS" "$RUNNER_ENVIRONMENT" "$GITHUB_REPOSITORY" "$RUNNER_TEMP" "$TRIAL" <<'ISOLATED'
           umask 077
           test "$(id -u)" != 0
           xvfb-run -a -s '-screen 0 1460x1100x24 -dpi 96 -nolisten tcp' dbus-run-session -- bash -euo pipefail -s -- "$1" "$2" <<'TRIAL'
@@ -103,7 +114,7 @@ jobs:
             if xprop -root _NET_SUPPORTING_WM_CHECK | grep -Eq 'window id # 0x[1-9a-f]'; then break; fi
             sleep 0.25
           done
-          /usr/bin/python3 -u scripts/linux-evolution.py "$1" "$2"
+          /usr/bin/python3 -u "scripts/linux-$TRIAL.py" "$1" "$2"
           TRIAL
           ISOLATED
           sha256sum --check "$RUNNER_TEMP/evolution.sha256"
