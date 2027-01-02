@@ -1,5 +1,5 @@
-// Manual installed-desktop trial. Use a disposable OS account, never a personal profile.
-// Creates only a new temporary fixture. The tester, in Consilium, answers the card.
+// The manual trial and disposable Windows runner exercise the same Git and journal checks.
+// Always create a new synthetic project and profile. Never accept an existing workspace.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -36,9 +36,29 @@ export function checkCleanupReceipt(history, id, request) {
   assert.deepEqual(report.text.split("\n").sort(), ["Deleted 2 pieces.", ...stayed].sort());
 }
 
-async function trial() {
-  if (process.argv.length !== 2 || !process.stdin.isTTY) throw new Error("Run interactively without arguments in a disposable account.");
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "consilium-cleanup-")));
+// Check the actual pending action before telling either driver to approve it.
+export function checkPendingCleanup(history, card, { id, project, head }) {
+  assert.ok(history.every(row => row.conversation === id && row.sender !== "human"));
+  const questions = history.filter(row => row.requests?.length);
+  assert.equal(questions.length, 1);
+  const [question] = questions;
+  assert.equal(question.sender, "consilium");
+  assert.equal(question.kind, "message");
+  assert.ok(!question.via && !question.source_event);
+  assert.equal(card.feature, "stale_files");
+  assert.equal(card.conversation, id);
+  assert.deepEqual(question.requests, [card.request]);
+  assert.ok(card.request.startsWith("[HUMAN_ONLY] Clear up after finished work: "));
+  assert.match(card.request, /\(once, ask [0-9a-f]{12}\)$/);
+  const expected = ["clean", "late", merged, moved].map(name => name.includes("/")
+    ? { kind: "branch", name, project, at: head } : { kind: "copy", name, project: "", at: head });
+  const byName = (a, b) => a.name.localeCompare(b.name);
+  assert.deepEqual([...card.action.items].sort(byName), expected.sort(byName));
+  return card.request;
+}
+
+export async function runCleanupTrial(drive, temp = tmpdir()) {
+  const root = realpathSync(mkdtempSync(join(temp, "consilium-cleanup-")));
   const project = join(root, "project"), profile = join(root, "profile");
   const id = randomUUID(), conversations = join(profile, "conversations");
   const copy = name => join(profile, "night", name, "project");
@@ -79,7 +99,8 @@ async function trial() {
   const unsaved = join(copy("dirty"), "pending.txt"), late = join(copy("late"), "new.txt");
   write(secret, "Synthetic\n");
   write(unsaved, "Uncommitted\n");
-  write(join(profile, "council.json"), JSON.stringify({ members: [], auto_install_updates: false, auto_update_agent_clis: false,
+  write(join(profile, "council.json"), JSON.stringify({ members: [], local_joined: [], auto_install_updates: false, auto_update_agent_clis: false,
+    auto_update_switchblade: false,
     auto_run_commands: false, auto_continue: false, auto_local_backup: false }));
   write(join(profile, "features.json"), JSON.stringify({ stale_files: true }));
   const now = Date.now(), journal = join(conversations, id + ".jsonl");
@@ -89,7 +110,7 @@ async function trial() {
   const requests = () => events().flatMap(row => row.requests ?? []);
   const asks = join(profile, "feature-asks");
   const cards = () => existsSync(asks) ? readdirSync(asks).filter(file => file.endsWith(".json")) : [];
-  const refs = () => run("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").split("\n");
+  const refs = () => run("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").split(/\r?\n/);
   function verify(movedAt, done = false) {
     const expected = [moved + " " + movedAt, "main " + head, "personal " + head];
     if (!done) expected.push(merged + " " + head);
@@ -103,43 +124,42 @@ async function trial() {
     assert.equal(read(secret), "Synthetic\n");
     assert.equal(read(unsaved), "Uncommitted\n");
   }
+  const fixture = { root, profile, id, env };
+  const choose = "Select clean, late, " + merged + " and " + moved + ". Leave spare unchecked.";
+  await drive("select", fixture, choose + " Pause BEFORE requesting deletion. Press Enter here. ");
+  verify(base);
+  run("update-ref", "refs/heads/" + moved, head, base);
+  await drive("reject", fixture, "Click Delete the chosen. After the selection-changed error, press Enter here. ");
+  assert.deepEqual(requests(), []);
+  assert.deepEqual(cards(), []);
+  verify(head);
+  await drive("request", fixture, "Click Look again. " + choose + " Request deletion. BEFORE approving, press Enter here. ");
+  const files = cards();
+  assert.equal(files.length, 1);
+  const card = JSON.parse(read(join(asks, files[0])));
+  const request = checkPendingCleanup(events(), card, { id, project, head });
+  verify(head);
+  write(late, "After review\n");
+  run("update-ref", "refs/heads/" + moved, base, head);
+  verify(base);
+  await drive("approve", { ...fixture, request }, "Approve that card in Cleanup trial. Once the deletion report arrives, press Enter here. ");
+  verify(base, true);
+  assert.equal(read(late), "After review\n");
+  checkCleanupReceipt(events(), id, request);
+  console.log("Verified one approval, two deletions and both late changes. The unselected and protected files remain.");
+}
+
+async function trial() {
+  if (process.argv.length !== 2 || !process.stdin.isTTY) throw new Error("Run interactively without arguments in a disposable account.");
   const ui = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    console.log("Launch the installed desktop with CONSILIUM_DATA set to", profile);
-    console.log("In Cleanup trial, open Clear up after finished work. Confirm dirty and private stay.");
-    const choose = "Select clean, late, " + merged + " and " + moved + ". Leave spare unchecked.";
-    await ui.question(choose + " Pause BEFORE requesting deletion. Press Enter here. ");
-    verify(base);
-    run("update-ref", "refs/heads/" + moved, head, base);
-    await ui.question("Click Delete the chosen. After the selection-changed error, press Enter here. ");
-    assert.deepEqual(requests(), []);
-    assert.deepEqual(cards(), []);
-    verify(head);
-    await ui.question("Click Look again. " + choose + " Request deletion. BEFORE approving, press Enter here. ");
-    const pending = requests();
-    assert.equal(pending.length, 1);
-    const [request] = pending;
-    assert.ok(request.startsWith("[HUMAN_ONLY] Clear up after finished work"));
-    const files = cards();
-    assert.equal(files.length, 1);
-    const card = JSON.parse(read(join(asks, files[0])));
-    assert.equal(card.feature, "stale_files");
-    assert.equal(card.conversation, id);
-    assert.equal(card.request, request);
-    const expected = ["clean", "late", merged, moved].map(name => name.includes("/")
-      ? { kind: "branch", name, project, at: head } : { kind: "copy", name, project: "", at: head });
-    const byName = (a, b) => a.name.localeCompare(b.name);
-    assert.deepEqual(card.action.items.sort(byName), expected.sort(byName));
-    assert.ok(!events().some(row => row.sender === "human"), "An answer arrived before the late changes");
-    verify(head);
-    write(late, "After review\n");
-    run("update-ref", "refs/heads/" + moved, base, head);
-    verify(base);
-    await ui.question("Approve that card in Cleanup trial. Once the deletion report arrives, press Enter here. ");
-    verify(base, true);
-    assert.equal(read(late), "After review\n");
-    checkCleanupReceipt(events(), id, request);
-    console.log("Verified one approval, two deletions and both late changes. The unselected and protected files remain.");
+    await runCleanupTrial(async (stage, { profile }, prompt) => {
+      if (stage === "select") {
+        console.log("Launch the installed desktop with CONSILIUM_DATA set to", profile);
+        console.log("In Cleanup trial, open Clear up after finished work. Confirm dirty and private stay.");
+      }
+      await ui.question(prompt);
+    });
   } finally {
     ui.close();
   }
