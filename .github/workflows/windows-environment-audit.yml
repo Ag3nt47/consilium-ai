@@ -1,0 +1,61 @@
+name: Installed Windows environment audit
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-environment-audit.yml
+      - scripts/windows-environment-audit.mjs
+      - scripts/windows-environment-audit.ps1
+      - tests/windows-environment-audit.test.mjs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      # Update these together only after verifying the published Windows asset and tag.
+      VERSION: '0.6.25'
+      COMMIT: 8c0c26dcc73dbc199ee519ff398061283bbc83b9
+      DIGEST: d4db8f78decedbc836959bc11966eb0e5e69a03628cebca65e19828fa70a2517
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check report validation
+        run: node --test tests/windows-environment-audit.test.mjs
+      - name: Install the published Windows package and run the local audit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted Windows required.' }
+          $config = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'consilium/messaging.json'
+          $exe = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          if ((Test-Path -LiteralPath $config) -or (Test-Path -LiteralPath $exe)) { throw 'Unexpected existing profile or installation.' }
+          $setup = Join-Path $env:RUNNER_TEMP 'Consilium-Windows-Setup.exe'
+          curl.exe --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 "https://github.com/Ag3nt47/consilium-ai/releases/download/v$env:VERSION/Consilium-Windows-Setup.exe" -o $setup
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $env:DIGEST) {
+            throw 'Windows release download or digest check failed.'
+          }
+          $process = Start-Process -FilePath $setup -ArgumentList '/S', '/UPDATE' -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $env:VERSION) {
+            throw 'Installation or version check failed.'
+          }
+          Write-Output "Verified installed $env:VERSION from installer SHA256 $env:DIGEST"
+          $before = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          node scripts/windows-environment-audit.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Installed local audit failed.' }
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $before) { throw 'Installed executable changed.' }
+          Write-Output "PASS Windows local environment audit for v$env:VERSION ($env:COMMIT), executable SHA256 $before"

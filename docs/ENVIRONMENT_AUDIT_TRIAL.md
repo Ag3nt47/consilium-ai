@@ -81,3 +81,33 @@ This is Linux production CLI and synthetic Git evidence only. Installed
 Windows and macOS audits and current-build installed-app acceptance are
 still open. The fixture hook demonstrates one specific side effect, not
 complete proof that Git status on an arbitrary untrusted project is inert.
+
+## Installed Windows Settings trial
+
+The [Windows audit job](../.github/workflows/windows-environment-audit.yml)
+runs for changes to its workflow, driver or tests from this repository and
+can be dispatched on main. It verifies the published 0.6.25 installer digest
+and installed version before opening the app in a disposable hosted session.
+The profile, WebView, Git repository and Ollama directory are temporary.
+The Council is empty and automatic installs and command approvals are off.
+
+A synthetic chat selects `audit-project` while the default folder is empty.
+Windows UI Automation opens **Settings → Tools and terminal → Local environment
+audit**, chooses **Run local audit** and expands all three sections. A pass
+requires the following observations from the installed app.
+
+- Windows x86-64, branch `audit-main` and exactly one tracked change.
+  A second, untracked file must stay out of the count.
+- The reported tool total agrees with the individual rows, including Git
+  and Node. The Ollama list has the one synthetic manifest from the
+  [Linux trial](LINKED_DESKTOP_TRIAL.md#local-environment-audit).
+- `@scope/trial` has a different installed version. The `alpha` development
+  dependency has a different lockfile declaration despite matching versions.
+- The app closes normally. Git status, 12 input digests and the executable
+  digest are unchanged. No profile, report or chat is uploaded.
+
+The report validator has separate rejection cases in
+`node --test tests/windows-environment-audit.test.mjs`. Only the Windows
+job exercises the installed application. This trial covers the pinned
+release and the synthetic project. macOS and newer installers need
+separate evidence.
