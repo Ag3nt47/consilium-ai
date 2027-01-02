@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import { join, parse, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { reviewAndApprove, outcomes, output } from "./local-edit-approval.mjs";
 
 const windows = process.platform === "win32";
 const modelId = "qwen2.5-coder-0.5b-instruct";
@@ -131,7 +132,7 @@ function exerciseEditor({ env, project }, tool, input, edited) {
 
 async function provider(generate) {
   const marker = randomUUID();
-  const state = { failures: 0, primary: 0, edits: 0, quizzes: 0 };
+  const state = { failures: 0, primary: 0, edits: 0, quizzes: 0, receiptCalls: 0 };
   const server = createServer(async (req, res) => {
     const send = (status, body) => {
       res.writeHead(status, { "Content-Type": "application/json" });
@@ -164,6 +165,14 @@ async function provider(generate) {
       if (user.content.startsWith("Before you start work, show that you have read the rules.") && body.max_tokens === 700) {
         state.quizzes++;
         return respond("This synthetic readiness check is separate from the task.");
+      }
+      if (state.readyForReceipt) {
+        check(++state.receiptCalls === 1 && user.content.includes(output) && user.content.includes("exit 0, succeeded"),
+          "Unexpected follow-up or incomplete command result.");
+        const { response, usage } = await generate(body.messages, true);
+        check(outcomes.includes(response), "Unexpected receipt reply.");
+        state.receipt = response;
+        return respond(response, usage);
       }
       const source = "widget.ts (the whole file):\n<<<FILE\n" + original.trimEnd().replaceAll("\r\n", "\n") + "\nFILE>>>";
       check(user.content.includes(request) && user.content.includes(source), "Missing exact local request or source.");
@@ -226,7 +235,14 @@ async function trial(binary, root, generate) {
       ? "803bdaf69a841d5c0d4450f47f517f7f399b3ce3fb805c651478bfd861a0a5f8"
       : "86d4c780e642bdec669c6130ec8ade486246d42d5285f7bb8d133abd55fff535"), "Unexpected emitted editor.");
     console.log("Exact pending command matched the model, file, raw SHA256 and packaged helper. Zero app command starts.");
-    exerciseEditor(fixture, tool, input, edited);
+    // Keep the project untouched until the app reviews this exact pending command.
+    // Exercise the independent stale/fresh/replay controls on a separate copy.
+    const control = join(root, "editor-control");
+    mkdirSync(control, { mode: 0o700 });
+    writeFileSync(join(control, "widget.ts"), original, { flag: "wx" });
+    exerciseEditor({ env, project: control }, tool, input, edited);
+    save("features.json", { repair_feedback: true });
+    await reviewAndApprove({ binary, root, env, earlier: rows, original, edited, tool, state });
   } finally {
     server.close();
     server.closeAllConnections();
@@ -253,7 +269,8 @@ async function main() {
   const gpu = process.platform === "darwin" ? "metal" : false;
   const llama = await getLlama({ gpu, build: "never", usePrebuiltBinaries: true, skipDownload: true, progressLogs: false });
   const model = await llama.loadModel({ modelPath: weights, gpuLayers: 0 });
-  const context = await model.createContext({ contextSize: windowTokens, batchSize: 256, threads: 2, sequences: 1 });
+  const contextOptions = { contextSize: windowTokens, batchSize: 256, threads: 2, sequences: 1 };
+  const context = await model.createContext(contextOptions);
   const root = realpathSync(mkdtempSync(join(RUNNER_TEMP, "edit-proof-")));
   try {
     // Qwen samples the entire diff. Constrain the protocol and allow a real choice of replacement.
@@ -261,20 +278,29 @@ async function main() {
     const end = '";\n>>>>>>> REPLACE';
     const grammar = await llama.createGrammar({ grammar: 'root ::= ' + JSON.stringify(start) +
       ' ("blue" | "cyan" | "navy") ' + JSON.stringify(end) + '\n' });
-    await trial(binary, root, async messages => {
+    const acknowledgment = await llama.createGrammar({
+      grammar: "root ::= " + outcomes.map(value => JSON.stringify(value)).join(" | ") + "\n",
+    });
+    const complete = async (messages, active, constraint) => {
       const prompt = messages.map(({ role, content }) => "<|im_start|>" + role + "\n" + content + "<|im_end|>\n")
         .join("") + "<|im_start|>assistant\n";
       const tokens = model.tokenize(prompt, true);
       check(tokens.length + 128 < windowTokens, "The full installed prompt exceeds the context.");
-      const completion = new LlamaCompletion({ contextSequence: context.getSequence() });
+      const completion = new LlamaCompletion({ contextSequence: active.getSequence() });
       let count = 0;
       const { response, metadata } = await completion.generateCompletionWithMeta(tokens, {
-        grammar, temperature: 0, seed: 42, maxTokens: 128, disableContextShift: true, onToken: part => { count += part.length; },
+        grammar: constraint, temperature: 0, seed: 42, maxTokens: 128, disableContextShift: true, onToken: part => { count += part.length; },
       });
       check(count > 0 && metadata.stopReason === "eogToken", "Incomplete model response.");
       const usage = { prompt_tokens: tokens.length, completion_tokens: count, total_tokens: tokens.length + count };
       console.log("Qwen constrained generation", usage, "response SHA256", hash(response));
       return { response, usage };
+    };
+    await trial(binary, root, async (messages, receipt = false) => {
+      if (!receipt) return complete(messages, context, grammar);
+      const fresh = await model.createContext(contextOptions);
+      try { return await complete(messages, fresh, acknowledgment); }
+      finally { await fresh.dispose(); }
     });
     await verify(binary, pin);
     console.log("Installed executable unchanged after exit.");

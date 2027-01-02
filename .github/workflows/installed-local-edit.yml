@@ -5,6 +5,10 @@ on:
     paths:
       - .github/workflows/installed-local-edit.yml
       - scripts/check-installed-local-edit.mjs
+      - scripts/local-edit-approval.mjs
+      - scripts/local-edit-approval.py
+      - scripts/local-edit-approval.ps1
+      - scripts/local-edit-approval.swift
       - tests/installed-local-edit.test.mjs
   workflow_dispatch:
 
@@ -56,6 +60,8 @@ jobs:
           node --test tests/installed-local-edit.test.mjs
           git fetch --no-tags --depth=1 https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$VERSION"
           [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == 5e1733558a97f1fe9a0ccc84707db8e9315d4fbd ]]
+          git diff --exit-code FETCH_HEAD HEAD -- src-tauri/src/{local_edit,cli,skills,runcmd,repair_receipt,approvals}.rs \
+            src/{ApprovalInbox,ApprovalReview}.tsx docs/local-skills/tools/edit-file.{ps1,sh}
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
             "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/$ASSET" -o "$ASSET"
           node --input-type=module <<'NODE'
@@ -79,21 +85,54 @@ jobs:
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 2 --max-time 165 \
             --max-filesize 491400064 -o "$base/qwen.gguf" \
             'https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf'
-      - name: Exercise the installed Linux CLI
+      - name: Approve the installed Linux edit in WebKitGTK
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          [[ ! -e /usr/bin/consilium ]]
+          [[ ! -e /usr/bin/consilium && ! -e "$HOME/.config/consilium/messaging.json" ]]
+          python3 -m py_compile scripts/local-edit-approval.py
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y "./$ASSET"
+          sudo apt-get install --no-install-recommends -y "./$ASSET" dbus-x11 gir1.2-atspi-2.0 python3-gi at-spi2-core \
+            xauth xdotool xfwm4 x11-utils xvfb gsettings-desktop-schemas iproute2
           [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
-          node scripts/check-installed-local-edit.mjs /usr/bin/consilium
-      - name: Exercise the installed macOS CLI
+          umask 077
+          fixture="$(mktemp -d "$RUNNER_TEMP/edit-ui-XXXXXXXX")"
+          trap 'rm -rf -- "$fixture"' EXIT
+          mkdir "$fixture"/{home,runtime,tmp}
+          # Only loopback exists. Drop privileges before running the app or any fixture code.
+          sudo unshare --net -- /bin/sh -ec '
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups /usr/bin/env -i \
+              PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$3/home" XDG_RUNTIME_DIR="$3/runtime" TMPDIR="$3/tmp" \
+              GITHUB_ACTIONS="$5" RUNNER_OS="$6" RUNNER_ENVIRONMENT="$7" GITHUB_REPOSITORY="$8" RUNNER_TEMP="$9" \
+              GSETTINGS_BACKEND=memory GTK_USE_PORTAL=0 /bin/bash -euo pipefail -s -- "$3" "$4"
+          ' -- "$(id -u)" "$(id -g)" "$fixture" "$(command -v node)" \
+            "$GITHUB_ACTIONS" "$RUNNER_OS" "$RUNNER_ENVIRONMENT" "$GITHUB_REPOSITORY" "$RUNNER_TEMP" <<'ISOLATED'
+          umask 077
+          test "$(id -u)" != 0
+          xvfb-run -a -s '-screen 0 1460x1100x24 -dpi 96 -nolisten tcp' dbus-run-session -- bash -euo pipefail -s -- "$1" "$2" <<'TRIAL'
+          gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+            --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>'
+          xfwm4 --compositor=off &
+          wm=$!
+          trap 'kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true' EXIT
+          for pass in {1..60}; do
+            kill -0 "$wm"
+            if xprop -root _NET_SUPPORTING_WM_CHECK | grep -Eq 'window id # 0x[1-9a-f]'; then break; fi
+            sleep 0.25
+          done
+          "$2" scripts/check-installed-local-edit.mjs /usr/bin/consilium
+          TRIAL
+          ISOLATED
+      - name: Approve the installed macOS edit through Accessibility
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
+          [[ ! -e "$HOME/Library/Application Support/consilium/messaging.json" ]]
+          [[ ! -e "$HOME/Library/Application Support/Consilium/messaging.json" ]]
+          swiftc scripts/local-edit-approval.swift -o "$RUNNER_TEMP/local-edit-approval"
           mount="$(mktemp -d)"
           app="$HOME/Applications/Consilium.app"
           [[ ! -e "$app" ]]
@@ -106,11 +145,14 @@ jobs:
           binary="$app/Contents/MacOS/$name"
           [[ "$("$binary" --version)" == "consilium $VERSION" ]]
           node scripts/check-installed-local-edit.mjs "$binary"
-      - name: Exercise the installed Windows CLI
+      - name: Approve the installed Windows edit in WebView2
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath (Join-Path $env:APPDATA 'consilium/messaging.json')) {
+            throw 'Unexpected shared messaging configuration.'
+          }
           $app = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
           if (Test-Path $app) { throw 'Unexpected existing installation.' }
           $installer = Get-Item -LiteralPath $env:ASSET
