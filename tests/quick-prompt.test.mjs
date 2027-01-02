@@ -143,5 +143,15 @@ test("the detached editor starts without the main app, cannot send and gets no m
   assert.match(read("src/App.tsx"), /createQuickPromptReceiver\(\);\s*onQuickSummon/);
   assert.match(read("src/QuickPrompt.tsx"), /id: pending\?\.id \?\? null/);
   assert.match(read("src-tauri/src/quick_prompt.rs"), /state\.reserve\(&id\)\?/);
-  assert.match(read("src-tauri/src/lib.rs"), /primary \| Modifiers::ALT\), Code::Space/);
+});
+
+test("the registered platform shortcut agrees with Settings and the quick summon guide", () => {
+  const read = (path) => readFileSync(new URL("../" + path, import.meta.url), "utf8");
+  const native = read("src-tauri/src/lib.rs");
+  assert.match(native, /let shortcut = quick_summon_shortcut\(cfg!\(target_os = "macos"\)\)/);
+  assert.match(native, /if macos \{\s*Modifiers::SUPER \| Modifiers::ALT \| Modifiers::SHIFT\s*\} else \{\s*Modifiers::CONTROL \| Modifiers::ALT\s*\};\s*Shortcut::new\(Some\(modifiers\), Code::Space\)/);
+  assert.ok(read("src/App.tsx").includes('OS === "mac" ? "Command+Option+Shift" : "Ctrl+Alt"}+Space'));
+  const guide = read("docs/QUICK_PROMPT.md");
+  assert.match(guide, /\*\*Command\+Option\+Shift\+Space\*\* on macOS/);
+  assert.match(guide, /\*\*Ctrl\+Alt\+Space\*\* on Windows or Linux/);
 });

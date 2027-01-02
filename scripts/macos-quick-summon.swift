@@ -281,6 +281,13 @@ func run() throws {
         }
         print("Verified stable editor focus " + stage)
     }
+    #if RELEASE_0626
+    let shortcutFlags: CGEventFlags = [.maskCommand, .maskAlternate]
+    let shortcutName = "Command+Option+Space"
+    #else
+    let shortcutFlags: CGEventFlags = [.maskCommand, .maskAlternate, .maskShift]
+    let shortcutName = "Command+Option+Shift+Space"
+    #endif
     func settings(_ enable: Bool) throws {
         try press(button("Settings"))
         try press(button("App and updates"))
@@ -293,6 +300,10 @@ func run() throws {
             return nil
         }
         try require((read(toggle, "AXValue") as? NSNumber)?.intValue == 0, "Expected the default shortcut")
+        let hint = "Press \(shortcutName) to bring Consilium forward and focus the current draft."
+        let _: Control = try waitFor("matching shortcut in Settings") {
+            try find(main, role: "AXStaticText", label: hint)
+        }
         if enable {
             try press(toggle)
             let _: Bool = try waitFor("enabled floating preference") {
@@ -304,8 +315,7 @@ func run() throws {
     }
     // Confirm registration before any global input. Do not alter a conflicting OS shortcut.
     try settings(false)
-    print("The installed app reports its Mac shortcut is available")
-    let shortcutFlags: CGEventFlags = [.maskCommand, .maskAlternate]
+    print("Settings confirms " + shortcutName)
     let promptTitle = "Consilium · Quick prompt"
     func summon(minimize: Bool = true) throws {
         if minimize {
@@ -346,22 +356,30 @@ func run() throws {
         _ = try editor(main, value: expected, focused: false)
         _ = try button("Remove clipboard-1.png")
     }
-    try summon()
-    let _: Bool = try waitFor("default shortcut to restore main") {
-        app.isActive && window(promptTitle) == nil && (read(main, "AXMinimized") as? Bool) == false ? true : nil
+    func restoreDraft(_ expected: String) throws {
+        try summon()
+        let _: Bool = try waitFor("default shortcut to restore main") {
+            app.isActive && window(promptTitle) == nil && (read(main, "AXMinimized") as? Bool) == false ? true : nil
+        }
+        let mainField = try editor(main, value: expected, focused: true)
+        try verifyInputFocus(mainField, "after default shortcut")
     }
-    let mainField = try editor(main, value: "", focused: true)
-    try verifyInputFocus(mainField, "after default shortcut")
+    try restoreDraft("")
     for code in [CGKeyCode(0), 37, 2, 14, 15] { try key(pid, code) } // alder
     var draft = "alder"
     _ = try editor(main, value: draft, focused: true)
-    print("Command+Option+Space restored the minimized window and focused the composer")
+    print(shortcutName + " restored the minimized window and focused the composer")
     let attach = try button("Attach clipboard image")
     let change = try setSyntheticImage()
     defer { if NSPasteboard.general.changeCount == change { NSPasteboard.general.clearContents() } }
     try press(attach)
     _ = try button("Remove clipboard-1.png")
     let original = try attachment(chat, id: chatID)
+    try restoreDraft(draft)
+    _ = try button("Remove clipboard-1.png")
+    let restored = try attachment(chat, id: chatID)
+    try require(original.0 == restored.0 && original.1 == restored.1, "Original attachment changed on default summon")
+    print("Default shortcut preserved the existing draft and original PNG")
     try settings(true)
     // Dismissing Settings is setup for the floating tests. Restore the exact
     // fixture after that dialog, never after a summon or an accepted note.

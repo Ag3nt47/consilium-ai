@@ -1,6 +1,8 @@
 # Quick summon
 
-Press **Ctrl+Alt+Space** on Windows or Linux, or **Command+Option+Space** on macOS. By default Consilium brings its main window forward and focuses your message. The shortcut works while Consilium is running. **Settings → App and updates → Keyboard shortcut** reports if the system refused the shortcut.
+Press **Ctrl+Alt+Space** on Windows or Linux, or **Command+Option+Shift+Space** on macOS. By default Consilium brings its main window forward and focuses your message. The shortcut works while Consilium is running. **Settings → App and updates → Keyboard shortcut** shows the shortcut for your installed version or reports if the system refused it.
+
+On Mac, the extra **Shift** key leaves **Command+Option+Space** available for [Finder search](https://support.apple.com/guide/mac-help/mh26783/mac). Older builds can report that shortcut as available even when Finder takes focus. Check which window has focus before typing.
 
 Turn on **Use a floating prompt for quick summon** to write in a small window above your other apps. Pressing the shortcut again brings back the same unfinished note.
 
