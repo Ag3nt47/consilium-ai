@@ -14,6 +14,25 @@ public static class OutlineWindow {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")] public static extern int CountClipboardFormats();
+    [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr owner);
+    [DllImport("user32.dll")] static extern bool EmptyClipboard();
+    [DllImport("user32.dll")] static extern bool CloseClipboard();
+    // WinForms Clear can publish an empty OLE object with formats remaining.
+    // Hold the clipboard lock while checking and clearing this fixture only.
+    public static void ClearFixtureClipboard(uint expected) {
+        for (int attempt = 0; !OpenClipboard(IntPtr.Zero); attempt++) {
+            if (attempt >= 20) throw new InvalidOperationException("Could not lock the clipboard.");
+            System.Threading.Thread.Sleep(50);
+        }
+        try {
+            if (expected == 0 || GetClipboardSequenceNumber() != expected)
+                throw new InvalidOperationException("Clipboard changed before fixture cleanup.");
+            if (!EmptyClipboard() || CountClipboardFormats() != 0)
+                throw new InvalidOperationException("Could not empty the fixture clipboard.");
+        } finally {
+            if (!CloseClipboard()) throw new InvalidOperationException("Could not release the clipboard.");
+        }
+    }
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint mode);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr child);
@@ -253,7 +272,7 @@ function Set-Editor([string]$Name, [string]$Previous, [string]$Next) {
         Send-Focused $field '^v'
         [void](Wait-For "updated $Name" { $value.Current.Value.Equals($Next) })
     } finally {
-        if ([OutlineWindow]::GetClipboardSequenceNumber() -eq $sequence) { [Windows.Forms.Clipboard]::Clear() }
+        [OutlineWindow]::ClearFixtureClipboard($sequence)
     }
 }
 function Assert-Copy([string]$Name, [string]$Expected) {
@@ -268,7 +287,7 @@ function Assert-Copy([string]$Name, [string]$Expected) {
     if (!(Test-ClipboardText $actual $Expected) -or [OutlineWindow]::GetClipboardSequenceNumber() -ne $sequence) {
         throw "Unexpected clipboard content from $Name."
     }
-    [Windows.Forms.Clipboard]::Clear()
+    [OutlineWindow]::ClearFixtureClipboard($sequence)
     Write-Host "Verified $Name with LF-normalized UTF-8 SHA256 $(Get-Utf8Hash $Expected)."
 }
 
