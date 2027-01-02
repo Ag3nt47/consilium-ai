@@ -715,13 +715,11 @@ pub(crate) fn hold_done_for_handoff(reply: &str, conversations: &Path) -> Option
 fn unresolved_checkpoint(reply: &str, ops: &[crate::tasks::Op]) -> bool {
     use crate::tasks::{self, Op};
     if !reply.contains("HANDOFF") { return false; }
-    let (mut starts, mut ends, mut fence) = (0, 0, None);
+    let mut fence = tasks::TaskFence::default();
+    let (mut starts, mut ends) = (0, 0);
     for line in reply.lines().map(str::trim) {
-        if let Some(marker) = fence {
-            if line == marker { fence = None; }
-        } else if let Some(marker) = ["```", "~~~"].into_iter().find(|marker| line.starts_with(*marker)) {
-            fence = Some(marker);
-        } else if line.starts_with("HANDOFF #") {
+        if fence.quoted(line) { continue; }
+        if line.starts_with("HANDOFF #") {
             starts += 1;
         } else if line == "END HANDOFF" {
             ends += 1;
@@ -736,13 +734,11 @@ fn unresolved_checkpoint(reply: &str, ops: &[crate::tasks::Op]) -> bool {
 }
 
 fn hold_done_until(reply: &str, condition: &str, hold: impl Fn(&str) -> bool) -> String {
-    let mut fenced = false;
+    let mut fence = crate::tasks::TaskFence::default();
     let mut out = String::with_capacity(reply.len());
     for line in reply.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            fenced = !fenced;
-        } else if !fenced && trimmed.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("TASK:")) {
+        if !fence.quoted(line) && trimmed.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("TASK:")) {
             // Use the board parser so aliases such as "finished" cannot bypass the hold.
             if matches!(crate::tasks::task_lines(trimmed).as_slice(), [crate::tasks::Op::Done { task }] if hold(task)) {
                 let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
@@ -995,6 +991,24 @@ mod tests {
         assert!(!unresolved_checkpoint(&packet, &transfer));
         assert!(unresolved_checkpoint(&packet, &tasks::task_lines("TASK: hand #82 to @nova")));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn completion_checks_preserve_examples_and_hold_only_real_directives() {
+        for example in [
+            "~~~text\r\nTASK: done #2\r\n~~~\r\n",
+            "````text\n```\nEND HANDOFF\nTASK: done #2\n````\n",
+            "```bash\n```not-a-close\nTASK: done #2\n```\n",
+        ] {
+            let reply = format!("{example}TASK: completed #1\r\n");
+            let ops = crate::tasks::task_lines(&reply);
+            assert!(!unresolved_checkpoint(&reply, &ops), "{reply}");
+            let held = hold_done_for_command(&reply);
+            assert!(held.starts_with(example), "{held}");
+            assert!(held[example.len()..].contains("held back"), "{held}");
+            assert!(crate::tasks::task_lines(&held).is_empty(), "{held}");
+            assert!(held.ends_with("\r\n"));
+        }
     }
 
     #[test]

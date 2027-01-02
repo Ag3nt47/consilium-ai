@@ -15,6 +15,24 @@ fn a_family_is_the_group_and_everything_started_by_it() {
     assert!(family(99, &rows).is_empty());
 }
 
+#[test]
+fn a_late_process_snapshot_adds_new_descendants_without_dropping_birth_guards() {
+    let initial = vec![Process { pid: 10, born: "t10".into() }];
+    let later = vec![
+        Process { pid: 10, born: "t10".into() },
+        Process { pid: 11, born: "t11".into() },
+        // A reused PID is retained as a separate guarded record, not overwritten.
+        Process { pid: 10, born: "new10".into() },
+    ];
+
+    let merged = merge_processes(initial, later);
+
+    assert_eq!(merged.len(), 3);
+    assert!(merged.contains(&Process { pid: 11, born: "t11".into() }));
+    assert!(merged.contains(&Process { pid: 10, born: "t10".into() }));
+    assert!(merged.contains(&Process { pid: 10, born: "new10".into() }));
+}
+
 /// A program that left its process group outlives an ordinary stop. A kill finds it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
@@ -93,4 +111,102 @@ async fn work_of_no_conversation_is_ended_with_everything() {
     let done = act(&bench.engine, None, None, None, Action::Interrupt).await.unwrap();
     assert_eq!((done.ended, stop.is_cancelled()), (1, true));
     work.await.unwrap();
+}
+
+/// Keep the run alive long enough to inspect exactly which cancellation token Restart reaches.
+async fn waiting_run(engine: &Engine, chat: &str, agent: &'static str, what: What) -> (Arc<Run>, tokio::task::JoinHandle<()>) {
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (data, chat) = (engine.data.clone(), chat.to_owned());
+    let task = tokio::spawn(async move {
+        let wait = async move {
+            let run = live_runs::current().unwrap();
+            assert!(ready.send(run.clone()).is_ok());
+            run.stop.cancelled().await;
+        };
+        match what {
+            What::Beside => live_runs::beside(&data, &chat, agent, &tokio_util::sync::CancellationToken::new(), wait).await,
+            What::Box => live_runs::command_box(&data, &chat, agent, wait).await,
+            What::Turn => unreachable!(),
+        }
+    });
+    (tokio::time::timeout(GONE, started).await.unwrap().unwrap(), task)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_ends_background_work_without_restarting_it() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let bench = played(r#"{"members":["claude"]}"#, move |_, _| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            // The scripted host runs this on a blocking thread. Hold only the first answer.
+            let _ = wait.lock().unwrap().recv_timeout(GONE);
+            "cut off".into()
+        } else {
+            "asked again".into()
+        }
+    });
+    let id = bench.engine.store.create("Freeze background").unwrap().id;
+    let (side, work) = waiting_run(&bench.engine, &id, "claude", What::Beside).await;
+    bench.engine.send(&id, "Go", vec!["claude".into()], 1).unwrap();
+    let until = Instant::now() + GONE;
+    while asked.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let done = act(&bench.engine, Some(&id), Some("claude"), None, Action::Restart).await.unwrap();
+    release.send(()).unwrap();
+    assert_eq!((done.ended, done.asked_again), (2, 1));
+    assert!(side.stop.is_cancelled() && side.ended());
+    tokio::time::timeout(GONE, work).await.unwrap().unwrap();
+    bench.until(|events| events.iter().any(|event| event.text == "asked again")).await;
+    bench.idle(&id).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert!(!bench.texts(&id).iter().any(|text| text == "cut off"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_leaves_boxes_and_unrelated_work_alone_and_never_asks_for_a_background_run() {
+    let bench = played(r#"{"members":["claude"]}"#, |_, _| "unexpected".into());
+    let engine = &bench.engine;
+    let id = engine.store.create("Here").unwrap().id;
+    let other = engine.store.create("Elsewhere").unwrap().id;
+    let selected = waiting_run(engine, &id, "claude", What::Beside).await;
+    let peer = waiting_run(engine, &id, "gpt", What::Beside).await;
+    let command = waiting_run(engine, &id, "claude", What::Box).await;
+    let separate = waiting_run(engine, &other, "claude", What::Beside).await;
+    let loose = waiting_run(engine, "", "claude", What::Beside).await;
+
+    let done = act(engine, Some(&id), Some("claude"), None, Action::Interrupt).await.unwrap();
+    assert_eq!(done.ended, 0, "a single AI's Interrupt still targets only its answer");
+    let done = act(engine, Some(&id), Some("claude"), None, Action::Restart).await.unwrap();
+    assert_eq!((done.ended, done.asked_again), (1, 0));
+    assert!(selected.0.ended() && !peer.0.stop.is_cancelled());
+    let done = act(engine, Some(&id), None, None, Action::Restart).await.unwrap();
+    assert_eq!((done.ended, done.asked_again), (1, 0));
+    assert!(peer.0.ended());
+    assert!(bench.texts(&id).is_empty());
+    for (run, task) in [command, separate, loose] {
+        assert!(!run.stop.is_cancelled());
+        run.stop.cancel();
+        task.await.unwrap();
+    }
+    selected.1.await.unwrap();
+    peer.1.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_switched_off_ai_can_be_started_again_without_an_active_turn() {
+    let bench = played(r#"{"members":["claude"]}"#, |_, _| "back".into());
+    let engine = &bench.engine;
+    let id = engine.store.create("Start again").unwrap().id;
+    let stale = act(engine, Some(&id), Some("claude"), None, Action::Restart).await.unwrap();
+    assert_eq!((stale.ended, stale.asked_again), (0, 0));
+    engine.set_ai_on(&id, "claude", false).unwrap();
+    let started = act(engine, Some(&id), Some("claude"), None, Action::Restart).await.unwrap();
+    assert_eq!((started.ended, started.asked_again), (0, 1));
+    assert!(!crate::switched::is_chat_off(engine.store.dir(), &id, "claude"));
+    bench.until(|events| events.iter().any(|event| event.text == "back")).await;
+    bench.idle(&id).await;
 }

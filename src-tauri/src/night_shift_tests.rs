@@ -517,9 +517,11 @@ async fn nothing_starts_without_the_persons_yes_or_twice_a_night() {
     assert!(bench.engine.night_begin(None, now_ms()).unwrap_err().contains("Allow commands"));
     assert!(bench.engine.night_settings(&bench.home, Settings { on: true, ..Settings::default() }, 0).is_err());
     // On all day, with nothing to do: it looks once, and not again until the next one.
-    let always = Settings { on: true, from: 0, until: 0, ..commands_allowed() };
-    bench.engine.night_settings(&bench.home, always, 0).unwrap();
     let now = now_ms();
+    // Keep the one-minute check in this shift even across UTC midnight.
+    let start = ((now / MINUTE) % (24 * 60)) as u32;
+    let always = Settings { on: true, from: start, until: start, ..commands_allowed() };
+    bench.engine.night_settings(&bench.home, always, 0).unwrap();
     bench.engine.night_step(now).unwrap();
     bench.engine.night_step(now).unwrap();
     let first = bench.shift();

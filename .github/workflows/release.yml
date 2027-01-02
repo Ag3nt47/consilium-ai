@@ -104,10 +104,14 @@ jobs:
     if: needs.prepare.outputs.id != '' || needs.prepare.outputs.preview == 'true'
     permissions:
       contents: write # to create the draft release
-    # Only the Mac entry emits these values. Other matrix jobs leave them unset.
+    # Each receipt is emitted only by the matrix entry that verified that package.
     outputs:
       mac_artifact: ${{ steps.mac.outputs.artifact }}
       mac_sha256: ${{ steps.mac.outputs.sha256 }}
+      windows_sha256: ${{ steps.windows_package.outputs.sha256 }}
+      deb_sha256: ${{ steps.linux_deb.outputs.sha256 }}
+      appimage_sha256: ${{ steps.linux_portable.outputs.appimage_sha256 }}
+      rpm_sha256: ${{ steps.linux_portable.outputs.rpm_sha256 }}
     strategy:
       fail-fast: false
       matrix:
@@ -193,21 +197,28 @@ jobs:
           if [ "$PREVIEW" != "true" ]; then
             gh release upload "$TAG" oneclick/* --clobber --repo "$GITHUB_REPOSITORY"
           fi
-      - name: Verify Windows preview installation
-        if: needs.prepare.outputs.preview == 'true' && runner.os == 'Windows'
+      - name: Verify Windows package installation
+        if: runner.os == 'Windows'
+        id: windows_package
         shell: pwsh
         run: |
           $installer = Resolve-Path -LiteralPath 'oneclick/Consilium-Windows-Setup.exe'
+          $digest = (Get-FileHash -LiteralPath $installer.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -notmatch '^[0-9a-f]{64}$') { throw 'No valid Windows package digest.' }
           $process = Start-Process -FilePath $installer.Path -ArgumentList '/S', '/UPDATE' -Wait -PassThru
           if ($process.ExitCode -ne 0) {
-            throw "Preview installer exited with code $($process.ExitCode)."
+            throw "Installer exited with code $($process.ExitCode)."
           }
           $installed = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe')
           $expected = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
           if ($installed.VersionInfo.ProductVersion -ne $expected) {
             throw "Expected Consilium $expected, found $($installed.VersionInfo.ProductVersion)."
           }
-          Write-Output "Verified Windows preview installation of Consilium $expected."
+          if ((Get-FileHash -LiteralPath $installer.Path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $digest) {
+            throw 'The Windows package changed during installation.'
+          }
+          Write-Output "Verified Windows installation of Consilium $expected ($digest)."
+          "sha256=$digest" >> $env:GITHUB_OUTPUT
       - name: Verify Windows preview desktop launch
         if: needs.prepare.outputs.preview == 'true' && runner.os == 'Windows'
         shell: pwsh
@@ -262,12 +273,16 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
-      - name: Verify Linux DEB preview installation
-        if: needs.prepare.outputs.preview == 'true' && runner.os == 'Linux'
+      - name: Verify Linux DEB package installation
+        if: runner.os == 'Linux'
+        id: linux_deb
         shell: bash
         run: |
           set -euo pipefail
           package=oneclick/Consilium-Linux-amd64.deb
+          digest="$(sha256sum < "$package")"
+          digest="${digest%% *}"
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
           sudo apt-get install -y "./$package"
           package_name="$(dpkg-deb -f "$package" Package)"
           dpkg-query -L "$package_name" | grep -Fx /usr/bin/consilium
@@ -277,7 +292,10 @@ jobs:
             echo "::error::Expected Consilium $expected, found $actual."
             exit 1
           fi
-          echo "Verified Linux DEB preview installation of Consilium $expected."
+          after="$(sha256sum < "$package")"
+          [[ "${after%% *}" == "$digest" ]]
+          echo "Verified Linux DEB installation of Consilium $expected ($digest)."
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
       - name: Verify Linux DEB and AppImage preview desktop launches
         if: needs.prepare.outputs.preview == 'true' && runner.os == 'Linux'
@@ -315,14 +333,20 @@ jobs:
           unset APPIMAGE_EXTRACT_AND_RUN
           check_desktop AppImage "$PWD/oneclick/Consilium-Linux-x86_64.AppImage"
 
-      - name: Verify Linux AppImage and RPM preview executables
-        if: needs.prepare.outputs.preview == 'true' && runner.os == 'Linux'
+      - name: Verify Linux AppImage and RPM executables
+        if: runner.os == 'Linux'
+        id: linux_portable
         shell: bash
         run: |
           set -euo pipefail
           expected="consilium $(node -p 'require("./package.json").version')"
           appimage="$PWD/oneclick/Consilium-Linux-x86_64.AppImage"
           rpm="$PWD/oneclick/Consilium-Linux-x86_64.rpm"
+          app_digest="$(sha256sum < "$appimage")"
+          app_digest="${app_digest%% *}"
+          rpm_digest="$(sha256sum < "$rpm")"
+          rpm_digest="${rpm_digest%% *}"
+          [[ "$app_digest" =~ ^[0-9a-f]{64}$ && "$rpm_digest" =~ ^[0-9a-f]{64}$ ]]
           scratch="$(mktemp -d)"
           trap 'rm -rf -- "$scratch"' EXIT
           cd "$scratch"
@@ -343,7 +367,11 @@ jobs:
             echo "::error::RPM expected $expected, found $actual."
             exit 1
           fi
-          echo "Verified AppImage entry point and RPM executable report $expected."
+          app_after="$(sha256sum < "$appimage")"
+          rpm_after="$(sha256sum < "$rpm")"
+          [[ "${app_after%% *}" == "$app_digest" && "${rpm_after%% *}" == "$rpm_digest" ]]
+          echo "Verified AppImage entry point ($app_digest) and RPM executable ($rpm_digest) report $expected."
+          printf 'appimage_sha256=%s\nrpm_sha256=%s\n' "$app_digest" "$rpm_digest" >> "$GITHUB_OUTPUT"
 
       - name: Verify Fedora RPM preview installation and desktop launch
         if: needs.prepare.outputs.preview == 'true' && runner.os == 'Linux'
@@ -451,6 +479,10 @@ jobs:
           SHA: ${{ needs.prepare.outputs.sha }}
           MAC_SHA256: ${{ needs.build.outputs.mac_sha256 }}
           INTEL_SHA256: ${{ needs.verify-intel.outputs.mac_sha256 }}
+          WINDOWS_SHA256: ${{ needs.build.outputs.windows_sha256 }}
+          DEB_SHA256: ${{ needs.build.outputs.deb_sha256 }}
+          APPIMAGE_SHA256: ${{ needs.build.outputs.appimage_sha256 }}
+          RPM_SHA256: ${{ needs.build.outputs.rpm_sha256 }}
         run: |
           set -euo pipefail
           assets="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets)"
@@ -462,17 +494,28 @@ jobs:
             echo "::error::The macOS release asset must match the disk image launched on both Macs."
             exit 1
           fi
-          for name in Consilium-Windows-Setup.exe Consilium-macOS.dmg Consilium-Linux-x86_64.AppImage Consilium-Linux-amd64.deb Consilium-Linux-x86_64.rpm; do
-            if ! jq -e --arg name "$name" '
+          require_asset() {
+            local name="$1" digest="$2"
+            if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]] || ! jq -e --arg name "$name" --arg digest "sha256:$digest" '
               [.assets[] | select(.name == $name)] |
               length == 1 and (.[0] |
                 .state == "uploaded" and .size > 0
-                and ((.digest // "") | test("^sha256:[0-9a-f]{64}$")))
+                and .digest == $digest)
             ' <<< "$assets" > /dev/null; then
-              echo "::error::Release asset $name is incomplete or has no GitHub SHA-256 digest."
+              echo "::error::Release asset $name must match the verified package digest."
               exit 1
             fi
-          done
+          }
+          version="${TAG#v}"
+          require_asset Consilium-macOS.dmg "$MAC_SHA256"
+          require_asset Consilium-Windows-Setup.exe "$WINDOWS_SHA256"
+          require_asset "Consilium_${version}_x64-setup.exe" "$WINDOWS_SHA256"
+          require_asset Consilium-Linux-x86_64.AppImage "$APPIMAGE_SHA256"
+          require_asset "Consilium_${version}_amd64.AppImage" "$APPIMAGE_SHA256"
+          require_asset Consilium-Linux-amd64.deb "$DEB_SHA256"
+          require_asset "Consilium_${version}_amd64.deb" "$DEB_SHA256"
+          require_asset Consilium-Linux-x86_64.rpm "$RPM_SHA256"
+          require_asset "Consilium-${version}-1.x86_64.rpm" "$RPM_SHA256"
           # One Mac download per release. The build also uploads the same disk image under its
           # versioned name and an archive of the app. Nothing reads either (the app, install.sh
           # and the README all use Consilium-macOS.dmg), and the release showed three Mac files.

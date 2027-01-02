@@ -396,7 +396,8 @@ End with one of these lines:\nREVIEW: pass\nREVIEW: fix\nAfter `fix`, list what 
                 None => Ok(Some("The reviewer did not give an explicit pass or fix verdict.".into())),
             },
             Err(why) if self.stop.is_cancelled() => Err(why),
-            Err(_) => Ok(None),
+            // Only a proposal approved without a reviewer may skip the review.
+            Err(_) => Err("The selected reviewer could not answer. Start a new proposal to try again.".into()),
         }
     }
 

@@ -126,6 +126,57 @@ async fn a_missing_review_verdict_is_not_accepted_as_reviewed() {
     assert_eq!(*reviews.lock().unwrap(), 2);
 }
 
+/// The writer repairs the fixture, but the approved second reader is offline.
+struct UnavailableReviewer;
+
+impl Mind for UnavailableReviewer {
+    fn ask(&self, agent: &str, _system: String, prompt: String, _stop: CancellationToken) -> Reply {
+        if agent == "gpt" {
+            assert!(prompt.contains("The patch:"));
+            return Box::pin(async { Err("fixture provider diagnostic".into()) });
+        }
+        assert_eq!(agent, "claude");
+        let text = if prompt.contains("Write the edits now") {
+            edit_text("src/greet.txt", "you", "world")
+        } else {
+            "FILES: src/greet.txt\nPROPOSAL: Say world.".into()
+        };
+        Box::pin(async move { Ok(AgentReply { text, usage: None, model: None }) })
+    }
+}
+
+#[tokio::test]
+async fn a_named_reviewer_failure_leaves_no_branch_or_merge_request() {
+    let _turn = TURN.lock().await;
+    let (bench, project, conv) = setup(FINDS_WORLD);
+    let plan = action(&project, FINDS_WORLD, Source::Checks);
+    begin(&bench.engine, &conv, &plan, Arc::new(UnavailableReviewer)).unwrap();
+    let one = ended(&bench).await;
+    assert_eq!(one.state, State::Failed, "{one:#?}");
+    assert!(one.after.contains("passed"));
+    let why = one.why.as_deref().unwrap();
+    assert!(why.contains("reviewer could not answer"), "{why}");
+    assert!(!why.contains("fixture provider diagnostic"));
+    assert!(one.review.is_none() && one.commit.is_none());
+    assert!(git(&project.0, &["branch", "--list", "consilium/*"]).unwrap().is_empty());
+    assert!(ask_merge(&bench.engine, &one.id).is_err());
+}
+
+#[tokio::test]
+async fn a_proposal_approved_without_a_reviewer_can_still_be_delivered() {
+    let _turn = TURN.lock().await;
+    let (bench, project, conv) = setup(FINDS_WORLD);
+    let mut plan = action(&project, FINDS_WORLD, Source::You);
+    plan["reviewer"] = Value::Null;
+    assert!(words(&plan).unwrap().contains("no second AI"));
+    begin(&bench.engine, &conv, &plan, Arc::new(UnavailableReviewer)).unwrap();
+    let one = ended(&bench).await;
+    assert_eq!(one.state, State::Ready, "{one:#?}");
+    assert!(one.reviewer.is_none() && one.review.is_none());
+    let branch = night_copy::branch(&one.job());
+    assert_eq!(git(&project.0, &["rev-parse", &branch]).unwrap(), one.commit.unwrap());
+}
+
 #[tokio::test]
 async fn what_never_passes_leaves_no_branch_and_says_why() {
     let _turn = TURN.lock().await;

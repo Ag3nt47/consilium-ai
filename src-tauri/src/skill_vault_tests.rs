@@ -136,7 +136,8 @@ fn an_intervening_edit_invalidates_the_card_and_the_review() {
     let first = save(data, draft("run-tests", "All tests."), "written").unwrap();
     let reviewed = text_of(data, &first).unwrap();
     let edited = save(data, draft("run-tests", "Local edit."), "written").unwrap();
-    assert!(save_matching(data, draft("run-tests", "Proposal."), "proposed", Some(1)).is_err());
+    let target = ProposalTarget::Existing { instance: &first.instance, version: 1 };
+    assert!(save_matching(data, draft("run-tests", "Proposal."), "proposed", Some(target)).is_err());
     assert!(revise(data, "run-tests", &first.instance, "1", &reviewed, Revision::Approved("Reviewed update.\n")).is_err());
     assert_eq!(list(data), vec![edited]);
     assert_eq!(text_of(data, &list(data)[0]).unwrap(), "Local edit.\n");
@@ -311,6 +312,83 @@ async fn a_proposal_is_asked_about_once_and_kept_only_after_a_yes() {
     let kept = list(&engine.data);
     assert_eq!((kept[0].id.as_str(), kept[0].origin.as_str(), kept[0].version), ("seal-the-box", "proposed", 1));
     assert!(text_of(&engine.data, &kept[0]).unwrap().contains("    seal --all"));
+}
+
+#[tokio::test]
+async fn a_replacement_card_only_updates_the_active_instance_it_was_issued_for() {
+    for case in ["unchanged", "recreated", "retired", "edited", "damaged", "legacy"] {
+        let bench = played(r#"{"members":["claude"]}"#, |_, _| PROPOSAL.into());
+        let engine = &bench.engine;
+        let data = &engine.data;
+        crate::features::set(data, SWITCH, true).unwrap();
+        let id = "seal-the-box";
+        save(data, draft(id, "Original."), "written").unwrap();
+        if case == "legacy" {
+            with(data, id, |skill| { skill.instance.clear(); Ok(()) }).unwrap();
+        }
+        let first = list(data).pop().unwrap();
+        let conv = engine.store.create("Replace").unwrap().id;
+        engine.send(&conv, "How do I seal it?", vec!["claude".into()], 1).unwrap();
+        bench.until(|events| events.iter().any(|event| event.sender == "claude")).await;
+        bench.idle(&conv).await;
+        crate::proposals::step(engine, false);
+        let card = engine.store.load(&conv).unwrap().into_iter()
+            .filter(|event| event.sender == crate::council::CONSILIUM)
+            .flat_map(|event| event.requests)
+            .find(|card| card.contains("a new version of seal-the-box (now version 1)")).unwrap();
+        match case {
+            "recreated" => {
+                remove(data, id).unwrap();
+                let new = save(data, draft(id, "Original."), "written").unwrap();
+                assert_ne!(first.instance, new.instance);
+                assert_eq!(first.version, new.version);
+            }
+            "retired" => with(data, id, |skill| { skill.retired = true; Ok(()) }).unwrap(),
+            "edited" => { save(data, draft(id, "Local edit."), "written").unwrap(); }
+            "damaged" => std::fs::write(text_path(data, id, 1), "Outside edit.").unwrap(),
+            _ => {}
+        }
+        let before = list(data);
+        engine.send(&conv, &format!("Approved: {card}"), vec![], 1).unwrap();
+        let after = list(data);
+        if matches!(case, "unchanged" | "legacy") {
+            assert_eq!(after[0].instance, first.instance);
+            assert_eq!(after[0].version, 2);
+            assert_eq!(text_of(data, &after[0]).unwrap(), proposed(PROPOSAL).unwrap().unwrap().text);
+        } else {
+            assert_eq!(after, before, "{case}");
+            assert!(bench.texts(&conv).last().unwrap().contains("vault changed"), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn old_cards_without_identity_can_still_create_but_cannot_replace() {
+    for replaces in [0, 1] {
+        let bench = temp_engine(r#"{"members":["claude"]}"#);
+        let engine = &bench.engine;
+        let data = &engine.data;
+        crate::features::set(data, SWITCH, true).unwrap();
+        if replaces == 1 {
+            save(data, draft("seal-the-box", "Original."), "written").unwrap();
+        }
+        let before = list(data);
+        let conv = engine.store.create("Earlier card").unwrap().id;
+        engine.store.append(&conv, "claude", "message", vec![], PROPOSAL).unwrap();
+        let draft = proposed(PROPOSAL).unwrap().unwrap();
+        crate::proposals::leave(data, SWITCH, &conv, json!({
+            "do": "keep", "by": "claude", "replaces": replaces, "sha256": sha256(&draft.text), "draft": draft,
+        })).unwrap();
+        crate::proposals::step(engine, false);
+        let card = engine.store.load(&conv).unwrap().pop().unwrap().requests[0].clone();
+        engine.send(&conv, &format!("Approved: {card}"), vec![], 1).unwrap();
+        if replaces == 0 {
+            assert_eq!(text_of(data, &list(data)[0]).unwrap(), draft.text);
+        } else {
+            assert_eq!(list(data), before);
+            assert!(bench.texts(&conv).last().unwrap().contains("vault changed"));
+        }
+    }
 }
 
 /// A card says that the text stands in the chat above. A proposal from anywhere else is worth nothing.

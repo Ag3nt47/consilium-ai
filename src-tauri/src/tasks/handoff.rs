@@ -149,20 +149,9 @@ fn packets(text: &str) -> Vec<Packet<'_>> {
     let mut found = Vec::new();
     let mut ids = HashSet::new();
     let mut open: Option<Packet<'_>> = None;
-    let mut fence = None;
+    let mut fence = super::TaskFence::default();
     for raw in text.lines() {
-        let trimmed = raw.trim();
-        if let Some(marker) = fence {
-            if trimmed == marker {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some(marker) = ["```", "~~~"]
-            .into_iter()
-            .find(|marker| trimmed.starts_with(*marker))
-        {
-            fence = Some(marker);
+        if fence.quoted(raw) {
             open = None;
             continue;
         }
@@ -468,6 +457,17 @@ mod tests {
             "source_event": via.map(|_| format!("ev:source/original-{seq}")),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn shorter_fences_cannot_expose_a_checkpoint_or_hide_the_following_one() {
+        let packet = format!("HANDOFF #7\nTask binding: {}\nBranch: real\nEND HANDOFF", "a".repeat(32));
+        assert_eq!(readable(&packet).len(), 1);
+        for fence in ["```", "~~~"] {
+            let example = format!("{fence}{fence}text\n{fence}\n{}\n{fence}{fence}", packet.replace("real", "example"));
+            assert!(readable(&example).is_empty(), "{example}");
+            assert_eq!(readable(&format!("{example}\n{packet}")), readable(&packet));
+        }
     }
 
     #[test]

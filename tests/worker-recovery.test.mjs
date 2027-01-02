@@ -64,3 +64,14 @@ test("latency counts only the last answer that saved a result, excluding blocked
     agent: "worker", cold: 1, warm: 1, coldFirst: 10, warmFirst: 60, coldTook: 20, warmTook: 120,
   }]);
 });
+
+test("a restarted edit job resumes only its persisted unfinished step", () => {
+  const snapshot = job();
+  const restored = structuredClone(snapshot);
+  assert.equal(workerCheckpoint(restored).number, 2);
+  assert.equal(workerCheckpoint(restored).mayHaveEdits, true);
+  assert.equal(sameCheckpoint(snapshot, restored), true);
+  assert.equal(sameCheckpoint(snapshot, { ...restored, conversation: "another-chat" }), false);
+  restored.steps[1].result = "verified";
+  assert.equal(workerCheckpoint(restored).number, null);
+});

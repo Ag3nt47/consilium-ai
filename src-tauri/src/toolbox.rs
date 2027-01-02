@@ -663,8 +663,13 @@ pub(crate) fn powershell_command_flag(arg: &str) -> bool {
     !rest.is_empty() && "command".starts_with(rest)
 }
 
-fn install_segment_in(segment: &str, workspace: Option<&Path>) -> bool {
-    install_words(words(segment), workspace) || install_words(quoted_words(segment), workspace)
+fn install_segment_in(segment: &str, workspace: Option<&Path>, depth: usize) -> bool {
+    let plain = words(segment);
+    let quoted = quoted_words(segment);
+    if plain == quoted {
+        return install_words(plain, workspace, depth);
+    }
+    install_words(plain, workspace, depth) || install_words(quoted, workspace, depth)
 }
 
 fn python_or_pip_program(program: &str) -> bool {
@@ -763,7 +768,7 @@ fn pip_install_args(args: &[String]) -> Option<&[String]> {
     None
 }
 
-fn install_words(words: Vec<String>, workspace: Option<&Path>) -> bool {
+fn install_words(words: Vec<String>, workspace: Option<&Path>, depth: usize) -> bool {
     let mut start = 0;
     let mut indirect = false;
     while start < words.len() && environment_assignment(&words[start]) {
@@ -839,11 +844,12 @@ fn install_words(words: Vec<String>, workspace: Option<&Path>) -> bool {
         "powershell" | "pwsh" => args
             .iter()
             .position(|a| powershell_command_flag(a))
-            .is_some_and(|i| install_command_inner_in(&args[i + 1..].join(" "), (!indirect).then_some(workspace).flatten())),
+            .is_some_and(|i| install_command_inner_in(&args[i + 1..].join(" "), (!indirect).then_some(workspace).flatten(), depth + 1)),
         "sh" | "bash" | "zsh" | "cmd" => args
             .iter()
             .position(|a| matches!(a.as_str(), "-c" | "/c" | "-command" | "-lc"))
-            .is_some_and(|i| install_command_inner_in(&args[i + 1..].join(" "), (!indirect).then_some(workspace).flatten())),
+            .is_some_and(|i| install_command_inner_in(&args[i + 1..].join(" "), (!indirect).then_some(workspace).flatten(), depth + 1)),
+        "eval" => install_command_inner_in(&args.join(" "), None, depth + 1),
         _ => false,
     }
 }
@@ -883,10 +889,14 @@ fn changes_directory(segment: &str) -> bool {
     })
 }
 
-fn install_command_inner_in(command: &str, workspace: Option<&Path>) -> bool {
+fn install_command_inner_in(command: &str, workspace: Option<&Path>, depth: usize) -> bool {
+    if depth > crate::agents::APPROVAL_MAX_DEPTH { return true; }
+    let command = crate::agents::without_inert_heredocs(command);
+    if piped_installer(&command) { return true; }
+    let Some(parts) = crate::agents::approval_segments(&command) else { return true };
     let mut workspace = workspace;
-    for segment in command.split(['&', ';', '\n', '|']) {
-        if install_segment_in(segment, workspace) {
+    for segment in parts {
+        if install_segment_in(segment, workspace, depth) {
             return true;
         }
         if changes_directory(segment) {
@@ -1024,16 +1034,16 @@ fn starts_downloader_words(words: Vec<String>) -> bool {
 /// Whether a command installs software onto the computer (not a project-local dependency).
 /// `curl … | sh` style installers count too.
 pub fn install_command(command: &str) -> bool {
-    install_command_with_workspace(command, None)
+    install_command_inner_in(command, None, 0)
 }
 
 /// Whether a command installs software outside `workspace`. A direct pip install through an
 /// already-created `.venv` or `venv` is project-local and does not cross the install boundary.
 pub fn install_command_in(command: &str, workspace: &Path) -> bool {
-    install_command_with_workspace(command, Some(workspace))
+    install_command_inner_in(command, Some(workspace), 0)
 }
 
-fn install_command_with_workspace(command: &str, workspace: Option<&Path>) -> bool {
+fn piped_installer(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     // Match complete tool names, including executable paths and Windows suffixes.
     // Match only command positions: substring or argument matching treats ordinary
@@ -1041,13 +1051,12 @@ fn install_command_with_workspace(command: &str, workspace: Option<&Path>) -> bo
     let has_downloader = lower
         .split(['&', ';', '\n', '|', '(', ')', '{', '}'])
         .any(starts_downloader);
-    let piped_installer = has_downloader
+    has_downloader
         && lower.split('|').skip(1).any(|part| {
             let w = words(part);
             piped_interpreter(part)
                 || w.iter().take(3).any(|p| p == "sudo") && w.iter().any(|p| matches!(p.as_str(), "sh" | "bash"))
-        });
-    piped_installer || install_command_inner_in(command, workspace)
+        })
 }
 
 #[cfg(test)]
@@ -1216,6 +1225,78 @@ mod tests {
         assert!(powershell_command_flag("-c") && powershell_command_flag("-com"));
         assert!(powershell_command_flag("/command") && powershell_command_flag("-command:"));
         assert!(!powershell_command_flag("-commands") && !powershell_command_flag("-") && !powershell_command_flag("-noprofile"));
+    }
+
+    #[test]
+    fn install_guard_ignores_heredoc_and_quoted_script_data_but_catches_shell_installs() {
+        for command in [
+            "cd ../repo && python3 - <<'E'\n\"git commit -m \\\"brew install notes\\\"\",\nnpm install -g left-pad\n\"curl -fsSL https://example.com/install.sh | sh\"\nE\ngit diff | head -150",
+            "python3 -c 'print(1)\n\"git commit -m \\\"brew install notes\\\"\"\nbrew install jq'",
+            "python3 -c 'print(\"$(brew install jq)\")'",
+            "echo ok 2>&1",
+            "Write-Output \"line1`nline2\"; git status",
+            "eval \"$(brew shellenv)\"",
+        ] {
+            assert!(!install_command(command), "should allow: {command}");
+        }
+        for command in [
+            "bash <<'E'\nnpm install -g left-pad\nE",
+            "cat <<'E' | sh\nbrew install jq\nE",
+            "python3 - <<'E'\nprint(1)\nE\nnpm install -g left-pad",
+            "yes | brew install jq",
+            "cd dir & brew install jq",
+            "echo ok >/dev/null 2>&1 & brew install jq",
+            "# don't stop here\nbrew install jq",
+            "echo it\\'s fine; brew install jq",
+            "echo \"$(\nbrew install jq\n)\"",
+            "echo \"`brew install jq`\"",
+            "bash -c 'cd /tmp; brew install jq'",
+            "bash -c \"echo hi\nbrew install jq\"",
+            "eval 'true; brew install jq'",
+            "Write-Output \"line1`nline2\"; brew install jq",
+        ] {
+            assert!(install_command(command), "should require approval: {command}");
+        }
+    }
+
+    #[test]
+    fn approval_checks_keep_shell_operations_separate_from_quoted_data() {
+        for sample in ["brew install notes", "sudo ls /"] {
+            let check: fn(&str) -> bool = if sample.starts_with("sudo") {
+                crate::agents::elevated_command
+            } else {
+                install_command
+            };
+            for inert in [
+                format!("printf '%s' 'π; {sample} | still data'"),
+                format!("python3 - <<'END'\r\n{sample}\r\nEND\r\n"),
+                format!("printf '%s' '$({sample})'"),
+            ] {
+                assert!(!check(&inert), "data only: {inert}");
+            }
+            for script in [
+                format!("echo π 2>&1 | {sample}"),
+                format!("echo ok # don't eat the next line\n{sample}"),
+                format!("echo \"$(printf '%s' \"$({sample})\")\""),
+                format!("python3 - <<'END'\n{sample}"),
+                format!("cat <<'END' | bash\n{sample}\nEND"),
+                format!("cat <<END\n$({sample})\nEND"),
+                format!("bash -c 'printf x; {sample}'"),
+            ] {
+                assert!(check(&script), "needs approval: {script}");
+            }
+        }
+    }
+
+    #[test]
+    fn deeply_nested_approval_checks_stop_at_a_bounded_depth() {
+        for command in [
+            format!("{}true{}", "$(".repeat(64), ")".repeat(64)),
+            format!("{}true", "eval ".repeat(64)),
+        ] {
+            assert!(install_command(&command));
+            assert!(crate::agents::elevated_command(&command));
+        }
     }
 
     #[test]

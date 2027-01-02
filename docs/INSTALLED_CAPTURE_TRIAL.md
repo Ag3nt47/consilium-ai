@@ -41,3 +41,82 @@ on the separate Xvfb root window, open Screenshot, leave **Put Consilium
 away first** selected, take a picture, crop and cover part of it, then add
 it to the message. Check pixels both inside and outside the cover before
 sending. Do not run the fixture on a personal clipboard or display.
+
+## Two virtual screens on installed Linux 0.6.24
+
+The installed editor kept a crop and a solid black cover on Screen 1 after
+switching to Screen 2, editing and undoing there, and selecting Screen 1
+twice. The test inspected the PNG attached to the draft. Nothing was sent.
+
+| Input | SHA-256 |
+|---|---|
+| Linux AMD64 Debian package | `770178878151d2c7d17b15f7ef5dd45b26201c791b433f1436070bd56ea37f75` |
+| Installed executable reporting 0.6.24 | `16a8ea0e2f0d494dd1532b2131de85c11c8dfcd82e88de6ff1ca979c7380b0e1` |
+| Attached PNG (3,308 bytes) | `76d9c6263b9c5cfe1f89e66400ddd44d477100f85890a38f05e6047d6ca0f084` |
+
+The capture backend, editor panel and edit reducer (`screen_shot.rs`,
+`ScreenShotPanel.tsx`, `marks.mjs`) match between tag `v0.6.24` and
+`8c0c26d`. Only the packaged 0.6.24 app was launched.
+
+### Reproduce in a disposable X11 session
+
+Use a fresh home, XDG directories and Consilium profile, an empty council,
+a synthetic chat and an authenticated private Xvfb server. Disable automatic
+updates. Run Xvfb with `-screen 0 1460x1100x24 -screen 1 960x720x24`.
+Use a display name without a screen suffix. Use only artificial desktops.
+
+```sh
+xsetroot -display "$DISPLAY.0" -solid '#337755'
+xsetroot -display "$DISPLAY.1" -solid '#2255aa'
+```
+
+For this trial a temporary executable named `gnome-screenshot` was first on
+the app process's PATH. It used ImageMagick to capture both X11 roots into
+the two files the native backend reads. The adapter ran these commands.
+
+```sh
+#!/bin/sh
+set -eu
+[ "$1" = "-f" ]
+[ "$2" = "$CONSILIUM_SHOT" ]
+import -display "$DISPLAY.0" -silent -window root "$2"
+import -display "$DISPLAY.1" -silent -window root "${2%/*}/shot-1.png"
+```
+
+Both raw PNGs had exactly one color at the expected dimensions. The app
+returned from hiding with both screen buttons visible. The profile's
+`screen-shot` directory was empty once the editor loaded and after attachment.
+
+1. In the 1240 × 820 window at (0,0), choose **Screenshot** and **Take the
+   picture** with **Put Consilium away first** selected.
+2. On Screen 1 drag **Cut to** from (400,300) to (800,600), then **Cover**
+   from (500,400) to (700,500).
+3. Select Screen 2. The blue screen had no edits. Draw **Mark** from
+   (425,340) to (760,580), **Cut to** from (372,235) to (875,565), then
+   choose **Undo**. The red mark remained.
+4. Select Screen 1 twice and choose **Add to the message**. Check the
+   conversation's attachment directory without sending the message.
+
+At this window size the single attached PNG measured 803 × 602. All 80,400
+pixels inside the inclusive rectangle (201,201) through (602,400) were
+opaque black. All 403,006 others were opaque green. The following check
+compares every pixel with that expected export. Supply the attachment path
+as the first argument to the Python script.
+
+```python
+import subprocess
+import sys
+
+path = sys.argv[1]
+assert subprocess.check_output(["identify", "-format", "%wx%h", path]) == b"803x602"
+rgba = subprocess.check_output(["convert", path, "-depth", "8", "rgba:-"])
+green, black = bytes.fromhex("337755ff"), bytes.fromhex("000000ff")
+row = green * 803
+covered = green * 201 + black * 402 + green * 200
+assert rgba == row * 201 + covered * 200 + row * 201
+```
+
+This exercises the installed WebKitGTK editor, native file handling and
+attachment path with two independent virtual screens. The adapter supplied
+the two-file input. Physical multi-monitor capture, stock OS multi-screen
+tools, Wayland, macOS and Windows still need separate trials.

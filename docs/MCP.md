@@ -141,6 +141,11 @@ A server that prints something other than JSON on its output is not stopped for 
 to its log. Its error output goes to the log too. The log keeps the last 40 lines, 300 characters
 of each, with the server's keys masked, and is shown in Settings under **What it last wrote**.
 
+A reply to a pending request must have JSON-RPC version `2.0` and exactly one of `result` or
+`error`, with an integer error code and text message if it is an error. A malformed matching
+reply fails that request rather than returning success or inventing a refusal. Replies to other
+IDs are ignored. This checks the response envelope, not a tool's output schema.
+
 ## What the AIs are told
 
 Tool listings appear only in conversations this computer owns, outside review turns, while

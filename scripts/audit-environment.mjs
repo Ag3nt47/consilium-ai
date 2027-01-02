@@ -42,7 +42,9 @@ function readManifest(name) {
         length += count;
       }
       if (length !== metadata.size) return null;
-      const value = JSON.parse(bytes.toString("utf8", 0, length));
+      // Lossy decoding can make different dependency requests look identical.
+      const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      const value = JSON.parse(decoder.decode(bytes.subarray(0, length)));
       return isRecord(value) ? value : null;
     } finally {
       closeSync(file);
@@ -75,7 +77,8 @@ function version(entry) {
   return value;
 }
 
-const git = spawnSync("git", ["--no-optional-locks", "status", "--porcelain=v1", "--branch", "--untracked-files=no"], {
+// Match the desktop audit: optional locks do not prevent repository fsmonitor hooks.
+const git = spawnSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "--branch", "--untracked-files=no"], {
   cwd: root,
   encoding: "utf8",
   timeout: 5000,

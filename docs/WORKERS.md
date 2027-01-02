@@ -79,6 +79,9 @@ other jobs that could make conflicting edits to the same folder also wait.
 5. Reopen Consilium and review the interrupted step and project changes before selecting **Go on**
    in **Control Room → Workers**. A job stopped for good can instead be removed from the list.
 
+The [installed Linux launch-record trial](WORKER_LAUNCH_RECORD_TRIAL.md) checked that a
+missing PID kept a nested project on hold across startup while an unrelated job advanced.
+
 ## Cold and warm
 
 Claude Code (`--resume`) and Codex (`exec resume`) can go on with the session of the step before.
@@ -92,9 +95,11 @@ changed attempts, partial edits and blocked replies.
 For this, those two programs keep the session in their own folders on this computer. All other work
 in Consilium still asks them to keep nothing.
 
-The tests use a made-up AI, and a script in the place of Codex for the session. No job was run with
-the real programs, because that spends someone's plan. So how much faster warm starts are is not
-known here; the panel shows it from real use.
+The initial tests used a made-up AI and a script in place of Codex. A later [installed Linux 0.6.22
+trial](CHECKPOINT_RECOVERY_TRIAL.md#persistent-worker) resumed the real Codex CLI's saved session
+with a scripted loopback adapter to a local Qwen model. The final warm attempt took 9,983 ms;
+this does not establish comparable cold/warm latency, provider quality or reliability. No paid
+provider was used.
 
 ## Document 4 verification
 
@@ -104,4 +109,9 @@ remains partly verified. Codex reproduced both choices carrying over to a differ
 `node scripts/check-worker-start-ui.mjs` with Playwright and Chromium to repeat the check.
 The Linux Chromium trial used simulated workers. It covered switching workers and projects,
 changed permissions, a refresh, a refused start and the options sent for two successive jobs.
-A restart in an installed app and cold and warm timings with real providers still need a trial.
+A temporary-profile restart/checkpoint trial is documented in
+[WORKER_RESTART_TRIAL.md](WORKER_RESTART_TRIAL.md); it covers the save boundary, exact
+unfinished step and refusal after a project or checkpoint change.
+The installed Linux 0.6.22 checkpoint trial covered a restart from queued jobs, but it did not
+exercise the panel. Current installed restart and panel acceptance, other platforms and comparative
+cold/warm timings with real providers still need a trial.

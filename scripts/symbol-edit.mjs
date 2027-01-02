@@ -37,13 +37,20 @@ export function withReplaced(file, text, name, mark, fresh) {
   if (!put) throw new Error("The new text is empty. Remove a declaration by hand.");
   // A declaration that begins its line is given with its indentation; the file has it already.
   const indent = /[ \t]*$/.exec(text.slice(0, old.from))[0];
-  const whole = text.slice(0, old.from) + (indent && put.startsWith(indent) ? put.slice(indent.length) : put) + text.slice(old.to);
+  const replacement = indent && put.startsWith(indent) ? put.slice(indent.length) : put;
+  const whole = text.slice(0, old.from) + replacement + text.slice(old.to);
   if (!script(file)) {
     const known = new Set(bracketFaults(file, text).map((fault) => fault.replace(/^\d+: /, "")));
     const bad = bracketFaults(file, whole).find((fault) => !known.has(fault.replace(/^\d+: /, "")));
     if (bad) throw new Error(`The file would no longer be whole, line ${bad}`);
   }
-  only(symbolsOf(file, whole), name, whole, "The new text");
+  const next = only(symbolsOf(file, whole), name, whole, "The new text");
+  // A parse and a unique name are not enough: extra statements, bindings or
+  // members can parse too, or a comment can consume unchanged source.
+  // Text outlines are approximate; their spans do not provide this AST guarantee.
+  if (script(file) && (next.from !== old.from || next.to !== old.from + replacement.length || next.kind !== old.kind)) {
+    throw new Error("Replace exactly the selected declaration; keep its outline kind unchanged.");
+  }
   return whole;
 }
 

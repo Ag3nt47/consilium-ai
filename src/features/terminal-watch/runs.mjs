@@ -32,7 +32,10 @@ export function doneText(action, done, name) {
   const who = name ?? "everything";
   const forced = done.forced ? ` ${done.forced} ${done.forced === 1 ? "program" : "programs"} had to be ended by force.` : "";
   const elsewhere = done.elsewhere ? ` ${done.elsewhere} ${done.elsewhere === 1 ? "turn runs" : "turns run"} in the terminal command and ${done.elsewhere === 1 ? "was" : "were"} asked to stop.` : "";
-  if (action === "restart") return done.asked_again ? `Restarted ${who}.` : "Nobody was at work, so nobody was asked again.";
+  if (action === "restart") {
+    if (done.asked_again) return `Restarted ${who}.`;
+    return done.ended ? "Stopped background work and nobody was asked again." : "Nobody was at work, so nobody was asked again.";
+  }
   if (!done.ended && !done.elsewhere) return action === "kill" && name ? `${name} was not at work. It is switched off here until you start it.` : "Nothing was running.";
   return `${action === "kill" ? "Killed" : "Interrupted"} ${who}.${forced}${elsewhere}`;
 }

@@ -7,6 +7,7 @@
 // Modes: (none) a well-behaved server; `garbage` also prints lines that are not JSON;
 // `slow-start` never answers `initialize`; `old-version` answers with a protocol version no
 // client supports; `no-tools` offers no tools at all; `shared` lists the Council skills and echo.
+// `bad-replies` sends malformed JSON-RPC envelopes selected by the text passed to echo.
 //
 // MCP_FIXTURE_LOG names a file each request and notification it receives is written to, so a
 // test can tell what reached the server and what never did.
@@ -79,6 +80,21 @@ function call(id, name, args) {
     case "gods_eye_view":
       return answer(id, text(JSON.stringify({ version: 1, title: "Calendar", summary: args.query, facts: [{ label: "Next meeting", value: "14:30" }] })));
     case "echo":
+      if (mode === "bad-replies") {
+        const result = text("not a valid reply");
+        const error = { code: -32602, message: "fixture refusal" };
+        switch (args.text) {
+          case "missing-version": return send({ id, result });
+          case "wrong-version": return send({ jsonrpc: "1.0", id, result });
+          case "both": return send({ jsonrpc: "2.0", id, result, error });
+          case "neither": return send({ jsonrpc: "2.0", id });
+          case "null-error": return send({ jsonrpc: "2.0", id, error: null });
+          case "bad-code": return send({ jsonrpc: "2.0", id, error: { ...error, code: "bad" } });
+          case "bad-message": return send({ jsonrpc: "2.0", id, error: { ...error, message: 42 } });
+          case "not-a-response": return send({ jsonrpc: "2.0", id, method: null, result });
+          case "unmatched-id": answer(id + 100000, result); break;
+        }
+      }
       return answer(id, text(String(args.text).repeat(args.times ?? 1)));
     case "add":
       return answer(id, text(args.a + args.b));

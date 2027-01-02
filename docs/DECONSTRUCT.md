@@ -40,3 +40,95 @@ In **Put together**, select **Include referenced images** to inspect the local p
 Consilium checks at most 128 distinct referenced PNG, JPEG, GIF or WebP paths in name order. The limits are 2 MiB per image and 8 MiB read in total, including files that fail the header check. It skips links, hidden paths and names reserved for secrets. It checks file headers without decoding images. A matching header does not guarantee a usable image. Copies retain all original bytes, including photo metadata. Other formats and files beyond the limits stay out of the copy. The chat command keeps its text-only behavior.
 
 Maps are kept in `deconstructions` in the data folder, the newest 40.
+
+## Installed Linux trial
+
+Codex tested the Debian amd64 package of Consilium 0.6.24 on Debian 13. The
+private installation and the executable read directly from the DEB had the
+same SHA-256 digest. The package identified itself as 0.6.24.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| DEB | `770178878151d2c7d17b15f7ef5dd45b26201c791b433f1436070bd56ea37f75` |
+| Executable | `16a8ea0e2f0d494dd1532b2131de85c11c8dfcd82e88de6ff1ca979c7380b0e1` |
+
+The installed WebKitGTK window ran on an authenticated virtual display.
+The new profile had an empty council, no linked computers, automatic
+approval off and only the deconstruction feature enabled. The fixture
+used invented files and package names. No model, key or package install
+was needed.
+
+### Project map and command analysis
+
+In a folder named `project`, create a JavaScript module package with
+`"type": "module"`, a test script of `node src/main.js` and just
+`pigment` version `1.0.0` listed as a dependency. Use these inputs
+to repeat the trial. Keep each import on its own line.
+
+| Input | Contents |
+| --- | --- |
+| `src/main.js` | Import `label` from `./display/label.js` and print `label(4)`. |
+| `src/display/label.js` | Import `double` from `../lib/double.js` and export `label = x => 'navy ' + double(x)`. |
+| `src/lib/double.js` | `export const double = x => x * 2;` |
+| `src/left/red.js` and `src/right/blue.js` | Import each other by relative path, with one export in each file. |
+| `src/extras/paint.js` | Import `pigment`, `thinner` and `./missing.js`. Leave the relative file absent. |
+| `docs/guide.md` | One heading. |
+
+Add a dummy `.env`, a symlink from `shortcut.js` to `src/main.js` and a
+file under `node_modules/fake`. Open a conversation in that project and
+send `/deconstruct`. Journal events 3–4 and 13–14 recorded the two
+runs around the copy check below. The first saved map had eight files,
+14 lines and eight parts. The second chat summary repeated those totals.
+
+- Four links each named the importing and imported file. The main chain
+  placed the library, display and entry point at levels 0, 1 and 2.
+  The other two links formed one cycle, between red and blue.
+- The saved map listed `pigment`, reported `thinner` as unlisted and
+  recorded `./missing.js` as unresolved. It also recorded the test
+  command. The omitted items were one secret-named file, one symlink
+  and the `node_modules` folder.
+- In the same chat, events 6–7 covered the command below. The reply
+  identified a file write, the conditional read, the pipe to the
+  counter and the unknown final program. It warned that the effect
+  of `paintmaze` was unknown. There was no `canary.txt` anywhere
+  in the trial directory. All ten original regular files still matched
+  their initial SHA-256 digests.
+
+```text
+/deconstruct `printf navy > canary.txt && cat canary.txt | wc -c && paintmaze`
+```
+
+### Selective copy and build
+
+1. Send `/reassemble only src/main.js`. The preview listed four files.
+   With approval pending, change the multiplier from 2 to 3. Approving
+   that request left no copy and named the changed dependency
+   (events 8–12).
+2. Restore the original bytes, map the project again, and request the
+   same selection. The destination was still absent before the new
+   approval. After approval the app reported no broken local links
+   (events 15–19). The folder held only the manifest, the three modules
+   in the entry point's chain and `REASSEMBLY.md`. All four copied
+   inputs compared byte for byte equal to their originals.
+3. In a separate terminal, check the reviewed copy. With Node 24.24.0
+   and Rolldown 1.5.1 already available, the direct and bundled
+   executions each printed `navy 8`. Consilium did not run the build.
+
+```sh
+cd project/reassembled/project
+node src/main.js
+rolldown src/main.js -o main.mjs
+node main.mjs
+```
+
+This verifies the bounded map and command analysis in Document 1,
+Phase 19. The webview stopped responding after the copy receipt.
+The workspace disconnected during a separate 4,001-file retry, so this
+trial makes no claim about the installed limit warning or long-running
+stability. Installed image selection, other binary formats and rebuilding
+for a different goal remain outside this result.
+
+The Git blobs for `chat_commands.rs`, all seven files in
+`src-tauri/src/deconstruct/`, the panel, `map.mjs` and its Node test
+matched across `v0.6.24`, main `8c0c26dc` and candidate `c8a5229d`.
+Only the 0.6.24 package ran in this trial.

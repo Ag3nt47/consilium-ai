@@ -2,7 +2,7 @@
 
 import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -100,15 +100,127 @@ export function defaultDataDir(platform = process.platform, env = process.env, h
   return path.posix.join(env.XDG_DATA_HOME || path.posix.join(home, ".local", "share"), APP_ID);
 }
 
+function parseJsonBytes(bytes) {
+  if (!isUtf8(bytes)) throw new Error("Invalid UTF-8");
+  return JSON.parse(bytes.toString("utf8"));
+}
+
+// Opening a FIFO for reading can wait forever for a writer. Check the same
+// descriptor we read so a file replacement cannot bypass the regular-file check.
+function readStateFile(file) {
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("Expected a regular file");
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function jsonFile(file, fallback, required = false) {
   try {
-    return { value: JSON.parse(readFileSync(file, "utf8")), error: null };
+    return { value: parseJsonBytes(readStateFile(file)), error: null };
   } catch (error) {
-    if (!existsSync(file)) {
+    if (error.code === "ENOENT") {
       return { value: fallback, error: required ? `missing ${path.basename(file)}` : null };
     }
     return { value: fallback, error: `${path.basename(file)} is not valid JSON or could not be read` };
   }
+}
+
+// Inspect complete records only, even when a writer is appending at the same time.
+function readRecords(file, tailLimit) {
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error("Expected a regular file");
+    const bytes = Buffer.alloc(Math.min(stat.size, tailLimit ?? stat.size));
+    const offset = stat.size - bytes.length;
+    for (let at = 0; at < bytes.length;) {
+      const n = readSync(fd, bytes, at, bytes.length - at, offset + at);
+      if (n === 0) throw new Error("File changed during inspection");
+      at += n;
+    }
+    return bytes.subarray(offset ? bytes.indexOf(10) + 1 : 0, bytes.lastIndexOf(10) + 1);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const strings = value => Array.isArray(value) && value.every(item => typeof item === "string");
+const isPending = id => /^(?:pending-event|pending-reply|pending):/.test(id);
+
+function applyFilingDelta(pending, line) {
+  if (Object.keys(line).some(key => key !== "add" && key !== "remove")) return false;
+  for (const changes of [line.remove, line.add]) {
+    if (changes === undefined) continue;
+    if (!record(changes) || Object.entries(changes).some(([name, ids]) =>
+      (name !== "filed" && name !== "chat_relayed") || !strings(ids))) return false;
+  }
+  for (const id of line.remove?.filed ?? []) pending.delete(id);
+  for (const id of line.add?.filed ?? []) if (isPending(id)) pending.add(id);
+  return true;
+}
+
+// peer_sync.rs saves a marker before writing a chat and removes it after filing.
+// Count the saved markers only. Several packets can queue behind one write.
+function countPendingFilings(linkDir, checkpoint) {
+  if (!record(checkpoint) || (checkpoint.filed !== undefined && !strings(checkpoint.filed))
+      || (checkpoint.journal !== undefined && typeof checkpoint.journal !== "string")) return null;
+  const pending = new Set((checkpoint.filed ?? []).filter(isPending));
+  if (!checkpoint.journal) return pending.size;
+
+  // MirrorFile::open replays only complete lines for this checkpoint generation.
+  // A newly folded checkpoint can still have the previous generation beside it.
+  let journal;
+  try {
+    journal = readRecords(path.join(linkDir, "mirrors.journal.jsonl"));
+  } catch (error) {
+    return error.code === "ENOENT" ? pending.size : null;
+  }
+  try {
+    let start = 0;
+    for (;;) {
+      const end = journal.indexOf(10, start);
+      if (end < 0) return pending.size;
+      const line = parseJsonBytes(journal.subarray(start, end));
+      if (!record(line)) return null;
+      if (start === 0) {
+        if (typeof line.generation !== "string" || !Number.isInteger(line.journal)
+            || line.journal < 0 || line.journal > 0xffffffff) return null;
+        if (line.generation !== checkpoint.journal) return pending.size;
+        if (line.journal !== 1) return null;
+      } else if (!applyFilingDelta(pending, line)) return null;
+      start = end + 1;
+    }
+  } catch {
+    // JSON errors can contain excerpts of private event identifiers.
+    return null;
+  }
+}
+
+// Some work can block before it writes a marker. Look back two checks (stall.rs)
+// for the guard's own observation. Never echo the log, which can contain names.
+function recentFilingStall(dataDir, warnings) {
+  try {
+    const lines = readRecords(path.join(dataDir, "stall.log"), 8192).toString("utf8").split(/\r?\n/);
+    const now = Date.now();
+    for (const line of lines.reverse()) {
+      const restart = /^(\d+) peer sync filing worker stalled with (\d+) durable packet\(s\) for \d+ ms; restarting Consilium$/.exec(line);
+      const match = restart ?? /^(\d+) peer sync filing worker is stalled with (\d+) durable packet\(s\), but Consilium restarted less than 10 min ago$/.exec(line);
+      if (!match) continue;
+      const atMs = Number(match[1]), packets = Number(match[2]);
+      if (atMs > now || now - atMs > 30_000 || !Number.isSafeInteger(packets) || packets < 1) continue;
+      const action = restart ? "restart-requested" : "cooldown";
+      const detail = restart ? "A restart was requested." : "The restart cooldown was active.";
+      warnings.push(`The guard recently reported a filing stall with ${packets} durable packet(s). ${detail} Check again after recovery.`);
+      return { atMs, packets, action };
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") warnings.push("Could not check recent filing stalls in stall.log.");
+  }
+  return null;
 }
 
 // link.rs inbox_snapshot replays only through the last LF. Check framing and
@@ -186,9 +298,25 @@ export function inspectDurableState(dataDir) {
   }
 
   const inboxPath = path.join(linkDir, "inbox.jsonl");
-  const inbox = inspectInbox(existsSync(inboxPath) ? readFileSync(inboxPath) : Buffer.alloc(0), problems, warnings);
+  let inbox;
+  try {
+    inbox = inspectInbox(readStateFile(inboxPath), problems, warnings);
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      inbox = inspectInbox(Buffer.alloc(0), problems, warnings);
+    } else {
+      problems.push("inbox.jsonl could not be read. Preserve the file and check again.");
+      inbox = { inboxRecords: null, invalidInboxRecords: null, interruptedInboxTail: null };
+    }
+  }
   const map = mirrors.value?.map;
   const mirrorCount = map && typeof map === "object" && !Array.isArray(map) ? Object.keys(map).length : 0;
+  const pendingFilingMarkers = mirrors.error ? null : countPendingFilings(linkDir, mirrors.value);
+  if (pendingFilingMarkers === null && !mirrors.error) {
+    problems.push("Could not read filing state from mirrors.json and mirrors.journal.jsonl. Preserve both files and check again.");
+  } else if (pendingFilingMarkers > 0) {
+    warnings.push(`${pendingFilingMarkers} pending local filing marker(s). A write may be in progress. Check again after sync settles.`);
+  }
 
   return {
     dataDir,
@@ -202,7 +330,10 @@ export function inspectDurableState(dataDir) {
     queued,
     queueHealth,
     ...inbox,
+    stateReadFailed: Boolean(config.error || outbox.error || mirrors.error || inbox.inboxRecords === null),
     mirrorCount,
+    pendingFilingMarkers,
+    recentFilingStall: recentFilingStall(dataDir, warnings),
     problems,
     warnings,
   };
@@ -280,6 +411,9 @@ export async function startIfNeeded(report, { platform = process.platform, env =
   const state = await probeListener(port);
   if (state === "peerlink") return { attempted: false, started: true, detail: "PeerLink listener is already running" };
   if (state !== "closed") return { attempted: false, started: false, detail: probeProblem(state) };
+  if (report.stateReadFailed) {
+    return { attempted: false, started: false, detail: "Saved sync state could not be read. Check the reported files before starting Consilium." };
+  }
   if (!report.enabled || report.peerCount === 0) {
     return { attempted: false, started: false, detail: "Sync is not enabled with a saved peer, so no app was started" };
   }
@@ -330,7 +464,9 @@ async function main() {
   if (options.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
-    console.log(`Peer sync: ${result.problems.length === 0 ? "ready" : "needs attention"}`);
+    const status = result.problems.length ? "needs attention"
+      : result.recentFilingStall ? "recent filing stall" : result.pendingFilingMarkers ? "filing pending" : "ready";
+    console.log(`Peer sync: ${status}`);
     console.log(`App listener: ${listening ? "PeerLink greeting received" : listener}`);
     console.log(`Saved peers: ${report.peerCount}; mirrored chats: ${report.mirrorCount}; queued packets: ${report.queued}`);
     for (const warning of report.warnings) console.log(`Warning: ${warning}`);

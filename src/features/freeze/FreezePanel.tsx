@@ -64,12 +64,12 @@ export function FreezePanel({ ctx, onClose }: PanelProps) {
           {others > 0 && <button type="button" className="btn ghost" disabled={busy !== ""} onClick={() => void act("kill", { everywhere: true })}>Kill all, in every conversation ({others} more)</button>}
         </div>
         <p className="kit-note">Interrupt ends the answers. Kill also ends every program they started, one by one if it must. After either of these on all, the AIs wait here until you write or approve something.</p>
-        {beside > 0 && <p className="kit-note">Background work here: {beside} (an AI working beside the chat, such as a worker, a specialist or a mentor). Interrupt all and Kill all end it too. One job alone is ended in its own panel.</p>}
+        {beside > 0 && <p className="kit-note">Background work here: {beside} (an AI working beside the chat, such as a worker, a specialist or a mentor). Interrupt all, Kill all and Restart all end current background runs. To pause a worker job, use its panel.</p>}
         {loose > 0 && <p className="kit-note">Background work of no conversation: {loose} (such as a measurement or a vote). Only the button for every conversation ends it here.</p>}
         {said && <p className={said.bad ? "kit-error" : "kit-note"} role={said.bad ? "alert" : "status"}>{said.text}</p>}
         {error && <p className="kit-error" role="alert">What is running could not be read: {error}</p>}
       </Section>
-      <Section title="One AI" note="Kill keeps the AI switched off in this conversation until you start it again. Restart cuts its answer off and asks it again.">
+      <Section title="One AI" note="Kill keeps the AI switched off in this conversation until you start it again. Restart ends its answer and current background work here, then asks it again. Command boxes keep running.">
         <DataTable caption="The AIs of this conversation" columns={columns} rows={rows} rowKey={(row) => row.id} empty={<EmptyState title="No AI is in the council." />} />
       </Section>
       {boxes.length > 0 && <Section title="Command boxes" note="A box runs only once, so it cannot be restarted. Its AI is told that you stopped it.">

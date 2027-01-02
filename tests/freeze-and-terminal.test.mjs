@@ -24,6 +24,8 @@ test("what an action did is said as it was", () => {
   assert.equal(doneText("interrupt", { ...done, ended: 0 }), "Nothing was running.");
   assert.match(doneText("kill", { ...done, ended: 0 }, "GPT"), /switched off here/);
   assert.match(doneText("restart", { ...done, asked_again: 0 }), /nobody was asked/);
+  assert.match(doneText("restart", done), /Stopped background work/);
+  assert.match(doneText("restart", { ...done, ended: 0 }), /Nobody was at work/);
 });
 
 const view = (used, states, floor = "copy") => ({ settings: { floor, network: false, image: "", emulate: false }, used, copies: [], images: [], copy_possible: true, rungs: RUNGS.map((rung, at) => ({ rung: rung.id, state: states[at], detail: "" })) });

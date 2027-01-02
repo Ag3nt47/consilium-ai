@@ -2649,10 +2649,17 @@ fn antigravity_command(step: &serde_json::Value) -> Option<&str> {
 /// Whether a command crosses the OS administrator/root boundary. Full capacity deliberately does
 /// not imply elevation: a matching, one-turn grant from an exact REQUEST is required separately.
 pub(crate) fn elevated_command(command: &str) -> bool {
-    shell_segments(command).into_iter().any(elevated_segment)
+    elevated_command_at(command, 0)
 }
 
-fn elevated_segment(segment: String) -> bool {
+fn elevated_command_at(command: &str, depth: usize) -> bool {
+    if depth > APPROVAL_MAX_DEPTH { return true; }
+    let command = without_inert_heredocs(command);
+    let Some(parts) = approval_segments(&command) else { return true };
+    parts.into_iter().any(|part| elevated_segment(part, depth))
+}
+
+fn elevated_segment(segment: &str, depth: usize) -> bool {
     let plain: Vec<String> = segment
         .split_whitespace()
         .map(|word| {
@@ -2662,10 +2669,14 @@ fn elevated_segment(segment: String) -> bool {
         .collect();
     // Conservative: either tokenization finding elevation counts, so a quoted executable path
     // with spaces cannot hide the wrapper and plain splitting cannot hide a quoted payload.
-    elevated_words(plain) || elevated_words(crate::toolbox::quoted_words(&segment))
+    let quoted = crate::toolbox::quoted_words(segment);
+    if plain == quoted {
+        return elevated_words(plain, depth);
+    }
+    elevated_words(plain, depth) || elevated_words(quoted, depth)
 }
 
-fn elevated_words(words: Vec<String>) -> bool {
+fn elevated_words(words: Vec<String>, depth: usize) -> bool {
     if words.is_empty() {
         return false;
     }
@@ -2686,7 +2697,7 @@ fn elevated_words(words: Vec<String>) -> bool {
         return args
             .iter()
             .position(|arg| crate::toolbox::powershell_command_flag(arg))
-            .is_some_and(|index| elevated_command(&args[index + 1..].join(" ")));
+            .is_some_and(|index| elevated_command_at(&args[index + 1..].join(" "), depth + 1));
     }
     if matches!(program, "osascript" | "osascript.exe") {
         return args.join(" ").contains("with administrator privileges");
@@ -2695,15 +2706,15 @@ fn elevated_words(words: Vec<String>) -> bool {
         return args
             .iter()
             .position(|arg| is_posix_dash_c_flag(arg))
-            .is_some_and(|index| elevated_command(&args[index + 1..].join(" ")));
+            .is_some_and(|index| elevated_command_at(&args[index + 1..].join(" "), depth + 1));
     }
     if matches!(program, "cmd" | "cmd.exe") {
         return args
             .iter()
             .position(|arg| arg == "/c")
-            .is_some_and(|index| elevated_command(&args[index + 1..].join(" ")));
+            .is_some_and(|index| elevated_command_at(&args[index + 1..].join(" "), depth + 1));
     }
-    false
+    program == "eval" && elevated_command_at(&args.join(" "), depth + 1)
 }
 
 fn is_posix_dash_c_flag(arg: &str) -> bool {
@@ -3173,7 +3184,7 @@ pub(crate) fn destructive_part(command: &str) -> Option<String> {
 /// such as `"format", "version"` isn't read as the `format` command. Anything uncertain is kept
 /// and scanned: a body with command substitution, an unknown reader, a missing end marker, or a
 /// command that also names a shell which could run the body.
-fn without_inert_heredocs(command: &str) -> String {
+pub(crate) fn without_inert_heredocs(command: &str) -> String {
     const READERS: &[&str] = &["python", "python3", "node", "ruby", "perl", "cat", "tee", "git", "gh"];
     const SHELLS: &[&str] = &[
         "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd", "source", ".", "eval",
@@ -3283,6 +3294,93 @@ fn heredoc_start(line: &str, quote: &mut Option<char>) -> Option<(String, String
         .next()
         .is_some_and(|c| !(c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | ')')));
     (!marker.is_empty() && !glued).then(|| (reader, marker.to_string(), literal, tabs))
+}
+
+/// Deeper scripts require a separate approval, even when their outer wrappers look harmless.
+pub(crate) const APPROVAL_MAX_DEPTH: usize = 8;
+
+/// Commands inspected for a one-time install or administrator approval. Keep quoted data
+/// together, including embedded newlines. Shell substitutions run even inside double quotes,
+/// so inspect their bodies as well. The destructive-command brake remains independent.
+pub(crate) fn approval_segments(command: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut push = |from, to| {
+        let part = command[from..to].trim();
+        if !part.is_empty() {
+            parts.push(part);
+        }
+    };
+    let mut chars = command.char_indices();
+    let mut start = 0;
+    let mut quote = None;
+    let mut end = None;
+    let mut parents = Vec::new();
+    while let Some((at, ch)) = chars.next() {
+        if ch == '\\' && quote != Some('\'') && chars.as_str().starts_with(['\\', '\'', '"']) {
+            chars.next();
+            continue;
+        }
+        if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+                continue;
+            }
+            if open == '\'' {
+                continue;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            continue;
+        }
+        if quote.is_none() && end == Some(ch) {
+            push(start, at);
+            (start, quote, end) = parents.pop()?;
+            continue;
+        }
+        let sub = match ch {
+            '$' if chars.as_str().starts_with('(') => {
+                chars.next();
+                Some(')')
+            }
+            '(' if end == Some(')') && quote.is_none() => Some(')'),
+            // An unmatched backtick can be a PowerShell escape, such as `n.
+            '`' if chars.as_str().contains('`') => Some('`'),
+            _ => None,
+        };
+        if sub.is_some() {
+            if parents.len() >= APPROVAL_MAX_DEPTH {
+                return None;
+            }
+            parents.push((start, quote, end));
+            start = command.len() - chars.as_str().len();
+            quote = None;
+            end = sub;
+            continue;
+        }
+        if quote.is_some() {
+            continue;
+        }
+        let before = command[..at].chars().next_back();
+        match ch {
+            '#' if at == start || before.is_some_and(char::is_whitespace) => {
+                push(start, at);
+                chars.find(|(_, c)| *c == '\n');
+                start = command.len() - chars.as_str().len();
+            }
+            '&' if matches!(before, Some('>' | '<')) => {}
+            ';' | '\n' | '|' | '&' => {
+                push(start, at);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    push(start, command.len());
+    // Preserve the old, conservative reading of ambiguous or unfinished scripts.
+    if quote.is_some() || !parents.is_empty() {
+        parts.extend(command.split(['&', ';', '\n', '|']));
+    }
+    Some(parts)
 }
 
 fn shell_segments(command: &str) -> Vec<String> {
@@ -4670,9 +4768,16 @@ mod plan_tests {
             "bash -lc 'cargo test'",
             "winget search Widget",
             "systemctl --user restart widget",
+            "python3 - <<'E'\nsudo ls /\nE",
         ] {
             assert!(!elevated_command(command), "ordinary shell use should be allowed: {command}");
         }
+        assert!(elevated_command("bash <<'E'\nsudo ls /\nE"));
+        assert!(elevated_command("python3 - <<'E'\nprint(1)\nE\nsudo ls /"));
+        assert!(elevated_command("# don't stop here\nsudo ls /"));
+        assert!(elevated_command("echo it\\'s fine; sudo ls /"));
+        assert!(elevated_command("echo \"$(\nsudo ls /\n)\""));
+        assert!(elevated_command("eval 'true; sudo ls /'"));
     }
 
     #[test]

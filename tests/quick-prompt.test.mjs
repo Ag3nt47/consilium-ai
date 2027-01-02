@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { promptKey, createQuickPromptReceiver, quickPromptOffer } from "../src/quick-prompt.mjs";
+import { promptKey, createQuickPromptReceiver, quickPromptKeys, quickPromptOffer } from "../src/quick-prompt.mjs";
 
 function composer(initial = "") {
   return {
@@ -96,6 +96,40 @@ test("Enter adds, Escape cancels, composition, repeats and modified Enter are le
   }
   assert.equal(promptKey({ key: "Enter", keyCode: 229 }), null);
   assert.equal(promptKey({ key: "Escape", isComposing: true }), null);
+});
+
+test("the floating editor keeps a held Enter until release, even if another keydown looks fresh", () => {
+  const keys = quickPromptKeys();
+  const enter = { key: "Enter", code: "Enter", target: {} };
+  assert.equal(keys.press(enter), "hold");
+  for (const repeat of [true, true, false, true]) {
+    assert.equal(keys.press({ ...enter, repeat }), "hold");
+  }
+  assert.equal(keys.release(enter), true);
+  assert.equal(keys.release(enter), false);
+  assert.equal(keys.press({ ...enter, repeat: true }), "hold");
+  assert.equal(keys.release(enter), false, "a repeat cannot start a new transfer");
+});
+
+test("blur, interruption, composition or a different key or control disarm quick add", () => {
+  const keys = quickPromptKeys();
+  const enter = { key: "Enter", code: "Enter", target: {} };
+  for (const change of [{ code: "NumpadEnter" }, { target: {} }, { shiftKey: true },
+    { isComposing: true }, { keyCode: 229 }, { ctrlKey: true }]) {
+    keys.press(enter);
+    assert.equal(keys.release({ ...enter, ...change }), false);
+    assert.equal(keys.release(enter), false);
+  }
+  keys.press(enter);
+  keys.reset();
+  assert.equal(keys.release(enter), false);
+  keys.press(enter);
+  assert.equal(keys.press({ key: "Escape" }), "cancel");
+  assert.equal(keys.release(enter), false);
+  for (const change of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+    assert.equal(keys.press({ ...enter, ...change }), null);
+    assert.equal(keys.release(enter), false);
+  }
 });
 
 test("the detached editor starts without the main app, cannot send and gets no main capability", () => {

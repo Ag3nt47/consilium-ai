@@ -201,6 +201,20 @@ pub struct Event {
     pub(crate) harness_scope: Option<String>,
 }
 
+/// A linked author and its journal time belong to the same original message.
+/// Legacy sources provide only an identity. Never use a transport retry time.
+#[derive(Clone, Copy)]
+pub(crate) struct JournalSource<'a> {
+    pub id: &'a str,
+    pub time: Option<u64>,
+}
+
+impl<'a> From<&'a str> for JournalSource<'a> {
+    fn from(id: &'a str) -> Self {
+        Self { id, time: None }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DeliveryContext {
     pub trigger: Option<String>,
@@ -1179,7 +1193,7 @@ impl Store {
         via: Option<&str>,
         source_event: Option<&str>,
     ) -> Result<Event, String> {
-        self.append_human_with_context(id, to, text, attachments, via, source_event, DeliveryContext::default())
+        self.append_human_with_context(id, to, text, attachments, via, source_event.map(Into::into), DeliveryContext::default())
     }
 
     /// The bridge and command runner add trusted routing information in the original journal write.
@@ -1191,12 +1205,12 @@ impl Store {
         text: &str,
         attachments: Vec<crate::attach::Attachment>,
         via: Option<&str>,
-        source_event: Option<&str>,
+        source_event: Option<JournalSource<'_>>,
         context: DeliveryContext,
     ) -> Result<Event, String> {
         self.append_full(
             id, "human", "message", to, text, None, attachments, vec![],
-            via.map(String::from), false, source_event.map(String::from), None, context,
+            via.map(String::from), false, source_event.map(|s| s.id.to_string()), source_event.and_then(|s| s.time), context,
         )
     }
 
@@ -1376,12 +1390,13 @@ impl Store {
     /// crash recovery. Unlike `import_once`, this path only rescans the log when the conversation
     /// has deletions, so a lost receipt cannot resurrect a retracted peer message.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn import_new_with_trigger(
+    pub(crate) fn import_new_with_trigger<'a>(
         &self, id: &str, sender: &str, kind: &str, to: Vec<String>, text: &str,
-        via: Option<String>, source: &str, trigger: Option<String>, signal_group: Option<String>,
+        via: Option<String>, source: impl Into<JournalSource<'a>>, trigger: Option<String>, signal_group: Option<String>,
         take: impl FnOnce() -> Result<Vec<crate::attach::Attachment>, String>,
     ) -> Result<ImportResult, String> {
         Self::check(id)?;
+        let source = source.into();
         let text = crate::redact::scrub(text);
         let lock = OpenOptions::new().create(true).truncate(false).write(true)
             .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
@@ -1392,7 +1407,7 @@ impl Store {
         let retracted = self.retracted(id);
         if !retracted.is_empty() {
             if let Some(event) = read_events(&self.log_path(id)).into_iter()
-                .find(|event| event.source_event.as_deref() == Some(source))
+                .find(|event| event.source_event.as_deref() == Some(source.id))
             {
                 if event.sender != sender || event.text.trim() != text.trim() {
                     return Err("chat source identity changed its message".into());
@@ -1405,7 +1420,7 @@ impl Store {
         }
         let attachments = take()?;
         self.append_full_locked(id, sender, kind, to, &text, None, attachments, vec![],
-            via, true, Some(source.to_string()), None, DeliveryContext { trigger, signal_group }).map(ImportResult::Inserted)
+            via, true, Some(source.id.to_string()), source.time, DeliveryContext { trigger, signal_group }).map(ImportResult::Inserted)
     }
 
     /// Historical imports retain their original time under the same deletion lock.

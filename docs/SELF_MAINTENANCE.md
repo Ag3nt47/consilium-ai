@@ -50,7 +50,7 @@ Record `git rev-parse HEAD` when work starts. Pass that full commit ID to `--sin
 
 Both `--changed` and `--since` stop with exit code 2 while Git lists unresolved conflicts, even if the visible conflict markers are gone. Use `git status` to find the affected files. To check other work independently, pass up to 16 file names. Explicit checks stop on conflicts in those files only. For a deletion, name the tracked file itself. A deleted folder cannot stand in for its contents.
 
-Both automatic modes use the same 16-source limit and exclude generated files. The check reads the current files, including unstaged edits. Pause edits while checking because the files are not locked. A passing check covers whitespace and supported syntax only. The Git fixtures in `scripts/local-preflight.test.mjs` and `tests/local-preflight.test.mjs` check committed and pending edits, unresolved conflicts and literal file names without modifying the index during preflight.
+Both automatic modes use the same 16-source limit and exclude generated files. If a selected changed source is a symbolic link, preflight stops with exit code 2 rather than following it or reporting a clean, incomplete scope. Inspect the link with Git and check ordinary source files explicitly; explicit checks still refuse targets outside the current worktree. The check reads the current files, including unstaged edits. Pause edits while checking because the files are not locked. A passing check covers whitespace and supported syntax only. The Git fixtures in `scripts/local-preflight.test.mjs` and `tests/local-preflight.test.mjs` check committed and pending edits, unresolved conflicts and literal file names without modifying the index during preflight.
 
 ## How AIs hand work over
 
