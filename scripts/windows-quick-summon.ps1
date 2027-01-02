@@ -433,6 +433,7 @@ try {
     $saved = [IO.File]::ReadAllText($settings) | ConvertFrom-Json
     if ($saved.members.Count -or $saved.local_joined.Count -or $saved.auto_install_updates -ne $false -or
         $saved.auto_run_commands -ne $false) { throw 'Unexpected Council settings.' }
+    Write-Output 'Normal exit closed the open prompt. The original PNG and system-only journal remain.'
     $passed = $true
 } finally {
     $other.Dispose()
@@ -440,17 +441,24 @@ try {
         [void]$app.CloseMainWindow()
         [void]$app.WaitForExit(5000)
     }
-    # The desktop guardian may release the disposable profile shortly after exit.
+    # Short-lived desktop helpers can keep the inherited working directory
+    # open after the GUI exits. Wait for release of this fixture only.
     if (!$app -or $app.HasExited) {
-        for ($i = 0; $i -le 25; $i++) {
+        if ($app) { $app.Dispose() }
+        $cleanup = [Diagnostics.Stopwatch]::StartNew()
+        while (Test-Path -LiteralPath $base -ErrorAction Stop) {
             try {
-                if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction Stop }
-                break
+                Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction Stop
             } catch {
-                if ($passed -and $i -eq 25) { throw }
-                Start-Sleep -Milliseconds 200
+                if (!$passed -or $cleanup.Elapsed.TotalSeconds -ge 60) {
+                    if ($passed) { throw }
+                    Write-Warning 'Cleanup also failed. The hosted runner will discard the test folder.'
+                    break
+                }
+                Start-Sleep -Milliseconds 400
             }
         }
+        if ($passed) { Write-Output "Removed the isolated folder after $($cleanup.ElapsedMilliseconds) ms." }
     }
 }
 if (!$passed) { throw 'Incomplete trial.' }
