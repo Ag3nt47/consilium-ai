@@ -9,6 +9,11 @@ on:
       - "vite.config.ts"
       - "scripts/check-card-reveal-webkit.mjs"
       - "scripts/check-workspace-renderer-browser.mjs"
+      - "scripts/check-quick-prompt-retry.mjs"
+      - "scripts/fixtures/quick-prompt-retry.tsx"
+      - "src/QuickPrompt.tsx"
+      - "src/quick-prompt.mjs"
+      - "src/quick-prompt.css"
       - "src/App.tsx"
       - "src/CardReveal.tsx"
       - "src/ChatQuickHints.tsx"
@@ -74,6 +79,11 @@ jobs:
           CONSILIUM_PLAYWRIGHT_MODULE: ${{ runner.temp }}/consilium-playwright/node_modules/playwright/index.mjs
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/consilium-webkit-browsers
         run: node scripts/check-workspace-renderer-browser.mjs
+      - name: Retry a floating note after losing its acknowledgement and switching conversations
+        env:
+          CONSILIUM_PLAYWRIGHT_MODULE: ${{ runner.temp }}/consilium-playwright/node_modules/playwright/index.mjs
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/consilium-webkit-browsers
+        run: node scripts/check-quick-prompt-retry.mjs webkit
       - uses: actions/upload-artifact@v7
         if: always()
         with:
