@@ -61,6 +61,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: lts/*
+      - name: Save a synthetic screenshot under the Windows GUI profile path
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./tests/windows-screen-shot.test.ps1
       - name: Cleanup, schedule and chat window tests
         run: node --test tests/clean.test.mjs tests/clean-worktrees.test.mjs tests/schedule-clean.test.mjs tests/transcript-window.test.mjs
       - name: Schedule the cleanup with this system's scheduler, start it once and remove it
