@@ -298,7 +298,8 @@ def approve_once():
 def trial():
     global mapped
     x("windowactivate", "--sync", window)
-    activate("Control Room", r"controlroom(?:\d+needyou)?(?:\d+working)?")
+    # WebKitGTK exposes the sidebar button with aria-haspopup="dialog" as a combo box.
+    activate("Control Room", r"controlroom(?:\d+needyou)?(?:\d+working)?", ("combo box", "push button"))
     activate("Deconstruct", "deconstruct(?:on|ready)?")
     activate("Take apart", "takeapart")
     mapped = until("saved project map", read_map)
