@@ -12,6 +12,8 @@ func require(_ test: @autoclosure () -> Bool, _ message: String) throws {
     if !test() { throw TrialFailure(message) }
 }
 typealias Element = AXUIElement
+// WebKit exposes aria-haspopup buttons as AXPopUpButton on macOS.
+let buttonRoles = ["AXButton", "AXPopUpButton", "AXMenuButton"]
 func read(_ node: Element, _ name: String) -> CFTypeRef? {
     var result: CFTypeRef?
     return AXUIElementCopyAttributeValue(node, name as CFString, &result) == .success ? result : nil
@@ -46,9 +48,9 @@ func scan(_ root: Element) throws -> [Item] {
         let role = text(node, "AXRole")
         let value = role == "AXStaticText" ? text(node, "AXValue") : ""
         var names = [String]()
-        if ["AXButton", "AXCheckBox", "AXGroup", "AXList", "AXListItem", "AXDialog"].contains(role) {
+        if buttonRoles.contains(role) || ["AXCheckBox", "AXGroup", "AXList", "AXListItem", "AXDialog"].contains(role) {
             names = ["AXTitle", "AXDescription", "AXHelp"].map { text(node, $0) }.filter { !$0.isEmpty }
-            if role == "AXButton" || role == "AXCheckBox" {
+            if buttonRoles.contains(role) || role == "AXCheckBox" {
                 let leaf = children.filter { text($0, "AXRole") == "AXStaticText" }.map { text($0, "AXValue") }
                 if !leaf.isEmpty { names.append(leaf.joined(separator: " ")) }
             }
@@ -64,12 +66,26 @@ func unique(_ matches: [Item]) throws -> Item? {
 }
 func button(_ all: [Item], _ name: String) throws -> Item? {
     try unique(all.filter { item in
-        guard item.role == "AXButton" && item.enabled else { return false }
+        guard buttonRoles.contains(item.role) && item.enabled else { return false }
         if name == "Control Room" {
-            return item.names.contains { compact($0).range(of: "^controlroom([0-9]+(needyou|working))*$", options: .regularExpression) != nil }
+            // The Control Room opener has this unique title even when a status
+            // lamp contributes a count to the displayed name.
+            return item.named("Every capability in one place: what is on, what is working and what needs you") ||
+                item.names.contains { compact($0).range(of: "^controlroom([0-9]+(needyou|working))*$", options: .regularExpression) != nil }
         }
         return item.named(name)
     })
+}
+func matchesChoice(_ option: Item, _ label: String, all: [Item]) -> Bool {
+    if option.named(label) { return true }
+    // WebKit also represents a nested <label> as text beside the checkbox.
+    // Accept that text only in its own single-checkbox table cell.
+    guard let cell = option.parents.reversed().first(where: { text($0, "AXRole") == "AXCell" }) else {
+        return false
+    }
+    let content = all.filter { $0.inside(cell) }
+    guard content.filter({ $0.role == "AXCheckBox" }).count == 1 else { return false }
+    return compact(content.map { $0.value }.joined()) == compact(label)
 }
 func requestButton(_ all: [Item], request: String) throws -> Item? {
     // A visible request body in the underlying chat cannot authorize the inbox.
@@ -115,6 +131,19 @@ func run() throws {
             if let result = try check() { return result }
             RunLoop.current.run(until: Date().addingTimeInterval(0.25))
         } while Date() < deadline
+        // Scope diagnostics to fixture control types. Do not emit document or request text.
+        if let rows = try? scan(AXUIElementCreateApplication(pid)) {
+            let buttons = rows.filter { buttonRoles.contains($0.role) }
+            let checks = rows.filter { $0.role == "AXCheckBox" }
+            let sections = rows.filter { $0.role == "AXGroup" }
+            print("Controls=\(buttons.count) groups=\(sections.count) options=\(checks.count) selected=\(checks.filter { $0.checked == 1 }.count)")
+            for expected in ["Control Room", "Clear up after finished work", "Waiting for you", "Delete the chosen", "Request from"] {
+                let hits = rows.filter { row in
+                    (row.names + [row.value]).contains { compact($0).hasPrefix(compact(expected)) }
+                }
+                if !hits.isEmpty { print("\(expected) roles \(hits.map { $0.role })") }
+            }
+        }
         throw TrialFailure("Timed out waiting for " + label)
     }
     let app: NSRunningApplication = try waitFor("the installed app") {
@@ -158,7 +187,8 @@ func run() throws {
             return try waitFor("the expected selection of " + name) {
                 let all = try scan(main)
                 return try unique(all.filter {
-                    $0.role == "AXCheckBox" && $0.enabled && $0.named(name + detail) && $0.checked == (checked ? 1 : 0)
+                    $0.role == "AXCheckBox" && $0.enabled && $0.checked == (checked ? 1 : 0) &&
+                        matchesChoice($0, name + detail, all: all)
                 })
             }
         }
