@@ -3,7 +3,7 @@ import { cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmS
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
-import { checkInstalled, chromeDiagnostic, pageCheckFailure, renderedPage, runFixture } from "../scripts/check-installed-skills.mjs";
+import { checkInstalled, chromeDiagnostic, macBrowserProbeModes, pageCheckFailure, renderedPage, runFixture } from "../scripts/check-installed-skills.mjs";
 
 const windows = process.platform === "win32";
 
@@ -126,4 +126,21 @@ test("browser failure diagnostics report fixed categories without revealing path
     "exit 0; rendered heading=yes; categories=none");
   assert.equal(chromeDiagnostic({ error: { code: "ETIMEDOUT", message: sensitive } }),
     "timeout; rendered heading=no; categories=none");
+});
+
+test("macOS browser diagnostics change one timing or keychain factor and never weaken containment", () => {
+  const modes = macBrowserProbeModes();
+  assert.deepEqual(modes.map(mode => mode.name), ["baseline", "longer-virtual-time", "wall-time", "load-only", "mock-keychain"]);
+  assert.deepEqual(modes.map(mode => mode.flags), [
+    ["--virtual-time-budget=5000"], ["--virtual-time-budget=15000"], ["--timeout=5000"],
+    [], ["--virtual-time-budget=5000", "--use-mock-keychain"],
+  ]);
+  assert.ok(modes.every(mode => mode.flags.every(flag => !flag.includes("no-sandbox") && !flag.includes("remote-debugging"))));
+  const rendered = "<h1>Rendered offline fixture</h1>";
+  const timedOut = chromeDiagnostic({ status: 2, stdout: rendered, stderr: "Page load timed out." });
+  assert.equal(timedOut, "exit 2; rendered heading=yes; categories=page load timeout");
+  assert.equal(chromeDiagnostic({ status: 2, stdout: rendered, stderr: "Page load failed: private synthetic path" }),
+    "exit 2; rendered heading=yes; categories=page load error");
+  assert.equal(chromeDiagnostic({ status: 2, stdout: "", stderr: "Abnormal renderer termination." }),
+    "exit 2; rendered heading=no; categories=renderer terminated");
 });

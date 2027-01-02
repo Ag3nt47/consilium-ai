@@ -131,6 +131,9 @@ export function chromeDiagnostic(result) {
   const stderr = result.stderr ?? "";
   const categories = [
     [/ERR_(?:CONNECTION_REFUSED|NAME_NOT_RESOLVED|ADDRESS_UNREACHABLE)/, "network error"],
+    [/Page load timed out\./i, "page load timeout"],
+    [/Page load failed:/i, "page load error"],
+    [/Unexpected renderer destruction|Abnormal renderer termination/i, "renderer terminated"],
     [/sandbox|seatbelt|mach port/i, "sandbox or IPC"],
     [/permission denied|operation not permitted/i, "permission"],
     [/dyld|library not loaded/i, "dynamic loader"],
@@ -144,19 +147,40 @@ export function chromeDiagnostic(result) {
     + "; categories=" + (categories.join(", ") || "none");
 }
 
+// Probe one changed flag family at a time. All jobs use a fresh disposable
+// profile and the same local synthetic page. A successful alternate probe
+// is evidence for diagnosing the original failure, never acceptance.
+export function macBrowserProbeModes() {
+  return [
+    { name: "baseline", flags: ["--virtual-time-budget=5000"] },
+    { name: "longer-virtual-time", flags: ["--virtual-time-budget=15000"] },
+    { name: "wall-time", flags: ["--timeout=5000"] },
+    { name: "load-only", flags: [] },
+    { name: "mock-keychain", flags: ["--virtual-time-budget=5000", "--use-mock-keychain"] },
+  ];
+}
+
 function diagnoseMacBrowser(browser, env, project, target) {
-  const work = mkdtempSync(join(env.TMPDIR, "diagnose-browser-"));
-  try {
-    const args = ["--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-      "--disable-extensions", "--disable-background-networking", "--disable-component-update",
-      "--disable-sync", "--no-pings", "--user-data-dir=" + join(work, "profile"),
-      "--virtual-time-budget=5000", "--enable-logging=stderr", "--v=0"];
-    const result = spawnSync(browser, [...args, "--dump-dom", pathToFileURL(join(project, target)).href],
-      { cwd: project, env, encoding: "utf8", timeout: 45_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024 });
-    return chromeDiagnostic(result);
-  } finally {
-    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  const version = spawnSync(browser, ["--version"], {
+    cwd: project, env, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 16 * 1024,
+  });
+  const browserVersion = /^Google Chrome ([0-9]+(?:\.[0-9]+){3})\s*$/.exec(version.stdout ?? "")?.[1] ?? "unknown";
+  const reports = [];
+  for (const { name, flags } of macBrowserProbeModes()) {
+    const work = mkdtempSync(join(env.TMPDIR, "diagnose-browser-"));
+    try {
+      const args = ["--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+        "--disable-extensions", "--disable-background-networking", "--disable-component-update",
+        "--disable-sync", "--no-pings", "--user-data-dir=" + join(work, "profile"),
+        ...flags, "--enable-logging=stderr", "--v=0"];
+      const result = spawnSync(browser, [...args, "--dump-dom", pathToFileURL(join(project, target)).href],
+        { cwd: project, env, encoding: "utf8", timeout: 45_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024 });
+      reports.push(name + ": " + chromeDiagnostic(result));
+    } finally {
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    }
   }
+  return "Chrome " + browserVersion + "; " + reports.join(" | ");
 }
 
 function run(cwd, env, executable, args, expected = 0, input = "", label = executable, timeout = 30_000) {
