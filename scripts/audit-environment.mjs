@@ -109,19 +109,24 @@ function auditDependencies() {
       } else if (entries.size >= MAX_DEPENDENCIES && !entries.has(name)) {
         truncated = true;
       } else {
-        entries.set(name, { section, requested });
+        // One installed package can have separate production and development requests.
+        const requests = entries.get(name) ?? [];
+        requests.push({ section, requested });
+        entries.set(name, requests);
       }
     }
   }
-  for (const [name, { section, requested }] of entries) {
+  for (const [name, requests] of entries) {
     const local = readManifest(`node_modules/${name}/package.json`);
     const installed = version(local);
     let status = installed ? `installed ${installed}` : local === undefined ? "missing locally" : "installed version unavailable";
     if (isRecord(packages)) {
-      const group = packages[""]?.[section];
-      const declared = isRecord(group) ? group[name] : undefined;
+      const matches = requests.every(({ section, requested }) => {
+        const group = packages[""]?.[section];
+        return isRecord(group) && group[name] === requested;
+      });
       const locked = version(packages[`node_modules/${name}`]);
-      if (declared !== requested || !locked) status += ", lockfile mismatch";
+      if (!matches || !locked) status += ", lockfile mismatch";
       else if (installed !== locked) status += `, lockfile ${locked}`;
     }
     console.log(`Dependency ${name}: ${status}`);

@@ -38,6 +38,25 @@ test("the audit compares the same dependency section and reports installed versi
   assert.match(output, /Dependency @tools\/check: installed 2\.0\.0, lockfile 2\.1\.0/);
 });
 
+test("a shared package must match both direct dependency sections", t => {
+  const { write, audit } = project(t);
+  const manifest = { dependencies: { shared: "^1" }, devDependencies: { shared: "1.2.x" } };
+  write("package.json", manifest);
+  write("node_modules/shared/package.json", { version: "1.2.3" });
+  for (const [root, expected] of [
+    [{ ...manifest, dependencies: { shared: "^2" } }, ", lockfile mismatch"],
+    [{ devDependencies: manifest.devDependencies }, ", lockfile mismatch"],
+    [{ ...manifest, devDependencies: { shared: "1.3.x" } }, ", lockfile mismatch"],
+    [manifest, ""],
+  ]) {
+    write("package-lock.json", { packages: {
+      "": root, "node_modules/shared": { version: "1.2.3" },
+    } });
+    const rows = audit().split(/\r?\n/).filter(line => line.startsWith("Dependency "));
+    assert.deepEqual(rows, ["Dependency shared: installed 1.2.3" + expected]);
+  }
+});
+
 test("missing lockfiles leave the local inventory visible without claiming a mismatch", t => {
   const { write, audit } = project(t);
   write("package.json", { dependencies: { sample: "^1", absent: "1" } });
