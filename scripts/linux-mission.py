@@ -315,7 +315,7 @@ try:
     missions = data / "missions" / (chat + ".json")
     # Only the disposable chat gets ordinary auto-run (no unrestricted project grant).
     # The model can emit one of two allowlisted writes to the fixture only.
-    (data / "auto-run.json").write_text(json.dumps([chat]))
+    (meta.parent / "auto-run.json").write_text(json.dumps([chat]))
     app = subprocess.Popen([binary], env=opts, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     window = until("native installed window", locate, 65)
     require(window.isdigit(), "Expected a single desktop window")
