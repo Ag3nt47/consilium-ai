@@ -1,0 +1,60 @@
+name: Installed Windows Night Shift
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows-night-shift.yml
+      - scripts/windows_night_shift.py
+      - tests/windows-night-shift.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  night:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: windows-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check the receipt verifier and Night Shift contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I tests/windows-night-shift.py
+          node --test tests/night-shift.test.mjs
+      - name: Check and install the published Windows build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+              (Test-Path $exe) -or (Test-Path "$env:APPDATA/consilium")) { throw 'Fresh hosted Windows required.' }
+          git fetch --no-tags --depth=1 https://github.com/Ag3nt47/consilium-ai.git refs/tags/v0.6.28
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse 'FETCH_HEAD^{commit}') -ne '2920641fd182a90c4b2633b79651517950455353') {
+            throw 'Unexpected release tag.'
+          }
+          $setup = Join-Path $env:RUNNER_TEMP 'night-setup.exe'
+          $url = 'https://github.com/Ag3nt47/consilium-ai/releases/download/v0.6.28/Consilium-Windows-Setup.exe'
+          curl.exe --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 --max-filesize 26837269 $url -o $setup
+          $sha = '8221c6743afb87bfc4bdba5a326f1ea460328ba1c814c85cfea815983481d364'
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $setup -Algorithm SHA256).Hash -ne $sha) { throw 'Wrong installer.' }
+          $install = Start-Process -FilePath $setup -ArgumentList '/S','/UPDATE' -Wait -PassThru
+          if ($install.ExitCode -ne 0 -or (Get-Item $exe).VersionInfo.ProductVersion -ne '0.6.28') { throw 'Installation failed.' }
+          Write-Output "Verified v0.6.28 installation and setup SHA256 $sha"
+          "NIGHT_EXE_SHA256=$((Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_ENV
+      - name: Run two local providers through separate Night Shift copies and check their deliveries
+        run: python -I -u scripts/windows_night_shift.py
