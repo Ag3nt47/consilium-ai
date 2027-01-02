@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
-import { checkInstalled, runFixture } from "../scripts/check-installed-skills.mjs";
+import { checkInstalled, renderedPage, runFixture } from "../scripts/check-installed-skills.mjs";
 
 const windows = process.platform === "win32";
 
@@ -97,4 +97,18 @@ test("a tool printing a clean baseline cannot leave a new file behind", () => {
       ? `Set-Content -LiteralPath 'unexpected.txt' -Value 'extra'\n"${message}"\nexit 0\n`
       : `echo extra > unexpected.txt\necho "${message}"\nexit 0\n`);
   }), /Unexpected changes after repo-status: .*unexpected\.txt/);
+});
+
+
+test("real-browser acceptance needs a trusted absolute executable and fresh rendered output", () => {
+  for (const browser of ["", "chrome", "./chrome", tmpdir()]) {
+    assert.throws(() => runFixture(() => assert.fail("should not seed"), { browser }), /absolute path/);
+  }
+  const html = renderedPage();
+  const marker = "Rendered offline fixture";
+  assert.ok(!html.includes(marker), "raw HTML cannot contain the rendered assertion");
+  assert.match(html, /default-src &apos;none&apos;/);
+  assert.match(html, /\["Rendered","offline","fixture"\]\.join\(" "\)/);
+  assert.ok(!html.includes("Synthetic page fault"));
+  assert.ok(renderedPage(true).includes('throw new Error("Synthetic page fault")'));
 });

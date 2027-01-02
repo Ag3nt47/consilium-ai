@@ -8,6 +8,11 @@ on:
     paths:
       - .github/workflows/installed-skills.yml
       - scripts/check-installed-skills.mjs
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/installed-skills.yml
+      - scripts/check-installed-skills.mjs
   workflow_dispatch:
 
 permissions:
@@ -15,7 +20,10 @@ permissions:
 
 jobs:
   installed:
-    if: github.repository == 'Ag3nt47/consilium-ai' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -24,15 +32,18 @@ jobs:
         include:
           - os: ubuntu-22.04
             asset: Consilium-Linux-amd64.deb
-            sha256: 65c85a3aceb12ce8c107fc75acc80da505465ad07e70f46b7d419cb37d822a50
+            sha256: 4ca4c8663dc870ca86590c68c98dbac7047aa43ada6098cc9b10aaa49156f612
           - os: macos-26
             asset: Consilium-macOS.dmg
-            sha256: 55e90627b0e1aa70923be156b0c1e43434775f8777bde805f38c75434be2d1db
+            sha256: 17f5f5a270e4a1d2f2c01835808e6b58d962dfa748f099cf39378050cc93b151
+          - os: macos-26-intel
+            asset: Consilium-macOS.dmg
+            sha256: 17f5f5a270e4a1d2f2c01835808e6b58d962dfa748f099cf39378050cc93b151
           - os: windows-latest
             asset: Consilium-Windows-Setup.exe
-            sha256: 0ca03fbdab8e2616632d39709cecaa5b4f3a84c73c3172902cdf61d14c34c692
+            sha256: d4db8f78decedbc836959bc11966eb0e5e69a03628cebca65e19828fa70a2517
     env:
-      VERSION: '0.6.22'
+      VERSION: '0.6.25'
       ASSET: ${{ matrix.asset }}
       DIGEST: ${{ matrix.sha256 }}
     steps:
@@ -66,7 +77,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y "./$ASSET"
           [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
-          node scripts/check-installed-skills.mjs /usr/bin/consilium
+          browser=/opt/google/chrome/chrome
+          test -x "$browser"
+          node scripts/check-installed-skills.mjs /usr/bin/consilium --browser "$browser"
       - name: Install the app from the DMG and check the packaged tools
         if: runner.os == 'macOS'
         shell: bash
@@ -83,7 +96,9 @@ jobs:
           [[ -n "$name" && "$name" != */* ]]
           binary="$app/Contents/MacOS/$name"
           [[ "$("$binary" --version)" == "consilium $VERSION" ]]
-          node scripts/check-installed-skills.mjs "$binary"
+          browser="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          test -x "$browser"
+          node scripts/check-installed-skills.mjs "$binary" --browser "$browser"
       - name: Install the Windows package and check the packaged tools
         if: runner.os == 'Windows'
         shell: pwsh
@@ -93,4 +108,9 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "Installation failed ($($process.ExitCode))." }
           $app = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe')
           if ($app.VersionInfo.ProductVersion -ne $env:VERSION) { throw 'Installed version mismatch.' }
-          node scripts/check-installed-skills.mjs $app.FullName
+          $browser = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+            "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $browser) { throw 'Installed Chrome was not found.' }
+          node scripts/check-installed-skills.mjs $app.FullName --browser $browser
+          if ($LASTEXITCODE -ne 0) { throw 'Installed skills/browser acceptance failed.' }
