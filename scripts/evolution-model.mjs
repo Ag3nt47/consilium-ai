@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 
 const previous = process.argv[2];
 const seed = Number(process.argv[3]);
-const discussion = previous === "ballot";
+const discussion = ["ballot", "proposal", "vote"].includes(previous);
 if (process.platform !== "linux" || process.env.RUNNER_ENVIRONMENT !== "github-hosted" ||
     process.env.GITHUB_REPOSITORY !== "Ag3nt47/consilium-ai" || process.env.GITHUB_ACTIONS !== "true" ||
     (!discussion && !/^[1-8]$/.test(previous)) || !Number.isInteger(seed) || seed < 1 || seed > (discussion ? 12 : 9) || process.getuid() === 0) {
@@ -40,7 +40,10 @@ try {
   const body = "\n@@FILE pack.py\n@@FIND\nWIDTH = " + previous + "\n@@WITH\nWIDTH = ";
   // The separate discussion task accepts a palette and column count.
   // Never replay an earlier answer or choose the ballot for the participant.
-  const grammar = await llama.createGrammar({ grammar: discussion
+  const grammar = await llama.createGrammar({ grammar: previous === "vote"
+    // Either participant or neither. The runtime receives no tally or desired choice.
+    ? 'root ::= "VOTE: " [012] "\\nWHY: " word (" " word){0,11} "."\nword ::= [a-zA-Z]{1,16}\n'
+    : discussion
     ? 'root ::= "I recommend a " ("blue" | "green" | "amber" | "red") " palette with " [1-9] " columns for the activity summary."\n'
     : [
     'root ::= "IDEA: " word (" " word){3,13} "." ' + JSON.stringify(body) + ' width "\\n@@END"',
@@ -54,7 +57,7 @@ try {
   const completion = new LlamaCompletion({ contextSequence: context.getSequence() });
   let count = 0;
   const { response, metadata } = await completion.generateCompletionWithMeta(tokens, {
-    grammar, temperature: discussion ? 0 : 0.65, seed, maxTokens: 160, disableContextShift: true,
+    grammar, temperature: previous === "ballot" ? 0 : 0.65, seed, maxTokens: 160, disableContextShift: true,
     onToken: part => { count += part.length; },
   });
   if (!count || metadata.stopReason !== "eogToken") throw new Error("Incomplete model answer.");
