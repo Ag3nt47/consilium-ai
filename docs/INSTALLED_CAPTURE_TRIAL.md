@@ -120,3 +120,24 @@ This exercises the installed WebKitGTK editor, native file handling and
 attachment path with two independent virtual screens. The adapter supplied
 the two-file input. Physical multi-monitor capture, stock OS multi-screen
 tools, Wayland, macOS and Windows still need separate trials.
+
+## Windows clipboard acceptance
+
+The [Windows workflow](../.github/workflows/windows-clipboard.yml) checks
+the pinned, published 0.6.25 installer in a disposable hosted session. It
+runs when its harness changes in a same-repository pull request or by
+manual dispatch on main. It replaces the runner clipboard with an invented
+bitmap. Do not run the UI driver on a personal computer.
+
+The fixture starts the installed WebView with a fresh profile, one empty
+chat and no Council members. Windows UI Automation activates **Attach
+clipboard image** and looks for **Remove clipboard-1.png**. The driver
+compares all 1,271 pixels against an opaque 41 × 31 blue image with a red
+11 × 7 patch in the upper left. After normal window close, the script
+checks the same file digest in the original chat and rejects any extra
+attachment or chat message. The job log prints a receipt only after these
+checks pass. It keeps neither the image nor the chat as an artifact.
+
+A pass applies to the named release and this desktop session. It does
+not exercise cancellation during capture, a later build, screenshot
+capture or the macOS clipboard.
