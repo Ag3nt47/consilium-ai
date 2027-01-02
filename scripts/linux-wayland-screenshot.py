@@ -134,6 +134,7 @@ def run(root, stack):
     channel, = wait("private Sway IPC", lambda: list(runtime.glob(f"sway-ipc.*.{sway.pid}.sock")))
     display, = wait("private Wayland socket", lambda: [p for p in runtime.glob("wayland-*") if p.is_socket()])
     os.environ.update(SWAYSOCK=str(channel), WAYLAND_DISPLAY=display.name)
+
     def outputs():
         names = [o["name"] for o in ipc("-t", "get_outputs")]
         return sorted(names) if len(names) == 2 else None
@@ -150,6 +151,10 @@ def run(root, stack):
 
     wait("two adjacent outputs", layout)
     require(not list(views()), "Unexpected initial window")
+    # wlroots headless seats lack an input device. Attach a keyboard to this
+    # private compositor before GTK starts, then keep it idle throughout.
+    start("wtype", "-k", "Shift_L", "-s", "300000")
+    wait("private keyboard", lambda: any(i["type"] == "keyboard" for i in ipc("-t", "get_inputs")))
     start("swaybg", "-o", left, "-c", "#337755", "-o", right, "-c", "#2255aa")
     wait("solid backgrounds", lambda: pixels_match(sp.check_output(["/usr/bin/grim", "-"], timeout=8)))
     print(f"Stock grim captured {left} and {right}, each {WIDTH} by {HEIGHT}, with exact opaque colors.")
@@ -180,7 +185,10 @@ def run(root, stack):
     Atspi.init()
     stack.callback(Atspi.exit)
     desktop = Atspi.get_desktop(0)
-    app = start(BINARY, env=opts, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    opts["GTK_MODULES"] = "atk-bridge"
+    diagnostics = root / "gtk-errors"
+    with diagnostics.open("xb") as errors:
+        app = start(BINARY, env=opts, stdout=sp.DEVNULL, stderr=errors)
 
     def window():
         visible = list(views())
@@ -197,22 +205,43 @@ def run(root, stack):
             if child:
                 yield child
 
-    def button(label):
+    def button(label, describe=False):
         nodes = [node for node in children(desktop) if node.get_process_id() == app.pid]
+        if describe:
+            print("Installed accessibility roots", len(nodes))
         found = []
-        for _ in range(3500):
+        for visited in range(3500):
             if not nodes:
+                if describe:
+                    print("Accessible nodes", visited)
                 require(len(found) <= 1, "Ambiguous control")
                 return found[0] if found else None
             node = nodes.pop()
-            if ("button" in node.get_role_name() and " ".join((node.get_name() or "").split()) == label
-                    and node.get_state_set().contains(Atspi.StateType.ENABLED)):
+            role = node.get_role_name()
+            name = " ".join((node.get_name() or "").split())
+            description = node.get_description() or ""
+            if describe and (name in ("Screenshot", "Add Button/Feature", "Attach clipboard image", "Take the picture")
+                             or "screenshot" in name.lower() or description == "Take a picture of the screen for this message"):
+                print("Fixture match", role, len(name), "enabled", node.get_state_set().contains(Atspi.StateType.ENABLED))
+            matches_label = name == label or (label == "Screenshot" and not name
+                                              and description == "Take a picture of the screen for this message")
+            if "button" in role and matches_label and node.get_state_set().contains(Atspi.StateType.ENABLED):
                 found.append(node)
             nodes.extend(children(node))
         raise RuntimeError("Accessibility tree limit")
 
     def activate(label):
-        control = wait(label, lambda: button(label), 45)
+        try:
+            control = wait(label, lambda: button(label), 45)
+        except TimeoutError:
+            # Only fixture state, role names and predefined diagnostic categories.
+            lines = diagnostics.read_text(errors="replace").lower()
+            tags = ("webkit", "panic", "wayland", "display", "gtk", "critical", "seat",
+                    "keyboard", "permission denied", "x11", "error", "egl", "failed", "atk")
+            print("Diagnostics", {tag: lines.count(tag) for tag in tags if tag in lines})
+            print("Journal records", len(journal.read_text().splitlines()))
+            button(label, describe=True)
+            raise
         require(window(), "No installed window")
         action = control.get_action_iface()
         require(action and action.get_n_actions() and action.do_action(0), "Cannot activate " + label)
