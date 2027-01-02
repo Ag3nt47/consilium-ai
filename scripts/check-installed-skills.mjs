@@ -1,6 +1,6 @@
 // Run the trusted packaged app's CLI, then the scripts it actually emitted.
 // This file can be copied to a test machine without a source checkout or npm install.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
@@ -84,7 +84,7 @@ function environment(root) {
 }
 
 // Tests can supply a deterministic seed function. The command line only uses checkInstalled.
-export function runFixture(seed) {
+export async function runFixture(seed) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "consilium-offline-")));
   try {
     const fixture = environment(root);
@@ -98,7 +98,7 @@ export function runFixture(seed) {
     const entries = readdirSync(chats).filter((name) => name.endsWith(".json"));
     requireCheck(entries.length === 1 && JSON.parse(regular(join(chats, entries[0]))).title === title,
       "Consilium did not create the isolated fixture conversation");
-    return exerciseSkills(fixture);
+    return await exerciseSkills(fixture);
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   }
@@ -112,6 +112,65 @@ function run(cwd, env, executable, args, expected = 0, input = "", label = execu
   if (result.error) throw new Error(`${label} failed (${result.error.code})`);
   requireCheck(result.status === expected, `${label} expected exit ${expected}, received ${result.status ?? result.signal}`);
   return result.stdout.replaceAll("\r\n", "\n");
+}
+
+// A cold Windows PowerShell may spend more time loading standard modules than
+// running the emitted tool. Keep the original execution budget and a separate,
+// bounded startup budget. A readiness line is not an acceptance result.
+const readyLine = "consilium-offline-tool-ready";
+export function runReadyProcess(executable, args, options, input = "", label = "tool", expected = 0,
+  { startupMs = 45_000, executionMs = 30_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, args, { ...options, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    let output = "", ready = false, settled = false, bytes = 0, executionTimer;
+    const startupTimer = setTimeout(() => fail("startup deadline before readiness"), startupMs);
+    function clear() {
+      clearTimeout(startupTimer);
+      clearTimeout(executionTimer);
+    }
+    function fail(reason) {
+      if (settled) return;
+      settled = true;
+      clear();
+      child.kill("SIGKILL");
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      reject(new Error(`${label} failed (${reason})`));
+    }
+    function count(chunk) {
+      bytes += Buffer.byteLength(chunk);
+      if (bytes > 256 * 1024) { fail("output limit exceeded"); return false; }
+      return !settled;
+    }
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      if (!count(chunk)) return;
+      output += chunk;
+      if (ready) return;
+      const newline = output.indexOf("\n");
+      if (newline < 0) return;
+      if (output.slice(0, newline).replace(/\r$/, "") !== readyLine) {
+        return fail("unexpected output before readiness");
+      }
+      output = output.slice(newline + 1);
+      ready = true;
+      clearTimeout(startupTimer);
+      executionTimer = setTimeout(() => fail("execution deadline after readiness"), executionMs);
+    });
+    child.stderr.on("data", count); // Do not print potentially sensitive subprocess output.
+    child.on("error", (error) => fail(error.code || "launch error"));
+    child.stdin.on("error", (error) => fail(error.code || "stdin error"));
+    child.on("close", (code, signal) => {
+      if (settled) return;
+      if (!ready) return fail("exited before readiness");
+      if (code !== expected) return fail(`expected exit ${expected}, received ${code ?? signal}`);
+      settled = true;
+      clear();
+      resolve(output.replaceAll("\r\n", "\n"));
+    });
+    child.stdin.end(input);
+  });
 }
 
 function regular(path) {
@@ -168,13 +227,13 @@ echo offline-engine-checked
 `);
 }
 
-function exerciseSkills({ env, bin, data, project }) {
+async function exerciseSkills({ env, bin, data, project }) {
   const scripts = inventory(data);
-  const git = (...args) => run(project, env, "git", args);
+  const git = (...args) => run(project, env, "git", args, 0, "", `git ${args[0]}`);
   // Only the disposable project. Keep the output bounded and quote control characters.
   const status = () => git("status", "--porcelain=v1", "--untracked-files=all").slice(0, 300);
   const write = (name, text) => writeFileSync(join(project, name), text);
-  function check(name, args, expected, fragments, input = "") {
+  async function check(name, args, expected, fragments, input = "") {
     const variables = { ...env };
     let executable = "/bin/bash";
     let command = [scripts[name], ...args];
@@ -186,12 +245,15 @@ function exerciseSkills({ env, bin, data, project }) {
       // Older packaged tool-check scripts call Get-Command for many absent tools.
       // Once ConvertFrom-Json has loaded Utility, avoid searching unrelated
       // PowerShell modules for those names. Keep the same PATH and version probes.
-      const discovery = name === "tool-check" ? "$PSModuleAutoLoadingPreference = 'None'; " : "";
+      const discovery = ["tool-check", "repo-status"].includes(name) ? "$PSModuleAutoLoadingPreference = 'None'; " : "";
       command = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command",
+        "Import-Module Microsoft.PowerShell.Management,Microsoft.PowerShell.Utility -ErrorAction Stop; " +
         "[string[]]$a = ConvertFrom-Json -InputObject $env:ACCEPT_ARGS; " + discovery +
-        "$input | & $env:ACCEPT_SCRIPT @a; exit $LASTEXITCODE"];
+        "[Console]::Out.WriteLine('" + readyLine + "'); $input | & $env:ACCEPT_SCRIPT @a; exit $LASTEXITCODE"];
     }
-    const output = run(project, variables, executable, command, expected, input, name);
+    const output = windows
+      ? await runReadyProcess(executable, command, { cwd: project, env: variables }, input, name, expected)
+      : run(project, variables, executable, command, expected, input, name);
     for (const fragment of fragments) {
       if (output.includes(fragment)) continue;
       const detail = name === "repo-status"
@@ -207,57 +269,57 @@ function exerciseSkills({ env, bin, data, project }) {
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "Synthetic baseline");
   const before = status();
   requireCheck(!before, "Unexpected changes before repo-status: " + JSON.stringify(before));
-  check("repo-status", [], 0, ["Branch: main", "Remote: none.", "Changed files: none.", "Synthetic baseline"]);
+  await check("repo-status", [], 0, ["Branch: main", "Remote: none.", "Changed files: none.", "Synthetic baseline"]);
   const after = status();
   requireCheck(!after, "Unexpected changes after repo-status: " + JSON.stringify(after));
-  check("project-check", [], 0, ["Rust (Cargo.toml)", "cargo check", "cargo test"]);
-  check("tool-check", [], 0, ["Installed:", "git version"]);
+  await check("project-check", [], 0, ["Rust (Cargo.toml)", "cargo check", "cargo test"]);
+  await check("tool-check", [], 0, ["Installed:", "git version"]);
   const replace = "\n---- replace with ----\n";
-  check("edit-file", ["fixture.txt"], 0, ["Changed fixture.txt at line 2."], "original" + replace + "$HOME & 100%\n");
-  check("edit-file", ["fixture.txt"], 1, ["Found 2 times"], "edge" + replace + "wrong\n");
+  await check("edit-file", ["fixture.txt"], 0, ["Changed fixture.txt at line 2."], "original" + replace + "$HOME & 100%\n");
+  await check("edit-file", ["fixture.txt"], 1, ["Found 2 times"], "edge" + replace + "wrong\n");
   requireCheck(regular(join(project, "fixture.txt")) === "edge\r\n$HOME & 100%\r\nedge\r\n", "Unexpected edit or line endings");
-  check("repo-status", [], 0, ["not committed:", "fixture.txt"]);
-  check("cheat-check", [], 0, ["RESULT: CLEAN"]);
+  await check("repo-status", [], 0, ["not committed:", "fixture.txt"]);
+  await check("cheat-check", [], 0, ["RESULT: CLEAN"]);
   // Deliberately flawed synthetic test to check that warnings include a file and line.
   write("broken.test.ts", "test.skip('fixture', () => false);\n");
-  check("cheat-check", [], 1, ["broken.test.ts:1: skips a test", "RESULT: 1 FOUND"]);
+  await check("cheat-check", [], 1, ["broken.test.ts:1: skips a test", "RESULT: 1 FOUND"]);
   rmSync(join(project, "broken.test.ts"));
   folder(folder(project, "node_modules"), "sample");
   write("node_modules/sample/index.d.ts", "export function offlineExample(): number;\n");
-  check("docs-search", ["offlineExample", "sample"], 0, ["index.d.ts:1:", "RESULT: 1 definition(s)"]);
+  await check("docs-search", ["offlineExample", "sample"], 0, ["index.d.ts:1:", "RESULT: 1 definition(s)"]);
   write("node_modules/sample/extra.d.cts", "export declare function commonJsExample(): number;\n");
-  check("docs-search", ["commonJsExample", "sample"], 0, ["extra.d.cts:1:", "RESULT: 1 definition(s)"]);
-  check("docs-search", ["absentName"], 1, ["RESULT: NOT FOUND"]);
+  await check("docs-search", ["commonJsExample", "sample"], 0, ["extra.d.cts:1:", "RESULT: 1 definition(s)"]);
+  await check("docs-search", ["absentName"], 1, ["RESULT: NOT FOUND"]);
   const hook = join(project, ".git", "hooks", "pre-commit");
-  check("hooks-setup", [], 0, ["Added the pre-commit hook"]);
+  await check("hooks-setup", [], 0, ["Added the pre-commit hook"]);
   requireCheck(regular(hook).includes("consilium-hook"), "Missing generated hook");
-  check("hooks-setup", ["remove"], 0, ["Removed the Consilium hook"]);
+  await check("hooks-setup", ["remove"], 0, ["Removed the Consilium hook"]);
   requireCheck(!existsSync(hook), "Generated hook was not removed");
   writeFileSync(hook, "# existing\n");
-  check("hooks-setup", [], 1, ["already has a pre-commit hook"]);
+  await check("hooks-setup", [], 1, ["already has a pre-commit hook"]);
   requireCheck(regular(hook) === "# existing\n", "Existing hook overwritten");
 
   standIns(bin, env, project);
-  check("ci-status", [], 1, ["not on github.com"]);
+  await check("ci-status", [], 1, ["not on github.com"]);
   git("update-ref", "refs/remotes/origin/main", "HEAD");
   // Local metadata only in the disposable repository. No Git transport is enabled.
   git("remote", "add", "origin", "https://github.com/offline/fixture.git");
-  check("ci-status", [], 0, ["offline-check", "RESULT: ALL PASSED"]);
-  check("page-check", ["https://example.invalid/"], 2, ["own pages only"]);
+  await check("ci-status", [], 0, ["offline-check", "RESULT: ALL PASSED"]);
+  await check("page-check", ["https://example.invalid/"], 2, ["own pages only"]);
   write("fixture.html", '<html lang="en"><head><title>Local sample</title></head><body><h1>Offline fixture</h1></body></html>\n');
-  check("page-check", ["fixture.html"], 0, ["Page: Local sample", "Offline fixture", "RESULT: OK"]);
+  await check("page-check", ["fixture.html"], 0, ["Page: Local sample", "Offline fixture", "RESULT: OK"]);
   write("fixture.html", "<html><body></body></html>\n");
-  check("page-check", ["fixture.html"], 1, ["page is blank", "RESULT: PROBLEMS"]);
-  check("sandbox-run", ["echo", "fixture"], 0, ["no network", "offline-engine-checked", "RESULT: exit 0"]);
+  await check("page-check", ["fixture.html"], 1, ["page is blank", "RESULT: PROBLEMS"]);
+  await check("sandbox-run", ["echo", "fixture"], 0, ["no network", "offline-engine-checked", "RESULT: exit 0"]);
   return { runbooks: runbooks.length, shell: windows ? "PowerShell" : "Bash",
     direct: tools.slice(0, 7), simulatedDependencies: { "ci-status": "gh", "page-check": "browser", "sandbox-run": "container engine" } };
 }
 
-export function checkInstalled(binary) {
+export async function checkInstalled(binary) {
   requireCheck(typeof binary === "string" && isAbsolute(binary) && lstatSync(binary).isFile(),
     "Supply the absolute path to a trusted packaged Consilium executable.");
   const executableSha256 = sha256(binary);
-  const result = runFixture(({ env, project }) => {
+  const result = await runFixture(({ env, project }) => {
     run(project, env, binary, ["new", title], 0, "", "Consilium");
   });
   return { platform: process.platform, arch: process.arch, executableSha256, ...result };
@@ -266,7 +328,7 @@ export function checkInstalled(binary) {
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
     requireCheck(process.argv.length === 3, "Usage: node check-installed-skills.mjs /absolute/path/to/consilium");
-    console.log(JSON.stringify(checkInstalled(process.argv[2]), null, 2));
+    console.log(JSON.stringify(await checkInstalled(process.argv[2]), null, 2));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

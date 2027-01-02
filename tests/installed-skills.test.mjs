@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
-import { checkInstalled, runFixture } from "../scripts/check-installed-skills.mjs";
+import { checkInstalled, runFixture, runReadyProcess } from "../scripts/check-installed-skills.mjs";
 
 const windows = process.platform === "win32";
 
@@ -32,15 +32,15 @@ function seed({ env, data }) {
   return folder;
 }
 
-test("the installed check requires a specific absolute executable path", () => {
+test("the installed check requires a specific absolute executable path", async () => {
   for (const binary of [undefined, "", "consilium", "./consilium"]) {
-    assert.throws(() => checkInstalled(binary), /absolute path/);
+    await assert.rejects(() => checkInstalled(binary), /absolute path/);
   }
 });
 
-test("each emitted tool runs in a fresh fixture and reports simulated dependencies separately", () => {
+test("each emitted tool runs in a fresh fixture and reports simulated dependencies separately", async () => {
   let root;
-  const result = runFixture((fixture) => {
+  const result = await runFixture((fixture) => {
     const { env, data, bin } = fixture;
     root = dirname(data);
     assert.equal(env.HOME, join(root, "home"));
@@ -62,7 +62,7 @@ test("each emitted tool runs in a fresh fixture and reports simulated dependenci
   assert.equal(existsSync(root), false);
 });
 
-test("missing, linked or incorrectly rendered files fail before any tool starts and clean up", () => {
+test("missing, linked or incorrectly rendered files fail before any tool starts and clean up", async () => {
   for (const [change, reason] of [
     [(folder) => rmSync(join(folder, "tools", "edit-file.ps1")), /edit-file\.ps1/],
     [(folder) => linkSync(join(folder, "tools", "edit-file.sh"), join(folder, "alias")), /unlinked regular file/],
@@ -71,7 +71,7 @@ test("missing, linked or incorrectly rendered files fail before any tool starts 
     [(folder) => rmSync(join(folder, "kit-git.md")), /runbook inventory/],
   ]) {
     let root;
-    assert.throws(() => runFixture((fixture) => {
+    await assert.rejects(() => runFixture((fixture) => {
       root = dirname(fixture.data);
       change(seed(fixture));
     }), reason);
@@ -79,9 +79,9 @@ test("missing, linked or incorrectly rendered files fail before any tool starts 
   }
 });
 
-test("a successful exit alone cannot stand in for correct behavior", () => {
+test("a successful exit alone cannot stand in for correct behavior", async () => {
   let root;
-  assert.throws(() => runFixture((fixture) => {
+  await assert.rejects(() => runFixture((fixture) => {
     root = dirname(fixture.data);
     const folder = seed(fixture);
     writeFileSync(join(folder, "tools", windows ? "repo-status.ps1" : "repo-status.sh"), "exit 0\n");
@@ -89,12 +89,26 @@ test("a successful exit alone cannot stand in for correct behavior", () => {
   assert.equal(existsSync(root), false);
 });
 
-test("a tool printing a clean baseline cannot leave a new file behind", () => {
-  assert.throws(() => runFixture((fixture) => {
+test("a tool printing a clean baseline cannot leave a new file behind", async () => {
+  await assert.rejects(() => runFixture((fixture) => {
     const folder = seed(fixture);
     const message = "Branch: main. Remote: none. Changed files: none. Synthetic baseline.";
     writeFileSync(join(folder, "tools", windows ? "repo-status.ps1" : "repo-status.sh"), windows
       ? `Set-Content -LiteralPath 'unexpected.txt' -Value 'extra'\n"${message}"\nexit 0\n`
       : `echo extra > unexpected.txt\necho "${message}"\nexit 0\n`);
   }), /Unexpected changes after repo-status: .*unexpected\.txt/);
+});
+
+test("readiness separates startup from tool execution and cannot replace tool output", async () => {
+  const call = (code, expected = 0, limits = { startupMs: 5_000, executionMs: 2_000 }) =>
+    runReadyProcess(process.execPath, ["-e", code], {}, "", "fixture", expected, limits);
+  const ready = "console.log('consilium-offline-tool-ready');";
+  assert.equal(await call(ready + "console.log('actual receipt');"), "actual receipt\n");
+  assert.equal(await call(ready + "console.log('refusal');process.exitCode=2;", 2), "refusal\n");
+  await assert.rejects(call("console.log('not ready');"), /unexpected output before readiness/);
+  await assert.rejects(call("process.exitCode=0;"), /exited before readiness/);
+  await assert.rejects(call(ready + "process.exitCode=3;"), /expected exit 0, received 3/);
+  await assert.rejects(call("setInterval(()=>{},100);", 0, { startupMs: 500, executionMs: 2_000 }), /startup deadline/);
+  await assert.rejects(call(ready + "setInterval(()=>{},100);", 0, { startupMs: 5_000, executionMs: 500 }), /execution deadline/);
+  await assert.rejects(call(ready + "console.log('x'.repeat(300000));"), /output limit/);
 });
