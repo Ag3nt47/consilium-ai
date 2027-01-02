@@ -70,7 +70,7 @@ export function gradeCiStatus(output, snapshot, fixture) {
 
 export function checkInstalledCi(binary, expectedVersion, workflowToken) {
   requireCheck(typeof binary === "string" && isAbsolute(binary) && lstatSync(binary).isFile(), "Supply the installed absolute executable.");
-  requireCheck(expectedVersion === "0.6.26", "Update the pinned version and script identity together.");
+  requireCheck(expectedVersion === "0.6.28", "Update the pinned version and script identity together.");
   requireCheck(typeof workflowToken === "string" && workflowToken.length > 0, "Read-only workflow token unavailable.");
   const gh = tool("gh"), git = tool("git");
   const root = realpathSync(mkdtempSync(join(tmpdir(), "consilium-ci-acceptance-")));
