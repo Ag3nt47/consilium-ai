@@ -84,7 +84,12 @@ function environment(root) {
 }
 
 // Tests can supply a deterministic seed function. The command line only uses checkInstalled.
-export function runFixture(seed) {
+export function runFixture(seed, { browser } = {}) {
+  if (browser !== undefined) {
+    requireCheck(typeof browser === "string" && isAbsolute(browser) && existsSync(browser)
+      && lstatSync(realpathSync(browser)).isFile(), "Supply an absolute path to a trusted installed browser.");
+    browser = realpathSync(browser);
+  }
   const root = realpathSync(mkdtempSync(join(tmpdir(), "consilium-offline-")));
   try {
     const fixture = environment(root);
@@ -98,19 +103,70 @@ export function runFixture(seed) {
     const entries = readdirSync(chats).filter((name) => name.endsWith(".json"));
     requireCheck(entries.length === 1 && JSON.parse(regular(join(chats, entries[0]))).title === title,
       "Consilium did not create the isolated fixture conversation");
-    return exerciseSkills(fixture);
+    return exerciseSkills(fixture, browser);
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   }
 }
 
-function run(cwd, env, executable, args, expected = 0, input = "", label = executable) {
+// The hosted fixture is synthetic, but browser diagnostics can still contain
+// runner paths. Emit only fixed categories, not the browser or shell log.
+export function pageCheckFailure(stdout) {
+  const categories = [
+    ["No browser that can run without a window", "browser unavailable"],
+    ["Could not prepare a temporary browser profile.", "temporary profile failed"],
+    ["The browser did not finish loading ", "browser timeout"],
+    ["Nothing answered at ", "local target unavailable"],
+    ["The browser failed while checking ", "browser process failed"],
+    ["The browser gave no page for ", "no DOM returned"],
+    ["No such file:", "fixture missing"],
+    ["Invalid page address.", "invalid address"],
+    ["page-check opens this project's own pages only", "external address refused"],
+  ];
+  return categories.find(([prefix]) => stdout.split(/\r?\n/).some(line => line.startsWith(prefix)))?.[1]
+    ?? "unclassified page-check result";
+}
+
+export function chromeDiagnostic(result) {
+  const stderr = result.stderr ?? "";
+  const categories = [
+    [/ERR_(?:CONNECTION_REFUSED|NAME_NOT_RESOLVED|ADDRESS_UNREACHABLE)/, "network error"],
+    [/sandbox|seatbelt|mach port/i, "sandbox or IPC"],
+    [/permission denied|operation not permitted/i, "permission"],
+    [/dyld|library not loaded/i, "dynamic loader"],
+    [/profile|SingletonLock/i, "profile"],
+    [/FATAL:/, "fatal browser error"],
+  ].filter(([pattern]) => pattern.test(stderr)).map(([, label]) => label);
+  const outcome = result.error ? (result.error.code === "ETIMEDOUT" ? "timeout" : "launch error")
+    : Number.isInteger(result.status) ? "exit " + result.status : "terminated";
+  const rendered = /<h1[^>]*>Rendered offline fixture<\/h1>/i.test(result.stdout ?? "");
+  return outcome + "; rendered heading=" + (rendered ? "yes" : "no")
+    + "; categories=" + (categories.join(", ") || "none");
+}
+
+function diagnoseMacBrowser(browser, env, project, target) {
+  const work = mkdtempSync(join(env.TMPDIR, "diagnose-browser-"));
+  try {
+    const args = ["--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+      "--disable-extensions", "--disable-background-networking", "--disable-component-update",
+      "--disable-sync", "--no-pings", "--user-data-dir=" + join(work, "profile"),
+      "--virtual-time-budget=5000", "--enable-logging=stderr", "--v=0"];
+    const result = spawnSync(browser, [...args, "--dump-dom", pathToFileURL(join(project, target)).href],
+      { cwd: project, env, encoding: "utf8", timeout: 45_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024 });
+    return chromeDiagnostic(result);
+  } finally {
+    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  }
+}
+
+function run(cwd, env, executable, args, expected = 0, input = "", label = executable, timeout = 30_000) {
   const result = spawnSync(executable, args, {
-    cwd, env, input, windowsHide: true, timeout: 30_000, killSignal: "SIGKILL",
+    cwd, env, input, windowsHide: true, timeout, killSignal: "SIGKILL",
     encoding: "utf8", maxBuffer: 256 * 1024,
   });
   if (result.error) throw new Error(`${label} failed (${result.error.code})`);
-  requireCheck(result.status === expected, `${label} expected exit ${expected}, received ${result.status ?? result.signal}`);
+  requireCheck(result.status === expected, `${label} expected exit ${expected}, received ${result.status ?? result.signal}`
+    + (label === "page-check" && result.status !== expected ? ` (${pageCheckFailure(result.stdout ?? "")})` : ""));
   return result.stdout.replaceAll("\r\n", "\n");
 }
 
@@ -144,15 +200,19 @@ function inventory(data) {
 }
 
 // Real external programs never handle these calls. Simulate the formats the emitted tools parse.
-function standIns(bin, env, project) {
+function standIns(bin, env, project, browser) {
   function stub(name, sh, cmd) {
     const path = join(bin, name + (windows ? ".cmd" : ""));
     writeFileSync(path, windows ? "@echo off\r\n" + cmd.replaceAll("\n", "\r\n") : "#!/bin/sh\n" + sh,
       { mode: 0o700, flag: "wx" });
     return path;
   }
-  env.ACCEPT_DOM = join(project, "fixture.html");
-  env.PAGE_CHECK_BROWSER = stub("fixture-browser", 'cat "$ACCEPT_DOM"\n', 'type "%ACCEPT_DOM%"\n');
+  if (browser === undefined) {
+    env.ACCEPT_DOM = join(project, "fixture.html");
+    env.PAGE_CHECK_BROWSER = stub("fixture-browser", 'cat "$ACCEPT_DOM"\n', 'type "%ACCEPT_DOM%"\n');
+  } else {
+    env.PAGE_CHECK_BROWSER = browser;
+  }
   stub("gh", 'test "$1" = api || exit 9\nprintf "1\\tcompleted\\tsuccess\\toffline-check\\t-\\n"\n',
     'if not "%~1"=="api" exit /b 9\necho {"check_runs":[{"id":1,"status":"completed","conclusion":"success","name":"offline-check"}]}\n');
   stub("docker", `case "$1" in
@@ -168,7 +228,19 @@ echo offline-engine-checked
 `);
 }
 
-function exerciseSkills({ env, bin, data, project }) {
+// The expected text is not contiguous in the source document. A browser that merely
+// prints the file cannot satisfy the positive check. Inline script is synthetic and
+// the CSP blocks network resources; there are no links, credentials or user pages.
+export function renderedPage(error = false) {
+  return '<!doctype html><html lang="en"><head><title>Local sample</title>'
+    + '<meta name="viewport" content="width=device-width">'
+    + '<meta http-equiv="Content-Security-Policy" content="default-src &apos;none&apos;; script-src &apos;unsafe-inline&apos;">'
+    + '</head><body><h1></h1><script>document.querySelector("h1").textContent = '
+    + '["Rendered","offline","fixture"].join(" ");'
+    + (error ? 'throw new Error("Synthetic page fault");' : '') + '</script></body></html>\n';
+}
+
+function exerciseSkills({ env, bin, data, project }, browser) {
   const scripts = inventory(data);
   const git = (...args) => run(project, env, "git", args);
   // Only the disposable project. Keep the output bounded and quote control characters.
@@ -191,7 +263,8 @@ function exerciseSkills({ env, bin, data, project }) {
         "[string[]]$a = ConvertFrom-Json -InputObject $env:ACCEPT_ARGS; " + discovery +
         "$input | & $env:ACCEPT_SCRIPT @a; exit $LASTEXITCODE"];
     }
-    const output = run(project, variables, executable, command, expected, input, name);
+    const output = run(project, variables, executable, command, expected, input, name,
+      name === "page-check" && browser !== undefined ? 65_000 : 30_000);
     for (const fragment of fragments) {
       if (output.includes(fragment)) continue;
       const detail = name === "repo-status"
@@ -237,36 +310,59 @@ function exerciseSkills({ env, bin, data, project }) {
   check("hooks-setup", [], 1, ["already has a pre-commit hook"]);
   requireCheck(regular(hook) === "# existing\n", "Existing hook overwritten");
 
-  standIns(bin, env, project);
+  standIns(bin, env, project, browser);
   check("ci-status", [], 1, ["not on github.com"]);
   git("update-ref", "refs/remotes/origin/main", "HEAD");
   // Local metadata only in the disposable repository. No Git transport is enabled.
   git("remote", "add", "origin", "https://github.com/offline/fixture.git");
   check("ci-status", [], 0, ["offline-check", "RESULT: ALL PASSED"]);
   check("page-check", ["https://example.invalid/"], 2, ["own pages only"]);
-  write("fixture.html", '<html lang="en"><head><title>Local sample</title></head><body><h1>Offline fixture</h1></body></html>\n');
-  check("page-check", ["fixture.html"], 0, ["Page: Local sample", "Offline fixture", "RESULT: OK"]);
+  if (browser === undefined) {
+    write("fixture.html", '<html lang="en"><head><title>Local sample</title></head><body><h1>Offline fixture</h1></body></html>\n');
+    check("page-check", ["fixture.html"], 0, ["Page: Local sample", "Offline fixture", "RESULT: OK"]);
+  } else {
+    const html = renderedPage();
+    write("rendered fixture.html", html);
+    try {
+      check("page-check", ["rendered fixture.html"], 0, ["Page: Local sample", "Rendered offline fixture", "Script errors: none", "RESULT: OK"]);
+    } catch (error) {
+      // A diagnostic launch distinguishes browser/runner startup from the
+      // emitted tool's own handling. It can never turn a failure into a pass.
+      if (process.platform === "darwin") {
+        let detail = "diagnostic unavailable";
+        try { detail = diagnoseMacBrowser(browser, env, project, "rendered fixture.html"); } catch {}
+        throw new Error(error.message + "; direct isolated Chrome: " + detail);
+      }
+      throw error;
+    }
+    requireCheck(regular(join(project, "rendered fixture.html")) === html, "The rendered page changed on disk.");
+    write("rendered fixture.html", renderedPage(true));
+    check("page-check", ["rendered fixture.html"], 1, ["Synthetic page fault", "RESULT: PROBLEMS"]);
+  }
   write("fixture.html", "<html><body></body></html>\n");
   check("page-check", ["fixture.html"], 1, ["page is blank", "RESULT: PROBLEMS"]);
   check("sandbox-run", ["echo", "fixture"], 0, ["no network", "offline-engine-checked", "RESULT: exit 0"]);
   return { runbooks: runbooks.length, shell: windows ? "PowerShell" : "Bash",
-    direct: tools.slice(0, 7), simulatedDependencies: { "ci-status": "gh", "page-check": "browser", "sandbox-run": "container engine" } };
+    direct: [...tools.slice(0, 7), ...(browser === undefined ? [] : ["page-check"])],
+    simulatedDependencies: { "ci-status": "gh", ...(browser === undefined ? { "page-check": "browser" } : {}), "sandbox-run": "container engine" },
+    ...(browser === undefined ? {} : { browserSha256: sha256(browser), browserCases: ["script-rendered local page", "script fault", "blank page", "external URL refused"] }) };
 }
 
-export function checkInstalled(binary) {
+export function checkInstalled(binary, options = {}) {
   requireCheck(typeof binary === "string" && isAbsolute(binary) && lstatSync(binary).isFile(),
     "Supply the absolute path to a trusted packaged Consilium executable.");
   const executableSha256 = sha256(binary);
   const result = runFixture(({ env, project }) => {
     run(project, env, binary, ["new", title], 0, "", "Consilium");
-  });
+  }, options);
   return { platform: process.platform, arch: process.arch, executableSha256, ...result };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
-    requireCheck(process.argv.length === 3, "Usage: node check-installed-skills.mjs /absolute/path/to/consilium");
-    console.log(JSON.stringify(checkInstalled(process.argv[2]), null, 2));
+    requireCheck(process.argv.length === 3 || (process.argv.length === 5 && process.argv[3] === "--browser"),
+      "Usage: node check-installed-skills.mjs /absolute/path/to/consilium [--browser /absolute/path/to/browser]");
+    console.log(JSON.stringify(checkInstalled(process.argv[2], { browser: process.argv[4] }), null, 2));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
