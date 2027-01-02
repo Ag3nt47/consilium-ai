@@ -253,7 +253,8 @@ async function trial(binary, root, generate) {
 // failed assertion, and a cleanup failure alone must still fail the trial.
 export async function withTrialCleanup(run, steps) {
   const errors = [];
-  try { await run(); }
+  let result;
+  try { result = await run(); }
   catch (error) { errors.push(error); }
   console.log("Cleanup started.");
   for (const [label, clean] of steps) {
@@ -266,6 +267,22 @@ export async function withTrialCleanup(run, steps) {
     }
   }
   if (errors.length) throw errors[0];
+  return result;
+}
+
+// The edit and the receipt each get one fresh sequence. Release it explicitly
+// before its context, even on failure. In the pinned binding, disposing the
+// completion alone does not await sequence disposal.
+export async function withFreshCompletion(model, LlamaCompletion, generate) {
+  const context = await model.createContext({ contextSize: windowTokens, batchSize: 256, threads: 2, sequences: 1 });
+  const cleanup = [["Inference context disposed.", () => context.dispose()]];
+  return withTrialCleanup(async () => {
+    const sequence = context.getSequence();
+    cleanup.unshift(["Inference sequence disposed.", () => sequence.dispose()]);
+    const completion = new LlamaCompletion({ contextSequence: sequence });
+    cleanup.unshift(["Completion disposed.", () => completion.dispose()]);
+    return generate(completion);
+  }, cleanup);
 }
 
 async function main() {
@@ -288,8 +305,6 @@ async function main() {
   const gpu = process.platform === "darwin" ? "metal" : false;
   const llama = await getLlama({ gpu, build: "never", usePrebuiltBinaries: true, skipDownload: true, progressLogs: false });
   const model = await llama.loadModel({ modelPath: weights, gpuLayers: 0 });
-  const contextOptions = { contextSize: windowTokens, batchSize: 256, threads: 2, sequences: 1 };
-  const context = await model.createContext(contextOptions);
   const root = realpathSync(mkdtempSync(join(RUNNER_TEMP, "edit-proof-")));
   await withTrialCleanup(async () => {
     // Qwen samples the entire diff. Constrain the protocol and allow a real choice of replacement.
@@ -300,32 +315,26 @@ async function main() {
     const acknowledgment = await llama.createGrammar({
       grammar: "root ::= " + outcomes.map(value => JSON.stringify(value)).join(" | ") + "\n",
     });
-    const complete = async (messages, active, constraint) => {
+    await trial(binary, root, async (messages, receipt = false) => {
       const prompt = messages.map(({ role, content }) => "<|im_start|>" + role + "\n" + content + "<|im_end|>\n")
         .join("") + "<|im_start|>assistant\n";
       const tokens = model.tokenize(prompt, true);
       check(tokens.length + 128 < windowTokens, "The full installed prompt exceeds the context.");
-      const completion = new LlamaCompletion({ contextSequence: active.getSequence() });
       let count = 0;
-      const { response, metadata } = await completion.generateCompletionWithMeta(tokens, {
-        grammar: constraint, temperature: 0, seed: 42, maxTokens: 128, disableContextShift: true, onToken: part => { count += part.length; },
-      });
+      const { response, metadata } = await withFreshCompletion(model, LlamaCompletion, completion =>
+        completion.generateCompletionWithMeta(tokens, {
+          grammar: receipt ? acknowledgment : grammar, temperature: 0, seed: 42, maxTokens: 128,
+          disableContextShift: true, onToken: part => { count += part.length; },
+        }));
       check(count > 0 && metadata.stopReason === "eogToken", "Incomplete model response.");
       const usage = { prompt_tokens: tokens.length, completion_tokens: count, total_tokens: tokens.length + count };
       console.log("Qwen constrained generation", usage, "response SHA256", hash(response));
       return { response, usage };
-    };
-    await trial(binary, root, async (messages, receipt = false) => {
-      if (!receipt) return complete(messages, context, grammar);
-      const fresh = await model.createContext(contextOptions);
-      try { return await complete(messages, fresh, acknowledgment); }
-      finally { await fresh.dispose(); }
     });
     await verify(binary, pin);
     console.log("Installed executable unchanged after exit.");
   }, [
     ["Trial files removed.", () => rmSync(root, { recursive: true, force: true, maxRetries: windows ? 12 : 4 })],
-    ["Inference context disposed.", () => context.dispose()],
     ["Qwen model disposed.", () => model.dispose()],
     ["Llama runtime disposed.", () => llama.dispose()],
   ]);
