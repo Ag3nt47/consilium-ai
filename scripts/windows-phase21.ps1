@@ -117,6 +117,27 @@ function Press-PanelButton([string]$Title, [string]$Label) {
     Press-Control $target
 }
 
+# WebView2 can still own the clipboard immediately after Copy all. Retry
+# transient contention only. Never click Copy a second time or accept stale data.
+function Read-TrialClipboard {
+    try {
+        [System.Windows.Forms.Clipboard]::GetText()
+    } catch {
+        if ($_.Exception.GetBaseException() -isnot [System.Runtime.InteropServices.ExternalException]) { throw }
+    }
+}
+
+function Clear-TrialClipboard {
+    [void](Wait-Control {
+        try {
+            [System.Windows.Forms.Clipboard]::Clear()
+            return ![System.Windows.Forms.Clipboard]::ContainsText()
+        } catch {
+            if ($_.Exception.GetBaseException() -isnot [System.Runtime.InteropServices.ExternalException]) { throw }
+        }
+    } 'a clear trial clipboard' 15)
+}
+
 function Copy-Cases([string]$Sample, [int]$Count, [string]$File) {
     $title = 'Edge cases for a program'
     $field = Wait-Control {
@@ -131,17 +152,17 @@ function Copy-Cases([string]$Sample, [int]$Count, [string]$File) {
         $panel -and (Named-Control $panel "$Count records")
     } "$Count generated records")
     # Read only after clearing this disposable runner's clipboard. Never log its contents.
-    [System.Windows.Forms.Clipboard]::Clear()
+    Clear-TrialClipboard
     try {
         Press-PanelButton $title 'Copy all'
-        $result = Wait-Control { [System.Windows.Forms.Clipboard]::GetText() } 'generated records on clipboard'
+        $result = Wait-Control { Read-TrialClipboard } 'generated records on clipboard'
         if ($result.Length -gt 16384 -or ($File -eq 'cases.txt' -and !$result.StartsWith('{')) -or
             ($File -eq 'cases.csv' -and !$result.StartsWith('count,flag'))) {
             throw 'Unexpected clipboard output.'
         }
         [IO.File]::WriteAllText((Join-Path $Fixture $File), $result)
     } finally {
-        [System.Windows.Forms.Clipboard]::Clear()
+        Clear-TrialClipboard
     }
     Write-Output "Captured $Count generated records."
 }
