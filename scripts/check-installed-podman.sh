@@ -39,28 +39,34 @@ sha256sum /usr/bin/consilium "$tool" /bin/busybox | sed 's|  .*/|  |'
 export XDG_RUNTIME_DIR="/run/user/$UID"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 [[ -S "$XDG_RUNTIME_DIR/bus" ]]
-export CONTAINERS_STORAGE_CONF="$root/storage.conf"
-cat > "$CONTAINERS_STORAGE_CONF" <<EOF
+# Use the standard per-user configuration. With CONTAINERS_STORAGE_CONF set,
+# rootless versions can treat the file as system defaults and ignore graphroot.
+export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+mkdir -p "$XDG_CONFIG_HOME/containers" "$XDG_DATA_HOME"
+cat > "$XDG_CONFIG_HOME/containers/storage.conf" <<EOF
 [storage]
 driver = "vfs"
 runroot = "$root/run"
 graphroot = "$root/store"
 EOF
 podman --version
-podman info --format json | jq -e --arg store "$root/store" '
-  .host.security.rootless and .host.cgroupVersion == "v2" and .store.graphRoot == $store
-' >/dev/null
+podman info --format json | jq --arg store "$root/store" '
+  {rootless: .host.security.rootless, cgroups: .host.cgroupVersion,
+   driver: .store.graphDriverName, privateStore: (.store.graphRoot == $store)}
+' > "$root/engine.json"
+cat "$root/engine.json"
+jq -e '.rootless == true and .cgroups == "v2" and .driver == "vfs" and .privateStore' "$root/engine.json" >/dev/null
 mkdir -p "$root/fs/bin"
 install -m 755 /bin/busybox "$root/fs/bin/busybox"
 ln -s busybox "$root/fs/bin/sh"
 tar --owner=0 --group=0 -C "$root/fs" -cf "$root/image.tar" .
 podman import --change 'ENV PATH=/bin' "$root/image.tar" localhost/consilium:trial >/dev/null
-image=$(podman image inspect localhost/consilium:trial | jq -er '.[0].Id // .[0].ID')
+image=$(podman image inspect localhost/consilium:trial | jq -er '(.[0].Id // .[0].ID) | sub("^sha256:"; "")')
 [[ "$image" =~ ^[a-f0-9]{64}$ ]]
 echo "Imported a local BusyBox image into rootless Podman: $image"
 
 # Give only the tool a PATH without Docker. All commands, including Podman, are real binaries.
-for helper in podman head newuidmap newgidmap crun runc conmon slirp4netns fuse-overlayfs systemctl; do
+for helper in podman head newuidmap newgidmap crun runc conmon slirp4netns systemctl systemd-run cat sh getent id uname mount umount; do
   if [[ -x "/usr/bin/$helper" ]]; then ln -s "/usr/bin/$helper" "$root/bin/$helper"; fi
 done
 run_tool() {
@@ -112,11 +118,13 @@ done
 [[ -s receipt && "$(cat receipt)" == "verified $(cat challenge)" ]]
 container=$(podman ps --quiet --no-trunc)
 [[ "$container" =~ ^[a-f0-9]{64}$ ]]
-podman container inspect "$container" | jq -e --arg source "$project" --arg image "$image" '
-  .[0] | .State.Running and .Image == $image and .HostConfig.NetworkMode == "none" and
-  (.Mounts | length) == 1 and
-  (.Mounts[0] | .Type == "bind" and .Source == $source and .Destination == "/work" and .RW)
-' >/dev/null
+podman container inspect "$container" | jq --arg source "$project" --arg image "$image" '
+  .[0] | {running: .State.Running, image: ((.Image | sub("^sha256:"; "")) == $image),
+  offline: (.HostConfig.NetworkMode == "none"), oneMount: ((.Mounts | length) == 1),
+  project: (.Mounts[0] | .Type == "bind" and .Source == $source and .Destination == "/work" and .RW)}
+' > "$root/inspection.json"
+cat "$root/inspection.json"
+jq -e 'all(.[]; . == true)' "$root/inspection.json" >/dev/null
 touch release
 wait "$pending"
 pending=
