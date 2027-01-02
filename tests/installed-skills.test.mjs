@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
-import { checkInstalled, runFixture } from "../scripts/check-installed-skills.mjs";
+import { checkInstalled, chromeDiagnostic, macBrowserProbeModes, pageCheckFailure, renderedPage, runFixture } from "../scripts/check-installed-skills.mjs";
 
 const windows = process.platform === "win32";
 
@@ -97,4 +98,49 @@ test("a tool printing a clean baseline cannot leave a new file behind", () => {
       ? `Set-Content -LiteralPath 'unexpected.txt' -Value 'extra'\n"${message}"\nexit 0\n`
       : `echo extra > unexpected.txt\necho "${message}"\nexit 0\n`);
   }), /Unexpected changes after repo-status: .*unexpected\.txt/);
+});
+
+
+test("real-browser acceptance needs a trusted absolute executable and fresh rendered output", () => {
+  for (const browser of ["", "chrome", "./chrome", tmpdir()]) {
+    assert.throws(() => runFixture(() => assert.fail("should not seed"), { browser }), /absolute path/);
+  }
+  const html = renderedPage();
+  const marker = "Rendered offline fixture";
+  assert.ok(!html.includes(marker), "raw HTML cannot contain the rendered assertion");
+  assert.match(html, /default-src &apos;none&apos;/);
+  assert.match(html, /\["Rendered","offline","fixture"\]\.join\(" "\)/);
+  assert.ok(!html.includes("Synthetic page fault"));
+  assert.ok(renderedPage(true).includes('throw new Error("Synthetic page fault")'));
+});
+
+test("browser failure diagnostics report fixed categories without revealing paths or logs", () => {
+  const sensitive = "/private-runner/fixture-not-for-logs";
+  assert.equal(pageCheckFailure("The browser failed while checking " + sensitive), "browser process failed");
+  assert.equal(pageCheckFailure("Nothing answered at " + sensitive), "local target unavailable");
+  assert.equal(pageCheckFailure(sensitive), "unclassified page-check result");
+  const report = chromeDiagnostic({ status: 1, stdout: "", stderr: "FATAL: sandbox " + sensitive });
+  assert.equal(report, "exit 1; rendered heading=no; categories=sandbox or IPC, fatal browser error");
+  assert.ok(!report.includes(sensitive));
+  assert.equal(chromeDiagnostic({ status: 0, stdout: "<h1>Rendered offline fixture</h1>", stderr: sensitive }),
+    "exit 0; rendered heading=yes; categories=none");
+  assert.equal(chromeDiagnostic({ error: { code: "ETIMEDOUT", message: sensitive } }),
+    "timeout; rendered heading=no; categories=none");
+});
+
+test("macOS browser diagnostics change one timing or keychain factor and never weaken containment", () => {
+  const modes = macBrowserProbeModes();
+  assert.deepEqual(modes.map(mode => mode.name), ["baseline", "longer-virtual-time", "wall-time", "load-only", "mock-keychain"]);
+  assert.deepEqual(modes.map(mode => mode.flags), [
+    ["--virtual-time-budget=5000"], ["--virtual-time-budget=15000"], ["--timeout=5000"],
+    [], ["--virtual-time-budget=5000", "--use-mock-keychain"],
+  ]);
+  assert.ok(modes.every(mode => mode.flags.every(flag => !flag.includes("no-sandbox") && !flag.includes("remote-debugging"))));
+  const rendered = "<h1>Rendered offline fixture</h1>";
+  const timedOut = chromeDiagnostic({ status: 2, stdout: rendered, stderr: "Page load timed out." });
+  assert.equal(timedOut, "exit 2; rendered heading=yes; categories=page load timeout");
+  assert.equal(chromeDiagnostic({ status: 2, stdout: rendered, stderr: "Page load failed: private synthetic path" }),
+    "exit 2; rendered heading=yes; categories=page load error");
+  assert.equal(chromeDiagnostic({ status: 2, stdout: "", stderr: "Abnormal renderer termination." }),
+    "exit 2; rendered heading=no; categories=renderer terminated");
 });

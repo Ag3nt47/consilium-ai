@@ -104,3 +104,31 @@ running the emitted tools. The Windows job had timed out in an earlier run of th
 same package. The rerun establishes the bounded checker behavior, not installation of
 0.6.24 or a real authenticated GitHub CLI query. The exact 0.6.24 candidate separately
 passed the hosted Windows PowerShell duplicate-path probe and full native CI.
+
+## Real-browser page-check acceptance (optional)
+
+The default checker deliberately keeps the browser simulated. For the packaged page-check tool's
+remaining acceptance, pass `--browser /absolute/path/to/trusted/browser` after the app executable.
+The browser must already be installed. The checker uses the actual emitted shell tool with a new
+isolated home/profile, no inherited credentials and a synthetic local HTML document. The fixture
+uses a script to render a heading that is not present as contiguous text in the HTML, refuses an
+external target, detects a synthetic script exception and rejects a blank page. A strict content
+security policy blocks external resources in the fixture. Browser background networking is not
+an enforced network sandbox. No private page or account is used. The real browser subprocess is
+bounded by the tool's 45-second limit and the checker's 65-second limit.
+
+A successful receipt includes `page-check` in direct, the browser executable SHA-256 and the four
+browser cases. Missing browser, timeout or missing expected output is failure, never a stand-in
+fallback. The `ci-status` and `sandbox-run` dependencies are still simulated.
+
+The workflow now proposes testing the published v0.6.25 assets pinned to their exact SHA-256 on
+Linux x64, Windows x64, macOS arm64 and macOS x86_64. The actual hosted result is pending. The
+published package's Bash and PowerShell page-check source blobs match main 0.6.26 and the current
+0.6.27 candidate. This is shell-tool acceptance; it does not establish an installed GUI or live AI
+with Auto-run. Keep the page-check ledger row open until the actual checks pass.
+
+Initial exact v0.6.25 trial [53239603001](https://github.com/Ag3nt47/consilium-ai/actions/runs/53239603001) passed on Linux and Windows but failed on Apple Silicon with page-check exit 2. The independent retry [53244334817](https://github.com/Ag3nt47/consilium-ai/actions/runs/53244334817) reproduced that failure; the Intel trial still requires a result. The checker now keeps fixed failure categories and, on a failed positive macOS case, separately attempts the same isolated headless browser on the synthetic page. Reports contain only exit state, a rendered-heading boolean and known categories, not raw browser output, profiles or paths. That diagnostic does not override the installed script result or confer acceptance. The cause of the observed macOS failure remains unverified.
+
+The [third attempt 53244797058](https://github.com/Ag3nt47/consilium-ai/actions/runs/53244797058) passed Linux and Windows with real Chrome. Apple Silicon job 164888173708 and Intel job 164888173742 both failed the emitted script's positive case. The independent Chrome launch returned exit 2 despite producing the intended heading. This is not sufficient for a pass: the upstream [headless command handler](https://chromium.googlesource.com/chromium/src.git/+/main/components/headless/command_handler/headless_command_handler.cc) can emit DOM while reporting a failed or timed-out page load.
+
+To isolate the failure without weakening the emitted tool, the diagnostic reruns the same synthetic local page with fresh profiles: baseline, a longer virtual-time budget, a bounded real-time capture, load-only, and mock keychain with the baseline budget. [Chrome's headless command reference](https://developer.chrome.com/docs/automation-and-testing/headless-cli) distinguishes wall-time capture from virtual time. The checker emits only browser version, fixed mode, exit state, rendered-heading boolean and known error categories. The original installed case still fails even if an alternate diagnostic succeeds; no flag change is made to the shipped tool and no additional row is promoted. The actual cause and any candidate fix require hosted evidence.
