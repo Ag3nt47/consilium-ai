@@ -133,7 +133,26 @@ def visible(*labels):
     for part in controls():
         fields.extend((part.get_name(), value(part)))
     combined = "".join(norm(field) for field in fields)
-    return all(norm(item) in combined for item in labels)
+    if all(norm(item) in combined for item in labels):
+        return True
+
+    # WebKit can omit unlabelled inline text in flex boxes and contents
+    # outside the modal from its accessibility tree. Copy the rendered page
+    # in this private Xvfb session. Never log, save or reuse the clipboard.
+    owned()
+    marker = "empty-selection-" + str(time.monotonic_ns())
+    subprocess.run(["xsel", "--clipboard", "--input"], input=marker, text=True, check=True, timeout=3)
+    x("key", "--clearmodifiers", "ctrl+a", "ctrl+c")
+    time.sleep(0.12)
+    selected = command("xsel", "--clipboard", "--output")
+    if selected == marker:
+        return False
+    words = norm(selected)
+    checks = tuple(norm(item) in words for item in labels)
+    if checks != getattr(visible, "last", None):
+        print("Fresh selection: character count", len(selected), "label checks", checks)
+        visible.last = checks
+    return all(checks)
 
 
 def owned():
@@ -254,8 +273,10 @@ def verify_files(*images):
 
 def archive():
     today, yesterday = references
-    until("active archive title", lambda: visible("Active: " + today["title"], "Today"))
+    until("fresh image", lambda: (cache / ("bing_%s.jpg" % today["startdate"])).exists())
     verify_files(today)
+    print("Startup JPEG matched independent archive hash")
+    until("active archive title", lambda: visible("Active: " + today["title"], "Today"))
     print("Fresh startup image and title matched the public archive")
     for image, button, label in ((yesterday, "‹previous", "Yesterday · 2 of 8"),
                                  (today, "next›", "Today · 1 of 8")):

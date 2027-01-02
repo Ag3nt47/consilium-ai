@@ -54,7 +54,7 @@ jobs:
           echo "$hash  /usr/bin/consilium" > "$RUNNER_TEMP/installed.sha256"
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y "./$deb" dbus-x11 gir1.2-atspi-2.0 python3-gi python3-pil at-spi2-core \
-            xauth xdotool xfwm4 x11-utils xvfb gsettings-desktop-schemas iproute2
+            xauth xsel xdotool xfwm4 x11-utils xvfb gsettings-desktop-schemas iproute2
           sha256sum --check "$RUNNER_TEMP/installed.sha256"
           [[ "$(dpkg-query -W -f='${Status} ${Version}' consilium)" == "install ok installed $VERSION" ]]
           [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
