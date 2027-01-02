@@ -2,9 +2,9 @@
 // This script is intentionally limited to disposable GitHub-hosted Windows runners.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { access, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { totalmem } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -35,7 +35,7 @@ export function parseArguments(args) {
   assert(isAbsolute(options["--exe"] ?? ""), "Candidate executable must have an absolute path");
   assert(/^[0-9a-f]{40}$/.test(options["--candidate-commit"] ?? ""), "Expected exact full candidate SHA");
   assert(isAbsolute(options["--receipt"] ?? ""), "Receipt path must be absolute");
-  assert(["low-memory", "local-fallback"].includes(options["--case"]), "Unknown native UI acceptance case");
+  assert(["low-memory", "local-fallback", "clipboard-image"].includes(options["--case"]), "Unknown native UI acceptance case");
   return { exe: options["--exe"], commit: options["--candidate-commit"], receipt: options["--receipt"], testCase: options["--case"] };
 }
 
@@ -63,6 +63,38 @@ export function fallbackFixtureSettings(baseUrl) {
       local: true, host: "local",
     })),
   };
+}
+
+export async function seedClipboardChat(data) {
+  const dir = join(data, "conversations");
+  await mkdir(dir);
+  const id = randomUUID();
+  const now = Date.now();
+  await writeFile(join(dir, id + ".json"), JSON.stringify({
+    id, title: "Clipboard fixture", created: now, updated: now,
+  }), { flag: "wx" });
+  await writeFile(join(dir, id + ".jsonl"), "", { flag: "wx" });
+  return id;
+}
+
+// Read the final state after normal exit, independent of the UI Automation driver.
+export async function verifyClipboardChat(data, id, evidence) {
+  const dir = join(data, "conversations");
+  const entries = await readdir(dir);
+  assert.deepEqual(entries.filter(file => file.endsWith(".jsonl")), [id + ".jsonl"], "Unexpected chat journals");
+  const events = (await readFile(join(dir, id + ".jsonl"), "utf8")).split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+  assert(events.every(event => event.kind === "system" && event.conversation === id), "Message entered the chat");
+  assert.deepEqual(entries.filter(file => file.endsWith(".files")), [id + ".files"], "Attachment in the wrong chat");
+  const folder = join(dir, id + ".files");
+  const files = await readdir(folder);
+  assert.equal(files.length, 1, "Expected a single attachment");
+  assert.match(files[0], /^[a-f0-9]{8}-clipboard-1\.png$/);
+  const file = join(folder, files[0]);
+  const digest = await sha256(file);
+  assert.deepEqual(evidence, {
+    draft_shown: true, png_sha256: digest, width: 41, height: 31, pixels_checked: 1271,
+  }, "The saved PNG or visible draft differs from the UI check");
+  return { ...evidence, png_bytes: (await stat(file)).size, chat_messages: 0 };
 }
 
 export function sparseLength(physicalMemory) {
@@ -542,6 +574,8 @@ async function main() {
     const modelPort = await listen(stub);
     const baseUrl = `http://127.0.0.1:${modelPort}/v1`;
     const lowMemory = options.testCase === "low-memory";
+    const clipboard = options.testCase === "clipboard-image";
+    const chat = clipboard ? await seedClipboardChat(data) : null;
     const length = lowMemory ? sparseLength(totalmem()) : 0;
     if (lowMemory) {
       assert(/^[A-Za-z0-9_:\\.\/-]+$/.test(weights), "Fixture path cannot safely be used in the native launcher parser");
@@ -549,17 +583,24 @@ async function main() {
       // Even an unintended invocation would only create this marker and exit. It never loads weights.
       await writeFile(launcher, `@echo off\r\nrem --model ${weights}\r\n> "${marker}" echo called\r\nexit /b 99\r\n`, { flag: "wx" });
     }
-    const { council, customAis } = lowMemory ? fixtureSettings(baseUrl, launcher) : fallbackFixtureSettings(baseUrl);
+    const { council, customAis } = clipboard ? {
+      council: {
+        members: [], local_joined: [], auto_install_updates: false, auto_update_agent_clis: false,
+        auto_update_switchblade: false, auto_continue: false, auto_run_commands: false, auto_local_backup: false,
+      },
+      customAis: [],
+    } : lowMemory ? fixtureSettings(baseUrl, launcher) : fallbackFixtureSettings(baseUrl);
     await writeFile(join(data, "council.json"), JSON.stringify(council));
     await writeFile(join(data, "custom-ais.json"), JSON.stringify(customAis));
-    const cdpPort = await unusedPort();
+    const cdpPort = clipboard ? null : await unusedPort();
     const env = {
       ...process.env, CONSILIUM_DATA: data, WEBVIEW2_USER_DATA_FOLDER: webview,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${cdpPort} --remote-debugging-address=127.0.0.1 --force-renderer-accessibility`,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: clipboard ? "--force-renderer-accessibility"
+        : `--remote-debugging-port=${cdpPort} --remote-debugging-address=127.0.0.1 --force-renderer-accessibility`,
       NO_PROXY: [process.env.NO_PROXY, "127.0.0.1", "localhost"].filter(Boolean).join(","),
     };
     delete env.WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER;
-    let useAccessibility = false;
+    let useAccessibility = clipboard;
     const drivers = [];
     async function start() {
       child = spawn(exe, [], { cwd: fixturePath, env, windowsHide: false, stdio: "ignore" });
@@ -584,6 +625,7 @@ async function main() {
       page?.close();
       page = undefined;
       await closeCandidate(child);
+      if (clipboard) return;
       await waitFor(async () => {
         try {
           await fetch(`http://127.0.0.1:${cdpPort}/json/list`, { signal: AbortSignal.timeout(500) });
@@ -595,7 +637,9 @@ async function main() {
     }
     await start();
     let evidence;
-    if (lowMemory) {
+    if (clipboard) {
+      evidence = await runNativeAccessibility("clipboard-image", child, exe, data, marker, fixturePath);
+    } else if (lowMemory) {
       await assertNoLaunch(marker, data, requests, 0);
       const results = useAccessibility
         ? (await runNativeAccessibility("low-memory", child, exe, data, marker, fixturePath)).warnings
@@ -620,6 +664,10 @@ async function main() {
       evidence = { model_preflights: requests.length, preference_rows: { ...results, restarted } };
     }
     await stop();
+    if (clipboard) {
+      await readFixtureCouncil(data, []);
+      evidence = await verifyClipboardChat(data, chat, evidence);
+    }
     assert.equal(await sha256(exe), executableHash, "Candidate executable changed during acceptance");
     receipt = {
       status: "passed", candidate_commit: options.commit, executable_sha256: executableHash,

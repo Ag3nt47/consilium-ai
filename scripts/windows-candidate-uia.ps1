@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('low-memory','local-fallback','local-fallback-restart')][string]$Case,
+    [Parameter(Mandatory)][ValidateSet('low-memory','local-fallback','local-fallback-restart','clipboard-image')][string]$Case,
     [Parameter(Mandatory)][int]$CandidatePid,
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Profile,
@@ -208,6 +208,74 @@ function Click-Backdrop {
     [CandidateUiInput]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
 }
 
+function Test-ClipboardImage {
+    Add-Type -AssemblyName System.Drawing
+    $chats = Join-Path $Profile 'conversations'
+    $remove = 'Remove clipboard-1.png'
+    [void](Wait-For {
+        $button = Find-Button 'Attach clipboard image'
+        $button -and $button.Current.IsEnabled
+    } 'clipboard button in the installed composer' 90)
+    if ((Find-Button $remove) -or @(Get-ChildItem -LiteralPath $chats -Filter '*.files' -Directory).Count) {
+        throw 'Unexpected attachment before the clipboard trial.'
+    }
+
+    # An off-centre patch on an odd-sized bitmap catches flipped rows and red/blue swaps.
+    $bitmap = [Drawing.Bitmap]::new(41, 31)
+    $blue = [Drawing.Color]::FromArgb(34, 85, 170)
+    $red = [Drawing.Color]::FromArgb(219, 77, 28)
+    try {
+        for ($y = 0; $y -lt 31; $y++) {
+            for ($x = 0; $x -lt 41; $x++) {
+                $pixel = if ($x -lt 11 -and $y -lt 7) { $red } else { $blue }
+                $bitmap.SetPixel($x, $y, $pixel)
+            }
+        }
+        [Windows.Forms.Clipboard]::SetImage($bitmap)
+        try {
+            Activate-Button 'Attach clipboard image'
+            [void](Wait-For { Find-Button $remove } 'pending clipboard-1.png in the draft')
+        } finally {
+            [Windows.Forms.Clipboard]::Clear()
+        }
+        $files = @(Get-ChildItem -LiteralPath $chats -File -Recurse -Filter '*-clipboard-1.png')
+        if ($files.Count -ne 1) { throw 'Expected a single saved clipboard PNG.' }
+        # Decode and hash the same bytes. Windows PowerShell can inherit a module
+        # path without Get-FileHash when launched from a PowerShell Core job.
+        $bytes = [IO.File]::ReadAllBytes($files[0].FullName)
+        $stream = [IO.MemoryStream]::new($bytes, $false)
+        $saved = $null
+        try {
+            $saved = [Drawing.Bitmap]::new($stream)
+            if ($saved.RawFormat.Guid -ne [Drawing.Imaging.ImageFormat]::Png.Guid -or
+                $saved.Width -ne $bitmap.Width -or $saved.Height -ne $bitmap.Height) {
+                throw 'Unexpected attachment format or dimensions.'
+            }
+            $count = 0
+            for ($y = 0; $y -lt $saved.Height; $y++) {
+                for ($x = 0; $x -lt $saved.Width; $x++) {
+                    if ($saved.GetPixel($x, $y).ToArgb() -ne $bitmap.GetPixel($x, $y).ToArgb()) {
+                        throw "Wrong RGBA pixel at $x,$y."
+                    }
+                    $count++
+                }
+            }
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try {
+                $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+            } finally {
+                $sha.Dispose()
+            }
+            return @{ draft_shown = $true; png_sha256 = $hash; width = $saved.Width; height = $saved.Height; pixels_checked = $count }
+        } finally {
+            if ($saved) { $saved.Dispose() }
+            $stream.Dispose()
+        }
+    } finally {
+        $bitmap.Dispose()
+    }
+}
+
 function Run-LowMemory {
     Activate-Button 'Add an AI or device'
     Activate-AddAiChoice
@@ -328,7 +396,11 @@ function Run-Fallback {
 
 try {
     Ensure-Foreground
-    $results = if ($Case -eq 'low-memory') { @{ warnings = @(Run-LowMemory) } } else { Run-Fallback }
+    $results = switch ($Case) {
+        'clipboard-image' { Test-ClipboardImage }
+        'low-memory' { @{ warnings = @(Run-LowMemory) } }
+        default { Run-Fallback }
+    }
     $results | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Evidence -Encoding utf8
     Write-Output "PASS: native Windows UI Automation $Case"
 } catch {
@@ -339,7 +411,7 @@ try {
         $inventory = (Root).FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
         foreach ($item in $inventory) {
             $current = $item.Current
-            if ($current.Name -match 'fixture|backup position|local ai|add an ai|start anyway|cancel|off$|done|low memory' -or
+            if ($current.Name -match 'fixture|clipboard|backup position|local ai|add an ai|start anyway|cancel|off$|done|low memory' -or
                 $current.ControlType -eq [Windows.Automation.ControlType]::Window) {
                 Write-Host ("UIA {0}: {1}" -f $current.ControlType.ProgrammaticName, $current.Name)
             }

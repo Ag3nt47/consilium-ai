@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   chooseCdpTarget,
@@ -8,7 +11,9 @@ import {
   fallbackFixtureSettings,
   fixtureSettings,
   parseArguments,
+  seedClipboardChat,
   sparseLength,
+  verifyClipboardChat,
   verifyLocalPreferencesAfterRestart,
 } from "../scripts/windows-candidate-ui-smoke.mjs";
 
@@ -18,10 +23,48 @@ test("native acceptance requires exact provenance and an explicit supported case
   const candidate = "a".repeat(40);
   const args = ["--exe", exe, "--candidate-commit", candidate, "--receipt", receipt, "--case", "low-memory"];
   assert.deepEqual(parseArguments(args), { exe, commit: candidate, receipt, testCase: "low-memory" });
+  assert.equal(parseArguments([...args.slice(0, -1), "clipboard-image"]).testCase, "clipboard-image");
   assert.throws(() => parseArguments([...args, "--case", "local-fallback"]), /Expected/);
   assert.throws(() => parseArguments(args.slice(0, -2)), /Unknown native UI/);
   assert.throws(() => parseArguments(["--exe", "relative.exe", ...args.slice(2)]), /absolute/);
   assert.throws(() => parseArguments([...args.slice(0, 3), "abc", ...args.slice(4)]), /full candidate SHA/);
+});
+
+test("clipboard acceptance binds the visible draft and every pixel to one unsent chat attachment", async (t) => {
+  const data = await mkdtemp(join(tmpdir(), "clipboard-check-"));
+  t.after(() => rm(data, { recursive: true, force: true }));
+  const id = await seedClipboardChat(data);
+  const dir = join(data, "conversations");
+  const folder = join(dir, id + ".files");
+  const file = join(folder, "1234abcd-clipboard-1.png");
+  const journal = join(dir, id + ".jsonl");
+  await mkdir(folder);
+  // The native driver decodes the PNG. Here the bytes exercise just the final evidence binding.
+  const body = "driver-verified fixture";
+  await writeFile(file, body);
+  const evidence = {
+    draft_shown: true, png_sha256: createHash("sha256").update(body).digest("hex"),
+    width: 41, height: 31, pixels_checked: 1271,
+  };
+  const check = (changes = {}) => verifyClipboardChat(data, id, { ...evidence, ...changes });
+  assert.deepEqual(await check(), { ...evidence, png_bytes: body.length, chat_messages: 0 });
+  for (const changes of [{ pixels_checked: 1270 }, { width: 40 }, { draft_shown: false }]) {
+    await assert.rejects(check(changes), /differs/);
+  }
+  await writeFile(file, "replaced");
+  await assert.rejects(check(), /differs/);
+  await writeFile(file, body);
+  await writeFile(journal, JSON.stringify({ kind: "human", conversation: id }) + "\r\n");
+  await assert.rejects(check(), /Message entered/);
+  await writeFile(journal, JSON.stringify({ kind: "system", conversation: id }) + "\n");
+  assert.equal((await check()).chat_messages, 0);
+  await mkdir(join(dir, "other.files"));
+  await assert.rejects(check(), /wrong chat/);
+  await rm(join(dir, "other.files"), { recursive: true });
+  await writeFile(join(folder, "11223344-clipboard-1.png"), body);
+  await assert.rejects(check(), /single attachment/);
+  await writeFile(join(dir, "other.jsonl"), "");
+  await assert.rejects(check(), /Unexpected chat/);
 });
 
 test("fixture settings isolate the three preference cards and the single nonmember warning card", () => {
