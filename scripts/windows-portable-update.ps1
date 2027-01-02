@@ -72,8 +72,7 @@ $start.EnvironmentVariables['PSModulePath'] = Join-Path $env:SystemRoot 'System3
 $start.EnvironmentVariables['CONSILIUM_DATA'] = $profileDir
 $start.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $base 'webview'
 $start.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = '--force-renderer-accessibility'
-$start.EnvironmentVariables['http_proxy'] = 'http://127.0.0.1:1'
-$start.EnvironmentVariables['https_proxy'] = 'http://127.0.0.1:1'
+# Leave the standard hosted network configuration for Windows CIM and signature checks.
 
 $update = Join-Path $profileDir 'update'
 $next = Join-Path $update 'next'
