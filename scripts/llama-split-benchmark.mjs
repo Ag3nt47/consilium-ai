@@ -238,7 +238,7 @@ function parseEvidence(stdout, stderr, item, config) {
     const matching = rows.filter((row) => row?.n_prompt === target.nPrompt && row?.n_gen === target.nGen);
     if (matching.length !== 1) fail(`${item.id} is missing one exact ${target.kind} measurement.`);
     const row = matching[0];
-    const speed = Number(row.avg_ts);
+    const speed = row.avg_ts;
     if (!Number.isFinite(speed) || speed <= 0 || row.n_gpu_layers !== item.expected.nGpuLayers ||
       row.n_threads !== config.settings.threads || row.model_filename !== config.model) {
       fail(`${item.id} has an invalid ${target.kind} measurement or configuration.`);
@@ -255,10 +255,11 @@ function parseEvidence(stdout, stderr, item, config) {
         fail(`${item.id} reported an unexpected or missing ${field} setting.`);
       }
     }
-    measurements[target.kind] = {
-      tokensPerSecond: speed,
-      standardDeviation: Number.isFinite(Number(row.stddev_ts)) ? Number(row.stddev_ts) : null,
-    };
+    const deviation = row.stddev_ts ?? null;
+    if (deviation !== null && (!Number.isFinite(deviation) || deviation < 0)) {
+      fail(`${item.id} has an invalid ${target.kind} standard deviation.`);
+    }
+    measurements[target.kind] = { tokensPerSecond: speed, standardDeviation: deviation };
   }
 
   const assignments = new Map();
@@ -270,13 +271,19 @@ function parseEvidence(stdout, stderr, item, config) {
     if (previous && previous !== device) fail(`${item.id} reported conflicting assignments for layer ${layer}.`);
     assignments.set(layer, device);
   }
+  let expectedLayerCount = 0;
   for (const segment of item.expected.layers) {
+    expectedLayerCount += segment.to - segment.from + 1;
     for (let layer = segment.from; layer <= segment.to; layer++) {
       if (assignments.get(layer) !== segment.device) {
         fail(`${item.id} assigned layer ${layer} to ${assignments.get(layer) ?? "no device"}; expected ${segment.device}.`);
       }
     }
   }
+
+  // The plan already requires disjoint segments with no gaps. After checking
+  // every planned assignment, any other unique layer is outside the plan.
+  if (assignments.size !== expectedLayerCount) fail(`${item.id} reported layers outside the plan.`);
 
   const buffers = new Map();
   const bufferPattern = /^load_tensors:\s+(.+?)\s+model buffer size =\s*([\d.]+) MiB$/gm;

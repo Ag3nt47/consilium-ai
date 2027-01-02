@@ -111,7 +111,7 @@ fn project_dependencies(workspace: &Path) -> (Vec<Dependency>, Option<&'static s
     };
     let lock = json_file(&workspace.join("package-lock.json"));
     let sections = ["dependencies", "devDependencies"];
-    let mut entries = std::collections::BTreeMap::new();
+    let mut entries = std::collections::BTreeMap::<_, Vec<_>>::new();
     let mut truncated = false;
     for section in sections {
         for (name, requested) in manifest[section].as_object().into_iter().flatten() {
@@ -125,13 +125,13 @@ fn project_dependencies(workspace: &Path) -> (Vec<Dependency>, Option<&'static s
                 truncated = true;
                 continue;
             }
-            entries.insert(name, (section, requested));
+            entries.entry(name).or_default().push((section, requested));
         }
     }
     let packages = lock.as_ref().and_then(|lock| lock["packages"].as_object());
     let dependencies = entries
         .into_iter()
-        .map(|(name, (section, requested))| {
+        .map(|(name, requests)| {
             let relative = format!("node_modules/{name}");
             let locked = packages
                 .and_then(|packages| packages.get(&relative))
@@ -140,15 +140,18 @@ fn project_dependencies(workspace: &Path) -> (Vec<Dependency>, Option<&'static s
                 .as_ref()
                 .and_then(package_version);
             let lockfile_matches = packages.map(|packages| {
-                packages
-                    .get("")
-                    .and_then(|root| root[section][name].as_str())
-                    == Some(requested)
-                    && locked.is_some()
+                locked.is_some()
+                    && requests.iter().all(|&(section, requested)| {
+                        packages
+                            .get("")
+                            .and_then(|root| root[section][name].as_str())
+                            == Some(requested)
+                    })
             });
             Dependency {
                 name: name.clone(),
-                requested: display_field(requested),
+                // Show one row per package, with the production request first.
+                requested: display_field(requests[0].1),
                 locked,
                 installed,
                 lockfile_matches,
@@ -268,6 +271,106 @@ mod tests {
             "https://git@localhost/pkg"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn audit_checks_both_requests_for_a_shared_package() {
+        // Give the actual desktop sampler a private model directory without
+        // changing process-wide environment variables in parallel tests.
+        const CHILD: &str = "CONSILIUM_TEST_SHARED_DEPENDENCY";
+        const PASS: &str = "Verified shared dependency audit";
+        if std::env::var_os(CHILD).is_some() {
+            let root = std::env::current_dir().unwrap();
+            let report = sample(Some(&root));
+            assert!(report.project_set);
+            assert!(report.dependency_note.is_none());
+            assert_eq!(report.dependencies.len(), 1);
+            let dep = &report.dependencies[0];
+            assert_eq!(dep.lockfile_matches, Some(false));
+            assert_eq!(dep.requested, "^1");
+            assert_eq!(dep.locked.as_deref(), Some("1.2.3"));
+            assert_eq!(dep.installed.as_deref(), Some("1.2.3"));
+            assert_eq!(report.ollama_models, ["registry.local/library/sample:tiny"]);
+            assert!(report.tools.contains(&("git", true)));
+            assert!(report.git_summary.unwrap().ends_with("1 changed"));
+            println!("{PASS}");
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("consilium-audit-{}", uuid::Uuid::new_v4()));
+        let model = root.join("models/manifests/registry.local/library/sample");
+        fs::create_dir_all(&model).unwrap();
+        fs::create_dir_all(root.join("node_modules/shared")).unwrap();
+        let manifest = serde_json::json!({
+            "dependencies": {"shared": "^1"}, "devDependencies": {"shared": "1.2.x"}
+        });
+        let lock = serde_json::json!({"packages": {
+            "": {"dependencies": {"shared": "^2"}, "devDependencies": {"shared": "1.2.x"}},
+            "node_modules/shared": {"version": "1.2.3"}
+        }});
+        fs::write(root.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(root.join("package-lock.json"), lock.to_string()).unwrap();
+        fs::write(
+            root.join("node_modules/shared/package.json"),
+            r#"{"version":"1.2.3"}"#,
+        )
+        .unwrap();
+        fs::write(model.join("tiny"), "fixture").unwrap();
+
+        let isolated = |program: &std::ffi::OsStr| {
+            let mut cmd = std::process::Command::new(program);
+            cmd.current_dir(&root)
+                .env("HOME", &root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", root.join("empty-config"))
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_OBJECT_DIRECTORY")
+                .env_remove("GIT_TEMPLATE_DIR")
+                .env_remove("GIT_CONFIG_COUNT")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE");
+            cmd
+        };
+        for args in [["init", "--quiet"], ["add", "package.json"]] {
+            assert!(isolated("git".as_ref())
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let snapshot = || {
+            [
+                "package.json",
+                "package-lock.json",
+                "node_modules/shared/package.json",
+                "models/manifests/registry.local/library/sample/tiny",
+                ".git/config",
+                ".git/index",
+            ]
+            .map(|path| fs::read(root.join(path)).unwrap())
+        };
+        let before = snapshot();
+        let output = isolated(std::env::current_exe().unwrap().as_os_str())
+            .args([
+                "--exact",
+                "environment_audit::tests::audit_checks_both_requests_for_a_shared_package",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OLLAMA_MODELS", root.join("models"))
+            .env("SHELL", "/bin/sh")
+            .output()
+            .unwrap();
+        let after = snapshot();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(before, after, "the local audit must leave its inputs intact");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(PASS),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

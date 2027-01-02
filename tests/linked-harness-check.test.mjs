@@ -140,3 +140,22 @@ test("the trial rejects draft leaks outside the message body and ambiguous event
   assert.equal(result.ok, false);
   assert.ok(!result.message.includes(marker));
 });
+
+
+test("the dedicated run must contain exactly one trial code, not a mixture of markers", (t) => {
+  const { after, run, request, write, code } = trial(t);
+  const other = "LH771-RUN-" + (code.endsWith("a") ? "b" : "a").repeat(20);
+  // The selected code alone (including ordinary punctuation) remains valid.
+  write(run, {}, { ...request, text: request.text + ". Reply OK." });
+  assert.equal(checkTrial(after).ok, true);
+  for (const text of [
+    request.text + "\n" + other, request.text + "\n" + code,
+    request.text + " LH771-RUN-", request.text + " prefix" + other,
+    "@private-pilot " + other + " " + code,
+  ]) {
+    write(run, {}, { ...request, text });
+    const result = checkTrial(after);
+    assert.equal(result.ok, false);
+    assert.ok(!result.message.includes(code) && !result.message.includes(other));
+  }
+});

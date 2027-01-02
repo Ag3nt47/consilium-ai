@@ -126,6 +126,38 @@ test("a clean-looking merge conflict stops automatic checks and only the affecte
   assert.equal(check("item1.sh").status, 0);
 });
 
+test("explicit preflight distinguishes broken links from tracked deletions", { skip: process.platform === "win32" && "symlink creation requires Windows privileges" }, (t) => {
+  const { cwd, write, git, check } = taskFixture(t);
+  write("owned.css", ".before {}\n");
+  write("other.css", ".after {}\n");
+  git("add", ".");
+  git("commit", "-qm", "Base");
+  const file = join(cwd, "owned.css");
+  rmSync(file);
+  const deletion = check("owned.css");
+  assert.equal(deletion.status, 0, deletion.stderr);
+  assert.equal(JSON.parse(deletion.stdout).syntaxChecked, 0);
+
+  for (const target of ["private-missing.css", "owned.css"]) {
+    symlinkSync(target, file);
+    const before = git("status", "--porcelain=v1");
+    const refused = check("owned.css");
+    assert.equal(refused.status, 2, refused.stderr || refused.stdout);
+    assert.equal(refused.stdout, "");
+    assert.match(refused.stderr, /symbolic link/i);
+    assert.doesNotMatch(refused.stderr, /private-missing|owned\.css/);
+    assert.equal(readlinkSync(file), target);
+    assert.equal(git("status", "--porcelain=v1"), before);
+    rmSync(file);
+  }
+
+  symlinkSync("other.css", file);
+  const valid = check("owned.css");
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.equal(JSON.parse(valid.stdout).syntaxChecked, 1);
+  assert.equal(readFileSync(file, "utf8"), ".after {}\n");
+});
+
 test("a deleted folder cannot stand in for a single tracked deletion", (t) => {
   const { cwd, write, git, check } = taskFixture(t);
   mkdirSync(join(cwd, "nested"));

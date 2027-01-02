@@ -113,3 +113,21 @@ test("chat, dock and HUD share a pending reply, release failed sends, and isolat
   assert.deepEqual(await other.dispatch(widget, "submit", answer), { ok: true });
   assert.equal(attempts, 3);
 });
+
+test("a linked card ignores another computer's receipt for the same agent and event", async () => {
+  const { send, api } = fixture(remote);
+  const { action } = await send(api, []);
+  const saved = { ...card, sender: "human", id: "click", seq: 2, ts: 20, text: actionLine(action) };
+  const replay = receipt => send({ ...api, load: async () => [remote, receipt] }, []);
+  const elsewhere = { ...action, recipient: { ...action.recipient, node: "other", handle: "@gpt-laptop" } };
+  assert.deepEqual((await replay({ ...saved, text: actionLine(elsewhere) })).action, action);
+  await assert.rejects(replay(saved), /answered/);
+
+  const home = { ...card, id: "original" };
+  const local = actionLine((await fixture(home).send()).action);
+  const imported = { ...saved, text: local, via: "Office Mac", source_event: "ev:peer/click" };
+  await assert.rejects(replay(imported), /answered/);
+  assert.deepEqual((await replay({ ...imported, source_event: "ev:other/click" })).action, action);
+  assert.deepEqual((await replay({ ...saved, text: local })).action, action);
+  assert.equal(indexWidgets([home, imported]).sent.size, 0, "an imported local reply belongs to its own peer");
+});

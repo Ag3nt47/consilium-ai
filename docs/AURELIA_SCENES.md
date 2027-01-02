@@ -107,6 +107,11 @@ Consilium checks the original computer and its current AI handle. If the author 
 the deck has changed or the window closes during the check, the choice stays unsent. After
 reconnecting, use **Show in Aurelia** to present the deck again.
 
+When you reopen a chat, Consilium checks which computer supplied each linked card or
+deck before counting its saved answer. If the answer was local to the computer that
+wrote it, the synced message identifies that computer. Older answers without a recipient
+still use the original matching rules.
+
 **One voice at a time.** While Consilium is reading replies aloud in a conversation, its scenes
 ask Aurelia to caption the briefing and not speak it.
 

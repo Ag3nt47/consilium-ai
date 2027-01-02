@@ -155,3 +155,18 @@ test("Settings makes open follow-ups stageable with the same stable board keys a
   assert.match(ui, /<UpgradeQueue doc={followUpDocument} conversation={conversation} \/>/);
   assert.doesNotMatch(ui, /followUps\.map\(/);
 });
+
+test("Settings recognizes board titles after native task staging trims edge backticks", () => {
+  const title = "Hand-drawn 2D cards: `drawings` and `anime`";
+  const doc = { number: "Reliability", remaining: [{ title, status: "Partly verified" }] };
+  // tasks.rs clean() strips the final backtick from the whole prefixed board title.
+  const staged = { id: 17, title: "Consilium · Reliability · Hand-drawn 2D cards: `drawings` and `anime" };
+  const legacy = { id: 18, title: "Hand-drawn 2D cards: `drawings` and `anime" };
+  const [row] = upgradeQueue(doc, [legacy, staged]);
+  assert.equal(row.task, staged);
+  assert.equal(row.title, title);
+  assert.equal(row.status, "Partly verified");
+  assert.equal(upgradeQueue(doc, [legacy])[0].task, legacy);
+  assert.equal(upgradeQueue({ ...doc, number: "Other" }, [staged])[0].task, undefined);
+  assert.equal(upgradeQueue(doc, [{ title: staged.title.replaceAll("`", "") }])[0].task, undefined);
+});

@@ -268,14 +268,20 @@ export function inspectDurableState(dataDir) {
   const peers = Array.isArray(config.value?.peers) ? config.value.peers : [];
   // Link::open expects a map of peer IDs to queues. Array indices are never peer IDs.
   let queueMap = outbox.value;
-  if (queueMap === null || typeof queueMap !== "object" || Array.isArray(queueMap)) {
+  const invalidMap = queueMap === null || typeof queueMap !== "object" || Array.isArray(queueMap);
+  if (invalidMap) {
     problems.push("outbox.json must be an object mapping peer IDs to peer queues.");
     queueMap = {};
   }
   const queues = Object.values(queueMap);
   const queued = queues.reduce((total, queue) => total + (Array.isArray(queue) ? queue.length : 0), 0);
-  if (queues.some((queue) => !Array.isArray(queue))) problems.push("outbox.json has an invalid peer queue");
-  if (queued > 0) warnings.push(`${queued} packet(s) are queued for authenticated retry`);
+  const invalidQueue = queues.some((queue) => !Array.isArray(queue));
+  if (invalidQueue) problems.push("outbox.json has an invalid peer queue");
+  // Link::open reads the entire map. One malformed queue prevents retry of the others.
+  const invalidOutbox = Boolean(outbox.error || invalidMap || invalidQueue);
+  if (queued > 0) warnings.push(invalidOutbox
+    ? `${queued} packet(s) found in readable queues. Preserve outbox.json before attempting recovery.`
+    : `${queued} packet(s) are queued for authenticated retry`);
   const queueHealth = inspectQueues(queueMap, peers);
   if (queueHealth.some((queue) => queue.selfRoutes === null)) {
     warnings.push("Network interfaces unavailable. Could not check whether saved routes point to this computer.");
@@ -328,6 +334,7 @@ export function inspectDurableState(dataDir) {
       routeCount: Array.isArray(peer?.addrs) ? peer.addrs.length : 0,
     })),
     queued,
+    invalidOutbox,
     queueHealth,
     ...inbox,
     stateReadFailed: Boolean(config.error || outbox.error || mirrors.error || inbox.inboxRecords === null),
@@ -417,6 +424,9 @@ export async function startIfNeeded(report, { platform = process.platform, env =
   if (!report.enabled || report.peerCount === 0) {
     return { attempted: false, started: false, detail: "Sync is not enabled with a saved peer, so no app was started" };
   }
+  if (report.invalidOutbox) {
+    return { attempted: false, started: false, detail: "Check the reported outbox.json problem before starting Consilium." };
+  }
   if (env.CONSILIUM_DATA || env.CONSILIUM_DATA_DIR
       || (report.dataDir && path.resolve(report.dataDir) !== path.resolve(defaultDataDir(platform, env)))) {
     return { attempted: false, started: false, detail: "Open Consilium with the selected custom profile and check again." };
@@ -437,21 +447,28 @@ export async function startIfNeeded(report, { platform = process.platform, env =
   return { attempted: true, started: false, detail: "Consilium was launched, but PeerLink did not start within 10 seconds" };
 }
 
-function args(argv) {
+export function parseDoctorArgs(argv) {
   const options = { dataDir: null, json: false, repair: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--json") options.json = true;
     else if (arg === "--repair") options.repair = true;
-    else if (arg === "--data") options.dataDir = argv[++index];
-    else throw new Error(`Unknown option: ${arg}`);
+    else if (arg === "--data") {
+      // An incomplete override must never let repair fall back to the default profile.
+      if (options.dataDir !== null) throw new Error("Specify --data only once.");
+      const dir = argv[++index];
+      if (!dir?.trim() || dir.startsWith("-")) {
+        throw new Error("--data requires a directory. Use ./ before a name that starts with a dash.");
+      }
+      options.dataDir = dir;
+    } else throw new Error(`Unknown option: ${arg}`);
   }
   return options;
 }
 
 async function main() {
-  const options = args(process.argv.slice(2));
-  const report = inspectDurableState(path.resolve(options.dataDir || defaultDataDir()));
+  const options = parseDoctorArgs(process.argv.slice(2));
+  const report = inspectDurableState(path.resolve(options.dataDir ?? defaultDataDir()));
   // Read-only on the queue: a closed listener doesn't prove no app owns the profile, and the
   // engine already drops stale sync frames when it reconnects (link.rs drop_stale_reconcile_frames).
   const repair = options.repair ? await startIfNeeded(report) : null;

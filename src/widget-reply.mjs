@@ -1,6 +1,7 @@
 // A widget answer is a human message in the same conversation. Its address comes
 // from the original chat event and authenticated peer state, never the widget JSON.
 import { indexWidgets, WidgetReplyError, currentWidget, WIDGET_TYPES } from "./genui.mjs";
+import { linkedOrigin } from "./reply-origin.mjs";
 import { orderConversationEvents } from "./conversation-events.mjs";
 
 const slug = name => name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
@@ -18,9 +19,9 @@ export async function replyRecipient(api, conversation, author, ready) {
   }
 
   // Never convert an incomplete or no longer paired origin to a local address.
-  const origin = /^ev:([a-zA-Z0-9._-]{1,64})\/([a-zA-Z0-9._-]{1,128})$/.exec(sourceEvent);
+  const origin = linkedOrigin(sourceEvent);
   if (!via || !origin) return null;
-  const [, node, event] = origin;
+  const { node, event } = origin;
   const [status, switches] = await Promise.all([api.linkStatus(), api.linkedAiSwitches(conversation)]);
   const peer = status.peers.find(item => item.node_id === node);
   if (!status.enabled || !peer?.connected || node === status.node_id) return null;

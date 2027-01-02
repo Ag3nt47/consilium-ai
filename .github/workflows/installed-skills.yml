@@ -2,12 +2,22 @@ name: Installed skill checks
 
 # Repeatable comparison of the same published version on disposable runners.
 # Update all three pins together after reviewing the release assets.
+# The same disposable installation also exercises the appointment provider via synthetic stdio.
 on:
   push:
     branches: [main]
     paths:
       - .github/workflows/installed-skills.yml
       - scripts/check-installed-skills.mjs
+      - scripts/check-aurelia-provider.mjs
+      - src-tauri/tests/fixtures/aurelia_wire/**
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/installed-skills.yml
+      - scripts/check-installed-skills.mjs
+      - scripts/check-aurelia-provider.mjs
+      - src-tauri/tests/fixtures/aurelia_wire/**
   workflow_dispatch:
 
 permissions:
@@ -15,7 +25,10 @@ permissions:
 
 jobs:
   installed:
-    if: github.repository == 'Ag3nt47/consilium-ai' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -24,15 +37,18 @@ jobs:
         include:
           - os: ubuntu-22.04
             asset: Consilium-Linux-amd64.deb
-            sha256: 65c85a3aceb12ce8c107fc75acc80da505465ad07e70f46b7d419cb37d822a50
+            sha256: 770178878151d2c7d17b15f7ef5dd45b26201c791b433f1436070bd56ea37f75
           - os: macos-26
             asset: Consilium-macOS.dmg
-            sha256: 55e90627b0e1aa70923be156b0c1e43434775f8777bde805f38c75434be2d1db
+            sha256: d09af696d108b668d18361d694b9657947e3a4c70250c58e96acb9729e19b859
+          - os: macos-26-intel
+            asset: Consilium-macOS.dmg
+            sha256: d09af696d108b668d18361d694b9657947e3a4c70250c58e96acb9729e19b859
           - os: windows-latest
             asset: Consilium-Windows-Setup.exe
-            sha256: 0ca03fbdab8e2616632d39709cecaa5b4f3a84c73c3172902cdf61d14c34c692
+            sha256: e64383145aebb87dff3e1945f57db50258337f7b1573e043b4c94e247965a3f0
     env:
-      VERSION: '0.6.22'
+      VERSION: '0.6.24'
       ASSET: ${{ matrix.asset }}
       DIGEST: ${{ matrix.sha256 }}
     steps:
@@ -66,6 +82,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y "./$ASSET"
           [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
+          CONSILIUM_DATA="$RUNNER_TEMP/consilium-provider-acceptance" node scripts/check-aurelia-provider.mjs /usr/bin/consilium
           node scripts/check-installed-skills.mjs /usr/bin/consilium
       - name: Install the app from the DMG and check the packaged tools
         if: runner.os == 'macOS'
@@ -83,6 +100,7 @@ jobs:
           [[ -n "$name" && "$name" != */* ]]
           binary="$app/Contents/MacOS/$name"
           [[ "$("$binary" --version)" == "consilium $VERSION" ]]
+          CONSILIUM_DATA="$RUNNER_TEMP/consilium-provider-acceptance" node scripts/check-aurelia-provider.mjs "$binary"
           node scripts/check-installed-skills.mjs "$binary"
       - name: Install the Windows package and check the packaged tools
         if: runner.os == 'Windows'
@@ -93,4 +111,8 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "Installation failed ($($process.ExitCode))." }
           $app = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe')
           if ($app.VersionInfo.ProductVersion -ne $env:VERSION) { throw 'Installed version mismatch.' }
+          $env:CONSILIUM_DATA = Join-Path $env:RUNNER_TEMP 'consilium-provider-acceptance'
+          node scripts/check-aurelia-provider.mjs $app.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Installed provider check failed.' }
           node scripts/check-installed-skills.mjs $app.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Installed skills check failed.' }

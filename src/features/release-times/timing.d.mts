@@ -16,3 +16,4 @@ export function releaseRun(run: GitHubRun, releases?: readonly Release[]): Relea
 export function byPlatform(runs: readonly ReleaseRun[]): PlatformRow[];
 export function findings(runs: readonly ReleaseRun[]): string[];
 export function updateRow(update: Update, releases?: readonly Release[]): UpdateRow;
+export function latestStagedInstaller(updates: readonly Update[]): { version: string; bytes: number; loaded: number } | null;

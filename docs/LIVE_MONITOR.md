@@ -7,6 +7,9 @@ A drawer (Control Room, or `?monitor=1` in the browser demo) with four things:
 - the connectors, and how often each had to be started again;
 - the linked computers, with the round trip over the last minutes.
 
+Answer times cover turns on this computer. A reply from a linked computer leaves the local timer
+and draft speed unchanged, even when both computers use the same AI in the same chat.
+
 It measures from what the window hears anyway, from the moment the window opened, and saves nothing.
 It draws once a second at most and stands still in a hidden window. Escape closes it. Its left edge
 sets its width with the mouse or the arrow keys, and the width is remembered.

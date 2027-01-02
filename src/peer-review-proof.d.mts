@@ -7,3 +7,4 @@ export type PeerCloudReviewProof = {
   quote: string;
 };
 export function peerCloudReviewProof(event: { sender: string; kind: string; text: string; via?: string | null; source_event?: string | null }): PeerCloudReviewProof | null;
+export function distinctReviewAgents(sender: unknown, reviewer: unknown): boolean;

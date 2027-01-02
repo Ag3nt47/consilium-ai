@@ -93,11 +93,17 @@ export function upgradeTaskTitle(number, title) {
   return label;
 }
 
+// Native tasks.rs clean() trims backticks at the ends of the entire board title.
+// Normalize for lookup only. Keep the ledger wording and the staged label intact.
+function boardKey(title) {
+  return title.replace(/^[\s`]+|[\s`]+$/g, "").replace(/\s+/g, " ").toLowerCase();
+}
+
 export function upgradeQueue(doc, board) {
-  const existing = new Map(board.map((task) => [task.title.toLowerCase(), task]));
+  const existing = new Map(board.map((task) => [boardKey(task.title), task]));
   return doc.remaining.map(({ title, status }) => {
     const key = upgradeTaskTitle(doc.number, title);
-    const task = (key && existing.get(key.toLowerCase())) || existing.get(title.toLowerCase());
+    const task = (key && existing.get(boardKey(key))) || existing.get(boardKey(title));
     return { title, status, key, task };
   });
 }

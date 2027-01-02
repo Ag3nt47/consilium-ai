@@ -26,6 +26,7 @@
 import SCHEMA from "./aurelia-scene-schema.mjs";
 import { closedFences } from "./genui.mjs";
 import { orderConversationEvents } from "./conversation-events.mjs";
+import { matchesReplyOrigin } from "./reply-origin.mjs";
 import { replyRecipient } from "./widget-reply.mjs";
 
 export const SCENE_PROTOCOL = "aurelia.scene/1";
@@ -85,13 +86,13 @@ function isClock(text) {
   if (!found) return false;
   const [hour, minute, second] = [found[1], found[2], found[3]].map(Number);
   const [zoneHours, zoneMinutes] = [Number(found[5] ?? 0), Number(found[6] ?? 0)];
-  if (zoneHours > 23 || zoneMinutes > 59) return false;
-  if (hour <= 23 && minute <= 59 && second < 60) return true;
+  if (hour > 23 || minute > 59 || second > 60 || zoneHours > 23 || zoneMinutes > 59) return false;
+  if (second < 60) return true;
   // A leap second is the last second of a day, counted in UTC.
   const sign = found[4] === "-" ? -1 : 1;
-  const utcMinute = minute - zoneMinutes * sign;
-  const utcHour = hour - zoneHours * sign - (utcMinute < 0 ? 1 : 0);
-  return (utcHour === 23 || utcHour === -1) && (utcMinute === 59 || utcMinute === -1) && second < 61;
+  const offset = sign * (zoneHours * 60 + zoneMinutes);
+  const minutesPerDay = 24 * 60;
+  return (hour * 60 + minute - offset + minutesPerDay) % minutesPerDay === minutesPerDay - 1;
 }
 const FORMATS = {
   date: isDay,
@@ -386,8 +387,7 @@ export function indexScenes(events) {
         const deck = stories.get(choice.storyline_id)?.windows.get(choice.window);
         if (deck?.origin && deck.rows.some(row => row.key === choice.action_id)) {
           const { recipient } = JSON.parse(text.slice(SCENE_ACTION_PREFIX.length));
-          const source = deck.origin.sourceEvent?.split("/")[1] ?? deck.origin.eventId;
-          if (!recipient || (recipient.agent === deck.origin.sender && recipient.event === source)) deck.answered = true;
+          if (recipient === undefined || matchesReplyOrigin(deck.origin, recipient, event)) deck.answered = true;
         }
       }
     }

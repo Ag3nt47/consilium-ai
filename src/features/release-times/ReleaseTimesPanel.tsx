@@ -5,7 +5,7 @@ import { useCapability } from "../capabilities";
 import { Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Section, type Column } from "../kit";
 import type { PanelProps } from "../registry";
 import { githubTimes, updatesView, type GitHubTimes } from "./api";
-import { byPlatform, duration, findings, releaseRun, updateRow, type PlatformRow, type ReleaseRun, type UpdateRow } from "./timing.mjs";
+import { byPlatform, duration, findings, latestStagedInstaller, releaseRun, updateRow, type PlatformRow, type ReleaseRun, type UpdateRow } from "./timing.mjs";
 
 const span = (id: string, label: string, of: (row: UpdateRow) => number | null): Column<UpdateRow> => ({ id, label, figure: true, sort: of, render: (row) => duration(of(row)) });
 const UPDATES: Column<UpdateRow>[] = [
@@ -40,6 +40,7 @@ export function ReleaseTimesPanel({ onClose }: PanelProps) {
   const runs = useMemo(() => (github ? github.runs.map((run) => releaseRun(run, github.releases)) : []), [github]);
   const checked = runs.filter((run) => run.checks);
   const updates = useMemo(() => (data ?? []).map((update) => updateRow(update, github?.releases)), [data, github]);
+  const installer = latestStagedInstaller(data ?? []);
   const ask = () => {
     setAsking(true);
     githubTimes().then((found) => { setGithub(found); setFailed(""); }, (reason) => setFailed(sentence(reason))).finally(() => setAsking(false));
@@ -50,7 +51,7 @@ export function ReleaseTimesPanel({ onClose }: PanelProps) {
       <Section title="Updates of this computer" note={github ? "“Until noticed” counts from when GitHub published the version." : "Read the release times below, and it is also known how long each update waited to be noticed."}>
         {error ? <p className="kit-error" role="alert">{error}</p> : <DataTable caption="Updates of this computer" columns={UPDATES} rows={updates} rowKey={(row) => `${row.version} ${row.began}`} firstSort={{ column: "version", direction: "descending" }}
           empty={on ? "No update was loaded since this was turned on." : "Turn it on, and the next update is measured."} />}
-        {updates.some((row) => row.bytes) && <p className="kit-note">The newest installer was {num(Math.round((updates.find((row) => row.bytes)?.bytes ?? 0) / 1_000_000))} MB, loaded {updates.find((row) => row.bytes)?.began ? dateAndTime(updates.find((row) => row.bytes)!.began!) : ""}.</p>}
+        {installer && <p className="kit-note">The most recent staged installer was version {installer.version} ({num(Math.round(installer.bytes / 1_000_000))} MB). The download finished {dateAndTime(installer.loaded)}.</p>}
       </Section>
       <Section title="The last releases at GitHub" note="Read with your own GitHub login, from the place your updates come from." actions={<button type="button" className="btn" disabled={!on || asking} onClick={ask}>{asking ? "Reading…" : github ? "Read again" : "Read them now"}</button>}>
         {failed && <p className="kit-error" role="alert">{failed}</p>}

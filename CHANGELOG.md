@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.27
+
+- Keep conversation search keyboard and pointer results scoped to the current query; verify the delayed-response regression.
+- Match Linux update metadata and cached installers to the running package type, including offline and rate-limited checks.
+- Reject broken explicit preflight links, malformed native runbook handoff text and inconsistent IPv6 discovery masks without weakening existing guards.
+- Update installed-skill and Aurelia evidence with precise remaining real-device limits.
+
 ## 0.6.26
 
 - Verify real local reply streaming and compact handoffs; keep peer handoff evidence in small context windows.

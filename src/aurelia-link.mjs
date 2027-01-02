@@ -84,11 +84,12 @@ export function createSceneLink({ readBus, openSocket, onChange = () => {}, onMe
       set({ state: refusal === null ? "absent" : "refused", hud: false, reason: refusal ?? "" });
       if (!closed) close(opened);
     };
+    const isOpen = () => opened.readyState === undefined || opened.readyState === SOCKET_OPEN;
     // WebSocket.send silently discards writes while closing or closed. A failed
     // write retires this session even if its close event never reaches us.
     const write = (text) => {
       if (!current()) return false;
-      if (opened.readyState === undefined || opened.readyState === SOCKET_OPEN) {
+      if (isOpen()) {
         try { opened.send(text); return current(); } catch { /* Reconnect below. */ }
       }
       retire();
@@ -102,6 +103,7 @@ export function createSceneLink({ readBus, openSocket, onChange = () => {}, onMe
     };
     opened.onmessage = (event) => {
       if (!current() || !sentHello) return;
+      if (!isOpen()) { retire(); return; }
       let frame;
       try { frame = JSON.parse(typeof event.data === "string" ? event.data : ""); } catch { return; }
       if (!frame || typeof frame !== "object" || typeof frame.type !== "string") return;
@@ -123,8 +125,14 @@ export function createSceneLink({ readBus, openSocket, onChange = () => {}, onMe
         }
         return;
       }
-      if (frame.type === "PRESENCE") set({ hud: frame.hud_online === true });
-      else onMessage(frame);
+      if (frame.type === "PRESENCE") {
+        set({ hud: frame.hud_online === true });
+        return;
+      }
+      // The bus can outlive the HUD. Keep receiving refusals and cleanup, but
+      // a disconnected HUD cannot send a choice or move the pointer.
+      if (!status.hud && (frame.type === "USER_ACTION" || frame.type === "SYNC_FOCUS")) return;
+      onMessage(frame);
     };
     opened.onclose = () => retire(RETRY_MS, null, true);
     opened.onerror = () => retire();

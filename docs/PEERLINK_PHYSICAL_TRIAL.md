@@ -262,8 +262,10 @@ node scripts/llama-split-evidence.mjs --log trial.log --expect-buffer CUDA0 --ex
 ```
 
 Replace the example buffer names with the names printed by the loader. The JSON includes model
-and KV buffer sizes and available timing data. Verify remote worker activity separately and measure
-time to first token and peak memory on each computer during the trial.
+and KV buffer sizes and available timing data. The final decode must follow the last model weight
+allocation. A truncated or invalid final decode leaves `generation` null and returns exit code 1,
+even if an earlier request succeeded. Prompt timings do not count as decode samples. Verify remote
+worker activity separately and measure time to first token and peak memory on each computer.
 
 For llama.cpp, use `node scripts/llama-split-args.mjs --model "Custom model"` with a saved
 `model-fit.mjs --json` report piped into standard input. Supply one `--device "Computer=RunnerDevice"`
