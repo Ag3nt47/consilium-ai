@@ -199,16 +199,24 @@ function releaseAsset(s: Source, version: string, assets: unknown[], linuxPackag
   return matching[0];
 }
 
+// The release cache belongs to a repository and OS. Linux installations can
+// share that profile, but only the running package type can reuse the asset.
+function cachedInstaller(s: Source, cache: Cache, linuxPackage: string | null): ReleaseAsset | undefined {
+  const { latest, asset } = cache;
+  return latest && asset && validAsset(s, latest.latest, asset, linuxPackage) ? asset : undefined;
+}
+
 /** Stages a release asset once and retains a newer release found during an active download. */
 function stageRelease(
   s: Source,
   current: string,
-  latest: Omit<UpdateInfo, "current"> | undefined,
-  asset: ReleaseAsset | undefined,
+  cache: Cache,
+  linuxPackage: string | null,
   hooks: UpdateCheckHooks,
 ) {
-  if (s !== source || !latest || !asset || !validAsset(s, latest.latest, asset)
-    || compareVersions(latest.latest, current) <= 0) return;
+  const latest = cache.latest;
+  const asset = cachedInstaller(s, cache, linuxPackage);
+  if (s !== source || !latest || !asset || compareVersions(latest.latest, current) <= 0) return;
   const version = latest.latest;
   const start = () => {
     if (s !== source) return;
@@ -259,6 +267,14 @@ export async function checkForUpdate(force = false, hooks: UpdateCheckHooks = {}
     if (force) throw new Error("Could not verify your update repository. Check the signed-in GitHub account in Settings → Updates.");
     return null;
   }
+  // Only an explicit null identifies a portable Linux install. An IPC failure
+  // cannot authorize an AppImage download or a retry from a previous install.
+  const pkg = OS === "linux" ? await api.linuxPackageKind().catch(() => undefined) : null;
+  if (s !== source) return null;
+  if (pkg !== null && pkg !== "deb" && pkg !== "rpm") {
+    if (force) throw new Error("Could not determine the Linux package type. Try again later.");
+    return null;
+  }
   // A scheduled check, a peer request and a manual check can overlap. Only one
   // network check may write this repository's metadata at a time. Calls with the
   // same error/reporting policy share it. A manual check that followed an automatic
@@ -277,15 +293,11 @@ export async function checkForUpdate(force = false, hooks: UpdateCheckHooks = {}
   }
   const cache = readCache(s);
   const cooldown = rateLimitRemaining(cache);
-  if (cooldown) {
-    if (force) throw rateLimitError(cooldown);
-    stageRelease(s, current, cache.latest, cache.asset, hooks);
-    return cache.latest && compareVersions(cache.latest.latest, current) > 0 ? { current, ...cache.latest } : null;
-  }
   const age = Date.now() - cache.lastCheck;
-  const fresh = age >= 0 && age < checkInterval(cache);
-  if (!force && !onStartup && fresh) {
-    stageRelease(s, current, cache.latest, cache.asset, hooks);
+  const fresh = age >= 0 && age < checkInterval(cache) && (!cache.asset || !!cachedInstaller(s, cache, pkg));
+  if (cooldown || (!force && !onStartup && fresh)) {
+    if (force) throw rateLimitError(cooldown);
+    stageRelease(s, current, cache, pkg, hooks);
     return cache.latest && compareVersions(cache.latest.latest, current) > 0 ? { current, ...cache.latest } : null;
   }
   // Publish the shared promise before running callbacks (which can synchronously
@@ -301,7 +313,7 @@ export async function checkForUpdate(force = false, hooks: UpdateCheckHooks = {}
     announced = true;
     hooks.onChecking?.(true);
     try {
-      const result = await askGitHub(s, force, current, cache, hooks);
+      const result = await askGitHub(s, force, current, pkg, cache, hooks);
       return s === source ? result : null;
     } finally {
       finish();
@@ -327,16 +339,15 @@ function rateLimitResponse(s: Source, res: Response): number | undefined {
 }
 
 /** Asks GitHub for the newest release, starts its download when it is newer, and reports it. */
-async function askGitHub(s: Source, force: boolean, current: string, cache: Cache, hooks: UpdateCheckHooks): Promise<UpdateInfo | null> {
+async function askGitHub(s: Source, force: boolean, current: string, pkg: string | null, cache: Cache, hooks: UpdateCheckHooks): Promise<UpdateInfo | null> {
   if (s !== source) return null;
   const controller = new AbortController();
   s.requests.add(controller);
   const timer = setTimeout(() => controller.abort(), RELEASE_METADATA_TIMEOUT_MS);
   try {
     const headers: Record<string, string> = { Accept: "application/vnd.github+json" };
-    // Old caches lack the installer metadata. Fetch the full release once to fill it rather than
-    // accepting a 304 that would leave this computer unable to stage the known update.
-    if (cache.etag && cache.latest && cache.asset) headers["If-None-Match"] = cache.etag;
+    // A 304 cannot provide the right installer after changing Linux package type.
+    if (cache.etag && cachedInstaller(s, cache, pkg)) headers["If-None-Match"] = cache.etag;
     const res = await fetch(`https://api.github.com/repos/${s.repo}/releases/latest`, {
       headers, signal: controller.signal, redirect: "error", credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store",
     });
@@ -346,10 +357,10 @@ async function askGitHub(s: Source, force: boolean, current: string, cache: Cach
       if (force) throw rateLimitError(limitedUntil - Date.now());
       // The current cached installer is still bound to the verified source.
       // Do not spend another request on package.json during the cooldown.
-      stageRelease(s, current, cache.latest, cache.asset, hooks);
+      stageRelease(s, current, cache, pkg, hooks);
       return cache.latest && compareVersions(cache.latest.latest, current) > 0 ? { current, ...cache.latest } : null;
     }
-    if (res.status === 304 && cache.latest) {
+    if (res.status === 304 && headers["If-None-Match"]) {
       writeCache(s, { ...cache, lastCheck: Date.now(), retryNotBefore: undefined });
     } else if (res.ok) {
       const r = await res.json();
@@ -361,8 +372,6 @@ async function askGitHub(s: Source, force: boolean, current: string, cache: Cach
         notes: String(r.body || "").slice(0, 4000),
         publishedAt: String(r.published_at || ""),
       };
-      const pkg = OS === "linux" ? await api.linuxPackageKind().catch(() => null) : null;
-      if (s !== source) return null;
       const asset = Array.isArray(r.assets) ? releaseAsset(s, latest.latest, r.assets, pkg) : undefined;
       writeCache(s, { ...cache, lastCheck: Date.now(), retryNotBefore: undefined, etag: res.headers.get("ETag") || undefined, latest, asset });
     } else {
@@ -379,7 +388,7 @@ async function askGitHub(s: Source, force: boolean, current: string, cache: Cach
   }
   if (s !== source) return null;
   const c = readCache(s);
-  stageRelease(s, current, c.latest, c.asset, hooks);
+  stageRelease(s, current, c, pkg, hooks);
   if (c.latest && compareVersions(c.latest.latest, current) > 0) {
     // An intermediate release must not turn off the fast polling for the
     // newer version still being built on main.  Clear the expectation only

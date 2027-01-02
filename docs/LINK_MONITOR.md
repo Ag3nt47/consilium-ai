@@ -10,6 +10,16 @@ In **Device Manager**, search by computer name, node ID, adapter, active route o
 
 **Pair another computer** opens the pairing instructions in **Pair & settings**. Opening a discovered address goes directly to the join form.
 
+If an IPv6 address is missing from automatic discovery, check the local adapter’s network settings.
+Consilium skips an mDNS hint when the adapter’s netmask is missing, has gaps or disagrees with its
+prefix length. A link-local hint also needs the matching interface scope. You can still enter a
+known address manually.
+
+The [discovery tests](../src-tauri/src/link_discovery.rs) use synthetic interfaces. Both new
+checks reproduced incorrect acceptance before the fix. All five address-selection tests passed
+in isolation after it, including a valid `/127` point-to-point link and a `/128` host with no
+peer. Live discovery between two computers still needs verification.
+
 ## Check a delay
 
 In **LAN Console**, outgoing packets await acknowledgement from a peer. Incoming packets await the local chat worker. An incoming delay appears when the oldest packet has waited over ten seconds. A rejected packet failed validation.

@@ -14,7 +14,7 @@
       { "gate": "The shipped tools run in the computer's own shell", "tests": [["src-tauri/src/skills.rs", "the_shipped_tools_run_in_this_computers_own_shell"]] },
       { "gate": "The list of skills fits a local model's instructions", "tests": [["src-tauri/src/skills.rs", "large_skill_indexes_fit_the_local_prompt_budget"]] },
       { "gate": "One declaration can be found and replaced without a language server", "tests": [["tests/text-outline.test.mjs", "one declaration is replaced and everything around it stays as it was"], ["tests/text-outline.test.mjs", "an edit that is stale, unclear or broken leaves the file alone"]] },
-      { "gate": "An installed app has run each skill on macOS, Windows and Linux", "open": "No run of the skills in an installed app is recorded for all three systems." }
+      { "gate": "An installed app has run each skill on macOS, Windows and Linux", "open": "Installed 0.6.24 passed seven direct checks on Linux, Windows and both Mac architectures. ci-status, page-check and sandbox-run still used simulated dependencies." }
     ]
   },
   "4": {

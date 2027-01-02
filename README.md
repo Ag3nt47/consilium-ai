@@ -104,6 +104,13 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.6.27
+
+- Keep conversation search keyboard and pointer results scoped to the current query; verify the delayed-response regression.
+- Match Linux update metadata and cached installers to the running package type, including offline and rate-limited checks.
+- Reject broken explicit preflight links, malformed native runbook handoff text and inconsistent IPv6 discovery masks without weakening existing guards.
+- Update installed-skill and Aurelia evidence with precise remaining real-device limits.
+
 ### New in 0.6.26
 
 - [Live local replies](docs/LIVE_REPLIES.md), [compact handoffs](docs/HANDOFF_TRIAL.md) and [installed worker/night-shift checkpoint recovery](docs/CHECKPOINT_RECOVERY_TRIAL.md).
@@ -544,9 +551,9 @@ The [Settings upgrade list](docs/UPGRADE_STATUS.md) has **46 of 123 items verifi
 
 ### Aurelia
 
-Aurelia is the appointment heads-up display that Consilium is being taught to serve. Its Windows prototype has a reticle, semantic hover, an OCR fallback and an appointment workflow. Consilium's side is a provider that returns only approved Calendar, Map and Contact cards. It is in draft pull request [#585](https://github.com/Ag3nt47/consilium-ai/pull/585) and passed its standalone Windows appointment exchange tests; it is not in a release yet. Live Council hand-off, disconnect checks and macOS acceptance remain. The ledger's Document 7 has each part's status.
+Aurelia is the appointment heads-up display that Consilium is being taught to serve. Its Windows prototype has a reticle, semantic hover, an OCR fallback and an appointment workflow. Consilium's side is a provider that returns only approved Calendar, Map and Contact cards. The provider from [#585](https://github.com/Ag3nt47/consilium-ai/pull/585) is packaged. [Installed 0.6.24 checks](https://github.com/Ag3nt47/consilium-ai/actions/runs/53213086161) verified the published installer and executable version on Linux, Windows and both Mac architectures, then exercised synthetic appointments over local pipes. Live Council hand-off and installed HUD provider selection and outage remain open. The ledger's Document 7 has each part's status.
 
-While Aurelia is running on the same computer, an AI can also write a `scene`: a few linked windows that Aurelia opens beside what you are looking at and tells you in order. Aurelia draws it; Consilium checks the scene, hands it over and shows a chip in the chat ([how it works](docs/AURELIA_SCENES.md)). This has been tested against Aurelia's real bus and its HUD drawn without a display, not yet in the installed app on a desktop.
+While Aurelia is running on the same computer, an AI can also write a `scene`: a few linked windows that Aurelia opens beside what you are looking at and tells you in order. Aurelia draws it; Consilium checks the scene, hands it over and shows a chip in the chat ([how it works](docs/AURELIA_SCENES.md)). An [installed Linux 0.6.22 trial](docs/INSTALLED_WORKFLOW_TRIAL.md) connected to Aurelia's real SceneBus and delivered a scripted scene to a simulated HUD. Actual installed Windows HUD rendering, speech and a live AI-written scene remain open.
 
 ### Split inference over Ethernet
 

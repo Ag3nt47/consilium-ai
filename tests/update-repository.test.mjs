@@ -215,6 +215,76 @@ test("installer selection honors the local package type and ignores assets for o
   }
 });
 
+const linuxRelease = {
+  ...release(alpha),
+  assets: ["deb", "rpm", "AppImage"].map(ext => asset(alpha, "v2.0.0", `Consilium.${ext}`)),
+};
+
+async function linuxProfile(previous, current) {
+  const f = fixture("linux");
+  f.api.linuxPackageKind = async () => previous;
+  f.u.setUpdateRepository(alpha);
+  f.responses.push(reply(linuxRelease, '"same-release"'));
+  await f.u.checkForUpdate();
+  await tick();
+  assert.deepEqual(f.downloads.splice(0), [["v2.0.0", asset(alpha, "v2.0.0", `Consilium.${previous ?? "AppImage"}`).browser_download_url, digest]]);
+  // A second installation opens the same profile. Only the persisted cache survives.
+  f.u.setUpdateRepository(null);
+  f.api.linuxPackageKind = async () => current;
+  f.u.setUpdateRepository(alpha);
+  return f;
+}
+
+test("a Linux package switch bypasses fresh metadata and the previous installer's ETag", options, async () => {
+  for (const [previous, current, startup] of [["deb", null, false], [null, "rpm", true], ["rpm", "deb", false]]) {
+    const { u, requests, responses, downloads } = await linuxProfile(previous, current);
+    responses.push(reply(linuxRelease, '"same-release"'));
+    await u.checkForUpdate(false, {}, startup);
+    await tick();
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].headers["If-None-Match"], undefined);
+    const installer = asset(alpha, "v2.0.0", `Consilium.${current ?? "AppImage"}`).browser_download_url;
+    assert.deepEqual(downloads, [["v2.0.0", installer, digest]]);
+    responses.push(reply(null, null, 304));
+    await u.checkForUpdate(true);
+    await tick();
+    assert.equal(requests[2].headers["If-None-Match"], '"same-release"');
+    assert.deepEqual(downloads[1], ["v2.0.0", installer, digest]);
+  }
+});
+
+test("an unavailable release endpoint cannot revive an incompatible Linux installer", options, async () => {
+  for (const failure of [reply(null, null, 503), reply(null, null, 304)]) {
+    const { u, responses, downloads } = await linuxProfile("deb", "rpm");
+    responses.push(failure);
+    await u.checkForUpdate(false, {}, true);
+    await tick();
+    assert.deepEqual(downloads, []);
+  }
+});
+
+test("a Linux package change preserves the quota cooldown without retrying the old installer", options, async () => {
+  const { u, requests, responses, downloads } = await linuxProfile("rpm", null);
+  responses.push(limitedReply(429, { "Retry-After": "3600" }));
+  await u.checkForUpdate(false, {}, true);
+  await tick();
+  await u.checkForUpdate();
+  await tick();
+  await assert.rejects(u.checkForUpdate(true), /limited update checks/);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(downloads, []);
+});
+
+test("a failed Linux package lookup does not select an AppImage", options, async () => {
+  const { u, api, requests, downloads } = await linuxProfile(null, "deb");
+  api.linuxPackageKind = async () => { throw new Error("Unavailable"); };
+  await u.checkForUpdate();
+  await tick();
+  assert.deepEqual(downloads, []);
+  await assert.rejects(u.checkForUpdate(true), /Linux package/);
+  assert.equal(requests.length, 1);
+});
+
 test("a source change while resolving Linux package type discards the entire old result", options, async () => {
   const { u, responses, api, downloads, store } = fixture("linux");
   const late = deferred();
