@@ -132,3 +132,15 @@ export function updateRow(update, releases = []) {
     total: release ? span(at(release.published), update.running) : span(update.began, update.running),
   };
 }
+
+/** Native history is appended in start order. A completed transfer may still fail verification. */
+export function latestStagedInstaller(updates) {
+  const validTime = (value) => Number.isSafeInteger(value) && value >= 0 && Number.isFinite(new Date(value).getTime());
+  let latest = null;
+  for (const { version, bytes, loaded, staged, failed } of updates) {
+    if (failed || !Number.isSafeInteger(bytes) || bytes <= 0 ||
+      !validTime(loaded) || !validTime(staged) || staged < loaded) continue;
+    if (!latest || loaded >= latest.loaded) latest = { version, bytes, loaded };
+  }
+  return latest;
+}
