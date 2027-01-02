@@ -7,37 +7,70 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const compact = value => value.toLowerCase().replace(/\s+/gu, "");
-export function gradeAudit({ tools, text }) {
-  // WebView2 may split inline code and the surrounding text across several UIA text nodes.
-  assert.ok(Array.isArray(text) && text.every(s => typeof s === "string"));
-  const body = compact(text.join(" "));
-  const found = Number(/^tools\((\d+)found\)$/.exec(compact(tools))?.[1]);
-  const count = token => body.split(token).length - 1;
-  assert.ok(found > 0 && found === count("·filefound"), "Tool count disagrees with the displayed rows");
-  assert.equal(found + count("·unavailable"), 18, "Incomplete tool inventory");
-  for (const expected of [
-    "windows · x86_64", "project · main · 1 changed", "git · File found",
-    "@scope/trial · Requested ^1 · Locked 1.2.3 · Installed 1.2.2 · Installed version differs",
-    "alpha · Requested ^3 · Locked 3.1.0 · Installed 3.1.0 · Lockfile mismatch",
-    "registry.local/library/test-ai:trial",
-  ]) assert.equal(count(compact(expected)), 1, "Missing or repeated audit entry: " + expected);
-  assert.equal(count("·installedversiondiffers"), 1);
-  assert.equal(count("·lockfilemismatch"), 1);
-  return { found, trackedChanges: 1, dependencies: 2, manifests: 1 };
+// Read exactly one UI Automation representation of the expanded report. Never
+// assemble a pass from fragments belonging to different reads. Some WebViews
+// expose an inline code label or a list row only through their text provider.
+function clean(parts) {
+  assert.ok(Array.isArray(parts) && parts.every(s => typeof s === "string"), "Malformed report text");
+  return parts.join(" ").replace(/[•◦▪‣▾▸▶▼\uFFFC]/gu, " ").replace(/\s*·\s*/gu, " · ").replace(/\s+/gu, " ").trim();
+}
+
+function inventory(text) {
+  return [...text.matchAll(/(?:^|\s)([\w-]+) · (File found|Unavailable)(?=\s|$)/g)];
+}
+
+export function gradeAudit({ tools, text, range, leaves }) {
+  assert.equal(typeof tools, "string", "Missing tool heading");
+  const views = [text, range, leaves].filter(parts => parts != null).map(clean);
+  assert(views.length, "Missing report");
+  // Prefer the existing static text when complete. A complete but incorrect
+  // report must fail, even if another representation would have passed.
+  const body = views.find(view => inventory(view).length >= 18) ?? views[0];
+  const once = (value, label) => {
+    const escaped = value.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+    const count = body.match(new RegExp("(?:^|\\s)" + escaped + "(?=\\s|$)", "g"))?.length ?? 0;
+    assert.equal(count, 1, label);
+  };
+  const rows = inventory(body);
+  const found = rows.filter(row => row[2] === "File found").map(row => row[1]);
+  assert.equal(rows.length, 18, "Incomplete tool list. Recognized rows per UIA view " +
+    views.map(view => inventory(view).length).join(", "));
+  assert.equal(body.match(/· (?:File found|Unavailable)\b/g)?.length, rows.length, "Unpaired tool status");
+  assert.equal(new Set(rows.map(row => row[1])).size, rows.length, "Repeated tool");
+  const expected = [
+    "git", "gh", "node", "npm", "cargo", "rustc", "python", "python3", "powershell",
+    "pwsh", "claude", "codex", "gemini", "agy", "ollama", "llama-cli", "llama-server", "rpc-server",
+  ];
+  assert(rows.every(([_, name], i) => name === expected[i]), "Unexpected tool list or order");
+  assert(found.includes("git") && found.includes("node"), "Git and Node are installed on the runner");
+  assert(tools.toLowerCase().replace(/\s+/g, "") === "tools(" + found.length + "found)", "Tool total differs from its rows");
+
+  once("windows · x86_64", "Windows platform");
+  once("audit-project · audit-main · 1 changed", "Tracked Git status for the chat project");
+  once("@scope/trial · Requested ^1 · Locked 1.2.3 · Installed 1.2.2 · Installed version differs",
+    "The installed version must differ for the scoped package");
+  once("alpha · Requested ^3 · Locked 3.1.0 · Installed 3.1.0 · Lockfile mismatch",
+    "The devDependency lock declaration must disagree");
+  once("Installed version differs", "One installed version discrepancy");
+  once("Lockfile mismatch", "One lockfile discrepancy");
+  once("registry.local/library/test-ai:trial", "Ollama manifest name");
+  return { found: found.length, trackedChanges: 1, dependencies: 2, manifests: 1 };
 }
 
 const hash = path => createHash("sha256").update(readFileSync(path)).digest("hex");
 
 export function createAuditFixture(temp) {
   const root = mkdtempSync(join(temp, "consilium-audit-"));
-  const project = join(root, "project"), profile = join(root, "profile"), models = join(root, "models");
+  const project = join(root, "audit-project"), profile = join(root, "profile"), models = join(root, "models");
   const id = randomUUID(), now = Date.now();
   const write = (path, data) => {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, typeof data === "string" ? data : JSON.stringify(data), { flag: "wx" });
   };
-  write(join(profile, "council.json"), { members: [], local_joined: [], auto_install_updates: false,
+  const fallback = join(root, "empty-default");
+  mkdirSync(fallback);
+  write(join(profile, "council.json"), { members: [], local_joined: [], default_workspace: fallback,
+    auto_install_updates: false,
     auto_update_agent_clis: false, auto_update_switchblade: false, auto_run_commands: false,
     auto_continue: false, auto_local_backup: false });
   write(join(profile, "custom-ais.json"), []);
@@ -65,17 +98,17 @@ export function createAuditFixture(temp) {
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !/^(GIT_|GH_|CONSILIUM_|WEBVIEW2_|OLLAMA_)/i.test(key))), ...isolation };
   const git = (...args) => execFileSync("git", args, { cwd: project, env, encoding: "utf8", timeout: 15_000 }).trimEnd();
-  git("init", "-q", "-b", "main");
+  git("init", "-q", "-b", "audit-main");
   git("config", "core.autocrlf", "false");
   git("add", ".gitignore", "blue.md", "package.json", "package-lock.json");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "Audit baseline");
   writeFileSync(join(project, "blue.md"), "One tracked edit\n");
   write(join(project, "untracked.txt"), "Must not count as a tracked edit\n");
-  const files = [".git/config", ".git/index", ".git/HEAD", ".git/refs/heads/main",
+  const files = [".git/config", ".git/index", ".git/HEAD", ".git/refs/heads/audit-main",
     ".gitignore", "blue.md", "package.json", "package-lock.json", "untracked.txt", scoped, alpha];
   function snapshot() {
     const status = git("--no-optional-locks", "status", "--porcelain=v1", "--branch", "--untracked-files=all").replaceAll("\r\n", "\n");
-    assert.equal(status, "## main\n M blue.md\n?? untracked.txt");
+    assert.equal(status, "## audit-main\n M blue.md\n?? untracked.txt");
     return [...files.map(path => hash(join(project, path))), hash(manifest)];
   }
   return { root, profile, isolation, snapshot };

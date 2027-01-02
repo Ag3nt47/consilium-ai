@@ -34,9 +34,9 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - name: Check the synthetic fixture and report grader
+      - name: Check report validation and the isolated Git fixture
         run: node --test tests/windows-environment-audit.test.mjs
-      - name: Install the published Windows package and test the local environment audit
+      - name: Install the published Windows package and run the local audit
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -53,6 +53,9 @@ jobs:
           if ($process.ExitCode -ne 0 -or (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $env:VERSION) {
             throw 'Installation or version check failed.'
           }
-          Write-Output "Verified installed $env:VERSION from $env:COMMIT, installer SHA256 $env:DIGEST"
+          Write-Output "Verified installed $env:VERSION from installer SHA256 $env:DIGEST"
+          $before = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
           node scripts/windows-environment-audit.mjs
-          if ($LASTEXITCODE -ne 0) { throw 'Installed environment audit failed.' }
+          if ($LASTEXITCODE -ne 0) { throw 'Installed local audit failed.' }
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $before) { throw 'Installed executable changed.' }
+          Write-Output "PASS Windows local environment audit for v$env:VERSION ($env:COMMIT), executable SHA256 $before"

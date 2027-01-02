@@ -8,15 +8,20 @@ the published 0.6.25 Setup SHA-256 and installed product version. Update the
 version, commit and installer digest together when testing a newer package.
 
 The driver starts the installed app with a fresh WebView, an empty Council,
-updates disabled, a new conversation and a Git project with no remote.
+updates disabled and a new conversation pointing at `audit-project`.
+That repository has no remote. A separate empty folder is the default
+workspace.
 Windows UI Automation opens **Settings → Tools and terminal → Local
 environment audit**, chooses **Run local audit** and expands the three
-result sections.
+result sections. The driver reads only the shared report. If a WebView
+omits tool rows from static text, a scoped text range or the names of
+leaf controls can supply the full report. The grader checks a single
+view and never combines fragments from different views.
 
 | Observation | Required result |
 | --- | --- |
-| Platform and Git | Windows x86-64, main, one tracked change. A second file is untracked. |
-| Tools | Git found. The reported count agrees with the 18 availability rows. |
+| Platform and Git | Windows x86-64, audit-project on audit-main, one tracked change. A second file is untracked. |
+| Tools | Git and Node found. All 18 tool names appear once, in order. The reported count matches the rows. |
 | @scope/trial | Requested ^1, locked 1.2.3, installed 1.2.2. Installed version differs. |
 | alpha | Requested ^3, lock declaration ^2, locked and installed 3.1.0. Lockfile mismatch. |
 | Ollama | One synthetic manifest named registry.local/library/test-ai:trial. No model weights. |

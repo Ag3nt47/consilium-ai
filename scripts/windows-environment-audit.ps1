@@ -71,17 +71,54 @@ function Open-Control([string]$Name, [switch]$Summary) {
     $control.label
 }
 
+function Get-ReportRange($Report) {
+    # Ask the document for this descendant only. Never read DocumentRange,
+    # which would include unrelated settings and conversations.
+    $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
+    $parent = $walker.GetParent($Report)
+    while ($parent -and $parent.Current.ControlType -ne [Windows.Automation.ControlType]::Document) {
+        $parent = $walker.GetParent($parent)
+    }
+    $provider = $null
+    if ($parent -and $parent.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern, [ref]$provider)) {
+        try {
+            $range = $provider.RangeFromChild($Report)
+            if ($range) { return $range.GetText(16384) }
+        } catch [System.ArgumentException] {
+            # Some WebViews expose an embedded object instead of its text.
+        } catch [System.InvalidOperationException] {
+            # The raw children remain available when ranges are unsupported.
+        }
+    }
+}
+
 function Read-Report([string]$Tools) {
-    # Limit text collection to the nearest shared container of the three result sections.
     $node = (Get-Root).FindFirst($descendants, (By-Name 'Project dependencies (2)'))
     $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
     while ($node -and $node.Current.ControlType -ne [Windows.Automation.ControlType]::Document) {
+        if ($node.FindFirst($descendants, (By-Name 'Run local audit'))) { return }
         if ($node.FindFirst($descendants, (By-Name $Tools)) -and
             $node.FindFirst($descendants, (By-Name 'Ollama manifests (1)'))) {
+            # WebView2 can expose a code span or a list item through a control
+            # other than Text. Collect leaf names once, omitting container echoes.
+            $raw = [Windows.Automation.TreeWalker]::RawViewWalker
             $labels = @($node.FindAll($descendants, $textOnly) | ForEach-Object { $_.Current.Name })
-            if (($labels -join ' ') -match 'registry.local/library/test-ai:trial') {
-                return @{ tools = $Tools; text = $labels }
+            $leaves = @(foreach ($part in $node.FindAll($descendants, $all)) {
+                if (!$raw.GetFirstChild($part) -and $part.Current.Name) { $part.Current.Name }
+            })
+            $range = @(Get-ReportRange $node)
+            $counts = @(foreach ($view in @(@{items=$labels}, @{items=$range}, @{items=$leaves})) {
+                $value = $view.items -join ' '
+                if ($value -match 'registry\.local/library/test-ai:trial') {
+                    [regex]::Matches($value, 'File\s+found|Unavailable').Count
+                } else { 0 }
+            })
+            $script:observed = $counts -join ', '
+            if (($counts | Measure-Object -Maximum).Maximum -ge 18) {
+                Write-Host "Audit status counts from text, range and leaves: $script:observed."
+                return @{ tools = $Tools; text = $labels; range = $range; leaves = $leaves }
             }
+            return
         }
         $node = $walker.GetParent($node)
     }
@@ -102,7 +139,13 @@ try {
     $heading = Open-Control 'Tools count' -Summary
     [void](Open-Control 'Project dependencies (2)' -Summary)
     [void](Open-Control 'Ollama manifests (1)' -Summary)
-    $report = Wait-For { Read-Report $heading } 'the expanded audit report'
+    $script:observed = 'no scoped report'
+    try {
+        $report = Wait-For { Read-Report $heading } 'the expanded audit report'
+    } catch {
+        Write-Host "Last audit status counts from text, range and leaves: $script:observed."
+        throw
+    }
     [IO.File]::WriteAllText((Join-Path $fixture 'report.json'), ($report | ConvertTo-Json -Depth 3))
 } finally {
     if (!$app.HasExited) {
