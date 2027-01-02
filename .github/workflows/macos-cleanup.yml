@@ -2,7 +2,7 @@ name: Installed macOS cleanup
 
 on:
   pull_request:
-    branches: [main, codex/d4-windows-installed-cleanup, codex/d4-mac-cleanup-after-946]
+    branches: [main, codex/d4-windows-installed-cleanup, codex/d4-mac-cleanup-after-946, codex/d4-mac-dialog-opener-after-971]
     paths:
       - .github/workflows/macos-cleanup.yml
       - scripts/cleanup-trial.mjs

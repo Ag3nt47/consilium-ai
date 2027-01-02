@@ -186,9 +186,15 @@ func run() throws {
             let detail = name.contains("/") ? "A branch in " + project : "A copy of a project"
             return try waitFor("the expected selection of " + name) {
                 let all = try scan(main)
-                return try unique(all.filter {
-                    $0.role == "AXCheckBox" && $0.enabled && $0.named(name + detail) && $0.checked == (checked ? 1 : 0)
-                })
+                // WebKit tables can expose one cell through both the row and
+                // column. Only collapse aliases when AX confirms identity.
+                let matches = all.filter { $0.role == "AXCheckBox" && $0.named(name + detail) }
+                guard let first = matches.first else { return nil }
+                try require(matches.dropFirst().allSatisfy { CFEqual(first.node, $0.node) },
+                            "Multiple distinct checkboxes for " + name)
+                guard matches.allSatisfy({ $0.enabled && $0.checked == (checked ? 1 : 0) }) else { return nil }
+                if matches.count > 1 { print("Verified identical AX references for " + name, matches.count) }
+                return first
             }
         }
         for name in picks + ["spare"] { _ = try choice(name, checked: false) }
