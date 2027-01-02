@@ -256,7 +256,12 @@ def activate(label, pattern, scope=None, tab=False):
         matches = []
         for part in controls():
             role = part.get_role_name()
-            if ("tab" in role if tab else "button" in role) and re.fullmatch(pattern, norm(part.get_name())):
+            # WebKitGTK exposes the Review diff button with aria-haspopup="dialog"
+            # as a combo box. Keep the exception local to this exact dialog opener.
+            allowed = "tab" in role if tab else "button" in role
+            if pattern == "reviewdiff" and scope == "proposedupdates" and role == "combo box":
+                allowed = True
+            if allowed and re.fullmatch(pattern, norm(part.get_name())):
                 if part.get_state_set().contains(Atspi.StateType.ENABLED) and (not scope or in_scope(part, scope)):
                     matches.append(part)
         require(len(matches) <= 1, "Ambiguous control for " + label)
@@ -358,7 +363,7 @@ try:
           ready["commit"], "shade", shade)
     open_panel()
     until("unmerged status", lambda: visible("Passed, waiting for you", "It is on its own branch."))
-    activate("Review diff", "reviewdiff")
+    activate("Review diff", "reviewdiff", "proposedupdates")
     activate("Unified diff", "unifieddiff")
     until("exact diff and commit", lambda: visible(ready["commit"], "-shade=jade", "+shade=" + shade, "count=7"))
     ev.verify_project(project, base, ready, shade)
