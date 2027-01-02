@@ -260,3 +260,61 @@ async fn every_wall_of_this_computer() {
     }
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+/// Unlike the portable tests, this acceptance check must actually execute inside Seatbelt.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the native macOS sandbox and a loopback listener"]
+async fn macos_command_box_enforces_file_and_network_settings() {
+    use std::fs;
+    use std::net::TcpListener;
+
+    // The system temporary directories are writable by design. Keep the sibling outside them.
+    let root = dirs::home_dir().unwrap().join(format!(".consilium-test-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let scratch = crate::test_support::Folder(root);
+    let project = scratch.0.join("test project");
+    repository(&project);
+    let sibling = scratch.0.join("sibling");
+    fs::create_dir_all(project.join(".git/hooks")).unwrap();
+    let hook = project.join(".git/hooks/consilium-fixture");
+    let bench = temp_engine("");
+    let engine = &bench.engine;
+    let profile = engine.data.join("sandbox-fixture");
+    for file in [&sibling, &hook, &profile] {
+        fs::write(file, "untouched").unwrap();
+    }
+    std::os::unix::fs::symlink(&profile, project.join("fixture")).unwrap();
+    assert_eq!(fs::read_to_string(project.join("fixture")).unwrap(), "untouched");
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let code = format!(r#"/bin/cat kept.txt >/dev/null || exit 40
+if /bin/cat fixture >/dev/null 2>&1; then exit 41; fi
+if printf changed > ../sibling; then exit 42; fi
+if printf changed > .git/hooks/consilium-fixture; then exit 43; fi
+if /usr/bin/nc -z -w 2 127.0.0.1 {port}; then printf open > receipt; else printf closed > receipt; fi
+exit 7"#);
+    crate::features::set(&engine.data, BOXES, true).unwrap();
+    // Use the same command, port and engine throughout. A missing client or dead listener
+    // must not qualify as evidence that the network setting worked.
+    for network in [true, false, true] {
+        save(&engine.data, &Settings { floor: Rung::Sandbox, network, ..Settings::default() });
+        let done = run(engine, &code, &project).await.expect("macOS sandbox required");
+        assert!(done.output.starts_with("[Isolation: the macOS sandbox."));
+        assert_eq!(done.code, Some(7));
+        let receipt = project.join("receipt");
+        assert_eq!(fs::read_to_string(&receipt).unwrap(), if network { "open" } else { "closed" });
+        fs::remove_file(receipt).unwrap();
+        if network {
+            assert!(listener.accept().expect("expected loopback connection").1.ip().is_loopback());
+        } else {
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+        for file in [&sibling, &hook, &profile] {
+            assert_eq!(fs::read_to_string(file).unwrap(), "untouched");
+        }
+    }
+    println!("Verified macOS sandbox: project write, protected files, loopback on/off/on, exit 7");
+}

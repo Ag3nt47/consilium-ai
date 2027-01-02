@@ -46,3 +46,19 @@ more.
 Code: `src-tauri/src/isolation/`, `src/features/isolation/`. Demo: `?isolation=1`. To test the walls
 of a Linux computer by hand:
 `CONSILIUM_TEST_IMAGE=<local image> cargo test --locked --lib every_wall -- --ignored --nocapture`.
+
+## Checking macOS command boxes
+
+Run this from `src-tauri` on a Mac with `/usr/bin/sandbox-exec` and `/usr/bin/nc`.
+
+```sh
+cargo test --locked --lib isolation::tests::macos_command_box_enforces_file_and_network_settings -- --exact --ignored --nocapture
+```
+
+The macOS CI step requires a receipt from the native sandbox. It fails if the sandbox is
+unavailable or the test name selects no tests. A disposable Git project and an empty Council
+profile hold the fixtures. The test writes inside the project, checks that a sibling and a
+Git hook stay unchanged and tries to read a synthetic profile file through a project link.
+A listener on 127.0.0.1 checks the same command with networking enabled, disabled and enabled
+again. Each run must return exit 7. This exercises the native command box from source.
+Installed desktop acceptance, AI turns and container engines need separate checks.

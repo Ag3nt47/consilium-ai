@@ -15,10 +15,7 @@ pub struct Taken { pub pictures: Vec<String>, pub with: String, pub note: String
 struct Tool { program: PathBuf, args: Vec<String>, name: &'static str }
 
 /// Everything on the desktop, whatever the scale of each screen, in one picture.
-const WINDOWS: &str = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing,System.Windows.Forms; \
-Add-Type -Name Dpi -Namespace Consilium -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();'; [void][Consilium.Dpi]::SetProcessDPIAware(); \
-$all=[System.Windows.Forms.SystemInformation]::VirtualScreen; $picture=New-Object System.Drawing.Bitmap $all.Width,$all.Height; \
-$paint=[System.Drawing.Graphics]::FromImage($picture); $paint.CopyFromScreen($all.Location,[System.Drawing.Point]::Empty,$all.Size); $picture.Save($env:CONSILIUM_SHOT,[System.Drawing.Imaging.ImageFormat]::Png)";
+const WINDOWS: &str = concat!(include_str!("screen_shot_windows.ps1"), "\nGet-ConsiliumPicture");
 
 /// The ways to take a picture on a system, best first. `there` finds a program by its name.
 fn tools(os: &str, wayland: bool, there: impl Fn(&str) -> Option<PathBuf>, out: &Path) -> Vec<Tool> {
@@ -50,7 +47,8 @@ fn take(dir: &Path, tools: Vec<Tool>, note: &str, none: String) -> Result<Taken,
         command.args(&tool.args).env("CONSILIUM_SHOT", dir.join("shot-0.png"));
         let ended = one_shot::run_blocking(command, one_shot::Limits { time: TIME, keep: one_shot::Keep::Ends(4 * 1024), stop: None });
         let pictures: Vec<Vec<u8>> = (0..4).filter_map(|at| std::fs::read(dir.join(format!("shot-{at}.png"))).ok()).filter(|png| png.starts_with(b"\x89PNG")).collect();
-        if !pictures.is_empty() {
+        // A failed Windows stream may contain only the start of a PNG.
+        if !pictures.is_empty() && (tool.name != "Windows" || ended.as_ref().is_ok_and(one_shot::Finished::success)) {
             use base64::Engine as _;
             let pictures = pictures.iter().map(|png| format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))).collect();
             return Ok(Taken { pictures, with: tool.name.into(), note: note.into() });
@@ -122,8 +120,25 @@ mod tests {
         std::fs::write(dir.0.join("shot-0.png"), "not a picture").unwrap();
         assert!(take(&dir.0, vec![absent("one"), absent("two")], "", String::new()).unwrap_err().starts_with("two could not"));
         std::fs::write(dir.0.join("shot-1.png"), b"\x89PNG....").unwrap();
+        assert!(take(&dir.0, vec![absent("Windows")], "", String::new()).is_err());
         let taken = take(&dir.0, vec![absent("one")], "", String::new()).unwrap();
         assert_eq!(taken.pictures, ["data:image/png;base64,iVBORy4uLi4="]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_saves_a_synthetic_picture_through_the_real_launcher() {
+        let dir = crate::test_support::temp("screen-shot");
+        let profile = dir.0.canonicalize().unwrap();
+        let mut commands = tools("windows", false, |_| None, &profile.join("shot-0.png"));
+        // Keep the actual PowerShell arguments and process runner. Never read the desktop.
+        let script = commands[0].args.last_mut().unwrap();
+        let setup = script.strip_suffix("\nGet-ConsiliumPicture").unwrap();
+        *script = format!("{setup}\n$picture = [Drawing.Bitmap]::new(5, 3)\n\
+            try {{ Save-ConsiliumPicture $picture }} finally {{ $picture.Dispose() }}");
+        let taken = take(&profile, commands, "", String::new()).unwrap();
+        assert_eq!(taken.pictures.len(), 1);
+        assert!(taken.pictures[0].starts_with("data:image/png;base64,iVBORw0KGgo"));
     }
 
     /// `xvfb-run -a cargo test --lib -- --ignored a_real_screen`, or on a desktop.

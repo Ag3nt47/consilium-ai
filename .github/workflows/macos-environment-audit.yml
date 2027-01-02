@@ -1,0 +1,81 @@
+name: Installed macOS environment audit
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/macos-environment-audit.yml
+      - scripts/macos-environment-audit.swift
+      - scripts/macos-environment-audit.mjs
+      - tests/macos-environment-audit.test.mjs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: macos-26
+    timeout-minutes: 12
+    env:
+      VERSION: '0.6.26'
+      COMMIT: 5e1733558a97f1fe9a0ccc84707db8e9315d4fbd
+      DIGEST: aac519df0bf8c6806ca70b1cc5506fa1eccdc8cd31bfd7212b30786f87f84f91
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check receipt rejections
+        run: node --test tests/macos-environment-audit.test.mjs
+      - name: Verify the published macOS package and exercise its native environment audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == macOS ]]
+          [[ "$(uname -m)" == arm64 && "$(sysctl -in sysctl.proc_translated)" != 1 ]]
+          [[ ! -e "$HOME/Library/Application Support/consilium/messaging.json" &&
+             ! -e "$HOME/Library/Application Support/Consilium/messaging.json" &&
+             ! -e /Applications/Consilium.app ]]
+          scratch="$(mktemp -d "$RUNNER_TEMP/consilium-audit-mac.XXXXXXXX")"
+          mount="$scratch/mount"
+          mounted=false
+          cleanup() {
+            if [[ "$mounted" == true ]]; then hdiutil detach "$mount" || return 1; fi
+            rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
+          # Record the interpreter result separately, even if the driver later fails to compile.
+          # The compiled driver's own preflight is authoritative. Never request permission.
+          swift -e 'import ApplicationServices; print("Swift interpreter AX trusted", AXIsProcessTrusted())'
+          swiftc scripts/macos-environment-audit.swift -o "$scratch/audit-driver"
+          "$scratch/audit-driver" --preflight
+          # Fetch the public tag without credentials and verify its exact commit.
+          git fetch --depth=1 --no-tags https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$VERSION"
+          [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$COMMIT" ]]
+          dmg="$scratch/Consilium-macOS.dmg"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/Consilium-macOS.dmg" -o "$dmg"
+          digest="$(shasum -a 256 < "$dmg")"
+          [[ "${digest%% *}" == "$DIGEST" ]]
+          mkdir "$mount"
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
+          mounted=true
+          ditto "$mount/Consilium.app" "$scratch/Consilium.app"
+          exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$scratch/Consilium.app/Contents/Info.plist")"
+          [[ -n "$exe" && "$exe" != */* ]]
+          binary="$scratch/Consilium.app/Contents/MacOS/$exe"
+          lipo "$binary" -verify_arch arm64 x86_64
+          [[ "$("$binary" --version)" == "consilium $VERSION" ]]
+          hash="$(shasum -a 256 < "$binary")"
+          echo "Verified published v$VERSION universal installer and arm64 executable."
+          node scripts/macos-environment-audit.mjs "$scratch/audit-driver" "$binary"
+          [[ "$(shasum -a 256 < "$binary")" == "$hash" ]]
+          echo "PASS installed Mac environment audit for v$VERSION ($COMMIT), SHA256 ${hash%% *}."
