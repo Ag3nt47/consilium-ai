@@ -14,6 +14,7 @@ mod cli_updates;
 mod api_stream;
 mod apiagent;
 mod attach;
+mod clipboard_draft;
 mod aurelia_scene;
 mod aurelia_wire;
 #[doc(hidden)]
@@ -1619,8 +1620,7 @@ async fn attach_data(state: State<'_, AppState>, id: String, name: String, data:
     state.engine.attach_bytes(&id, &name, &data)
 }
 
-#[tauri::command]
-async fn attach_clipboard_image(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<attach::Attachment, String> {
+fn clipboard_png(app: AppHandle) -> Result<Vec<u8>, String> {
     use tauri_plugin_clipboard_manager::ClipboardExt;
 
     let image = app.clipboard().read_image().map_err(|error| format!("Couldn't read a clipboard image: {error}"))?;
@@ -1635,7 +1635,55 @@ async fn attach_clipboard_image(app: AppHandle, state: State<'_, AppState>, id: 
         let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
         writer.write_image_data(image.rgba()).map_err(|error| error.to_string())?;
     }
-    state.engine.attach_bytes(&id, "clipboard-1.png", &bytes)
+    if bytes.len() as u64 > attach::MAX_BYTES {
+        return Err("The clipboard image is too large. Copy a smaller image and try again.".into());
+    }
+    Ok(bytes)
+}
+
+// Serialize the full read and encode, without occupying worker threads while queued.
+static CLIPBOARD_READER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CLIPBOARD_DRAFT: clipboard_draft::Draft = clipboard_draft::Draft::new();
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ClipboardResult {
+    Ticket(String),
+    Saved(attach::Attachment),
+}
+
+#[tauri::command]
+async fn attach_clipboard_image(app: AppHandle, state: State<'_, AppState>, id: String, defer: Option<bool>) -> Result<ClipboardResult, String> {
+    let ticket = uuid::Uuid::new_v4().to_string();
+    if defer == Some(true) {
+        CLIPBOARD_DRAFT.begin(&id, &ticket);
+    }
+    let _reading = CLIPBOARD_READER.lock().await;
+    if defer == Some(true) && !CLIPBOARD_DRAFT.current(&ticket) {
+        return Err("Clipboard read was replaced.".into());
+    }
+    let bytes = ui_request::blocking(move || clipboard_png(app)).await.inspect_err(|_| {
+        CLIPBOARD_DRAFT.forget(&ticket);
+    })?;
+    // An older independently installed UI expects an Attachment directly.
+    if defer != Some(true) {
+        return state.engine.attach_bytes(&id, "clipboard-1.png", &bytes).map(ClipboardResult::Saved);
+    }
+    CLIPBOARD_DRAFT.ready(&ticket, bytes)?;
+    // Also forget an unanswered ticket if its webview goes away.
+    let expiring = ticket.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(clipboard_draft::LIFETIME).await;
+        CLIPBOARD_DRAFT.forget(&expiring);
+    });
+    Ok(ClipboardResult::Ticket(ticket))
+}
+
+#[tauri::command]
+async fn finish_clipboard_image(state: State<'_, AppState>, id: String, ticket: String, save: bool) -> Result<Option<attach::Attachment>, String> {
+    let Some(bytes) = CLIPBOARD_DRAFT.finish(&id, &ticket, save)? else { return Ok(None) };
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.attach_bytes(&id, "clipboard-1.png", &bytes).map(Some)).await
 }
 
 /// Opens an attachment of conversation `id` in its usual app.
@@ -4584,6 +4632,7 @@ pub fn run() {
             attach_files,
             attach_data,
             attach_clipboard_image,
+            finish_clipboard_image,
             open_attachment,
             preview_attachment,
             open_external_url,

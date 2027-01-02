@@ -89,6 +89,9 @@ struct Response {
     hits: Vec<Passage>,
     #[serde(default)]
     folders: Vec<String>,
+    // Computed locally before display sanitization. A search can still use its hits.
+    #[serde(skip)]
+    invalid_folder_names: bool,
     // A peer can omit the inventory for searches and folder lists. Older peers
     // accept an absent field there, but require an array when it is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,7 +100,19 @@ struct Response {
     error: Option<String>,
 }
 
+const FOLDER_ERROR: &str = "Check the shared folders on the other computer. Use up to 16 distinct, visible names of at most 120 characters each.";
+
 impl Response {
+    fn into_folders(self) -> Result<Vec<String>, String> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        if self.invalid_folder_names {
+            return Err(FOLDER_ERROR.into());
+        }
+        Ok(self.folders)
+    }
+
     fn into_inventory(self) -> Result<Vec<Entry>, String> {
         if let Some(error) = self.error {
             return Err(error);
@@ -135,6 +150,19 @@ fn line(text: &str, most: usize) -> String {
     text.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')).take(most).collect()
 }
 
+// Compare copies sends the selected name back as the exact lookup key. Reject
+// names that would change in a preview or collide visually in the folder menu.
+fn valid_folder_names(names: &[String]) -> bool {
+    let mut labels = HashSet::new();
+    names.len() <= MAX_FOLDERS && names.iter().all(|name| {
+        if *name != line(name, 120) {
+            return false;
+        }
+        let label = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        !label.is_empty() && labels.insert(label)
+    })
+}
+
 // Unlike a search preview, a file list cannot be shortened or have its paths
 // rewritten. Either operation can make different files appear to be the same.
 fn valid_inventory(files: &[Entry]) -> bool {
@@ -157,6 +185,7 @@ fn bounded(mut response: Response) -> Response {
         hit.end = hit.end.max(hit.start);
     }
     response.hits.retain(|hit| !hit.path.is_empty() && !hit.text.trim().is_empty());
+    response.invalid_folder_names = !valid_folder_names(&response.folders);
     response.folders.truncate(MAX_FOLDERS);
     response.folders.iter_mut().for_each(|name| *name = line(name, 120));
     if response.files.as_deref().is_some_and(|files| !valid_inventory(files)) {
@@ -180,6 +209,12 @@ async fn answer(data: &Path, request: Request) -> Response {
         response.error = Some("No folder is ticked for linked computers there.".into());
         return response;
     }
+    // Older readers may already have shortened a key before asking for files.
+    if !matches!(&request.wanted, Wanted::Search { .. }) && !valid_folder_names(&response.folders) {
+        response.folders.clear();
+        response.error = Some(FOLDER_ERROR.into());
+        return response;
+    }
     match request.wanted {
         Wanted::Folders => {}
         Wanted::Search { query } => {
@@ -193,7 +228,7 @@ async fn answer(data: &Path, request: Request) -> Response {
             found.sort_by_key(|(rank, _)| *rank);
             response.hits = found.into_iter().map(|(_, hit)| hit).take(MAX_HITS).collect();
         }
-        Wanted::Files { folder } => match shared.into_iter().find(|(name, _)| *name == folder) {
+        Wanted::Files { folder } => match shared.into_iter().take(MAX_FOLDERS).find(|(name, _)| *name == folder) {
             None => response.error = Some("That folder is not ticked for linked computers there.".into()),
             Some((_, root)) => match crate::ui_request::blocking(move || crate::library::fresh(&root)).await {
                 Ok(folder) => {
@@ -496,7 +531,7 @@ pub async fn peer_library_search(state: State<'_>, conversation: Option<String>,
 pub async fn peer_library_folders(state: State<'_>, node_id: String) -> Result<Vec<String>, String> {
     wanted(&state.engine)?;
     let response = ask(&node_id, Wanted::Folders).await?;
-    response.error.map_or(Ok(response.folders), Err)
+    response.into_folders()
 }
 
 #[tauri::command]

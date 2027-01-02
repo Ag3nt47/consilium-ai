@@ -55,6 +55,10 @@ try {
   const start = form.getByRole("button", { name: "Start the job" });
   const options = () => Promise.all([edit.isChecked(), restart.isChecked()]);
   await steps.fill("Check the example");
+  await page.evaluate(() => { window.view.workers.reverse(); window.show(); });
+  await page.waitForFunction(() => document.querySelector(".workers-form select option").value === "Reader");
+  assert.equal(await agent.inputValue(), "One", "reordering cannot replace the initial worker");
+  await page.evaluate(() => { window.view.workers.reverse(); window.show(); });
   await edit.check();
   await restart.check();
   await agent.selectOption("Two");
@@ -82,6 +86,24 @@ try {
   await page.waitForFunction(() => !document.querySelector(".workers-form input[type=checkbox]:checked"));
   assert.equal(await steps.inputValue(), "Check the example");
 
+  await edit.check();
+  await restart.check();
+  await page.evaluate(() => {
+    window.removed = window.view.workers.splice(1, 1)[0];
+    window.show("second");
+  });
+  await form.getByRole("status").waitFor();
+  assert.equal(await agent.inputValue(), "", "a removed worker needs a new choice");
+  assert.equal(await steps.inputValue(), "Check the example");
+  assert.deepEqual(await options(), [false, false]);
+  for (const control of [edit, restart, start]) assert.ok(await control.isDisabled());
+  await form.evaluate((element) => element.requestSubmit());
+  await page.evaluate(() => { window.view.workers.push(window.removed); window.show("second"); });
+  await page.waitForFunction(() => document.querySelector('.workers-form select option[value="Two"]'));
+  assert.equal(await agent.inputValue(), "", "returning workers cannot pick up an abandoned selection");
+  assert.equal(await page.evaluate(() => window.starts.length), 0);
+  await agent.selectOption("Two");
+  assert.deepEqual(await options(), [false, false], "selecting again requires fresh choices");
   await edit.check();
   await restart.check();
   await page.evaluate(() => { window.hold = true; });

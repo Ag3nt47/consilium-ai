@@ -8,13 +8,13 @@ const fixture = new URL("../src-tauri/tests/fixtures/aurelia_wire/context-share-
 const approvedPlace = JSON.parse(readFileSync(fixture, "utf8")).payload.content.data.entities[0].place;
 
 // Simulate the sessions used by the probe. No installed provider or HUD.
-function simulate(change = () => {}, { acceptRedirected = false, observeSession = () => {} } = {}) {
+function simulate(change = () => {}, { acceptRedirected = false, acceptReusedGrant = false, observeSession = () => {} } = {}) {
   let session = 0;
   return checkProvider(async (run, { interrupt = false } = {}) => {
     const id = randomUUID();
     session++;
     observeSession(interrupt);
-    const ids = [randomUUID(), randomUUID(), randomUUID()];
+    const grants = new Map();
     await run(id, async ({ request, decision, delivery }) => {
       const { grant_id, context_id, context_revision, context_sha256, content } = delivery.payload;
       const [appointment] = content.data.entities;
@@ -22,8 +22,19 @@ function simulate(change = () => {}, { acceptRedirected = false, observeSession 
           || request.payload.descriptor.content_kind !== "window-entities"
           || appointment.place !== approvedPlace || delivery.destination.instance_id !== id
           || (!acceptRedirected && decision.destination.instance_id !== id)) return null;
+      const existing = grants.get(grant_id);
+      if (existing && existing.delivery !== delivery.message_id && !acceptReusedGrant) return null;
+      const receipt = existing ?? {
+        delivery: delivery.message_id, reply: randomUUID(), ids: [randomUUID(), randomUUID(), randomUUID()],
+      };
+      grants.set(grant_id, receipt);
+      const { ids } = receipt;
+      // The fixtures use fixed-width UTC timestamps, so lexical order is chronological.
+      const expires = [decision.payload.valid_until, decision.expires_at, delivery.expires_at].sort()[0];
       const reply = {
         wire_version: "1.0", message_type: "aurelia.context.result",
+        message_id: receipt.reply, idempotency_key: "consilium-result-" + delivery.message_id,
+        sent_at: delivery.sent_at, expires_at: expires,
         correlation_id: request.correlation_id, causation_id: delivery.message_id,
         source: { ...delivery.destination }, destination: { ...request.source },
         payload: {
@@ -48,11 +59,23 @@ function simulate(change = () => {}, { acceptRedirected = false, observeSession 
 test("synthetic appointment checks accept matching cards on all connections", async () => {
   const replies = [];
   await simulate((_, session) => replies.push(session));
-  assert.deepEqual(replies, [1, 1, 2, 3, 3]);
+  assert.deepEqual(replies, [1, 1, 1, 2, 3, 3]);
 });
+
+const extendDeadline = session => (reply, current) => {
+  if (session === current) reply.expires_at = new Date(Date.parse(reply.expires_at) + 1).toISOString();
+};
 
 for (const [name, change] of [
   ["wrong HUD", r => { r.destination.instance_id = "other"; }],
+  ["missing result ID", r => { delete r.message_id; }],
+  ["misbound result key", r => { r.idempotency_key = "other"; }],
+  ["missing card ID", r => { delete r.payload.result.cards[0].card_id; }],
+  ["duplicate card IDs", r => { r.payload.result.cards[1].card_id = r.payload.result.cards[0].card_id; }],
+  ["result sent at expiry", r => { r.sent_at = r.expires_at; }],
+  ["extended delivery deadline", extendDeadline(1)],
+  ["extended decision deadline", extendDeadline(2)],
+  ["extended grant deadline", extendDeadline(3)],
   ["different grant", r => { r.payload.grant_id = "other"; }],
   ["different snapshot", r => { r.payload.context_revision++; }],
   ["wrong map data", r => { r.payload.result.cards[1].data.search_text = "Elsewhere"; }],
@@ -65,13 +88,17 @@ for (const [name, change] of [
   });
 }
 
+test("the probe rejects a provider that accepts a second exchange against the same grant", async () => {
+  await assert.rejects(simulate(() => {}, { acceptReusedGrant: true }), /new exchange cannot reuse an accepted grant/);
+});
+
 test("the probe exercises provider loss between clean sessions", async () => {
   const endings = [];
-  const grants = new Map();
-  await simulate((reply, session) => grants.set(session, reply.payload.grant_id),
+  const grants = new Set();
+  await simulate(reply => grants.add(reply.payload.grant_id),
     { observeSession: interrupt => endings.push(interrupt) });
   assert.deepEqual(endings, [false, true, false]);
-  assert.equal(new Set(grants.values()).size, 3, "each connection needs a new synthetic grant");
+  assert.equal(grants.size, 4, "two distinct grants in the first session, one on each reconnect");
 });
 
 test("the probe rejects a provider that accepts a redirected delivery after loss", async () => {

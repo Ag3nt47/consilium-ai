@@ -53,6 +53,16 @@ The panel lists the moves since Consilium started. The work log of local AIs nam
 wrote the answer. With "Keep facts about each turn" on, each is also
 one line of numbers there (`mesh_move`).
 
+## Estimate memory for one model
+
+In **Add your own AI → Plan local model memory and hosts → Whole-model placement**,
+the weight field follows the latest Ollama scan for a matching Ollama model name.
+A rescan clears the automatic value until it finds one matching size. If you type
+a size or clear the field yourself, that choice takes precedence for the same AI,
+runner and model while the form is open. Enter the size manually for other runners.
+Check that the scanned server has the intended model before saving a host.
+The estimate uses the reported file size and the selected runtime allowance.
+
 ## Graphics memory together
 
 The panel adds up the free graphics memory that linked computers report and works out where a

@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, type LocalModelConfig, type OllamaModel } from "./api";
 
 import { effectiveReserve, equalSplitTargets, gib, ggufShardError, modelFit, ollamaPrecisionFit, splitHeadroomText, weightBudgets } from "./model-fit.mjs";
-import { compatibleModelHosts, planWholeModelPlacement, type ModelHostCapacity } from "./model-placement.mjs";
+import { compatibleModelHosts, placementWeights, planWholeModelPlacement, type ModelHostCapacity, type PlacementWeightEdit } from "./model-placement.mjs";
 
 type Device = {
   id: number | string;
@@ -42,7 +42,9 @@ export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, 
   const [scanStatus, setScanStatus] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const [localModels, setLocalModels] = useState<LocalModelConfig[]>([]);
-  const [modelWeights, setModelWeights] = useState<Record<string, string>>({});
+  const [weightEdits, setWeightEdits] = useState(() => new Map<string, PlacementWeightEdit>());
+  const modelWeights = useMemo(() => placementWeights(localModels, ollamaModels, weightEdits),
+    [localModels, ollamaModels, weightEdits]);
   const [placementModes, setPlacementModes] = useState<Record<string, "auto" | "manual">>({});
   const [manualHosts, setManualHosts] = useState<Record<string, string>>({});
   const [placementStatus, setPlacementStatus] = useState<Record<string, string>>({});
@@ -57,10 +59,6 @@ export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, 
         entry.id,
         previous[entry.id] ?? entry.host ?? "local",
       ])));
-      setModelWeights((previous) => Object.fromEntries(models.map((entry) => {
-        const installed = ollamaModels.find((model) => model.name === entry.model && model.size > 0);
-        return [entry.id, previous[entry.id] ?? (installed ? String(installed.size / 2 ** 30) : "")];
-      })));
     }).catch(() => {
       if (live) setLocalModels([]);
     });
@@ -122,7 +120,7 @@ export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, 
   }
 
   function placementFor(entry: LocalModelConfig) {
-    const weightsGiB = Number(modelWeights[entry.id]);
+    const weightsGiB = Number(modelWeights.get(entry.id));
     const request = {
       id: entry.id,
       weightsGiB,
@@ -329,11 +327,11 @@ export function LocalModelFit({ availableGiB, ollamaModels = emptyOllamaModels, 
                       type="number"
                       min="0"
                       step="any"
-                      value={modelWeights[entry.id] ?? ""}
-                      onChange={(event) => setModelWeights((previous) => ({
-                        ...previous,
-                        [entry.id]: event.target.value,
-                      }))}
+                      value={modelWeights.get(entry.id) ?? ""}
+                      onChange={(event) => {
+                        const edit = { model: entry.model, runner: entry.runner, value: event.target.value };
+                        setWeightEdits((previous) => new Map(previous).set(entry.id, edit));
+                      }}
                       placeholder="Required for placement"
                     />
                   </label>

@@ -187,6 +187,11 @@ sent to the same storyline and window, and Aurelia redraws the window in place. 
 until the window goes: you close it on the HUD, Aurelia folds it away, Aurelia quits, or
 Consilium does. Nothing is remembered across a restart of Consilium.
 
+If a different message or changed card reuses the same ID and version, the earlier
+window stays on the HUD. Consilium clears its highlight and ignores pointers and answers
+from it. Close that window to show the replacement, or send a higher version to update
+the window in place.
+
 **An answer on the HUD is the card's own answer.** Aurelia reports it, Consilium reads it
 against the card that was sent, and it leaves by the path a click on the card in the chat
 takes: the same checks, then the same line to the AI that drew the card, shown as your own

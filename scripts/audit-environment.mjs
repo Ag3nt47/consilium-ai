@@ -77,9 +77,21 @@ function version(entry) {
   return value;
 }
 
+// A parent Git process can export another worktree or index. Keep its settings
+// out of this status query so it describes the same project as package.json.
+const gitLocations = new Set([
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_IMPLICIT_WORK_TREE",
+]);
+const gitEnv = { ...process.env };
+for (const key of Object.keys(gitEnv)) {
+  if (gitLocations.has(windows ? key.toUpperCase() : key)) delete gitEnv[key];
+}
+
 // Match the desktop audit: optional locks do not prevent repository fsmonitor hooks.
 const git = spawnSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "--branch", "--untracked-files=no"], {
   cwd: root,
+  env: gitEnv,
   encoding: "utf8",
   timeout: 5000,
   maxBuffer: 128 * 1024,

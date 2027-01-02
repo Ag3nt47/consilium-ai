@@ -130,6 +130,45 @@ fn a_comparison_rejects_ambiguous_or_truncated_inventory_entries() {
 }
 
 #[test]
+fn compare_copies_keeps_exact_keys_or_refuses_the_folder_menu() {
+    let receive = |folders: Vec<String>| bounded(Response { folders, ..Response::default() });
+    let prefix = "a".repeat(120);
+    let names = vec![prefix.clone(), "two  spaces".into(), "列".repeat(120)];
+    assert_eq!(receive(names.clone()).into_folders().unwrap(), names);
+    for folders in [
+        vec![prefix.clone(), format!("{prefix}b")],
+        vec!["one".into(), "on\u{202e}e".into()],
+        vec!["a\nb".into()],
+        vec![" ".into()],
+        vec!["same".into(), "same".into()],
+        vec!["my folder".into(), "my  folder".into()],
+        (0..=MAX_FOLDERS).map(|n| n.to_string()).collect(),
+    ] {
+        let reply = receive(folders);
+        assert!(reply.error.is_none(), "a search can still use its own results");
+        assert_eq!(reply.into_folders().unwrap_err(), FOLDER_ERROR);
+    }
+}
+
+#[tokio::test]
+async fn a_shortened_folder_key_cannot_select_a_different_shared_folder() {
+    let bench = crate::test_support::temp_engine("");
+    let data = &bench.engine.data;
+    crate::features::set(data, SWITCH, true).unwrap();
+    let root = temp("folder-keys");
+    let short = root.0.join("my folder");
+    let other = root.0.join("my  folder");
+    std::fs::create_dir(&short).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(data.join("library.json"), serde_json::json!({ "shared": [short, other] }).to_string()).unwrap();
+    for wanted in [Wanted::Folders, Wanted::Files { folder: "my folder".into() }] {
+        let response = answer(data, Request { request_id: "q".into(), asked_at_ms: 0, wanted }).await;
+        assert_eq!(response.error.as_deref(), Some(FOLDER_ERROR));
+        assert!(response.files.is_none() && response.folders.is_empty());
+    }
+}
+
+#[test]
 fn a_missing_inventory_is_not_an_empty_folder() {
     let received = |text: &str| bounded(serde_json::from_str::<Response>(text).unwrap());
     let folders = received(r#"{"request_id":"q","folders":["notes"]}"#);

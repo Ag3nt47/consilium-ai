@@ -20,6 +20,10 @@ Both start off. Changing the worker, its permissions, the conversation or the pr
 choices and keeps the steps you wrote. If a start fails, you can retry with the same choices for
 the same worker and project.
 
+Reordering the Council keeps the same worker, including the first one shown when the panel opens.
+If that worker leaves the Council or loses permission to read the project, the draft stays in
+the panel. Choose an AI under **Done by** before starting, even if the original worker returns.
+
 ## What survives
 
 Each job is one file in `workers/`. A step is written down before it runs and after it ends.
@@ -109,6 +113,8 @@ remains partly verified. Codex reproduced both choices carrying over to a differ
 `node scripts/check-worker-start-ui.mjs` with Playwright and Chromium to repeat the check.
 The Linux Chromium trial used simulated workers. It covered switching workers and projects,
 changed permissions, a refresh, a refused start and the options sent for two successive jobs.
+The fixture now also checks reordering, removal and reselection. Those additions still need
+a Chromium run. `tests/worker-recovery.test.mjs` checks the selection rules independently.
 A temporary-profile restart/checkpoint trial is documented in
 [WORKER_RESTART_TRIAL.md](WORKER_RESTART_TRIAL.md); it covers the save boundary, exact
 unfinished step and refusal after a project or checkpoint change.

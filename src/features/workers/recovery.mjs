@@ -27,3 +27,11 @@ export function sameCheckpoint(before, after) {
   return old.text === next.text && old.tries.length === next.tries.length &&
     old.tries[last]?.at === next.tries[last]?.at && old.tries[last]?.end === next.tries[last]?.end;
 }
+
+/** null means the first roster has not loaded yet. Preserve even the initial default by ID.
+ * Once a choice is unavailable, "" keeps the draft unassigned until the person chooses. */
+export function workerSelection(workers, chosen) {
+  if (!workers) return { worker: undefined, selected: chosen };
+  const worker = workers.find((one) => one.may_read && (chosen === null || one.id === chosen));
+  return { worker, selected: worker?.id ?? "" };
+}

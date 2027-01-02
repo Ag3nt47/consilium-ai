@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.28
+
+- Keep cancelled clipboard images out of conversation storage, including delayed native writes.
+- Preserve persistent worker selections when Council members refresh, refresh whole-model host fit estimates after an Ollama rescan, and reject obsolete HUD focus and answer events when replacement cards reuse their version.
+- Keep Git audit status bound to the selected project and preserve exact keys in linked Compare copies.
+- Exercise the published 0.6.26 package’s emitted GitHub status tool and synthetic appointment provider through disposable installers across four OS/architecture combinations; record the published release receipts accurately.
+
 ## 0.6.27
 
 - Keep conversation search keyboard and pointer results scoped to the current query; verify the delayed-response regression.
