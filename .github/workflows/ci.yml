@@ -110,6 +110,14 @@ jobs:
       - name: Tests
         working-directory: src-tauri
         run: cargo test --locked
+      - name: Require real macOS sandbox enforcement
+        if: runner.os == 'macOS'
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib isolation::tests::macos_command_box_enforces_file_and_network_settings -- --exact --ignored --nocapture | tee "$RUNNER_TEMP/seatbelt.log"
+          grep -F 'Verified macOS sandbox: project write, protected files, loopback on/off/on, exit 7' "$RUNNER_TEMP/seatbelt.log"
       - name: Verify native credential storage with a disposable test item
         if: runner.os == 'macOS' || runner.os == 'Windows'
         working-directory: src-tauri
