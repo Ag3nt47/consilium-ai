@@ -2,10 +2,12 @@ name: Installed Linux linked harness
 
 on:
   pull_request:
-    branches: [main, codex/settings-linked-harness-desktops-0626, automation/d3-linked-request-denial-20270102, codex/settings-queued-harness-guard-20270102]
+    branches: [main, codex/settings-linked-harness-desktops-0626, automation/d3-linked-request-denial-20270102, codex/settings-queued-harness-guard-20270102, automation/d3-installed-filing-restart-after-998-20270102]
     paths:
       - .github/workflows/linux-linked-harness.yml
       - scripts/linux-linked-harness.py
+      - scripts/linked_poll.py
+      - tests/linked-poll.py
       - scripts/linked_recovery.py
       - scripts/peer-sync-doctor.mjs
       - tests/linked-recovery.py
@@ -26,11 +28,23 @@ jobs:
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - trial: harness
+            version: '0.6.26'
+            commit: 5e1733558a97f1fe9a0ccc84707db8e9315d4fbd
+            digest: b3b154d28e01e424e47925dd83c7e82c6b849b79b08bc5399c25f7e06e9370ff
+          - trial: poll
+            version: '0.6.28'
+            commit: 2920641fd182a90c4b2633b79651517950455353
+            digest: 8d4ad3bfacedd0848bee50ce212faeb52bcc50961bdf84a8dafe3d7ee72c8747
     env:
-      # Review the release tag, DEB and installed binary digests together before changing pins.
-      VERSION: '0.6.26'
-      COMMIT: 5e1733558a97f1fe9a0ccc84707db8e9315d4fbd
-      DIGEST: b3b154d28e01e424e47925dd83c7e82c6b849b79b08bc5399c25f7e06e9370ff
+      TRIAL: ${{ matrix.trial }}
+      VERSION: ${{ matrix.version }}
+      COMMIT: ${{ matrix.commit }}
+      DIGEST: ${{ matrix.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,6 +60,7 @@ jobs:
           /usr/bin/python3 -m py_compile scripts/linux-linked-harness.py
           PYTHONPATH=scripts /usr/bin/python3 tests/linked-request-check.py
           PYTHONPATH=scripts /usr/bin/python3 tests/linked-recovery.py
+          PYTHONPATH=scripts /usr/bin/python3 tests/linked-poll.py
       - name: Install the verified Linux release
         shell: bash
         run: |
@@ -64,10 +79,19 @@ jobs:
           [[ "$(dpkg-query -W -f='${Status} ${Version}' consilium)" == "install ok installed $VERSION" ]]
           [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
           echo "Verified Consilium $VERSION from $COMMIT. DEB SHA256 $DIGEST"
-          echo 'dce826ed94bc19cacb001b9e6ecd7595b02c8a360712e901a8ab6f086e226dfa  /usr/bin/consilium' > "$RUNNER_TEMP/linked-harness.sha256"
+          if [[ "$TRIAL" == poll ]]; then
+            # Verify the installed binary against the exact payload of the pinned DEB.
+            dpkg-deb --extract "$deb" "$RUNNER_TEMP/pinned-deb"
+            cmp "$RUNNER_TEMP/pinned-deb/usr/bin/consilium" /usr/bin/consilium
+            sha256sum /usr/bin/consilium | tee "$RUNNER_TEMP/linked-harness.sha256"
+            sudo apt-get install --no-install-recommends -y python3-venv libegl1 libgl1 libxkbcommon-x11-0 \
+              libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-randr0 libxcb-xinerama0 libxcb-xkb1 libxcb-xinput0
+          else
+            echo 'dce826ed94bc19cacb001b9e6ecd7595b02c8a360712e901a8ab6f086e226dfa  /usr/bin/consilium' > "$RUNNER_TEMP/linked-harness.sha256"
+          fi
           sha256sum --check "$RUNNER_TEMP/linked-harness.sha256"
           dpkg-query -W libwebkit2gtk-4.1-0 libgtk-3-0t64
-      - name: Run two isolated installed profiles for watchdog recovery, mirror denial and harness launches
+      - name: Run the isolated linked trial on two installed profiles
         shell: bash
         run: |
           set -euo pipefail
@@ -75,18 +99,33 @@ jobs:
           fixture="$(mktemp -d "$RUNNER_TEMP/linked-harness-XXXXXXXX")"
           trap 'rm -rf -- "$fixture"' EXIT
           mkdir "$fixture"/{home,runtime,tmp}
+          if [[ "$TRIAL" == poll ]]; then
+            repo=https://github.com/Ag3nt47/Aurelia-HUD---Augmentation-Engine
+            git fetch --depth=1 --no-tags "$repo.git" refs/tags/v0.7.4
+            [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == 54c769d4c3bfaa4b05bdf16adcbc540fe45a6fcc ]]
+            wheel=aurelia_hud-0.7.4-py3-none-any.whl
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+              "$repo/releases/download/v0.7.4/$wheel" -o "$fixture/$wheel"
+            echo "d3575ced053a6bffc04cdbfd5fd7bd9cc86abccceaf96aeaea9976d5fa0ce8d9  $fixture/$wheel" | sha256sum --check
+            /usr/bin/python3 -m venv "$fixture/venv"
+            "$fixture/venv/bin/python" -I -m pip install --disable-pip-version-check --only-binary=:all: \
+              "$fixture/$wheel" 'PySide6-Essentials==6.10.2' 'websockets==16.0' 'pydantic==2.13.4'
+            "$fixture/venv/bin/python" -I -m pip check
+          fi
           # Bring up loopback only. Drop root before any checked-out code, UI or fixture runs.
           sudo unshare --net -- /bin/sh -ec '
             /usr/sbin/ip link set lo up
             exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups /usr/bin/env -i \
               PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$3/home" XDG_RUNTIME_DIR="$3/runtime" TMPDIR="$3/tmp" \
               GITHUB_ACTIONS="$5" RUNNER_OS="$6" RUNNER_ENVIRONMENT="$7" GITHUB_REPOSITORY="$8" RUNNER_TEMP="$9" \
-              GSETTINGS_BACKEND=memory GTK_USE_PORTAL=0 /bin/bash -euo pipefail -s -- "$3" "$4"
+              GSETTINGS_BACKEND=memory GTK_USE_PORTAL=0 /bin/bash -euo pipefail -s -- "$3" "$4" "${10}"
           ' -- "$(id -u)" "$(id -g)" "$fixture" "$(command -v node)" \
-            "$GITHUB_ACTIONS" "$RUNNER_OS" "$RUNNER_ENVIRONMENT" "$GITHUB_REPOSITORY" "$RUNNER_TEMP" <<'ISOLATED'
+            "$GITHUB_ACTIONS" "$RUNNER_OS" "$RUNNER_ENVIRONMENT" "$GITHUB_REPOSITORY" "$RUNNER_TEMP" "$TRIAL" <<'ISOLATED'
           umask 077
           test "$(id -u)" != 0
-          for mode in recovery request queued-project queued-access chat project; do
+          modes=(recovery request queued-project queued-access chat project)
+          if [[ "$3" == poll ]]; then modes=(poll); else test "$3" = harness; fi
+          for mode in "${modes[@]}"; do
             xvfb-run -a -s '-screen 0 1460x1100x24 -dpi 96 -nolisten tcp' dbus-run-session -- bash -euo pipefail -s -- "$1" "$2" "$mode" <<'TRIAL'
           gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
             --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>'
