@@ -1,10 +1,11 @@
-"""Installed Windows storyline round trip. Only the chat provider is scripted."""
+"""Installed Windows storyline with a scripted control or a local model and scripted acknowledgment."""
 import copy
 import ctypes
 import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -27,24 +28,73 @@ def check(ok, message):
         raise RuntimeError(message)
 
 
-def expected(event):
-    return dict(storyline_id=STORY, window="choices", action_id="short", label="Summarize",
+def deck_text(title, question="Which note?", brief="Summarize", detail="Expand"):
+    scene = dict(type="SCENE_SPAWN", storyline_id=STORY, title=title, windows=[
+        dict(id="choices", component="action_deck", title=title, slot="bottom_strip",
+             payload=dict(prompt=question, actions=[dict(id="short", label=brief), dict(id="long", label=detail)]))])
+    return "```scene\n" + json.dumps(scene, separators=(",", ":")) + "\n```"
+
+
+def verify_model(receipt, title):
+    raw, usage = receipt["response"], receipt["usage"]
+    check(len(raw) < 2048 and hashlib.sha256(raw.encode()).hexdigest() == receipt["digest"], "Model digest mismatch")
+    check(0 < usage["prompt_tokens"] < 1664 and 0 < usage["completion_tokens"] < 384 and
+          usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"], "Invalid token counts")
+    payload = json.loads(raw.split("\n")[1])["windows"][0]["payload"]
+    question = payload["prompt"]
+    brief, detail = [action["label"] for action in payload["actions"]]
+    check(re.fullmatch(r"[A-Z][a-z]{1,8}(?: [A-Za-z][a-z]{0,8}){3,7}\?", question)
+          and re.fullmatch(r"(?:Summarize|Condense|Shorten) [A-Za-z][a-z]{0,8}", brief)
+          and re.fullmatch(r"(?:Expand|Explain|Elaborate) [A-Za-z][a-z]{0,8}", detail), "Unexpected model wording")
+    check(raw == deck_text(title, question, brief, detail), "Unexpected scene structure or identity")
+    return raw, usage, question, brief, detail
+
+
+def read_model(root, title):
+    return verify_model(json.loads((root / "model.json").read_text(encoding="utf-8")), title)
+
+
+def test_model():
+    title = "Willow 00000000"
+    words = ("How should notes change?", "Condense notes", "Explain changes")
+    raw = deck_text(title, *words)
+
+    def receipt(text):
+        return dict(response=text, digest=hashlib.sha256(text.encode()).hexdigest(),
+                    usage=dict(prompt_tokens=101, completion_tokens=105, total_tokens=206))
+
+    check(verify_model(receipt(raw), title)[2:] == words, "Model control failed")
+    bad = [receipt(deck_text(title)), receipt(raw + "\nextra"), receipt(raw.replace(title, "Willow 11111111")),
+           receipt(raw.replace('"short"', '"other"')), receipt(raw.replace(words[0], "Run a command!")),
+           receipt(raw.replace(words[2], words[1])), dict(receipt(raw), digest="0" * 64), dict(receipt(raw), usage={})]
+    for changed in bad:
+        try:
+            verify_model(changed, title)
+        except (RuntimeError, KeyError, ValueError):
+            continue
+        raise RuntimeError("Invalid model output was accepted")
+    print("Verified a model response fixture and rejected", len(bad), "invalid controls.")
+
+
+def expected(event, brief="Summarize"):
+    return dict(storyline_id=STORY, window="choices", action_id="short", label=brief,
                 recipient=dict(agent=PILOT, event=event, node="", handle="@" + PILOT))
 
 
-def verify(rows, chat, event):
+def verify(rows, chat, event, brief="Summarize"):
     check(all(r["conversation"] == chat and r["kind"] != "error" and not r.get("requests")
               for r in rows), "Unexpected chat, error or request")
     messages = [r for r in rows if r["kind"] == "message"]
     check([r["sender"] for r in messages] == ["human", PILOT, "human", PILOT], "Unexpected message sequence")
     _, source, answer, reply = messages
     check(source["id"] == event and source["seq"] < answer["seq"] < reply["seq"], "Wrong source event")
-    check(answer["text"].startswith(PREFIX) and json.loads(answer["text"][len(PREFIX):]) == expected(event),
+    check(answer["text"].startswith(PREFIX) and json.loads(answer["text"][len(PREFIX):]) == expected(event, brief),
           "Unexpected choice or recipient")
     check(answer["to"] == [PILOT] and reply["text"] == ACK, "Wrong target or acknowledgment")
 
 
 def self_test():
+    test_model()
     rows = [dict(kind="message", sender=sender, conversation="chat", seq=i, id=str(i))
             for i, sender in enumerate(["human", PILOT, "human", PILOT])]
     rows[2].update(text=PREFIX + json.dumps(expected("1")), to=[PILOT])
@@ -71,7 +121,15 @@ def self_test():
         except RuntimeError:
             continue
         raise RuntimeError("A negative control passed")
-    print("Verified one receipt and rejected", len(cases) + 2, "invalid receipts.")
+    rows[2]["text"] = PREFIX + json.dumps(expected("1", "Condense notes"))
+    verify(rows, "chat", "1", "Condense notes")
+    try:
+        verify(rows, "chat", "1")
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError("The scripted label matched the model label")
+    print("Verified both receipt formats and rejected", len(cases) + 3, "invalid receipts.")
 
 
 def hosted():
@@ -108,7 +166,7 @@ def window(pid):
     return found[0] if found else None
 
 
-def observe(root, title):
+def observe(root, title, live):
     # Start the unmodified wheel's normal storyline entry point. Observe its
     # actual native windows on the Qt thread and use a widget click, never a
     # substitute HUD socket, direct call to the bus or synthetic USER_ACTION.
@@ -122,7 +180,7 @@ def observe(root, title):
     check(Path(os.environ["AURELIA_HOME"]).resolve() == root / "hud", "Wrong HUD profile")
     check(Path(sys.modules[main.__module__].__file__).resolve().is_relative_to(Path(sys.prefix).resolve()),
           "Expected the installed entry point")
-    deadline = time.monotonic() + 125
+    deadline = time.monotonic() + (220 if live else 125)
     state = {"clicked": False, "done": False, "failed": False}
 
     def tick():
@@ -159,8 +217,11 @@ def observe(root, title):
                             and deck.populate == 1 and set(deck.regions) == {"short", "long"}):
                         check(owned(int(frame.winId()), os.getpid()) and frame.screen().geometry().contains(frame.geometry().center()),
                               "HUD was not a visible Windows window")
-                        check([(a.id, a.label) for a in deck.data.actions] == [("short", "Summarize"), ("long", "Expand")],
-                              "Unexpected rendered options")
+                        question, brief, detail = (read_model(root, title)[2:] if live else
+                                                   ("Which note?", "Summarize", "Expand"))
+                        check(deck.data.prompt == question and
+                              [(a.id, a.label) for a in deck.data.actions] == [("short", brief), ("long", detail)],
+                              "The rendered question or actions differ from the source")
                         image = deck.grab().toImage()
                         colors = {image.pixel(x, y) for x in range(0, image.width(), 3) for y in range(0, image.height(), 3)}
                         check(not image.isNull() and len(colors) > 8, "Blank rendering")
@@ -173,7 +234,7 @@ def observe(root, title):
                         QTest.mouseClick(deck, Qt.MouseButton.LeftButton, pos=deck.regions["long"].center().toPoint())
                         check(deck.chosen == "short", "Second click changed the answer")
                         state["clicked"] = True
-                        print("Selected Summarize. Second click left the original choice in place.")
+                        print("Selected the first option. Second click left the original choice in place.")
             QTimer.singleShot(150, tick)
         except BaseException as error:
             state["failed"] = True
@@ -200,7 +261,7 @@ def observe(root, title):
     check(code == 0 and state["done"] and not state["failed"], "Incomplete native HUD trial")
 
 
-def provider(marker, text, calls, errors):
+def provider(marker, supply, calls, errors):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -229,21 +290,23 @@ def provider(marker, text, calls, errors):
                 check(request["model"] == PILOT and len(calls) < 2, "Unexpected provider call")
                 prompt = request["messages"][-1]["content"]
                 if not calls:
-                    check("Show the Willow choices" in prompt, "Unexpected prompt")
-                    reply = text
+                    reply, usage, brief = supply(prompt)
+                    calls.append(brief)
                 else:
-                    check(PREFIX in prompt and "Summarize" in prompt, "Choice missing in provider prompt")
-                    reply = ACK
-                calls.append(len(calls) + 1)
-                self.send_json(dict(choices=[dict(message=dict(role="assistant", content=reply))],
-                                    usage=dict(prompt_tokens=13, completion_tokens=4, total_tokens=17)))
+                    check(PREFIX in prompt and calls[0] in prompt, "Choice missing in provider prompt")
+                    reply, usage = ACK, None
+                    calls.append(ACK)
+                response = dict(choices=[dict(message=dict(role="assistant", content=reply))])
+                if usage:
+                    response["usage"] = usage
+                self.send_json(response)
             except Exception as error:
                 errors.append(type(error).__name__)
                 self.send_error(400)
     return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 
 
-def trial(root):
+def trial(root, live):
     exe = Path(os.environ["LOCALAPPDATA"], "Consilium", "consilium.exe")
     check(hashlib.sha256(exe.read_bytes()).hexdigest() == EXE_DIGEST, "Wrong installed Consilium")
     print("Verified installed Consilium 0.6.26 executable SHA256", EXE_DIGEST)
@@ -254,20 +317,34 @@ def trial(root):
     for folder in [profile, project, data]:
         folder.mkdir()
     title = "Willow " + uuid.uuid4().hex[:8]
-    scene = dict(type="SCENE_SPAWN", storyline_id=STORY, title=title, windows=[
-        dict(id="choices", component="action_deck", title=title, slot="bottom_strip",
-             payload=dict(prompt="Which note?", actions=[dict(id="short", label="Summarize"), dict(id="long", label="Expand")]))])
-    text = "```scene\n" + json.dumps(scene, separators=(",", ":")) + "\n```"
+    question = "Show the Willow choices"
+    if live:
+        question += (" in a scene titled " + title + ". Write a short question about editing release notes. "
+                     "Name two actions in your own words, one for a summary and one for more detail.")
+
+    def supply(prompt):
+        check(question in prompt, "Unexpected prompt")
+        if not live:
+            return deck_text(title), None, "Summarize"
+        # Send the exact synthetic user request to Qwen, excluding private
+        # runtime context. Generate once, after the installed CLI requests it.
+        start = prompt.index(question)
+        driver = Path(__file__).with_name("windows-aurelia-model.mjs").resolve()
+        subprocess.run(["node", str(driver), title], input=prompt[start:start + len(question)],
+                       text=True, encoding="utf-8", cwd=root, env=env, check=True, timeout=75)
+        raw, usage, _, brief, _ = read_model(root, title)
+        return raw, usage, brief
+
     marker = uuid.uuid4().hex
     calls, errors = [], []
-    server = provider(marker, text, calls, errors)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "PATH", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
         "COMSPEC", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "RUNNER_OS", "RUNNER_TEMP", "RUNNER_ENVIRONMENT",
         "GITHUB_ACTIONS", "GITHUB_REPOSITORY", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"}}
     env.update(CONSILIUM_DATA=str(profile), CONSILIUM_SKILLS_DIR=str(profile / "skills"), AURELIA_HOME=str(data),
                WEBVIEW2_USER_DATA_FOLDER=str(root / "webview"), NO_PROXY="127.0.0.1,localhost")
+    server = provider(marker, supply, calls, errors)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
     files = {
         "custom-ais.json": [dict(id=PILOT, name="Willow Pilot", model=PILOT, local=False,
                                  base_url="http://127.0.0.1:%d/v1" % server.server_address[1])],
@@ -293,7 +370,8 @@ def trial(root):
         raise RuntimeError("Timed out waiting for " + label)
 
     try:
-        hud = subprocess.Popen([sys.executable, "-I", "-u", __file__, "--hud", title], cwd=root, env=env)
+        observer = "--hud-live" if live else "--hud"
+        hud = subprocess.Popen([sys.executable, "-I", "-u", __file__, observer, title], cwd=root, env=env)
         wait("HUD discovery", lambda: (root / "owner.json").is_file(), 35)
         pid, parent = json.loads((root / "owner.json").read_text(encoding="ascii"))
         check(hud.pid in (pid, parent), "HUD process is unrelated to the started interpreter")
@@ -302,29 +380,33 @@ def trial(root):
         check(discovery["url"] == "ws://127.0.0.1:8765" and discovery["protocol"] == "aurelia.scene/1"
               and discovery["pid"] == pid,
               "Unexpected bus endpoint")
-        subprocess.run([str(exe), "ask", "Show the Willow choices", "--new", "--folder", str(project)],
-                       cwd=root, env=env, check=True, timeout=35, stdout=subprocess.DEVNULL)
+        subprocess.run([str(exe), "ask", question, "--new", "--folder", str(project)],
+                       cwd=root, env=env, check=True, timeout=95 if live else 35, stdout=subprocess.DEVNULL)
         [journal] = (profile / "conversations").glob("*.jsonl")
 
         def rows():
             return [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines() if line.strip()]
 
         [origin] = [r for r in rows() if r["sender"] == PILOT and r["kind"] == "message"]
-        check(origin["text"] == text and calls == [1], "Scene missing in the original conversation")
-        print("Scripted local provider wrote a fresh scene through the installed CLI.")
+        if live:
+            text, _, _, brief, _ = read_model(root, title)
+        else:
+            text, brief = deck_text(title), "Summarize"
+        check(origin["text"] == text and calls == [brief], "Scene missing in the original conversation")
+        print("Verified the exact", "Qwen-generated" if live else "scripted", "scene in the installed CLI journal.")
         app = subprocess.Popen([str(exe)], cwd=root, env=env, stdout=subprocess.DEVNULL)
         hwnd = wait("visible installed Consilium window", lambda: window(app.pid), 40)
         print("Verified the Consilium window on this desktop.")
         wait("reply at the original provider", lambda: any(r.get("text") == ACK for r in rows()), 55)
         time.sleep(2)
-        verify(rows(), journal.stem, origin["id"])
-        check(calls == [1, 2] and not errors and owned(hwnd, app.pid), "Duplicate follow-up or wrong window")
+        verify(rows(), journal.stem, origin["id"], brief)
+        check(calls == [brief, ACK] and not errors and owned(hwnd, app.pid), "Duplicate follow-up or wrong window")
         check(ctypes.windll.user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, 0, 0), "Could not request close")
         check(app.wait(timeout=20) == 0, "Abnormal Consilium shutdown")
         (root / "finish").touch(exist_ok=False)
         check(hud.wait(timeout=15) == 0 and not (data / "scene-bus.json").exists(), "Abnormal HUD shutdown")
-        verify(rows(), journal.stem, origin["id"])
-        check(calls == [1, 2] and not errors and not list(project.iterdir()), "Unexpected requests or project writes")
+        verify(rows(), journal.stem, origin["id"], brief)
+        check(calls == [brief, ACK] and not errors and not list(project.iterdir()), "Unexpected requests or project writes")
         check(hashlib.sha256(exe.read_bytes()).hexdigest() == EXE_DIGEST, "Installed app changed")
         print("Verified exactly one SCENE-ACTION to the source author, event and conversation, one scripted reply,",
               "unchanged executable, empty project and normal exits.")
@@ -348,9 +430,10 @@ if __name__ == "__main__":
         self_test()
     else:
         hosted()
-        if sys.argv[1:2] == ["--hud"]:
-            observe(Path.cwd().resolve(), sys.argv[2])
+        if sys.argv[1:2] in (["--hud"], ["--hud-live"]):
+            observe(Path.cwd().resolve(), sys.argv[2], sys.argv[1] == "--hud-live")
         else:
+            check(sys.argv[1:] in ([], ["--live"]), "Unexpected trial arguments")
             with tempfile.TemporaryDirectory(prefix="willow-hud-", dir=os.environ["RUNNER_TEMP"],
                                              ignore_cleanup_errors=True) as directory:
-                trial(Path(directory).resolve())
+                trial(Path(directory).resolve(), sys.argv[1:] == ["--live"])
