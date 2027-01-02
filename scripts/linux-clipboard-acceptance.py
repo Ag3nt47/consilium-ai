@@ -101,8 +101,21 @@ def controls():
         visited += 1
         assert visited <= 2500
         try:
-            if item.get_role_name() in ("push button", "button", "toggle button", "menu item", "push button menu"):
+            # WebKit maps the HTML button with aria-haspopup=menu to a
+            # popup role. Inspect actionable controls and its exact native
+            # description as well as the rendered label.
+            role = item.get_role_name()
+            classes = ((item.get_attributes() or {}).get("class") or "").split()
+            description = item.get_description() or ""
+            if ("chat-select-btn" in classes or
+                    description in ("Chat Selection · Current: " + ORIGINAL,
+                                    "Chat Selection · Current: " + OTHER)):
+                result.append(("Chat Selection", item))
+            elif role in ("push button", "button", "toggle button", "menu item", "push button menu",
+                          "combo box", "menu", "popup menu", "menu button") or "conv" in classes:
                 name = " ".join((item.get_name() or "").split())
+                if not name and description in (ORIGINAL, OTHER):
+                    name = description
                 if name:
                     result.append((name, item))
             for i in range(item.get_child_count()):
@@ -125,7 +138,18 @@ def find(label, items):
 def click(label):
     button = until(label, lambda: find(label, controls()))
     assert button.get_state_set().contains(Atspi.StateType.ENABLED), "Disabled: " + label
-    assert Atspi.Action.do_action(button, 0), "Action failed: " + label
+    if label == "Chat Selection":
+        # A native popup's first action can be "show menu" instead of "click".
+        # Click the center of the identified control in this app's own window.
+        window = run("xdotool", "getactivewindow")
+        assert run("xdotool", "getwindowpid", window) == str(app.pid)
+        box = Atspi.Component.get_extents(button, Atspi.CoordType.SCREEN)
+        assert box.width > 0 and box.height > 0
+        x, y = box.x + box.width // 2, box.y + box.height // 2
+        assert 0 < x < 1460 and 0 < y < 1100
+        run("xdotool", "mousemove", str(x), str(y), "click", "1", "mousemove", "1", "1")
+    else:
+        assert Atspi.Action.do_action(button, 0), "Action failed: " + label
 
 
 def active(title, pending=False, attached=False):
@@ -245,6 +269,11 @@ def main():
         assert Path("/proc/%d/exe" % app.pid).resolve() == Path(BINARY).resolve()
         until("startup note", journals, 45)
         until("original conversation and clipboard control", lambda: active(ORIGINAL), 25)
+        for title in (OTHER, ORIGINAL):
+            click("Chat Selection")
+            click(title)
+            until("preflight opened " + title, lambda: active(title))
+        print("Verified both native chat selections.")
         for case in COLORS:
             trial(case)
         window = run("xdotool", "getactivewindow")

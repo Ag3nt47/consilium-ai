@@ -4,7 +4,7 @@ name: Linux delayed clipboard acceptance
 # No release, uploads or changes to the application or version.
 on:
   pull_request:
-    branches: [codex/document-2-clipboard-cancel-f079207e]
+    branches: [codex/d2-linux-installed-clipboard-after-892]
     paths:
       - .github/workflows/linux-clipboard-acceptance.yml
       - scripts/linux-clipboard-acceptance.py
@@ -18,7 +18,7 @@ jobs:
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.base.sha == 'f079207e9883a550cca5fb29bb74c3d5d2fd0a52'
+      github.event.pull_request.base.sha == '18874b0c9d22e6ee1fc864fc1c8f736dc8995d38'
     runs-on: ubuntu-22.04
     timeout-minutes: 65
     env:
