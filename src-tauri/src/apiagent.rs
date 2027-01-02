@@ -916,8 +916,7 @@ async fn ask_once(
         return Err(format!("{name}: empty reply"));
     }
     if limited && crate::local_reply::shell_of(system).is_some() {
-        let answer = crate::local_reply::answer_so_far(&reply).unwrap_or_default();
-        let recovered = crate::local_reply::cut_off_text(&answer, name, &local_stops(name));
+        let recovered = crate::local_reply::cut_off_reply(&reply, name, &local_stops(name));
         return Ok((checked_words(name, system, &recovered)?, usage));
     }
     Ok((own_words(name, system, reply)?, usage))

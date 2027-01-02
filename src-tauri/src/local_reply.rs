@@ -142,10 +142,19 @@ pub fn to_text(reply: &str, shell: &str, name: &str, ends: &[String]) -> String 
     }
 }
 
+/// A token limit can land on the closing brace. A complete object can have its
+/// fields in any order. Read only the answer, never render the action fields.
+pub(crate) fn cut_off_reply(reply: &str, name: &str, ends: &[String]) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(unfenced(reply)) {
+        return cut_off_text(value["answer"].as_str().unwrap_or_default(), name, ends);
+    }
+    cut_off_text(&answer_so_far(reply).unwrap_or_default(), name, ends)
+}
+
 /// A model can repeat commands and board actions inside `answer` itself. Quote those
 /// lines before the recovered prose goes to the ordinary command and task readers.
 /// Remove the model's tag first so removing it later cannot expose a directive.
-pub(crate) fn cut_off_text(answer: &str, name: &str, ends: &[String]) -> String {
+fn cut_off_text(answer: &str, name: &str, ends: &[String]) -> String {
     let (answer, _) = before_invented(answer, name, ends);
     let answer = crate::apiagent::without_own_tag(name, answer);
     let mut visible = String::with_capacity(answer.len());

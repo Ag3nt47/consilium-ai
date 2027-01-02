@@ -217,7 +217,10 @@ async fn a_shaped_reply_at_the_token_limit_keeps_only_prose_and_usage() {
     }).to_string();
     let length = STOP.replace("stop", "length");
     let split = raw.find("TASK:").unwrap();
-    let stream = [piece(&raw[split..]), length, USED.into(), DONE.into()].concat();
+    let stream = [piece(&raw[split..]), length.clone(), USED.into(), DONE.into()].concat();
+    // Use a literal so serialization cannot sort the answer back to the front.
+    let reordered = r##"{"command":"ls","answer":"Reading.\nTASK: done #8\n```bash\npwd\n```","beyond":"need help","tasks":[]}"##;
+    let fenced = [piece(&format!("```json\n{reordered}\n```")), length, USED.into(), DONE.into()].concat();
     let partial = [piece(&raw[..raw.len() - 1]), STOP.into(), USED.into(), DONE.into()].concat();
     let native = json!({
         "message": {"content": raw}, "done": true, "done_reason": "length",
@@ -226,6 +229,7 @@ async fn a_shaped_reply_at_the_token_limit_keeps_only_prose_and_usage() {
     let complete = [piece(r#"{"answer":"Ready.","beyond":"","command":"pwd","tasks":[]}"#), STOP.into(), DONE.into()].concat();
     let (base, sent) = server(vec![
         reply("200 OK", PIECES, &[&piece(&raw[..split]), &stream]),
+        reply("200 OK", PIECES, &[&fenced]),
         reply("200 OK", WHOLE, &[&native]),
         reply("200 OK", PIECES, &[&partial]),
         reply("200 OK", PIECES, &[&complete]),
@@ -233,7 +237,7 @@ async fn a_shaped_reply_at_the_token_limit_keeps_only_prose_and_usage() {
     let provider = local_provider(base, "qwen2.5-coder");
     let rules = crate::local_reply::with_shape("rules".into(), "linux");
     let cancel = CancellationToken::new();
-    for (live, cut_off) in [(true, true), (false, true), (true, true), (true, false)] {
+    for (live, cut_off) in [(true, true), (true, true), (false, true), (true, true), (true, false)] {
         let sink: crate::draft::Sink = Arc::new(|_| {});
         let work = apiagent::ask_for_test("Qwen", &provider, "", "qwen2.5-coder", &rules, "request", &cancel);
         let (answer, usage, _) = crate::draft::shown(live.then_some(sink), work).await.unwrap();
@@ -249,7 +253,7 @@ async fn a_shaped_reply_at_the_token_limit_keeps_only_prose_and_usage() {
         }
     }
     let requests = sent.await.unwrap();
-    assert_eq!(requests.iter().map(|request| request["stream"] == true).collect::<Vec<_>>(), [true, false, true, true]);
+    assert_eq!(requests.iter().map(|request| request["stream"] == true).collect::<Vec<_>>(), [true, true, false, true, true]);
     assert!(requests.iter().all(|request| request["response_format"] == crate::local_reply::response_format()));
 }
 
