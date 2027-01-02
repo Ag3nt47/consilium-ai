@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { verifyBenchmark, verifyCases, verifyRatings } from "../scripts/windows-phase21.mjs";
+import { verifyBenchmark, verifyCases, verifyJournal, verifyRatings } from "../scripts/windows-phase21.mjs";
 
 function pair() {
   return [101, 106].map(ts => ({
@@ -64,5 +64,25 @@ test("the sparse duplicate CSV column has numeric boundaries with the exact larg
   for (const bad of [csv.replace("25,", "96857213,"), csv.replace("flag", "flag,count"),
     csv.replace("9007199254740993", "9007199254740992"), csv.replace("117,1", "117,true")]) {
     assert.throws(() => verifyCases(json, bad, "sample-id"));
+  }
+});
+
+test("the only extra event allowed is this build's own startup report in the same chat", () => {
+  const question = { id: "question", seq: 1, conversation: "chat", text: "marker" };
+  const answer = { id: "answer", seq: 2, conversation: "chat", text: "fixture" };
+  const report = {
+    id: "report", seq: 3, ts: 105, conversation: "chat", sender: "consilium", kind: "system",
+    to: [], requests: [], add_ai: [],
+    text: "Startup check on host (Consilium 1.2.3): everything is working.\n· AIs: nobody is in the council yet.",
+  };
+  const inspect = rows => verifyJournal(rows, question, answer, "1.2.3", "marker", 100, 110);
+  inspect([question, answer]);
+  inspect([question, answer, report]);
+  assert.throws(() => inspect([question, { ...answer, text: "changed" }, report]));
+  assert.throws(() => inspect([question, answer, report, report]));
+  for (const patch of [{ kind: "message" }, { sender: "human" }, { conversation: "other" }, { to: ["member"] },
+    { seq: 4 }, { ts: 90 }, { id: "answer" }, { text: "other" }, { text: report.text.replace("1.2.3", "1.2.4") },
+    { text: report.text + "\n· marker" }, { requests: ["unexpected"] }]) {
+    assert.throws(() => inspect([question, answer, { ...report, ...patch }]));
   }
 });

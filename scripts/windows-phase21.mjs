@@ -74,6 +74,25 @@ export function verifyCases(json, csv, marker) {
   assert(rows.every(row => /^-?\d*,(?:true|false|1)?$/.test(row)));
 }
 
+// startup_check::run may finish before the window closes. It always posts
+// its own report to the newest chat, even when that chat has no AI members.
+export function verifyJournal(rows, question, answer, version, marker, start, end) {
+  assert.deepEqual(rows.slice(0, 2), [question, answer]);
+  if (rows.length === 2) return;
+  assert.equal(rows.length, 3, "Only the ordinary startup report may follow the answer");
+  const report = rows[2];
+  assert(report.id && report.id !== question.id && report.id !== answer.id);
+  assert(positive(report.ts) && start <= report.ts && report.ts <= end);
+  assert.deepEqual(report, {
+    id: report.id, seq: answer.seq + 1, ts: report.ts, conversation: question.conversation,
+    sender: "consilium", kind: "system", to: [], text: report.text, requests: [], add_ai: [],
+  });
+  const [heading, ...details] = report.text.split("\n");
+  assert(heading.startsWith("Startup check on ") && heading.includes(" (Consilium " + version + "): "));
+  assert(details.includes("· AIs: nobody is in the council yet.") && !report.text.includes(marker));
+  assert(details.every(line => /^[✓!✗·] .+/.test(line)));
+}
+
 const read = path => readFile(path, "utf8");
 const lines = async path => (await read(path)).trim().split(/\r?\n/).map(line => JSON.parse(line));
 const write = (path, data) => writeFile(path, JSON.stringify(data) + "\n", { flag: "wx" });
@@ -121,12 +140,14 @@ async function main() {
     console.log("600 messages, characters sent", long.system_chars + long.transcript_chars, "versus full", long.full_chars);
     verifyRatings(await lines(join(profile, "ratings.jsonl")), answer, start, end);
     verifyCases(await read(join(fixture, "cases.txt")), await read(join(fixture, "cases.csv")), marker);
-    assert.deepEqual(await lines(journal), [question, answer]);
+    const rows = await lines(journal);
+    verifyJournal(rows, question, answer, host.VERSION, marker, start, end);
+    console.log("Source messages unchanged. Verified startup reports:", rows.length - 2);
     const council = JSON.parse(await read(join(profile, "council.json")));
     assert.deepEqual(council.members, []);
     assert.equal(council.auto_run_commands, false);
     assert.equal(council.auto_continue, false);
-    console.log("Verified 18 JSON records, nine CSV records, two private rating decisions and an unchanged chat.");
+    console.log("Verified 18 JSON records, nine CSV records, two private rating decisions and the two original messages.");
   } finally {
     assert.equal(await realpath(fixture), fixture, "Fixture path changed");
     await rm(fixture, { recursive: true, maxRetries: 5, retryDelay: 300 });
