@@ -159,6 +159,7 @@ test("checkpoint, replies, legacy writes and settlement follow the mirror set se
   for (const [journal, count] of [[undefined, 2], [header + add + settle, 2], [header + add + settle + "\n", 0]]) {
     const report = inspectDurableState(mirrorFixture(t, base, journal));
     assert.equal(report.pendingFilingMarkers, count);
+    assert.equal(report.stateReadFailed, false);
     assert.deepEqual(report.problems, []);
     assert.doesNotMatch(JSON.stringify(report), /private-marker/);
     if (count === 0) assert.deepEqual(report.warnings, []);
@@ -170,6 +171,7 @@ test("a folded checkpoint ignores the previous journal, including its damaged li
   for (const checkpoint of [{ map: {} }, { map: {}, journal: "new" }]) {
     const report = inspectDurableState(mirrorFixture(t, checkpoint, stale));
     assert.equal(report.pendingFilingMarkers, 0);
+    assert.equal(report.stateReadFailed, false);
     assert.deepEqual(report.problems, []);
   }
 });
@@ -186,6 +188,7 @@ test("unreadable filing state is unknown and never exposes IDs or a partial coun
   ]) {
     const report = inspectDurableState(mirrorFixture(t, checkpoint, journal));
     assert.equal(report.pendingFilingMarkers, null);
+    assert.equal(report.stateReadFailed, true);
     assert.match(report.problems.join(" "), /filing state.*mirrors\.json.*mirrors\.journal\.jsonl/i);
     assert.doesNotMatch(JSON.stringify(report), /private-marker|pending-event:/);
   }
@@ -316,11 +319,34 @@ test("a silent listener times out and the native profile override takes preceden
     path.resolve("isolated"));
 });
 
-test("a closed port cannot cause an automatic launch for another profile", async () => {
+async function closedPort() {
   const server = net.createServer();
   await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
   await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+test("repair blocks app lookup when the active filing journal cannot be read", async t => {
+  const dir = mirrorFixture(t, { filed: [event], journal: "current" });
+  const link = path.join(dir, "link");
+  writeFileSync(path.join(link, "link.json"), JSON.stringify({ enabled: true, peers: [{ node_id: "pc" }] }));
+  const options = { port: await closedPort(), platform: "win32", env: {} };
+  // Simulate the default profile without any installed launch candidates.
+  const repair = report => startIfNeeded({ ...report, dataDir: defaultDataDir("win32", {}) }, options);
+  assert.match((await repair(inspectDurableState(dir))).detail, /Could not locate/);
+
+  mkdirSync(path.join(link, "mirrors.journal.jsonl"));
+  const report = inspectDurableState(dir);
+  assert.equal(report.pendingFilingMarkers, null);
+  const result = await repair(report);
+  assert.equal(result.attempted, false);
+  assert.equal(result.started, false);
+  assert.match(result.detail, /could not be read/);
+});
+
+test("a closed port cannot cause an automatic launch for another profile", async () => {
+  const port = await closedPort();
   const repair = await startIfNeeded({ enabled: true, peerCount: 1, dataDir: path.resolve("isolated-profile") },
     { port, platform: "win32", env: {} });
   assert.equal(repair.attempted, false);
@@ -337,10 +363,7 @@ test("repair stops before app lookup for an unreadable or malformed outbox", asy
     peers: [{ node_id: "pc", name: "PC", key: "fixture", addrs: [] }],
   }));
   const file = path.join(link, "outbox.json");
-  const server = net.createServer();
-  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
-  const port = server.address().port;
-  await new Promise(resolve => server.close(resolve));
+  const port = await closedPort();
 
   // Simulate the default profile. An empty Windows environment has no launch candidates.
   const options = { port, platform: "win32", env: {} };
