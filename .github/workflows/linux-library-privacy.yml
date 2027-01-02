@@ -2,7 +2,7 @@ name: Installed Linux linked search privacy
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, codex/doc6-installed-search-queue-privacy-0628]
     paths:
       - .github/workflows/linux-library-privacy.yml
       - scripts/linux-library-privacy.py

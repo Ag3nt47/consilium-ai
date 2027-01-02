@@ -15,6 +15,7 @@ QUERY = {"blue": "juniperpine", "amber": "solarpike"}
 EXCERPT = {"blue": "opalblossom", "amber": "whiteorchid"}
 PRIVATE = "secretarium"
 COMMON = "pomegranate"
+SOURCE = "Linked fixture ready"
 MARKER = "Delivered fixture message"
 BLOCKED = ("library_request_v1", "library_response_v1", PRIVATE, COMMON, "untickedvault",
            *QUERY.values(), *EXCERPT.values())
@@ -122,7 +123,7 @@ def profile(name, other):
     db.close()
     command(binary, "new", name + " project", "--folder", project, cwd=root, env=opts)
     if name == "blue":
-        command(binary, "say", "Linked fixture ready", cwd=root, env=opts)
+        command(binary, "say", SOURCE, cwd=root, env=opts)
     folder = data / "link"
     folder.mkdir(exist_ok=True)
     routes = [] if name == "blue" else ["127.0.0.1:8470"]
@@ -237,9 +238,9 @@ def focus(app, win):
     until("chat loaded", lambda: visible("Chat Selection"))
 
 
-def act(label):
+def act(label, pattern=None):
     def find():
-        matches = [p for p in controls() if norm(p.get_name()) == norm(label) and
+        matches = [p for p in controls() if re.fullmatch(pattern or re.escape(norm(label)), norm(p.get_name())) and
                    p.get_state_set().contains(Atspi.StateType.ENABLED) and
                    p.get_state_set().contains(Atspi.StateType.FOCUSABLE) and p.get_action_iface()
                    and p.get_action_iface().get_n_actions()]
@@ -250,6 +251,46 @@ def act(label):
     owned()
     require(part.get_action_iface().do_action(0), "Cannot activate " + label)
     time.sleep(0.35)
+
+
+def source_journals():
+    # A reconnect may have opened the newest synced chat on either desktop.
+    pair = []
+    for name in ("blue", "amber"):
+        events = rows(name)
+        matches = [r for r in events if r.get("text") == SOURCE]
+        require(len(matches) == 1 and matches[0]["sender"] == "human" and matches[0]["kind"] == "message",
+                "Missing or ambiguous fixture source")
+        event = matches[0]
+        chat = event["conversation"]
+        require(re.fullmatch(r"[0-9a-f-]{36}", chat), "Invalid fixture conversation")
+        meta = json.loads((profiles[name] / "conversations" / (chat + ".json")).read_text())
+        require(meta["id"] == chat, "Wrong fixture metadata")
+        if name == "blue":
+            require(not meta.get("mirrored_at") and meta["title"] == "blue project"
+                    and not event.get("via") and not event.get("source_event"), "Wrong owner conversation")
+            original = event
+        else:
+            require(meta.get("mirrored_at") and chat != original["conversation"] and event.get("via") == "blue"
+                    and event.get("source_event") == "ev:node-blue/" + original["id"], "Wrong mirror source")
+        pair.append([r for r in events if r["conversation"] == chat])
+    return pair
+
+
+def prepare_owner():
+    # Let the installed app write its startup report before freezing the journals.
+    until("owner startup report", lambda: any(r["kind"] == "system" and r["sender"] == "consilium"
+          and r["text"].startswith("Startup check on ") for r in rows("blue")), 85)
+    focus(*peers["blue"])
+    owned()
+    before = source_journals()
+    if not visible(SOURCE):
+        act("owner Chat Selection", r"chatselection.*")
+        act("original owner chat", r"blueproject(?:\.sharedchat:.*)?")
+    until("original owner chat", lambda: visible(SOURCE))
+    owned()
+    require(source_journals() == before, "Selection changed a source journal")
+    print("Verified the original owner chat and unchanged source journals before delaying delivery")
 
 
 def type_text(text, *, chat=False):
@@ -367,10 +408,9 @@ try:
     peers = {"blue": launch("blue", "amber")}
     until("isolated listener", listen)
     peers["amber"] = launch("amber", "blue")
-    until("initial link", lambda: any(r.get("text") == "Linked fixture ready" and r.get("source_event")
+    until("initial link", lambda: any(r.get("text") == SOURCE and r.get("source_event")
                                      for r in rows("amber")), 70)
-    focus(*peers["blue"])
-    until("owner chat", lambda: visible("Linked fixture ready"))
+    prepare_owner()
     type_text(MARKER, chat=True)
     receiver = peers["amber"][0]
     stop(receiver)
