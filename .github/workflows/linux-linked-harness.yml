@@ -2,10 +2,13 @@ name: Installed Linux linked harness
 
 on:
   pull_request:
-    branches: [main, codex/settings-linked-harness-desktops-0626, automation/d3-linked-request-denial-20270102]
+    branches: [main, codex/settings-linked-harness-desktops-0626, automation/d3-linked-request-denial-20270102, codex/settings-queued-harness-guard-20270102]
     paths:
       - .github/workflows/linux-linked-harness.yml
       - scripts/linux-linked-harness.py
+      - scripts/linked_recovery.py
+      - scripts/peer-sync-doctor.mjs
+      - tests/linked-recovery.py
       - scripts/linked_request_check.py
       - tests/linked-request-check.py
       - scripts/linked-harness-check.mjs
@@ -39,9 +42,10 @@ jobs:
           package-manager-cache: false
       - name: Exercise the existing journal checker and compile the trial
         run: |
-          node --test tests/linked-harness-check.test.mjs
+          node --test tests/linked-harness-check.test.mjs scripts/peer-sync-doctor.test.mjs tests/peer-sync-doctor*.test.mjs
           /usr/bin/python3 -m py_compile scripts/linux-linked-harness.py
           PYTHONPATH=scripts /usr/bin/python3 tests/linked-request-check.py
+          PYTHONPATH=scripts /usr/bin/python3 tests/linked-recovery.py
       - name: Install the verified Linux release
         shell: bash
         run: |
@@ -63,7 +67,7 @@ jobs:
           echo 'dce826ed94bc19cacb001b9e6ecd7595b02c8a360712e901a8ab6f086e226dfa  /usr/bin/consilium' > "$RUNNER_TEMP/linked-harness.sha256"
           sha256sum --check "$RUNNER_TEMP/linked-harness.sha256"
           dpkg-query -W libwebkit2gtk-4.1-0 libgtk-3-0t64
-      - name: Run two isolated installed profiles for mirror denial, queued changes and both harness destinations
+      - name: Run two isolated installed profiles for watchdog recovery, mirror denial and harness launches
         shell: bash
         run: |
           set -euo pipefail
@@ -82,7 +86,7 @@ jobs:
             "$GITHUB_ACTIONS" "$RUNNER_OS" "$RUNNER_ENVIRONMENT" "$GITHUB_REPOSITORY" "$RUNNER_TEMP" <<'ISOLATED'
           umask 077
           test "$(id -u)" != 0
-          for mode in request queued-project queued-access chat project; do
+          for mode in recovery request queued-project queued-access chat project; do
             xvfb-run -a -s '-screen 0 1460x1100x24 -dpi 96 -nolisten tcp' dbus-run-session -- bash -euo pipefail -s -- "$1" "$2" "$mode" <<'TRIAL'
           gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
             --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>'
