@@ -424,6 +424,27 @@ def wait_for_startup():
     print("Verified the idle owner startup report before selecting the mirror")
 
 
+def prepare_recovery_owner():
+    # Each installed window has its own selection. Finish switching the owner
+    # before the receiver's append lock starts the filing-stall trial.
+    require(client is host and window == other and owner_id != mirror_id, "Expected the original owner")
+    original = meta(owner, owner_id)
+    require(original["id"] == owner_id and original["title"] == "Lighthouse fixture"
+            and not original.get("mirrored_at") and owner_check() == code, "Wrong owner conversation")
+    before = check_sources()
+    x("windowactivate", "--sync", window)
+    owned()
+    until("owner Chat Selection", lambda: visible("Chat Selection"))
+    if not visible(source):
+        activate("owner Chat Selection", "chatselection.*")
+        # A shared chat's accessible name can append a period and its sync description.
+        activate("original owner chat", re.escape(norm(original["title"])) + r"(?:\..*)?")
+    until("original owner source before filing guard", lambda: visible(source))
+    owned()
+    require(check_sources() == before and owner_check() == code, "Selection changed a source journal")
+    print("Verified original owner chat and unchanged journals before the filing guard")
+
+
 def send_unaddressed(text):
     # The active client for this part is the owner. Neither profile has a pilot.
     x("windowactivate", "--sync", window)
@@ -659,6 +680,7 @@ try:
     if recovery_trial:
         receiver = client
         client, window = host, other
+        prepare_recovery_owner()
         # The guard must retire the receiver itself. Keep monitoring the owner.
         closing = [(host, other)]
         apps.remove(receiver)
