@@ -1,6 +1,56 @@
 import assert from "node:assert/strict";
+import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { verifyBenchmark, verifyCases, verifyJournal, verifyRatings } from "../scripts/windows-phase21.mjs";
+import { failureMessage, removeFixture, verifyBenchmark, verifyCases, verifyJournal, verifyRatings } from "../scripts/windows-phase21.mjs";
+
+test("a lingering file lock can clear after the old 4.5 second cleanup limit", async t => {
+  const fixture = await mkdtemp(join(await realpath(tmpdir()), "consilium-measure-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  await writeFile(join(fixture, "test.txt"), "fixture");
+  const waits = [];
+  await removeFixture(fixture, {
+    async remove(path, options) {
+      if (waits.length < 6) throw Object.assign(new Error(), { code: "EBUSY" });
+      await rm(path, options);
+    },
+    wait: ms => waits.push(ms),
+  });
+  assert.deepEqual(waits, [300, 600, 900, 1200, 1500, 1800]);
+  await assert.rejects(lstat(fixture), { code: "ENOENT" });
+});
+
+test("cleanup fails on persistent locks, unexpected errors or a changed root", async () => {
+  const fixture = "consilium-measure-123456";
+  const locked = Object.assign(new Error(), { code: "EPERM" });
+  let attempts = 0;
+  const ops = {
+    canonical: path => path,
+    remove() { attempts++; throw locked; },
+    wait() {},
+  };
+  await assert.rejects(removeFixture(fixture, ops), locked);
+  assert.equal(attempts, 11);
+  attempts = 0;
+  await assert.rejects(removeFixture(fixture, { ...ops, canonical: path => attempts ? "other" : path }), /Fixture path changed/);
+  assert.equal(attempts, 1);
+  attempts = 0;
+  await assert.rejects(removeFixture("other", ops), { code: "ERR_ASSERTION" });
+  assert.equal(attempts, 0);
+  locked.code = "EIO";
+  await assert.rejects(removeFixture(fixture, ops), locked);
+  assert.equal(attempts, 1);
+});
+
+test("trial and cleanup errors retain safe diagnostics without paths or payloads", () => {
+  const error = { code: "EBUSY", syscall: "unlink", path: "private", message: "private" };
+  assert.equal(failureMessage("fixture cleanup", error), "Phase 21 fixture cleanup failed: EBUSY unlink");
+  const stack = "private\n    at verifyJournal (file:///private/windows-phase21.mjs:80:3)";
+  assert.equal(failureMessage("trial", { code: "ERR_ASSERTION", stack }),
+    "Phase 21 trial failed: ERR_ASSERTION at windows-phase21.mjs:80:3");
+  assert.equal(failureMessage("setup", { code: "ERR private", syscall: "open private" }), "Phase 21 setup failed: Error");
+});
 
 function pair() {
   return [101, 106].map(ts => ({
