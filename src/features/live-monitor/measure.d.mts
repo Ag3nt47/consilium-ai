@@ -1,4 +1,4 @@
-import type { AgentDraft, LinkPeer, TurnState } from "../../api";
+import type { AgentDraft, ChatEvent, LinkPeer, TurnState } from "../../api";
 export interface Working { conversation: string; agent: string; began: number; first: number | null; length: number; marks: [number, number][] }
 export interface Answer { at: number; first: number | null; whole: number }
 export interface Measured { working: Record<string, Working>; answers: Record<string, Answer[]> }
@@ -8,7 +8,7 @@ export const RATE_MS: number;
 export function fresh(): Measured;
 export function hearTurn(state: Measured, turn: TurnState, now: number): Measured;
 export function hearDraft(state: Measured, draft: AgentDraft, now: number): Measured;
-export function hearAnswer(state: Measured, event: { conversation: string; sender: string; kind: string }, now: number): Measured;
+export function hearAnswer(state: Measured, event: Pick<ChatEvent, "conversation" | "sender" | "kind" | "via" | "source_event">, now: number): Measured;
 export function rate(working: Working, now: number): number | null;
 export function middle(numbers: (number | null)[]): number | null;
 export function summary(state: Measured): Line[];
