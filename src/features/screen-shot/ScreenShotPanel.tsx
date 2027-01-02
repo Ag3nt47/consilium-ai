@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
+import { useLayoutEffect, useReducer, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import { Dialog, EmptyState } from "../kit";
 import type { PanelProps } from "../registry";
 import { takePicture } from "./api";
@@ -61,7 +61,12 @@ async function finished(image: HTMLImageElement, edits: Edit[]): Promise<File> {
   return new File([blob], `screen-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.png`, { type: "image/png" });
 }
 
-export function ScreenShotPanel({ ctx, onClose }: PanelProps) {
+export function ScreenShotPanel(props: PanelProps) {
+  // A different conversation gets a new editor, even if we later return to the same chat.
+  return <CaptureSession key={props.ctx.conversation} {...props} />;
+}
+
+function CaptureSession({ ctx, onClose }: PanelProps) {
   const [{ id, screens, chosen, note }, dispatch] = useReducer(updateCapture, emptyCapture);
   const image = screens[chosen]?.image;
   const edits = screens[chosen]?.edits ?? [];
@@ -71,7 +76,7 @@ export function ScreenShotPanel({ ctx, onClose }: PanelProps) {
   const [busy, setBusy] = useState("");
   const [problem, setProblem] = useState("");
   const alive = useRef(true);
-  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  useLayoutEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   const take = async () => {
     setProblem("");
@@ -87,12 +92,22 @@ export function ScreenShotPanel({ ctx, onClose }: PanelProps) {
     setBusy("");
   };
   const attach = async () => {
-    if (!image) return;
+    if (!image || !ctx.conversation || !alive.current) return;
     setBusy("Adding it…");
-    try { await ctx.attachFiles([await finished(image, edits)]); onClose(); } catch (error) { setProblem(sentence(error)); setBusy(""); }
+    try {
+      const file = await finished(image, edits);
+      // The feature hub attaches to the current composer, which may have changed during encoding.
+      if (!alive.current) return;
+      await ctx.attachFiles([file]);
+      if (alive.current) onClose();
+    } catch (error) {
+      if (!alive.current) return;
+      setProblem(sentence(error));
+      setBusy("");
+    }
   };
   return (
-    <Dialog title="Picture of the screen" size="full" className="shot" onClose={onClose}
+    <Dialog title="Picture of the screen" size="full" className="shot" onClose={() => { alive.current = false; onClose(); }}
       note={image ? "Cut it and cover what is private. No AI has it until you send the message." : "Taken when you press the button, and kept only here until you add it to a message."}
       footer={<>
         <span className="shot-options">
