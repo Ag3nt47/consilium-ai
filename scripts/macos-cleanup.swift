@@ -34,6 +34,18 @@ struct Item {
     func named(_ label: String) -> Bool { names.contains { compact($0) == compact(label) } }
 }
 
+// RoomButton is the only dialog opener this driver uses. A WebKit control with
+// aria-haspopup can have a pop-up role. Never use that role for an approval.
+let openerRoles = ["AXButton", "AXPopUpButton", "AXMenuButton"]
+let roomHelp = "Every capability in one place: what is on, what is working and what needs you"
+func isRoomOpener(_ role: String, _ names: [String]) -> Bool {
+    guard openerRoles.contains(role) else { return false }
+    return names.contains { label in
+        compact(label) == compact(roomHelp) ||
+        compact(label).range(of: "^controlroom([0-9]+needyou)?([0-9]+working)?$", options: .regularExpression) != nil
+    }
+}
+
 // Retain the AX ancestry for the exact request and its own Approve button.
 func scan(_ root: Element) throws -> [Item] {
     var stack: [(Element, [Element])] = [(root, [])]
@@ -46,9 +58,10 @@ func scan(_ root: Element) throws -> [Item] {
         let role = text(node, "AXRole")
         let value = role == "AXStaticText" ? text(node, "AXValue") : ""
         var names = [String]()
-        if ["AXButton", "AXCheckBox", "AXGroup", "AXList", "AXListItem", "AXDialog"].contains(role) {
+        if openerRoles.contains(role) || ["AXCheckBox", "AXGroup", "AXList", "AXListItem", "AXDialog"].contains(role) {
             names = ["AXTitle", "AXDescription", "AXHelp"].map { text(node, $0) }.filter { !$0.isEmpty }
-            if role == "AXButton" || role == "AXCheckBox" {
+            if openerRoles.contains(role) || role == "AXCheckBox" {
+                if role == "AXPopUpButton" || role == "AXMenuButton" { names.append(text(node, "AXValue")) }
                 let leaf = children.filter { text($0, "AXRole") == "AXStaticText" }.map { text($0, "AXValue") }
                 if !leaf.isEmpty { names.append(leaf.joined(separator: " ")) }
             }
@@ -64,11 +77,8 @@ func unique(_ matches: [Item]) throws -> Item? {
 }
 func button(_ all: [Item], _ name: String) throws -> Item? {
     try unique(all.filter { item in
-        guard item.role == "AXButton" && item.enabled else { return false }
-        if name == "Control Room" {
-            return item.names.contains { compact($0).range(of: "^controlroom([0-9]+(needyou|working))*$", options: .regularExpression) != nil }
-        }
-        return item.named(name)
+        if name == "Control Room" { return isRoomOpener(item.role, item.names) && item.enabled }
+        return item.role == "AXButton" && item.named(name) && item.enabled
     })
 }
 func requestButton(_ all: [Item], request: String) throws -> Item? {
@@ -92,7 +102,13 @@ func run() throws {
     try require(AXIsProcessTrusted(), "Accessibility unavailable. No permissions changed.")
     let args = CommandLine.arguments
     if args.count == 2 && args[1] == "--preflight" {
-        print("Verified ordinary Accessibility permission")
+        try require(isRoomOpener("AXButton", ["Control Room 2 need you 1 working"]) &&
+            isRoomOpener("AXPopUpButton", ["Control Room"]) &&
+            isRoomOpener("AXMenuButton", [roomHelp]) &&
+            !isRoomOpener("AXGroup", ["Control Room"]) &&
+            !isRoomOpener("AXButton", ["Close the Control Room"]) &&
+            !isRoomOpener("AXPopUpButton", ["Approve"]), "Control Room selector regression")
+        print("Verified ordinary Accessibility permission and six opener controls")
         return
     }
     guard args.count == 4, let pid = Int32(args[1]), pid > 1, let temp = env["RUNNER_TEMP"] else {
@@ -134,6 +150,19 @@ func run() throws {
     }
     // Activation requests are asynchronous. AX actions stay scoped to the verified window.
     if !app.isActive { _ = app.activate(options: []) }
+    // Expose only control counts on failure. Keep all labels, request bodies
+    // and paths out of the Accessibility diagnostics.
+    var completed = false
+    defer {
+        if !completed, !app.isTerminated, let all = try? scan(main) {
+            let roles = ["AXWebArea", "AXButton", "AXPopUpButton", "AXMenuButton", "AXCheckBox", "AXStaticText"]
+            for role in roles { print(role, all.filter { $0.role == role }.count) }
+            print("Control Room openers", all.filter { isRoomOpener($0.role, $0.names) }.count)
+            print("Matching request rows", all.filter { item in
+                item.names.contains { compact($0).hasPrefix("requestfrom") && compact($0).hasSuffix("incleanuptrial") }
+            }.count)
+        }
+    }
     func press(_ item: Item) throws {
         try require(!app.isTerminated && app.executableURL?.resolvingSymlinksInPath().path == exe.path &&
                     item.enabled && AXUIElementPerformAction(item.node, kAXPressAction as CFString) == .success,
@@ -142,7 +171,7 @@ func run() throws {
     func open(_ name: String) throws {
         let found: Item = try waitFor(name) { try button(scan(main), name) }
         try press(found)
-        print("Opened " + name)
+        print("Opened " + name + " using " + found.role)
     }
     func notice(_ message: String, present: Bool = true) throws {
         let _: Bool = try waitFor("expected status in " + stage) {
@@ -205,6 +234,7 @@ func run() throws {
         try press(selected)
     default: throw TrialFailure("Unknown trial stage")
     }
+    completed = true
     print("Verified cleanup stage " + stage)
 }
 do {
