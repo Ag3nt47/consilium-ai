@@ -182,7 +182,13 @@ async fn an_approved_shed_role_completes_a_delegation_once_in_its_own_worktree()
     }"#);
     let engine = &bench.engine;
     let conv = engine.store.create("Release handoff").unwrap().id;
-    let project = crate::restore::tests::project();
+    // Keep the fixture checkout name short: Git repeats it in both the mirror and
+    // worktree administration paths. The unique outer folder still isolates each test.
+    let parent = crate::test_support::temp("shed");
+    let mut project = crate::restore::tests::project();
+    let checkout = parent.0.join("repo");
+    std::fs::rename(&project.0, &checkout).unwrap();
+    project.0 = checkout;
     let tag = format!("finch-{}", &conv[..8]);
     std::fs::write(project.0.join(crate::memory::PROJECT_NOTES), format!("Release tag: {tag}\n")).unwrap();
     let before = git(&project.0, &["status", "--porcelain=v2", "--branch"]).unwrap();
