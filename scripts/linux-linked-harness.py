@@ -388,21 +388,28 @@ def submit_queued():
     return ask
 
 
-def run_harness():
-    # The owner can append a system event roughly ten seconds after startup.
-    # Observe both idle journals before interacting. Keep every event in the
-    # baseline and reject any change once the UI trial starts.
+def wait_for_startup():
+    # startup_check::run writes its report to the newest local conversation
+    # after at least ten seconds. Wait for that exact event before selecting
+    # the mirror or taking the immutable source snapshots.
     initial = check_sources()
-    start = time.monotonic()
-    until("idle desktop startup", lambda: time.monotonic() - start >= 13)
+    def startup(row):
+        return (row["kind"] == "system" and row["sender"] == "consilium"
+                and row["text"].startswith("Startup check on ") and not row.get("requests")
+                and not row.get("to") and not row.get("harness") and code not in row["text"]
+                and draft not in row["text"])
+
+    until("owner startup check", lambda: any(startup(row) for row in check_sources()[0]), 85)
+    current = check_sources()
+    require(current[0][:len(initial[0])] == initial[0] and current[1] == initial[1]
+            and all(startup(row) for row in current[0][len(initial[0]):])
+            and sum(map(startup, current[0])) == 1 and owner_check() == code,
+            "Unexpected activity before the harness trial")
+    print("Verified the idle owner startup report before selecting the mirror")
+
+
+def run_harness():
     before = check_sources()
-    for original, current in zip(initial, before):
-        require(current[:len(original)] == original and all(
-            row["kind"] == "system" and row["sender"] == "consilium" and not row.get("requests")
-            and not row.get("harness") and code not in row["text"] and draft not in row["text"]
-            for row in current[len(original):]), "Unexpected activity before the harness trial")
-    print("Idle startup system events on owner and mirror", [len(b) - len(a) for a, b in zip(initial, before)])
-    require(owner_check() == code and visible(source), "Original chat changed before the trial")
     original_switches = switches()
     require(not any(r.get("requests") for chat in before for r in chat), "Unexpected approval in the source")
     field("unsent composer draft", "", draft)
@@ -543,6 +550,9 @@ try:
     print("Verified PeerLink delivery into a distinct mirror")
     x("windowactivate", "--sync", window)
     until("linked desktop controls", lambda: visible("Chat Selection"))
+    if not denial_trial:
+        wait_for_startup()
+        mirror = meta(linked, mirror_id)
     if not visible(source):
         activate("Chat Selection", "chatselection.*")
         activate("imported chat", re.escape(norm(mirror["title"])) + ".*")
