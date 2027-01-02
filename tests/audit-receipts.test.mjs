@@ -87,6 +87,45 @@ test("recovered local sources do not include another origin, another chat or imp
     { version: 3, matching: 1, changed: [], missing: [], proofIds: 0, proofDetails: 0, onlyThere: 0 });
 });
 
+test("legacy linked imports cannot create missing local audit messages", async () => {
+  const anchor = message(1, "Shared discussion");
+  const pending = message(2, "Approved: still waiting to sync");
+  const imports = [
+    message(3, "Denied: imported reply", { via: "Other computer" }),
+    message(4, "REQUEST: imported question", { sender: "assistant", via: "Other computer", source_event: null }),
+  ];
+  const receipt = await createAuditReceipt(there([received(anchor)]));
+  const local = here([anchor, pending, ...imports]);
+  const before = structuredClone(local);
+  assert.deepEqual(await compareAuditReceipt(local, receipt),
+    { version: 3, matching: 0, changed: [], missing: [2], proofIds: 0, proofDetails: 0, onlyThere: 0 });
+  assert.deepEqual(local, before);
+});
+
+test("a legacy import's journal ID alone cannot establish audit overlap", async () => {
+  const imported = message(4, "REQUEST: check the result", { sender: "assistant", via: "Laptop" });
+  const receipt = await createAuditReceipt(there([received(imported)]));
+  await assert.rejects(compareAuditReceipt(here([imported]), receipt), /No source IDs overlap/);
+  await assert.rejects(createAuditReceipt(here([imported])), /No records/);
+});
+
+test("native phone messages remain local while a bridge name alone cannot establish origin", async () => {
+  const phones = ["Signal", "Telegram", "Discord", "Matrix"].map((via, i) =>
+    message(i + 1, "Approved: compare copies", { via, signal_group: i ? via.toLowerCase() + ":fixture" : "fixture=" }));
+  const copies = phones.map(event => ({ ...received(event), via: event.via, signal_group: null }));
+  const receipt = await createAuditReceipt(there(copies));
+  const legacy = [
+    message(6, "Denied: peer named Signal", { via: "Signal" }),
+    message(7, "Denied: blank routing context", { via: "Matrix", signal_group: " " }),
+    message(8, "REQUEST: not a human", { sender: "assistant", via: "Signal", signal_group: "fixture=" }),
+    message(9, "Denied: unrelated transport", { via: "Laptop", signal_group: "fixture=" }),
+    message(10, "Denied: another origin", { via: "Signal", signal_group: "fixture=", source_event: "ev:tablet/other" }),
+  ];
+  assert.deepEqual(await compareAuditReceipt(here([...phones, ...legacy]), receipt),
+    { version: 3, matching: 4, changed: [], missing: [], proofIds: 0, proofDetails: 0, onlyThere: 0 });
+  assert.equal((await compareAuditReceipt(here(phones.slice(1)), receipt)).onlyThere, 1);
+});
+
 test("ordinary messages establish overlap but are never counted as audit findings", async () => {
   const anchor = message(1, "Project discussion");
   const receipt = await createAuditReceipt(there([received(anchor)]));

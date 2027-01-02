@@ -65,6 +65,15 @@ function recordType(event, received, version) {
   return null;
 }
 
+// A legacy linked import can have a computer name in via but no source_event.
+// Native phone messages also use via. The local listener records their route
+// (Engine::send_signal_message and messenger::deliver). Never hash the route.
+function localPhoneMessage(event) {
+  return event.kind === "message" && event.sender === "human"
+    && ["Signal", "Telegram", "Discord", "Matrix"].includes(event.via)
+    && typeof event.signal_group === "string" && event.signal_group.trim().length > 0;
+}
+
 function records({ events, conversation, local, peer }, received, version) {
   if (!conversation || !NODE.test(local) || !NODE.test(peer) || peer === local) throw new Error("Select a linked computer.");
   const prefix = `ev:${received ? peer : local}/`;
@@ -74,8 +83,11 @@ function records({ events, conversation, local, peer }, received, version) {
     const canonical = event.source_event?.startsWith(prefix);
     // History repair may restore our own message under a new journal ID. Compare its
     // original identity, but never treat imported proof notes as local decisions.
-    if (received ? !event.via || !canonical
-      : event.source_event != null && !(canonical && event.kind === "message")) continue;
+    if (received) {
+      if (!event.via || !canonical) continue;
+    } else if (event.source_event != null) {
+      if (!canonical || event.kind !== "message") continue;
+    } else if (event.via != null && !localPhoneMessage(event)) continue;
     const type = recordType(event, received, version);
     if (!type) continue;
     const id = canonical ? event.source_event.slice(prefix.length) : event.id;

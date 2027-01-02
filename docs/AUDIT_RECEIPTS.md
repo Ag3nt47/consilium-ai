@@ -61,6 +61,20 @@ On Linux with Node 24.24.0, 25 checks passed, zero failed or skipped. These
 are synthetic snapshots through the production comparison module, not an
 installed-app or native history-repair trial.
 
+### Older imports and phone messages
+
+Older chat histories can contain a linked message with only a computer name
+in `via`. Its journal ID belongs to the receiving copy. The comparison now
+excludes such entries from the sender’s snapshot so they cannot create
+false missing messages or establish an overlap between chats.
+
+A human message received locally through Signal, Telegram, Discord or Matrix
+still counts when the listener saved its routing context. A computer may have
+the same name as a bridge. If an older phone message has only that name and
+no routing context or original source ID, the comparison skips it. A linked
+source ID takes precedence over the bridge name. Routing details stay out of
+the receipt. Compare the original histories directly for ambiguous entries.
+
 ### Remaining installed acceptance
 
 Use two disposable profiles on two updated physical desktops, no council members,

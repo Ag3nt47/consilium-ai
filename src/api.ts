@@ -391,6 +391,8 @@ export interface ChatEvent {
   trigger?: string | null;
   /** Canonical origin identity for a message or receipt imported from a linked computer. */
   source_event?: string | null;
+  /** Private routing context recorded for a message from a phone bridge. */
+  signal_group?: string | null;
 }
 
 /** A file attached to a message; Consilium keeps its own copy in the conversation's folder. */
