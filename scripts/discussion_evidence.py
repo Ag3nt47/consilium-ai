@@ -99,15 +99,21 @@ def verify(chat, log, watched, held, calls):
     return who
 
 
-def verified_restart(chat, log, previous, watched, held, call, stop):
+def verified_restart(chat, log, previous, watched, held, calls, stop):
     require(log[:len(previous)] == previous and watched["tripped"] == stop and chat not in held,
             "Earlier stop lost, tripped again or still on hold")
     more = log[len(previous):]
     require(not any("I stopped the AIs here" in r["text"] for r in more), "Stale stop note")
-    question, answer = [r for r in more if r["kind"] == "message"]
-    who, turn, ballot, total, _ = call
-    validate_ballot(ballot)
-    require(question["sender"] == "human" and question["text"] == RESUME and question["to"] == [who]
-            and watched["since"] == question["seq"] and answer["sender"] == who
-            and answer["text"] == ballot and turn == 1 and answer["usage"]["total_tokens"] == total
-            and total > 0 and not watched["states"][-1]["past"], "New question did not reset the count")
+    question, *answers = [r for r in more if r["kind"] == "message"]
+    require(question["sender"] == "human" and question["text"] == RESUME
+            and set(question["to"]) == set(MEMBERS) and watched["since"] == question["seq"]
+            and len(calls) == len(answers) == len(MEMBERS)
+            and set(a["sender"] for a in answers) == set(MEMBERS)
+            and not watched["states"][-1]["past"]
+            and all(r["conversation"] == chat and not r.get("via") for r in more),
+            "New question did not reset the count for both participants")
+    for answer, (who, turn, ballot, total, _) in zip(answers, calls):
+        validate_ballot(ballot)
+        require(answer["sender"] == who and answer["text"] == ballot and turn == 1
+                and answer["usage"]["total_tokens"] == total and total > 0,
+                "Missing fresh model output")

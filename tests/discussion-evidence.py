@@ -55,14 +55,19 @@ for i, changed in [(1, dict(sender="wren")), (2, dict(text=ballot(5))), (3, dict
 rejects(ev.verify, chat, log, watch, held, calls[:-1] + [(*calls[-1][:-1], False)])
 rejects(ev.validate_ballot, ballot(4) + "\nother")
 previous = log.copy()
-message("human", ev.RESUME, to=["iris"])
+message("human", ev.RESUME, to=list(ev.MEMBERS))
 message("iris", ballot(6), usage=dict(total_tokens=117))
-one = ("iris", 1, ballot(6), 117, True)
+message("wren", ballot(7), usage=dict(total_tokens=118))
+fresh = [("iris", 1, ballot(6), 117, True), ("wren", 1, ballot(7), 118, True)]
 after = dict(watch, since=8, states=[{"past": False}])
-ev.verified_restart(chat, log, previous, after, {}, one, trip)
-rejects(ev.verified_restart, chat, log, previous, after, held, one, trip)
-rejects(ev.verified_restart, chat, log, previous, watch, {}, one, trip)
-rejects(ev.verified_restart, chat, log, previous, after, {}, one, dict(trip, ts=200))
+ev.verified_restart(chat, log, previous, after, {}, fresh, trip)
+rejects(ev.verified_restart, chat, log, previous, after, held, fresh, trip)
+rejects(ev.verified_restart, chat, log, previous, watch, {}, fresh, trip)
+rejects(ev.verified_restart, chat, log, previous, after, {}, fresh, dict(trip, ts=200))
+
+rejects(ev.verified_restart, chat, log, previous, after, {}, fresh[:1], trip)
+rejects(ev.verified_restart, chat, log, previous, after, {}, fresh[::-1], trip)
+rejects(ev.verified_restart, chat, log, previous, after, {}, fresh[:1] * 2, trip)
 
 with TemporaryDirectory() as tmp:
     project = Path(tmp).resolve() / "project"
