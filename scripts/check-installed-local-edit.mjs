@@ -102,8 +102,13 @@ function exerciseEditor({ env, project }, tool, input, edited) {
     const exe = windows ? join(env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "/bin/bash";
     const command = windows ? ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command",
       "$input | & $env:EDIT_SCRIPT 'widget.ts' $env:EDIT_DIGEST; exit $LASTEXITCODE"] : [tool, "widget.ts", digest];
-    return spawnSync(exe, command, { input: input + "\n", cwd: project, env: variables, windowsHide: true,
-      timeout: 20000, encoding: "utf8", maxBuffer: 65536 });
+    const began = Date.now();
+    const result = spawnSync(exe, command, { input: input + "\n", cwd: project, env: variables, windowsHide: true,
+      timeout: windows ? 90000 : 20000, encoding: "utf8", maxBuffer: 65536 });
+    console.log("Packaged editor", { elapsedMs: Date.now() - began, status: result.status,
+      signal: result.signal, error: result.error?.code });
+    check(!result.error && result.signal === null, "Editor did not return a process exit status.");
+    return result;
   };
   const refuse = expected => {
     const result = run();

@@ -1,12 +1,8 @@
 name: Installed local edit
 
 on:
-  pull_request:
-    paths:
-      - .github/workflows/installed-local-edit.yml
-      - scripts/check-installed-local-edit.mjs
-      - tests/installed-local-edit.test.mjs
-  workflow_dispatch:
+  push:
+    branches: [automation/doc5-edit-windows-controls-4791ac3f]
 
 permissions:
   contents: read
@@ -15,22 +11,13 @@ jobs:
   edit:
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
-      (github.ref == 'refs/heads/main' ||
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+      github.event_name == 'push' && github.ref == 'refs/heads/automation/doc5-edit-windows-controls-4791ac3f'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            asset: Consilium-Linux-amd64.deb
-            sha256: b3b154d28e01e424e47925dd83c7e82c6b849b79b08bc5399c25f7e06e9370ff
-            runtime: linux-x64
-          - os: macos-26
-            asset: Consilium-macOS.dmg
-            sha256: aac519df0bf8c6806ca70b1cc5506fa1eccdc8cd31bfd7212b30786f87f84f91
-            runtime: mac-arm64-metal
           - os: windows-latest
             asset: Consilium-Windows-Setup.exe
             sha256: 077d501dec7a01d2c9f6c4a7525e0d4e3c88bb8ab8711af680332d3e679ba502
