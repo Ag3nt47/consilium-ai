@@ -2,7 +2,11 @@ name: Installed macOS quick summon
 
 on:
   pull_request:
-    branches: [main, codex/d2-macos-packaged-quick-summon-0626, automation/d2-quick-prompt-retry-after-993-b428919a]
+    branches:
+      - main
+      - codex/d2-macos-packaged-quick-summon-0626
+      - automation/d2-quick-prompt-retry-after-993-b428919a
+      - automation/d2-intel-native-quick-summon-after-1001-20270102
     paths:
       - .github/workflows/macos-quick-summon.yml
       - scripts/macos-quick-summon.swift
@@ -35,7 +39,8 @@ jobs:
           - runner: macos-26-intel
             architecture: x86_64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # Cold Intel builds have taken 72 minutes. The native check still has 12 minutes.
+    timeout-minutes: ${{ matrix.architecture == 'x86_64' && !inputs.published_0626 && 100 || 60 }}
     env:
       SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       EXPECTED_ARCH: ${{ matrix.architecture }}
