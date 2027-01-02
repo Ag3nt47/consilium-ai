@@ -76,3 +76,38 @@ test("accepts a server decode sample and requires distinct expected buffer names
   assert.equal(duplicate.status, 2);
   assert.match(duplicate.stderr, /distinct, exact/);
 });
+
+test("generation must follow the last weight allocation, even within one load", (t) => {
+  const run = reader(t);
+  const partial = [start, localWeights, generated, remoteWeights];
+  const stale = run(partial.join("\n"));
+  assert.equal(stale.status, 1, stale.stderr);
+  const report = JSON.parse(stale.stdout);
+  assert.deepEqual(report.missingWeightBuffers, []);
+  assert.equal(report.generation, null);
+
+  const complete = run([...partial, generated, prompt].join("\n"));
+  assert.equal(complete.status, 0, complete.stderr);
+  assert.equal(JSON.parse(complete.stdout).generation.count, 8);
+});
+
+test("an invalid final decode cannot inherit a previous successful rate", (t) => {
+  const run = reader(t);
+  const good = [start, localWeights, remoteWeights, generated];
+  for (const last of [
+    generated.replace("8 runs", "0 runs"),
+    generated.replace("8 runs", "9007199254740992 runs"),
+    generated.replace("31.25", "31.2.5"),
+    "llama_perf_context_print: eval time",
+    "slot print_timing: id 0 | task 5 | eval time = 500.00 ms / 12",
+  ]) {
+    const result = run([...good, last].join("\n"));
+    assert.equal(result.status, 1, last);
+    assert.equal(JSON.parse(result.stdout).generation, null);
+  }
+
+  const final = "slot print_timings: id 0 | task 6 | eval time = 500.00 ms / 12 tokens (41.67 ms per token, 24.00 tokens per second)";
+  const recovered = run([...good, "llama_perf_context_print: eval time =", final].join("\r\n"));
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.deepEqual(JSON.parse(recovered.stdout).generation, { elapsedMs: 500, count: 12, tokensPerSecond: 24 });
+});
