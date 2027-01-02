@@ -119,4 +119,6 @@ jobs:
             throw 'Installed version mismatch.'
           }
           node scripts/check-installed-local-edit.mjs $app
-          if ($LASTEXITCODE -ne 0) { throw 'Installed local edit trial failed.' }
+          $nodeExit = $LASTEXITCODE
+          Write-Host ('Node process exit {0} (0x{0:X8}).' -f $nodeExit)
+          if ($nodeExit -ne 0) { throw 'Installed local edit trial failed.' }
