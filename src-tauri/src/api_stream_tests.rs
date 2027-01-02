@@ -210,6 +210,50 @@ async fn an_answer_that_stops_partway_is_never_taken_for_a_short_one() {
 }
 
 #[tokio::test]
+async fn a_shaped_reply_at_the_token_limit_keeps_only_prose_and_usage() {
+    let raw = json!({
+        "answer": "Reading.\nTASK: done #8\n```bash\npwd\n```",
+        "beyond": "need help", "command": "ls", "tasks": [{"do":"take","task":"#1","why":""}]
+    }).to_string();
+    let length = STOP.replace("stop", "length");
+    let split = raw.find("TASK:").unwrap();
+    let stream = [piece(&raw[split..]), length, USED.into(), DONE.into()].concat();
+    let partial = [piece(&raw[..raw.len() - 1]), STOP.into(), USED.into(), DONE.into()].concat();
+    let native = json!({
+        "message": {"content": raw}, "done": true, "done_reason": "length",
+        "prompt_eval_count": 5, "eval_count": 2
+    }).to_string();
+    let complete = [piece(r#"{"answer":"Ready.","beyond":"","command":"pwd","tasks":[]}"#), STOP.into(), DONE.into()].concat();
+    let (base, sent) = server(vec![
+        reply("200 OK", PIECES, &[&piece(&raw[..split]), &stream]),
+        reply("200 OK", WHOLE, &[&native]),
+        reply("200 OK", PIECES, &[&partial]),
+        reply("200 OK", PIECES, &[&complete]),
+    ]).await;
+    let provider = local_provider(base, "qwen2.5-coder");
+    let rules = crate::local_reply::with_shape("rules".into(), "linux");
+    let cancel = CancellationToken::new();
+    for (live, cut_off) in [(true, true), (false, true), (true, true), (true, false)] {
+        let sink: crate::draft::Sink = Arc::new(|_| {});
+        let work = apiagent::ask_for_test("Qwen", &provider, "", "qwen2.5-coder", &rules, "request", &cancel);
+        let (answer, usage, _) = crate::draft::shown(live.then_some(sink), work).await.unwrap();
+        if cut_off {
+            assert_eq!(usage.unwrap().total_tokens, 7);
+            assert!(answer.starts_with("Reading.") && answer.contains("This reply was cut off"), "{answer}");
+            assert!(crate::runcmd::fenced_blocks(&answer).is_empty(), "{answer}");
+            assert!(crate::tasks::task_lines(&answer).is_empty(), "{answer}");
+            assert!(!crate::local_focus::says_beyond(&answer), "{answer}");
+        } else {
+            assert_eq!(answer, "Ready.\n\n```bash\npwd\n```");
+            assert!(usage.is_none());
+        }
+    }
+    let requests = sent.await.unwrap();
+    assert_eq!(requests.iter().map(|request| request["stream"] == true).collect::<Vec<_>>(), [true, false, true, true]);
+    assert!(requests.iter().all(|request| request["response_format"] == crate::local_reply::response_format()));
+}
+
+#[tokio::test]
 async fn a_server_that_never_hangs_up_after_the_end_does_not_hold_the_turn() {
     let mut open = reply("200 OK", PIECES, &[&piece("Done."), STOP]);
     open.hold = true;

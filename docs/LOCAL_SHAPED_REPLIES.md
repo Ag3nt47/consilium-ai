@@ -28,8 +28,10 @@ nothing and approves nothing.
   shell boxes from the final reply. The local work log records the correction if enabled.
   This is a narrow English-language check. It leaves task changes and other permissions alone.
   “Show the command. Do not run it.” still allows a suggestion.
-- The reply was cut off. What the model said is shown, with a note; no command and no task change
-  is taken from it.
+- The JSON stopped partway or the server reported a token limit (`finish_reason: "length"`,
+  including Ollama’s `done_reason`). Consilium shows the recoverable opening answer with a
+  cutoff notice. It quotes command fences, task changes, handoffs and requests copied into
+  that answer. The other fields are ignored even if the last token closed the object.
 - The model began to write other people's messages. Everything from there on is dropped, and so
   are its command and task changes.
 - The command holds a line of three backticks, which would end its box early.

@@ -469,6 +469,11 @@ pub fn thinking_of(body: &str) -> Option<String> {
 
 /// Pulls the reply text and token counts out of a chat-completions response body.
 pub fn parse_reply(body: &str) -> Result<(String, Option<TokenUsage>), String> {
+    parse_completion(body).map(|(text, usage, _)| (text, usage))
+}
+
+/// Keep the server's token-limit signal even when the last token closed a JSON object.
+fn parse_completion(body: &str) -> Result<(String, Option<TokenUsage>, bool), String> {
     let v: serde_json::Value = serde_json::from_str(body).map_err(|_| "unreadable reply".to_string())?;
     let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or_default();
     // Reasoning models (DeepSeek-R1, Qwen3) put their hidden reasoning in the reply as
@@ -477,7 +482,7 @@ pub fn parse_reply(body: &str) -> Result<(String, Option<TokenUsage>), String> {
     if text.is_empty() {
         return Err("empty reply".into());
     }
-    Ok((text, usage_of(&v)))
+    Ok((text, usage_of(&v), v["choices"][0]["finish_reason"] == "length"))
 }
 
 /// One council turn.
@@ -900,15 +905,20 @@ async fn ask_once(
     if logged {
         crate::local_work_log::thought(thinking_of(&text));
     }
-    let (reply, usage) = parse_reply(&text).map_err(|e| format!("{name}: {e}"))?;
     if generation.is_none() {
-        return Ok((reply, usage));
+        return parse_reply(&text).map_err(|e| format!("{name}: {e}"));
     }
+    let (reply, usage, limited) = parse_completion(&text).map_err(|e| format!("{name}: {e}"))?;
     // Dropped whole, as if nothing had been said, so the model is asked again. Looked for before
     // the shape is read: `local_reply` checks the answer inside a shaped reply, and its own notes
     // open with a Consilium tag.
     if opens_as_someone_else(name, &reply) {
         return Err(format!("{name}: empty reply"));
+    }
+    if limited && crate::local_reply::shell_of(system).is_some() {
+        let answer = crate::local_reply::answer_so_far(&reply).unwrap_or_default();
+        let recovered = crate::local_reply::cut_off_text(&answer, name, &local_stops(name));
+        return Ok((checked_words(name, system, &recovered)?, usage));
     }
     Ok((own_words(name, system, reply)?, usage))
 }
@@ -936,13 +946,7 @@ pub(crate) fn before_other_speaker<'a>(name: &str, text: &'a str, shaped: bool) 
 
 /// A reply in words, without the model's own tag. An error when nothing is left of it.
 fn own_words(name: &str, system: &str, reply: String) -> Result<String, String> {
-    let reply = in_words(name, system, reply);
-    let own = without_own_tag(name, &reply);
-    let own = before_other_speaker(name, own, crate::local_reply::shell_of(system).is_some());
-    if own.trim().is_empty() {
-        return Err(format!("{name}: empty reply"));
-    }
-    Ok(own.to_string())
+    checked_words(name, system, &in_words(name, system, reply))
 }
 
 /// A reply that a linked computer's model wrote. That computer has made these checks and turned a
@@ -1012,6 +1016,16 @@ fn in_words(name: &str, system: &str, reply: String) -> String {
         Some(shell) => crate::local_reply::to_text(&reply, shell, name, &local_stops(name)),
         None => reply,
     }
+}
+
+/// Both complete and recovered replies pass the speaker checks after rendering.
+fn checked_words(name: &str, system: &str, reply: &str) -> Result<String, String> {
+    let own = without_own_tag(name, reply);
+    let own = before_other_speaker(name, own, crate::local_reply::shell_of(system).is_some());
+    if own.trim().is_empty() {
+        return Err(format!("{name}: empty reply"));
+    }
+    Ok(own.to_string())
 }
 
 /// A local model sometimes opens its reply with its own transcript tag (`[Phi] The log shows…`),

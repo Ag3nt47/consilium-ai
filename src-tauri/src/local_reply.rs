@@ -136,15 +136,29 @@ pub fn to_text(reply: &str, shell: &str, name: &str, ends: &[String]) -> String 
     if let Ok(value) = serde_json::from_str::<Value>(body) {
         return render(&value, shell, name, ends).unwrap_or_else(|| reply.to_string());
     }
-    match cut_off_answer(body) {
-        // The reply budget ran out. What was said is kept; a command that may be missing its end
-        // is never offered, just as a box with no closing fence never is.
-        Some(answer) => {
-            let (answer, _) = before_invented(&answer, name, ends);
-            format!("{answer}\n\n{CUT_OFF}").trim().to_string()
-        }
+    match answer_so_far(reply) {
+        Some(answer) => cut_off_text(&answer, name, ends),
         None => reply.to_string(),
     }
+}
+
+/// A model can repeat commands and board actions inside `answer` itself. Quote those
+/// lines before the recovered prose goes to the ordinary command and task readers.
+/// Remove the model's tag first so removing it later cannot expose a directive.
+pub(crate) fn cut_off_text(answer: &str, name: &str, ends: &[String]) -> String {
+    let (answer, _) = before_invented(answer, name, ends);
+    let answer = crate::apiagent::without_own_tag(name, answer);
+    let mut visible = String::with_capacity(answer.len());
+    for line in answer.split_inclusive('\n') {
+        let start = line.trim_start();
+        let directive = ["TASK:", "BEYOND:", "REQUEST:", "ADD_AI:"].iter()
+            .any(|tag| crate::store::strip_prefix_ignore_ascii_case(start, tag).is_some());
+        if directive || start.starts_with("```") {
+            visible.push_str("> ");
+        }
+        visible.push_str(line);
+    }
+    format!("{visible}\n\n{CUT_OFF}").trim().to_string()
 }
 
 /// Only a complete generated note can pass the speaker check. A rejected command in
