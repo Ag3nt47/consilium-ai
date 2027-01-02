@@ -1,11 +1,13 @@
 name: Installed Linux reassembly images
 
 on:
-  push:
-    branches: [codex/doc1-installed-deconstruct-images-0626]
+  pull_request:
+    branches: [main]
     paths:
       - .github/workflows/linux-deconstruct-images.yml
       - scripts/linux-deconstruct-images.py
+      - tests/deconstruct-map.test.mjs
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,10 +16,12 @@ jobs:
   deconstruct-images:
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
-      github.event_name == 'push' && github.ref == 'refs/heads/codex/doc1-installed-deconstruct-images-0626'
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
+      # The three release pins and installed binary SHA-256 must be reviewed together.
       VERSION: '0.6.26'
       COMMIT: 5e1733558a97f1fe9a0ccc84707db8e9315d4fbd
       DIGEST: b3b154d28e01e424e47925dd83c7e82c6b849b79b08bc5399c25f7e06e9370ff
