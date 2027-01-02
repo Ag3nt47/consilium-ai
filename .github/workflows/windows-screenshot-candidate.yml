@@ -1,0 +1,134 @@
+name: Installed Windows screenshot candidate
+
+# Exercise #972 with #956's original driver. Build and discard the package
+# on one hosted runner. This trial never fetches a published installer.
+on:
+  pull_request:
+    branches: [codex/d2-review-screenshot-after-952]
+    paths:
+      - .github/workflows/windows-screenshot-candidate.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  screenshot:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 65
+    env:
+      COMMIT: 1c5ef3f8c6ebcd9b07f3cd491954ac0cbc1793ad
+      DRIVER: 47cad14ba58ab0bf16b0d88f6ac012536a3d5619
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.DRIVER }}
+          path: trial
+          sparse-checkout: scripts/windows-screenshot-trial.ps1
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify the app and driver checkouts
+        shell: pwsh
+        run: |
+          if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted Windows required.' }
+          if ((git -C source rev-parse HEAD) -cne $env:COMMIT -or (git -C trial rev-parse HEAD) -cne $env:DRIVER) {
+            throw 'Wrong source or trial commit.'
+          }
+          Write-Output "App $env:COMMIT with trial $env:DRIVER"
+      - name: Check both Windows save paths and the crop, pixel and cleanup controls
+        shell: powershell
+        run: |
+          ./source/tests/windows-screen-shot.test.ps1
+          ./trial/scripts/windows-screenshot-trial.ps1 -TestOnly
+      - name: Require successful CI on the exact source before building the installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $runs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs?head_sha=$env:COMMIT&per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read candidate CI.' }
+          $ci = $runs.workflow_runs | Where-Object {
+            $_.head_sha -ceq $env:COMMIT -and $_.head_repository.full_name -ceq $env:GITHUB_REPOSITORY -and
+            $_.path -ceq '.github/workflows/ci.yml' -and $_.event -in @('pull_request','push','workflow_dispatch')
+          } | Sort-Object run_number -Descending | Select-Object -First 1
+          if (!$ci) { throw 'No CI for the candidate.' }
+          Write-Output "Exact source CI $($ci.html_url) $($ci.status) $($ci.conclusion)"
+          if ($ci.status -ne 'completed' -or $ci.conclusion -ne 'success') {
+            throw 'Retry this job after the exact source passes CI. No installed trial ran.'
+          }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: source/src-tauri
+          key: ${{ hashFiles('source/.cargo/config.toml') }}
+          save-if: false
+      - run: node scripts/check-secrets.mjs
+        working-directory: source
+      - run: npm ci
+        working-directory: source
+      - run: node scripts/update-match.mjs
+        working-directory: source
+      - run: npm run app:build -- --bundles nsis
+        working-directory: source
+      - run: node scripts/check-whisper-cpu.mjs release
+        working-directory: source
+      - name: Install the exact package and compare the executable to the build
+        shell: pwsh
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git diff --quiet HEAD --
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -cne $env:COMMIT) { throw 'Candidate source changed.' }
+          $exe = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          $config = Join-Path $env:APPDATA 'consilium/messaging.json'
+          if ((Test-Path -LiteralPath $config) -or (Test-Path -LiteralPath $exe)) { throw 'Existing profile or installation.' }
+          $version = (Get-Content -LiteralPath package.json -Raw | ConvertFrom-Json).version
+          if ($version -cnotmatch '^\d+\.\d+\.\d+$') { throw 'Unexpected candidate version.' }
+          $setups = @(Get-ChildItem -LiteralPath src-tauri/target/release/bundle/nsis -File -Filter '*-setup.exe')
+          if ($setups.Count -ne 1 -or $setups[0].Name -cne "Consilium_${version}_x64-setup.exe") {
+            throw 'Expected exactly one matching x64 NSIS installer.'
+          }
+          $setup = $setups[0].FullName
+          $digest = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $built = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'src-tauri/target/release/consilium.exe').Path)
+          $process = Start-Process -FilePath $setup -ArgumentList '/S','/UPDATE' -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $digest) {
+            throw 'Installation failed or the installer changed.'
+          }
+          $info = (Get-Item -LiteralPath $exe).VersionInfo
+          if ($info.ProductName -ne 'Consilium' -or $info.ProductVersion -ne $version) { throw 'Unexpected product or version.' }
+          $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($built))) {
+            # Match windows-candidate.yml. Tauri patches only the first bundle marker for NSIS.
+            $offset = [Text.Encoding]::Latin1.GetString($built).IndexOf('__TAURI_BUNDLE_TYPE_VAR_UNK', [StringComparison]::Ordinal)
+            if ($offset -lt 0) { throw 'Missing Tauri bundle marker.' }
+            $nsis = [Text.Encoding]::ASCII.GetBytes('__TAURI_BUNDLE_TYPE_VAR_NSS')
+            [Array]::Copy($nsis, 0, $built, $offset, $nsis.Length)
+            if ($actual -ne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($built))) {
+              throw 'The installed executable differs beyond the NSIS marker.'
+            }
+          }
+          Write-Output "Installed candidate $version from $env:COMMIT, installer SHA256 $digest, executable SHA256 $actual"
+          "VERSION=$version" >> $env:GITHUB_ENV
+          "EXE_SHA256=$actual" >> $env:GITHUB_ENV
+      - name: Check the real editor, unsent attachment, every PNG pixel and teardown
+        shell: powershell
+        run: |
+          git -C trial diff --quiet HEAD -- scripts/windows-screenshot-trial.ps1
+          if ($LASTEXITCODE -ne 0 -or (git -C trial rev-parse HEAD) -cne $env:DRIVER) { throw 'Trial source changed.' }
+          ./trial/scripts/windows-screenshot-trial.ps1
