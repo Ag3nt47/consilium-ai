@@ -2,7 +2,7 @@ name: Installed macOS quick summon
 
 on:
   pull_request:
-    branches: [main, codex/d2-macos-packaged-quick-summon-0626]
+    branches: [main, codex/d2-macos-packaged-quick-summon-0626, automation/d2-quick-prompt-retry-after-993-b428919a]
     paths:
       - .github/workflows/macos-quick-summon.yml
       - scripts/macos-quick-summon.swift
@@ -26,10 +26,19 @@ jobs:
       github.repository == 'Ag3nt47/consilium-ai' &&
       (github.ref == 'refs/heads/main' ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            architecture: arm64
+          - runner: macos-26-intel
+            architecture: x86_64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
       SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      EXPECTED_ARCH: ${{ matrix.architecture }}
       PUBLISHED: ${{ github.event_name == 'workflow_dispatch' && inputs.published_0626 }}
       VERSION: '0.6.26'
       COMMIT: 5e1733558a97f1fe9a0ccc84707db8e9315d4fbd
@@ -72,7 +81,8 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == macOS ]]
-          [[ "$(uname -m)" == arm64 && "$(sysctl -in sysctl.proc_translated)" != 1 ]]
+          [[ "$EXPECTED_ARCH" == arm64 || "$EXPECTED_ARCH" == x86_64 ]]
+          [[ "$(uname -m)" == "$EXPECTED_ARCH" && "$(sysctl -in sysctl.proc_translated)" != 1 ]]
           [[ ! -e "$HOME/Library/Application Support/consilium/messaging.json" &&
              ! -e "$HOME/Library/Application Support/Consilium/messaging.json" &&
              ! -e /Applications/Consilium.app ]]
@@ -114,11 +124,11 @@ jobs:
           hash="$(shasum -a 256 < "$binary")"
           if [[ "$PUBLISHED" == true ]]; then
             lipo "$binary" -verify_arch arm64 x86_64
-            echo "Verified published v$VERSION universal installer and arm64 executable."
+            echo "Verified published v$VERSION universal installer and $EXPECTED_ARCH executable."
           else
-            lipo "$binary" -verify_arch arm64
+            lipo "$binary" -verify_arch "$EXPECTED_ARCH"
             cmp "$bundle/Contents/MacOS/$exe" "$binary"
-            echo "Verified candidate $SOURCE_SHA v$VERSION arm64 bundle executable SHA256 ${hash%% *}."
+            echo "Verified candidate $SOURCE_SHA v$VERSION $EXPECTED_ARCH bundle executable SHA256 ${hash%% *}."
           fi
           export CONSILIUM_DATA="$scratch/profile"
           mkdir -p "$CONSILIUM_DATA/conversations"
