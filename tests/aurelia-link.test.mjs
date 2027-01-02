@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SCENE_BUS_URL, createSceneLink } from "../src/aurelia-link.mjs";
+import { createCardHud } from "../src/card-hud.mjs";
+import { parseWidget } from "../src/genui.mjs";
 
 /** Timers the test turns by hand, and a socket that records what it is sent. */
-function bench({ bus = { url: SCENE_BUS_URL, token: "t0ken" } } = {}) {
+function bench({ bus = { url: SCENE_BUS_URL, token: "t0ken" }, onMessage } = {}) {
   const due = [];
   const timers = {
     setTimeout: (run, ms) => { const entry = { run, ms }; due.push(entry); return entry; },
@@ -21,7 +23,7 @@ function bench({ bus = { url: SCENE_BUS_URL, token: "t0ken" } } = {}) {
       return socket;
     },
     onChange: (status) => changes.push(`${status.state}${status.hud ? "+hud" : ""}`),
-    onMessage: (frame) => frames.push(frame),
+    onMessage: (frame) => { frames.push(frame); onMessage?.(frame); },
     timers,
   });
   const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -245,4 +247,75 @@ test("a local serialization error leaves a healthy HUD connection available", as
   assert.deepEqual(live.sent.map(item => item.type), ["HELLO", "SYNC_FOCUS"]);
   assert.deepEqual(due, []);
   link.stop();
+});
+
+test("the bus can keep a poll while the HUD is away but cannot answer or point at it", async () => {
+  const { link, sockets, settle, say, due } = bench({ onMessage: (frame) => hud.receive(frame) });
+  const votes = [];
+  const hud = createCardHud({
+    send: link.send,
+    dispatch: (conversation, card, action, payload) => {
+      votes.push([conversation, card.id, action, payload]);
+      return { ok: true };
+    },
+  });
+  const { widget } = parseWidget(JSON.stringify({
+    widget_id: "visit", title: "Visit", type: "poll", lifecycle_state: "ready", version: 1, source_run_id: "trip",
+    data: { question: "When?", options: [{ id: "am", label: "Morning" }, { id: "pm", label: "Afternoon" }] },
+  }));
+  link.start();
+  await settle();
+  const bus = sockets[0];
+  bus.onopen();
+  say(bus, { type: "WELCOME", hud_online: false });
+  assert.equal(hud.show("chat", widget).ok, true);
+  const { storyline_id } = bus.sent[1];
+  const focus = { type: "SYNC_FOCUS", storyline_id, source_window: "visit", focus_key: "am", active: true };
+  const vote = { type: "USER_ACTION", storyline_id, source_window: "visit", version: 1, action_id: "vote", payload: { options: ["am"] } };
+  say(bus, vote);
+  say(bus, { type: "PRESENCE", hud_online: true });
+  say(bus, { type: "PRESENCE", hud_online: false });
+  say(bus, focus);
+  say(bus, vote);
+  await settle();
+  assert.deepEqual(votes, []);
+  assert.equal(hud.focused("chat", "visit", 1), null);
+  assert.equal(link.status().state, "ready");
+  assert.deepEqual(due, []);
+
+  say(bus, { type: "PRESENCE", hud_online: true });
+  say(bus, focus);
+  say(bus, vote);
+  await settle();
+  assert.equal(hud.focused("chat", "visit", 1), "am");
+  assert.deepEqual(votes, [["chat", "visit", "vote", { options: ["am"] }]]);
+  say(bus, { type: "PRESENCE", hud_online: false });
+  say(bus, { type: "SCENE_RESOLVE", storyline_id, resolved_by: "ttl" });
+  assert.equal(hud.status("chat", "visit").on, false, "bus cleanup still reaches the card");
+  link.stop();
+});
+
+test("a closing socket cannot finish a greeting or deliver input before its close event", async () => {
+  for (const readyState of [2, 3]) {
+    for (const greeted of [true, false]) {
+      const { link, sockets, frames, settle, say, due, fire } = bench();
+      link.start();
+      await settle();
+      const old = sockets[0];
+      old.readyState = 1;
+      old.onopen();
+      if (greeted) say(old, { type: "WELCOME", hud_online: true });
+      old.readyState = readyState;
+      old.close = () => {};
+      if (!greeted) say(old, { type: "WELCOME", hud_online: true });
+      say(old, { type: "USER_ACTION", action_id: "late" });
+      assert.deepEqual(frames, []);
+      assert.deepEqual(link.status(), { state: "absent", hud: false, reason: "" });
+      old.onclose();
+      assert.deepEqual(due.map(item => item.ms), [3000]);
+      await fire(3000);
+      assert.equal(sockets.length, 2);
+      link.stop();
+    }
+  }
 });
