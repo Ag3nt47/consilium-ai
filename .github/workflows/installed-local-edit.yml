@@ -1,0 +1,122 @@
+name: Installed local edit
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/installed-local-edit.yml
+      - scripts/check-installed-local-edit.mjs
+      - tests/installed-local-edit.test.mjs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  edit:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset: Consilium-Linux-amd64.deb
+            sha256: b3b154d28e01e424e47925dd83c7e82c6b849b79b08bc5399c25f7e06e9370ff
+            runtime: linux-x64
+          - os: macos-26
+            asset: Consilium-macOS.dmg
+            sha256: aac519df0bf8c6806ca70b1cc5506fa1eccdc8cd31bfd7212b30786f87f84f91
+            runtime: mac-arm64
+          - os: windows-latest
+            asset: Consilium-Windows-Setup.exe
+            sha256: 077d501dec7a01d2c9f6c4a7525e0d4e3c88bb8ab8711af680332d3e679ba502
+            runtime: win-x64
+    env:
+      VERSION: '0.6.26'
+      ASSET: ${{ matrix.asset }}
+      DIGEST: ${{ matrix.sha256 }}
+      BINDING: ${{ matrix.runtime }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check the evidence verifier and published installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          node --test tests/installed-local-edit.test.mjs
+          git fetch --no-tags --depth=1 https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$VERSION"
+          [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == 5e1733558a97f1fe9a0ccc84707db8e9315d4fbd ]]
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/$ASSET" -o "$ASSET"
+          node --input-type=module <<'NODE'
+          import { createHash } from "node:crypto";
+          import { readFileSync } from "node:fs";
+          import { strictEqual } from "node:assert";
+          const { ASSET, DIGEST, VERSION } = process.env;
+          strictEqual(createHash("sha256").update(readFileSync(ASSET)).digest("hex"), DIGEST);
+          console.log("Verified release", VERSION, ASSET, DIGEST);
+          NODE
+      - name: Install the pinned CPU runtime and fetch the public model from the handoff trial
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          base="$RUNNER_TEMP/edit-model"
+          if [[ "$RUNNER_OS" == Windows ]]; then base="$(cygpath -u "$base")"; fi
+          mkdir "$base"
+          npm install --prefix "$base" --no-save --ignore-scripts --omit=optional --no-audit --no-fund --package-lock=false \
+            'node-llama-cpp@3.22.5' "@node-llama-cpp/$BINDING@3.22.5"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 2 --max-time 165 \
+            --max-filesize 491400064 -o "$base/qwen.gguf" \
+            'https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf'
+      - name: Exercise the installed Linux CLI
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ ! -e /usr/bin/consilium ]]
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y "./$ASSET"
+          [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
+          node scripts/check-installed-local-edit.mjs /usr/bin/consilium
+      - name: Exercise the installed macOS CLI
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mount="$(mktemp -d)"
+          app="$HOME/Applications/Consilium.app"
+          [[ ! -e "$app" ]]
+          mkdir -p "$HOME/Applications"
+          hdiutil attach "$ASSET" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          ditto "$mount/Consilium.app" "$app"
+          name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          [[ -n "$name" && "$name" != */* ]]
+          binary="$app/Contents/MacOS/$name"
+          [[ "$("$binary" --version)" == "consilium $VERSION" ]]
+          node scripts/check-installed-local-edit.mjs "$binary"
+      - name: Exercise the installed Windows CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          if (Test-Path $app) { throw 'Unexpected existing installation.' }
+          $installer = Get-Item -LiteralPath $env:ASSET
+          $process = Start-Process -FilePath $installer.FullName -ArgumentList '/S', '/UPDATE' -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or (Get-Item $app).VersionInfo.ProductVersion -ne $env:VERSION) {
+            throw 'Installed version mismatch.'
+          }
+          node scripts/check-installed-local-edit.mjs $app
+          if ($LASTEXITCODE -ne 0) { throw 'Installed local edit trial failed.' }
