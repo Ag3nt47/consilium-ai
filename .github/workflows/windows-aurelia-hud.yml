@@ -1,0 +1,65 @@
+name: Installed Windows Aurelia storyline
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-aurelia-hud.yml
+      - scripts/windows-aurelia-hud.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scene:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Check receipt rejection and published versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted Windows required.' }
+          $base = Join-Path $env:RUNNER_TEMP 'hud-proof'
+          New-Item -ItemType Directory -Path $base | Out-Null
+          $config = Join-Path $env:APPDATA 'consilium/messaging.json'
+          $exe = Join-Path $env:LOCALAPPDATA 'Consilium/consilium.exe'
+          if ((Test-Path $config) -or (Test-Path $exe) -or (Test-Path "$env:LOCALAPPDATA/Aurelia")) {
+            throw 'Unexpected existing profile or installation.'
+          }
+          python -I scripts/windows-aurelia-hud.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Receipt checks failed.' }
+          function Get-PinnedRelease($Repo, $Tag, $Revision, $Name, $Digest) {
+            git fetch --no-tags --depth=1 "https://github.com/Ag3nt47/$Repo.git" "refs/tags/$Tag"
+            if ($LASTEXITCODE -ne 0 -or (git rev-parse 'FETCH_HEAD^{commit}') -ne $Revision) { throw 'Tag mismatch.' }
+            $file = Join-Path $base $Name
+            curl.exe --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 "https://github.com/Ag3nt47/$Repo/releases/download/$Tag/$Name" -o $file
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $Digest) {
+              throw 'Release digest mismatch.'
+            }
+            Write-Output "Verified $Repo $Tag $Revision $Name SHA256 $Digest"
+          }
+          Get-PinnedRelease 'consilium-ai' 'v0.6.26' '5e1733558a97f1fe9a0ccc84707db8e9315d4fbd' 'Consilium-Windows-Setup.exe' '077d501dec7a01d2c9f6c4a7525e0d4e3c88bb8ab8711af680332d3e679ba502'
+          Get-PinnedRelease 'Aurelia-HUD---Augmentation-Engine' 'v0.7.4' '54c769d4c3bfaa4b05bdf16adcbc540fe45a6fcc' 'aurelia_hud-0.7.4-py3-none-any.whl' 'd3575ced053a6bffc04cdbfd5fd7bd9cc86abccceaf96aeaea9976d5fa0ce8d9'
+          $install = Start-Process -FilePath "$base/Consilium-Windows-Setup.exe" -ArgumentList '/S','/UPDATE' -Wait -PassThru
+          if ($install.ExitCode -ne 0 -or (Get-Item $exe).VersionInfo.ProductVersion -ne '0.6.26') { throw 'Installation failed.' }
+          python -m venv "$base/venv"
+          if ($LASTEXITCODE -ne 0) { throw 'Virtual environment unavailable.' }
+          & "$base/venv/Scripts/python.exe" -I -m pip install --disable-pip-version-check --only-binary=:all: "$base/aurelia_hud-0.7.4-py3-none-any.whl" 'PySide6-Essentials==6.10.2' 'websockets==16.0' 'pydantic==2.13.4'
+          if ($LASTEXITCODE -ne 0) { throw 'HUD dependencies unavailable.' }
+          & "$base/venv/Scripts/python.exe" -I -m pip check
+      - name: Open the installed Windows HUD and choose a scene action in the installed desktop
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP/hud-proof/venv/Scripts/python.exe" -I -u scripts/windows-aurelia-hud.py
