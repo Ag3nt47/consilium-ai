@@ -1,4 +1,5 @@
 """Installed Windows storyline with a scripted control or a local model and scripted acknowledgment."""
+import asyncio
 import copy
 import ctypes
 import hashlib
@@ -21,6 +22,7 @@ STORY = "willow-7"
 ACK = "Selected the short summary."
 PREFIX = "SCENE-ACTION: "
 EXE_DIGEST = "2093d007b9c5b655149e1dfcb4e4c8884e55462ebb06dc68b2b5d25b69dade35"
+RECONNECT_DIGEST = "e33ef1542890b6619fce16240d62d4e748f9e1a083c41dee5d2fbeb40a7931b5"
 
 
 def check(ok, message):
@@ -93,6 +95,15 @@ def verify(rows, chat, event, brief="Summarize"):
     check(answer["to"] == [PILOT] and reply["text"] == ACK, "Wrong target or acknowledgment")
 
 
+def unanswered(rows, chat, original, calls, errors):
+    check(calls == ["Summarize"] and not errors, "Unexpected provider request before re-presentation")
+    check(all(r["conversation"] == chat and r["kind"] != "error" and not r.get("requests")
+              for r in rows), "Unexpected chat, error or request while disconnected")
+    messages = [r for r in rows if r["kind"] == "message"]
+    check(messages == original and [r["sender"] for r in messages] == ["human", PILOT],
+          "Changed source or premature scene reply")
+
+
 def self_test():
     test_model()
     rows = [dict(kind="message", sender=sender, conversation="chat", seq=i, id=str(i))
@@ -130,6 +141,19 @@ def self_test():
     else:
         raise RuntimeError("The scripted label matched the model label")
     print("Verified both receipt formats and rejected", len(cases) + 3, "invalid receipts.")
+    first = rows[:2]
+    unanswered(first, "chat", first, ["Summarize"], [])
+    rejected = [(rows[:3], ["Summarize"], []), (rows, ["Summarize", ACK], []),
+                (first, ["Summarize", ACK], []), (first, ["Summarize"], ["rejected"]),
+                ([first[0], dict(first[1], id="other")], ["Summarize"], []),
+                (first + [dict(kind="error", conversation="chat")], ["Summarize"], [])]
+    for data, calls, errors in rejected:
+        try:
+            unanswered(data, "chat", first, calls, errors)
+        except RuntimeError:
+            continue
+        raise RuntimeError("Premature receipt accepted")
+    print("Rejected", len(rejected), "changed sources or premature receipts.")
 
 
 def hosted():
@@ -166,7 +190,25 @@ def window(pid):
     return found[0] if found else None
 
 
-def observe(root, title, live):
+async def first_bus(root, deadline):
+    # Use the wheel's ordinary SceneBus and --join so a visible deck can
+    # outlive a normal bus shutdown. No synthetic socket or injected message.
+    from aurelia.spatial.wire_bus import SceneBus
+    bus = await SceneBus().start()
+    try:
+        (root / "listening").touch(exist_ok=False)
+        while not (root / "disconnect").exists():
+            if (root / "abort").exists() or time.monotonic() >= deadline:
+                return
+            await asyncio.sleep(.1)
+        check(bus.hud_online, "HUD already disconnected")
+    finally:
+        await bus.stop()
+    check(not (root / "hud" / "scene-bus.json").exists(), "Old discovery file remained")
+    (root / "offline").touch(exist_ok=False)
+
+
+def observe(root, title, live, retiring=False, replacement=False):
     # Start the unmodified wheel's normal storyline entry point. Observe its
     # actual native windows on the Qt thread and use a widget click, never a
     # substitute HUD socket, direct call to the bus or synthetic USER_ACTION.
@@ -182,6 +224,12 @@ def observe(root, title, live):
           "Expected the installed entry point")
     deadline = time.monotonic() + (220 if live else 125)
     state = {"clicked": False, "done": False, "failed": False}
+    if retiring:
+        bus = threading.Thread(target=lambda: asyncio.run(first_bus(root, deadline)), daemon=True)
+        bus.start()
+        while not (root / "listening").exists():
+            check(bus.is_alive() and time.monotonic() < deadline, "Installed SceneBus failed to start")
+            time.sleep(.05)
 
     def tick():
         app = QApplication.instance()
@@ -201,7 +249,7 @@ def observe(root, title, live):
                 staged.rename(root / "owner.json")
                 print("Verified discovery PID inside the native Qt process.")
             if state["clicked"]:
-                if (root / "finish").exists():
+                if (root / ("retire" if retiring else "finish")).exists():
                     state["done"] = True
                     app.quit()
                     return
@@ -222,13 +270,29 @@ def observe(root, title, live):
                         check(deck.data.prompt == question and
                               [(a.id, a.label) for a in deck.data.actions] == [("short", brief), ("long", detail)],
                               "The rendered question or actions differ from the source")
+                        if retiring and not (root / "try-old").is_file():
+                            (root / "old-deck").touch()
+                            QTimer.singleShot(150, tick)
+                            return
+                        if replacement:
+                            check((root / "present").is_file(), "Old scene replayed before Show in Aurelia")
                         image = deck.grab().toImage()
                         colors = {image.pixel(x, y) for x in range(0, image.width(), 3) for y in range(0, image.height(), 3)}
                         check(not image.isNull() and len(colors) > 8, "Blank rendering")
-                        spot = deck.regions["short"].center().toPoint()
+                        spot = deck.regions["long" if retiring else "short"].center().toPoint()
                         check(deck.rect().contains(spot), "Choice outside the rendered deck")
                         print("Visible native Windows Aurelia 0.7.4 action deck from Consilium,",
                               image.width(), "x", image.height(), "sampled colors", len(colors))
+                        if retiring:
+                            check((root / "offline").is_file() and not (root / "hud" / "scene-bus.json").exists(),
+                                  "Old scene still has a bus")
+                            QTest.mouseClick(deck, Qt.MouseButton.LeftButton, pos=spot)
+                            check(deck.chosen == "long", "Offline click did not reach the old deck")
+                            state["clicked"] = True
+                            (root / "tried-old").touch(exist_ok=False)
+                            print("Selected Expand on the disconnected native deck.")
+                            QTimer.singleShot(150, tick)
+                            return
                         QTest.mouseClick(deck, Qt.MouseButton.LeftButton, pos=spot)
                         check(deck.chosen == "short", "Click not received")
                         QTest.mouseClick(deck, Qt.MouseButton.LeftButton, pos=deck.regions["long"].center().toPoint())
@@ -247,7 +311,7 @@ def observe(root, title, live):
             if app and (root / "hud" / "scene-bus.json").exists():
                 try:
                     QTimer.singleShot(0, app, tick)
-                    print("Installed HUD started its own scene bus.")
+                    print("Installed scene bus and Qt application started.")
                     return
                 except Exception as error:
                     print("Cannot schedule native observation:", type(error).__name__)
@@ -257,7 +321,11 @@ def observe(root, title, live):
             QMetaObject.invokeMethod(QApplication.instance(), "quit", Qt.ConnectionType.QueuedConnection)
 
     threading.Thread(target=start, daemon=True).start()
-    code = main(["--mute", "--no-journal", "--no-motion", "--no-updates", "--brain", "none", "--listen", "off"])
+    options = ["--mute", "--no-journal", "--no-motion", "--no-updates", "--brain", "none", "--listen", "off"]
+    code = main(options + (["--join"] if retiring else []))
+    if retiring:
+        bus.join(timeout=3)
+        check(not bus.is_alive() and (root / "offline").exists(), "Incomplete bus shutdown")
     check(code == 0 and state["done"] and not state["failed"], "Incomplete native HUD trial")
 
 
@@ -306,10 +374,19 @@ def provider(marker, supply, calls, errors):
     return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 
 
-def trial(root, live):
+def scene_button(root, env, pid, hwnd, phase):
+    powershell = Path(env["SYSTEMROOT"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    driver = Path(__file__).with_name("windows-aurelia-reconnect.ps1").resolve()
+    subprocess.run([str(powershell), "-STA", "-NoProfile", "-NonInteractive", "-File", str(driver),
+                    "-AppId", str(pid), "-Window", str(hwnd), "-Phase", phase],
+                   cwd=root, env=env, check=True, timeout=40)
+
+
+def trial(root, live, reconnect=False):
     exe = Path(os.environ["LOCALAPPDATA"], "Consilium", "consilium.exe")
-    check(hashlib.sha256(exe.read_bytes()).hexdigest() == EXE_DIGEST, "Wrong installed Consilium")
-    print("Verified installed Consilium 0.6.26 executable SHA256", EXE_DIGEST)
+    version, digest = ("0.6.27", RECONNECT_DIGEST) if reconnect else ("0.6.26", EXE_DIGEST)
+    check(hashlib.sha256(exe.read_bytes()).hexdigest() == digest, "Wrong installed Consilium")
+    print("Verified installed Consilium", version, "executable SHA256", digest)
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         sock.bind(("127.0.0.1", 8765))
@@ -343,6 +420,8 @@ def trial(root, live):
         "GITHUB_ACTIONS", "GITHUB_REPOSITORY", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"}}
     env.update(CONSILIUM_DATA=str(profile), CONSILIUM_SKILLS_DIR=str(profile / "skills"), AURELIA_HOME=str(data),
                WEBVIEW2_USER_DATA_FOLDER=str(root / "webview"), NO_PROXY="127.0.0.1,localhost")
+    if reconnect:
+        env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--force-renderer-accessibility"
     server = provider(marker, supply, calls, errors)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     files = {
@@ -355,7 +434,7 @@ def trial(root, live):
     }
     for name, value in files.items():
         (profile / name).write_text(json.dumps(value), encoding="utf-8")
-    (profile / "last-version.txt").write_text("0.6.26", encoding="utf-8")
+    (profile / "last-version.txt").write_text(version, encoding="utf-8")
     app = hud = None
 
     def wait(label, get, seconds):
@@ -369,8 +448,8 @@ def trial(root, live):
             time.sleep(.25)
         raise RuntimeError("Timed out waiting for " + label)
 
-    try:
-        observer = "--hud-live" if live else "--hud"
+    def start_hud(observer):
+        nonlocal hud
         hud = subprocess.Popen([sys.executable, "-I", "-u", __file__, observer, title], cwd=root, env=env)
         wait("HUD discovery", lambda: (root / "owner.json").is_file(), 35)
         pid, parent = json.loads((root / "owner.json").read_text(encoding="ascii"))
@@ -378,8 +457,13 @@ def trial(root, live):
         print("Interpreter via venv launcher:", hud.pid != pid)
         discovery = json.loads((data / "scene-bus.json").read_text(encoding="utf-8"))
         check(discovery["url"] == "ws://127.0.0.1:8765" and discovery["protocol"] == "aurelia.scene/1"
-              and discovery["pid"] == pid,
+              and discovery["pid"] == pid
+              and isinstance(discovery.get("token"), str) and discovery["token"],
               "Unexpected bus endpoint")
+        return discovery["token"]
+
+    try:
+        original_bus = start_hud("--hud-retire" if reconnect else "--hud-live" if live else "--hud")
         subprocess.run([str(exe), "ask", question, "--new", "--folder", str(project)],
                        cwd=root, env=env, check=True, timeout=95 if live else 35, stdout=subprocess.DEVNULL)
         [journal] = (profile / "conversations").glob("*.jsonl")
@@ -397,6 +481,36 @@ def trial(root, live):
         app = subprocess.Popen([str(exe)], cwd=root, env=env, stdout=subprocess.DEVNULL)
         hwnd = wait("visible installed Consilium window", lambda: window(app.pid), 40)
         print("Verified the Consilium window on this desktop.")
+        if reconnect:
+            original = [r for r in rows() if r["kind"] == "message"]
+
+            def check_quiet():
+                check(owned(hwnd, app.pid) and app.poll() is None, "Original window was lost")
+                unanswered(rows(), journal.stem, original, calls, errors)
+
+            wait("first rendered action deck", lambda: (root / "old-deck").is_file(), 55)
+            check_quiet()
+            (root / "disconnect").touch(exist_ok=False)
+            wait("first bus shutdown", lambda: (root / "offline").is_file(), 20)
+            check(not (data / "scene-bus.json").exists(), "Old bus discovery remained")
+            scene_button(root, env, app.pid, hwnd, "Offline")
+            (root / "try-old").touch(exist_ok=False)
+            wait("offline Expand click", lambda: (root / "tried-old").is_file(), 10)
+            time.sleep(2)
+            check_quiet()
+            (root / "retire").touch(exist_ok=False)
+            check(hud.wait(timeout=15) == 0, "Abnormal first HUD shutdown")
+            (root / "owner.json").unlink()
+            check_quiet()
+            print("Disconnected Expand produced zero actions, replies or follow-up requests.")
+            started = time.monotonic()
+            check(start_hud("--hud-replace") != original_bus, "Bus token was reused")
+            scene_button(root, env, app.pid, hwnd, "Ready")
+            check_quiet()
+            print("Verified fresh bus token and automatic rediscovery within",
+                  round(time.monotonic() - started, 2), "seconds of restarting the HUD.")
+            (root / "present").touch(exist_ok=False)
+            scene_button(root, env, app.pid, hwnd, "Show")
         wait("reply at the original provider", lambda: any(r.get("text") == ACK for r in rows()), 55)
         time.sleep(2)
         verify(rows(), journal.stem, origin["id"], brief)
@@ -407,7 +521,9 @@ def trial(root, live):
         check(hud.wait(timeout=15) == 0 and not (data / "scene-bus.json").exists(), "Abnormal HUD shutdown")
         verify(rows(), journal.stem, origin["id"], brief)
         check(calls == [brief, ACK] and not errors and not list(project.iterdir()), "Unexpected requests or project writes")
-        check(hashlib.sha256(exe.read_bytes()).hexdigest() == EXE_DIGEST, "Installed app changed")
+        if reconnect:
+            check([r for r in rows() if r["kind"] == "message"][:2] == original, "Original messages changed")
+        check(hashlib.sha256(exe.read_bytes()).hexdigest() == digest, "Installed app changed")
         print("Verified exactly one SCENE-ACTION to the source author, event and conversation, one scripted reply,",
               "unchanged executable, empty project and normal exits.")
     finally:
@@ -430,10 +546,11 @@ if __name__ == "__main__":
         self_test()
     else:
         hosted()
-        if sys.argv[1:2] in (["--hud"], ["--hud-live"]):
-            observe(Path.cwd().resolve(), sys.argv[2], sys.argv[1] == "--hud-live")
+        if len(sys.argv) == 3 and sys.argv[1] in ("--hud", "--hud-live", "--hud-retire", "--hud-replace"):
+            observe(Path.cwd().resolve(), sys.argv[2], sys.argv[1] == "--hud-live",
+                    retiring=sys.argv[1] == "--hud-retire", replacement=sys.argv[1] == "--hud-replace")
         else:
-            check(sys.argv[1:] in ([], ["--live"]), "Unexpected trial arguments")
+            check(sys.argv[1:] in ([], ["--live"], ["--reconnect"]), "Unexpected trial arguments")
             with tempfile.TemporaryDirectory(prefix="willow-hud-", dir=os.environ["RUNNER_TEMP"],
                                              ignore_cleanup_errors=True) as directory:
-                trial(Path(directory).resolve(), sys.argv[1:] == ["--live"])
+                trial(Path(directory).resolve(), sys.argv[1:] == ["--live"], sys.argv[1:] == ["--reconnect"])
