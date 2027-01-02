@@ -234,6 +234,17 @@ def copy(label, expected):
     print(label, len(expected), "UTF-8 bytes, SHA256", sha(expected))
 
 
+def refusal_shown():
+    # An ARIA alert can expose its contents through the text interface of a
+    # descendant instead of the alert's accessible name. Keep the entire message.
+    for node in nodes():
+        for text in (node.get_name(), value(node)):
+            if text and " ".join(text.split()) == refusal:
+                print("Verified stale warning in", node.get_role_name())
+                return True
+    return False
+
+
 def exact_download():
     return list(downloads.iterdir()) == [download] and not download.is_symlink() and download.read_bytes() == edited
 
@@ -278,7 +289,7 @@ def trial():
     source.write_bytes(changed)
     before = marker()
     activate("Copy edited file")
-    wait("stale file refusal", lambda: any(matching(refusal, n) for n in nodes()))
+    wait("stale file refusal", refusal_shown)
     require(not control("Copy edited file") and not control("Download edited copy"), "Stale exports remained")
     require(clipboard() == before and exact_download(), "Stale export changed clipboard or download")
     owned(main)
@@ -304,6 +315,8 @@ except Exception:
         print("Accessible nodes", len(snapshot), "downloads", len(list(downloads.iterdir())))
         for node in snapshot:
             name = node.get_name() or ""
+            if "selected file" in (name + " " + (value(node) or "")).casefold() or node.get_role_name() == "alert":
+                print("Warning candidate", node.get_role_name(), "name bytes", len(name), "text bytes", len(value(node) or ""))
             if re.search("settings|tools and terminal|offline skills|source (file|outline)|declaration|"
                          "replacement|symbol filter|edited (copy|file)|choose file|build outline|copy outline", name, re.I):
                 print(node.get_role_name(), name[:60], "focusable", node.get_state_set().contains(Atspi.StateType.FOCUSABLE))
