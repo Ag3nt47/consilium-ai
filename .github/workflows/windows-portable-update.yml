@@ -1,0 +1,28 @@
+name: Windows portable update timing
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-portable-update.yml
+      - scripts/windows-portable-update.ps1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure a native portable update between published Windows builds
+        shell: powershell
+        run: ./scripts/windows-portable-update.ps1
