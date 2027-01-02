@@ -16,6 +16,7 @@ import sys
 from threading import Thread
 import time
 
+import linked_cards as cards
 import linked_poll as poll
 import linked_recovery as recovery
 import linked_request_check as request
@@ -38,13 +39,15 @@ def x(*args):
 
 
 base, node, mode = sys.argv[1:]
+case = cards.Case(mode) if mode in cards.MODES else None
 base = Path(base).resolve()
 env = os.environ
 require(env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_ENVIRONMENT") == "github-hosted"
         and env.get("RUNNER_OS") == "Linux" and env.get("GITHUB_REPOSITORY") == "Ag3nt47/consilium-ai"
         and os.geteuid() != 0 and [name for _, name in socket.if_nameindex()] == ["lo"]
         and base.parent == Path(env["RUNNER_TEMP"]).resolve() and base.name.startswith("linked-harness-")
-        and Path.home() == base / "home" and mode in ("chat", "project", "request", "queued-project", "queued-access", "recovery", "poll")
+        and Path.home() == base / "home"
+        and (case or mode in ("chat", "project", "request", "queued-project", "queued-access", "recovery", "poll"))
         and env.get("DISPLAY") and env.get("XAUTHORITY") and env.get("DBUS_SESSION_BUS_ADDRESS"),
         "Disposable loopback-only hosted runner required")
 require(re.search(r"window id # 0x[1-9a-f]", command("xprop", "-root", "_NET_SUPPORTING_WM_CHECK"))
@@ -58,15 +61,17 @@ workspace = str(project) if mode == "project" else None
 binary = "/usr/bin/consilium"
 checker = str(Path(__file__).with_name("linked-harness-check.mjs").resolve())
 denial_trial = mode == "request"
-poll_trial = mode == "poll"
-owner_pilot = denial_trial or poll_trial
+hud_trial = mode == "poll" or case is not None
+owner_pilot = denial_trial or hud_trial
 recovery_trial = mode == "recovery"
 queued_change = mode in ("queued-project", "queued-access")
 # Only the synthetic access-change case starts with Read on empty Chat files.
 # Restrict it to Chat before dispatch. The fixture never offers tools.
 reviewed = "read" if mode == "queued-access" else "chat"
-pilot = poll.PILOT if poll_trial else request.PILOT
-source = poll.SOURCE if poll_trial else request.SOURCE if denial_trial else "LH771-OWNER. Reply with OK only. No tools."
+pilot = poll.PILOT if hud_trial else request.PILOT
+source = request.SOURCE if denial_trial else "LH771-OWNER. Reply with OK only. No tools."
+if hud_trial:
+    source = case.ask if case else poll.SOURCE
 draft = request.DRAFT if denial_trial else "LH771-DRAFT"
 ticket = secrets.token_hex(16)
 peer_key = secrets.token_hex(32)
@@ -89,7 +94,7 @@ class Pilot(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if poll_trial and self.path.startswith("/mirror-catalog"):
+        if hud_trial and self.path.startswith("/mirror-catalog"):
             failures.append(True)
         if self.path != "/v1/models":
             return self.send_error(404)
@@ -104,8 +109,8 @@ class Pilot(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             prompt = "\n".join(row["content"] for row in body["messages"])
             require(body["model"] == pilot and draft not in prompt, "Wrong pilot or leaked draft")
-            if poll_trial:
-                answer = poll.reply(len(calls), body["messages"][-1]["content"])
+            if hud_trial:
+                answer = (case.reply if case else poll.reply)(len(calls), body["messages"][-1]["content"])
             elif denial_trial:
                 require(not calls and source in prompt and request.DENIAL not in prompt, "Unexpected pilot turn")
                 answer = request.REQUEST
@@ -153,7 +158,7 @@ def profile(name, mirror):
         write(data / "custom-ais.json", [dict(id=pilot, name="Orchid Pilot", model=pilot, local=False,
                                              base_url="http://127.0.0.1:%d/v1" % server.server_port)])
         write(data / "api-keys.json", {pilot: {"key": ticket}})
-    elif poll_trial and mirror:
+    elif hud_trial and mirror:
         write(data / "custom-ais.json", poll.mirror_catalog(server.server_port))
     write(data / "council.json", settings)
     storage = home / "data" / "io.github.ag3nt47.consilium" / "localstorage"
@@ -494,7 +499,7 @@ def start_hud(options):
     folder = root / "hud"
     folder.mkdir()
     options["AURELIA_HOME"] = str(folder)
-    driver = Path(poll.__file__).resolve()
+    driver = Path(cards.__file__ if case else poll.__file__).resolve()
     hud = subprocess.Popen([base / "venv/bin/python", "-I", "-u", driver], cwd=root,
                            env=dict(options, QT_QPA_PLATFORM="xcb"))
     apps.append(hud)
@@ -506,8 +511,9 @@ def start_hud(options):
     return hud
 
 
-def check_poll(finished):
-    require(not any(project.iterdir()) and calls == [pilot] * (3 if finished else 1) and not failures,
+def check_hud(finished):
+    turns = 3 if not case else 2 if case.ack else 1
+    require(not any(project.iterdir()) and calls == [pilot] * (turns if finished else 1) and not failures,
             "Unexpected project or pilot activity")
     for data, members in ((owner, [pilot]), (linked, [])):
         settings = json.loads((data / "council.json").read_text())
@@ -515,35 +521,43 @@ def check_poll(finished):
                 and not settings["auto_run_commands"] and not settings["auto_continue"]
                 and not settings.get("access"), "Unexpected pilot or grant")
     poll.check_catalog(linked, server.server_port)
-    result = poll.check(rows(owner), rows(linked), owner_id, mirror_id, finished=finished)
+    result = poll.check(rows(owner), rows(linked), owner_id, mirror_id, finished=finished, case=case)
     if finished:
-        require(all(settled(event["id"]) for event in result[1][2::2]), "Unconfirmed mirror vote")
+        require(all(settled(event["id"]) for event in result[1][2::2]), "Unconfirmed mirror action")
     return result
 
 
-def run_poll():
-    until("imported poll", lambda: any(e["text"] == poll.card(1) for e in rows(linked)))
-    until("rendered mirror poll", lambda: visible(poll.TITLE, poll.QUESTIONS[1][0]))
+def run_hud():
+    first, title = (case.card, case.title) if case else (poll.card(1), poll.TITLE)
+    until("imported card", lambda: any(e["text"] == first for e in rows(linked)))
+    if not case:
+        until("rendered mirror poll", lambda: visible(poll.TITLE, poll.QUESTIONS[1][0]))
     # Chat history can arrive before the 1.5 s heartbeat that advertises the
     # owner's pilot. Allow two periods before the single, non-retried click.
     time.sleep(3.2)
-    initial = check_poll(False)
+    initial = check_hud(False)
     print("Verified mirror catalog with no API keys or council members")
     (root / "present").touch(exist_ok=False)
-    activate("Show on HUD", norm("Show " + poll.TITLE + " on the Aurelia HUD"))
-    until("first HUD vote in mirror", lambda: any(e["text"].startswith(poll.PREFIX) for e in rows(linked)), 30)
-    print("Recorded the first HUD vote in the mirror")
-    until("second poll from owner", lambda: any(e["text"] == poll.card(2) for e in rows(owner)), 40)
-    print("Verified second poll from the owner")
-    until("second native vote", lambda: (root / "voted").exists(), 35)
-    until("mirrored acknowledgment", lambda: any(e["text"] == poll.ACK for e in rows(linked)), 50)
-    votes = [e["id"] for e in rows(linked) if e["kind"] == "message" and e["text"].startswith(poll.PREFIX)]
-    require(len(votes) == 2, "Missing or extra linked votes")
-    until("confirmed owner echoes", lambda: all(settled(event) for event in votes), 45)
+    activate("Show on HUD", norm("Show " + title + " on the Aurelia HUD"))
+    if case:
+        until("exposed native " + case.kind, lambda: (root / "observed").exists(), 35)
+    else:
+        until("first HUD vote in mirror", lambda: any(e["text"].startswith(poll.PREFIX) for e in rows(linked)), 30)
+        print("Recorded the first HUD vote in the mirror")
+        until("second poll from owner", lambda: any(e["text"] == poll.card(2) for e in rows(owner)), 40)
+        print("Verified second poll from the owner")
+        until("second native vote", lambda: (root / "voted").exists(), 35)
+    ack = case.ack if case else poll.ACK
+    if ack:
+        until("mirrored acknowledgment", lambda: any(e["text"] == ack for e in rows(linked)), 50)
+        actions = [e["id"] for e in rows(linked) if e["kind"] == "message" and e["text"].startswith(poll.PREFIX)]
+        require(len(actions) == (1 if case else 2), "Missing or extra linked actions")
+        until("confirmed owner echoes", lambda: all(settled(event) for event in actions), 45)
     time.sleep(4)
-    final = check_poll(True)
-    require(all(after[:2] == before for before, after in zip(initial, final)), "Original poll changed")
-    print("Confirmed both votes in display order, original owner events, distinct mirror events and owner replies.")
+    final = check_hud(True)
+    require(all(after[:2] == before for before, after in zip(initial, final)), "Original card changed")
+    if not case:
+        print("Confirmed both votes in display order, original owner events, distinct mirror events and owner replies.")
     return final
 
 
@@ -611,9 +625,9 @@ try:
     if owner_pilot:
         require(meta(owner, owner_id).get("workspace") == str(project) and calls == [pilot] and not failures,
                 "Expected one chat-only pilot turn in the disposable project")
-        if poll_trial:
-            poll.messages(list(rows(owner)), owner_id, False)
-            print("Verified installed owner ask and one scripted poll")
+        if hud_trial:
+            poll.messages(list(rows(owner)), owner_id, False, case)
+            print("Verified installed owner ask and one scripted card")
         else:
             request.messages(list(rows(owner)), owner_id, False)
             print("Verified installed owner ask and one scripted REQUEST")
@@ -623,7 +637,7 @@ try:
     link(linked, "amber", "blue", ["127.0.0.1:8470"])
     host, other = launch(owner, left)
     until("owner listener", listening)
-    if poll_trial:
+    if hud_trial:
         hud = start_hud(right)
     client, window = launch(linked, right)
     print("Verified two separate processes of the installed release and initial owner journal")
@@ -653,8 +667,8 @@ try:
                                     rows, send_unaddressed, until, x)
         finally:
             apps.append(receiver)
-    elif poll_trial:
-        evidence = run_poll()
+    elif hud_trial:
+        evidence = run_hud()
     elif denial_trial:
         decision = run_denial()
     else:
@@ -669,11 +683,15 @@ try:
         require(recovery.checked(rows(owner), rows(linked), owner_id, mirror_id, source) == evidence,
                 "Messages changed during shutdown")
         print("Post-exit checks passed. Four human messages per journal and zero pilot calls.")
-    if poll_trial:
+    if hud_trial:
         (root / "finish").touch(exist_ok=False)
         require(hud.wait(timeout=15) == 0 and not (root / "hud" / "scene-bus.json").exists(), "HUD shutdown failed")
-        require(check_poll(True) == evidence, "Poll receipts changed on exit")
-        print("Post-exit checks passed. Two linked votes, three owner turns, no project writes, normal exits.")
+        require(check_hud(True) == evidence, "HUD receipts changed on exit")
+        if case:
+            result = "one linked " + case.answer()["action"] + " and owner acknowledgment" if case.ack else "no actions"
+            print("Post-exit checks passed.", case.kind, result, len(calls), "owner turns, no project writes, normal exits.")
+        else:
+            print("Post-exit checks passed. Two linked votes, three owner turns, no project writes, normal exits.")
     if queued_change:
         require(check_blocked(queued), "Queued refusal changed after shutdown")
         print(mode, "post-exit checks passed")

@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
 
+import linked_cards as cards
 import linked_poll as poll
 
 
@@ -12,14 +13,21 @@ def identifier():
     return str(uuid4())
 
 
-def histories():
+def histories(case=None):
     left, right = [], []
     owner, mirror = identifier(), identifier()
-    for i, text in enumerate([poll.SOURCE, poll.card(1), None, poll.card(2), None, poll.ACK]):
+    if case:
+        turns = [case.ask, case.card] + ([None, case.ack] if case.ack else [])
+    else:
+        turns = [poll.SOURCE, poll.card(1), None, poll.card(2), None, poll.ACK]
+    for i, text in enumerate(turns):
         replying = i in (2, 4)
         home, copy = identifier(), identifier()
         if replying:
-            text = poll.PREFIX + json.dumps(poll.vote(i // 2, left[i - 1]["id"]))
+            event = left[i - 1]["id"]
+            answer = poll.vote(i // 2, event) if not case else dict(case.answer(), recipient=dict(
+                agent="orchid", node="node-blue", event=event, handle="@orchid-blue"))
+            text = poll.PREFIX + json.dumps(answer)
         common = dict(sender="human" if i % 2 == 0 else poll.PILOT, kind="message", seq=i + 1, text=text)
         a = dict(common, id=home, conversation=owner, to=[poll.PILOT] if i % 2 == 0 else [])
         b = dict(common, id=copy, conversation=mirror, to=[])
@@ -126,6 +134,70 @@ class LinkedPoll(unittest.TestCase):
                 poll.reply(version, poll.SOURCE)
         with self.assertRaises(RuntimeError):
             poll.reply(3, line)
+
+
+class LinkedCards(unittest.TestCase):
+    def test_complete_matrix_without_commands(self):
+        display = {"chart", "table", "stats", "steps", "kanban", "tree", "matrix", "timeline", "map"}
+        self.assertEqual(set(cards.ACTIONS), {"form", "diff", "approval"})
+        self.assertEqual(cards.ACTIONS["approval"], ("reject", {}))
+        self.assertEqual(cards.MODES, {"card-" + kind for kind in display | set(cards.ACTIONS)})
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/linux-linked-harness.yml"
+        modes = workflow.read_text().split("cards) modes=(", 1)[1].split(")", 1)[0].split()
+        self.assertCountEqual(modes, cards.MODES)
+        for case in map(cards.Case, modes):
+            with self.subTest(kind=case.kind):
+                self.assertNotIn('"command"', case.card)
+                self.assertEqual(case.reply(0, case.ask), case.card)
+                left, right, owner, mirror = histories(case)
+                poll.check(left[:2], right[:2], owner, mirror, finished=False, case=case)
+                poll.check(left, right, owner, mirror, finished=True, case=case)
+                if case.kind in display:
+                    self.assertIsNone(case.ack)
+                    with self.assertRaises(RuntimeError):
+                        case.reply(1, poll.PREFIX + case.id)
+                else:
+                    self.assertEqual(case.reply(1, left[2]["text"]), case.ack)
+                    with self.assertRaises(RuntimeError):
+                        case.reply(2, left[2]["text"])
+                for side in (left, right):
+                    with self.assertRaises(RuntimeError):
+                        side.append(dict(side[0], id=identifier(), text=poll.PREFIX + "{}", seq=10))
+                        poll.check(left, right, owner, mirror, finished=True, case=case)
+                    side.pop()
+
+    def test_bad_actors_actions_and_triggers_fail_on_both_sides(self):
+        for kind in cards.ACTIONS:
+            case = cards.Case("card-" + kind)
+            for mutation in ("recipient", "action", "payload", "version", "trigger", "local", "request"):
+                with self.subTest(kind=kind, mutation=mutation):
+                    left, right, owner, mirror = histories(case)
+                    answer = json.loads(left[2]["text"][len(poll.PREFIX):])
+                    if mutation == "recipient":
+                        answer["recipient"]["event"] = right[1]["id"]
+                    elif mutation == "action":
+                        answer["action"] = "approve_once"
+                    elif mutation == "payload":
+                        answer["payload"] = {"extra": True}
+                    elif mutation == "version":
+                        answer["version"] = 2
+                    elif mutation == "trigger":
+                        right[3]["trigger"] = left[1]["id"]
+                    elif mutation == "local":
+                        right[2]["to"] = [poll.PILOT]
+                    else:
+                        left[2]["requests"] = ["unexpected"]
+                    left[2]["text"] = right[2]["text"] = poll.PREFIX + json.dumps(answer)
+                    with self.assertRaises(RuntimeError):
+                        poll.check(left, right, owner, mirror, finished=True, case=case)
+
+    def test_schema_defaults_cannot_hide_wrong_data(self):
+        expected = [{"title": "Blue"}, {"title": "Red"}]
+        actual = [dict(field, enabled=True) for field in expected]
+        self.assertTrue(cards.contains(actual, expected))
+        for value in ([], actual[:1], actual + actual, actual[::-1], [{}, actual[1]]):
+            self.assertFalse(cards.contains(value, expected))
+        self.assertFalse(cards.contains(1, True))
 
 
 if __name__ == "__main__":

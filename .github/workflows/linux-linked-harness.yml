@@ -2,10 +2,18 @@ name: Installed Linux linked harness
 
 on:
   pull_request:
-    branches: [main, codex/settings-linked-harness-desktops-0626, automation/d3-linked-request-denial-20270102, codex/settings-queued-harness-guard-20270102, automation/d3-installed-filing-restart-after-998-20270102, codex/doc7-linked-poll-on-installed-aurelia-after-1019]
+    branches:
+      - main
+      - codex/settings-linked-harness-desktops-0626
+      - automation/d3-linked-request-denial-20270102
+      - codex/settings-queued-harness-guard-20270102
+      - automation/d3-installed-filing-restart-after-998-20270102
+      - codex/doc7-linked-poll-on-installed-aurelia-after-1019
+      - codex/doc7-hud-mirror-catalog-after-1039
     paths:
       - .github/workflows/linux-linked-harness.yml
       - scripts/linux-linked-harness.py
+      - scripts/linked_cards.py
       - scripts/linked_poll.py
       - tests/linked-poll.py
       - scripts/linked_recovery.py
@@ -37,6 +45,10 @@ jobs:
             commit: 5e1733558a97f1fe9a0ccc84707db8e9315d4fbd
             digest: b3b154d28e01e424e47925dd83c7e82c6b849b79b08bc5399c25f7e06e9370ff
           - trial: poll
+            version: '0.6.28'
+            commit: 2920641fd182a90c4b2633b79651517950455353
+            digest: 8d4ad3bfacedd0848bee50ce212faeb52bcc50961bdf84a8dafe3d7ee72c8747
+          - trial: cards
             version: '0.6.28'
             commit: 2920641fd182a90c4b2633b79651517950455353
             digest: 8d4ad3bfacedd0848bee50ce212faeb52bcc50961bdf84a8dafe3d7ee72c8747
@@ -79,7 +91,7 @@ jobs:
           [[ "$(dpkg-query -W -f='${Status} ${Version}' consilium)" == "install ok installed $VERSION" ]]
           [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
           echo "Verified Consilium $VERSION from $COMMIT. DEB SHA256 $DIGEST"
-          if [[ "$TRIAL" == poll ]]; then
+          if [[ "$TRIAL" == poll || "$TRIAL" == cards ]]; then
             # Verify the installed binary against the exact payload of the pinned DEB.
             dpkg-deb --extract "$deb" "$RUNNER_TEMP/pinned-deb"
             cmp "$RUNNER_TEMP/pinned-deb/usr/bin/consilium" /usr/bin/consilium
@@ -99,7 +111,7 @@ jobs:
           fixture="$(mktemp -d "$RUNNER_TEMP/linked-harness-XXXXXXXX")"
           trap 'rm -rf -- "$fixture"' EXIT
           mkdir "$fixture"/{home,runtime,tmp}
-          if [[ "$TRIAL" == poll ]]; then
+          if [[ "$TRIAL" == poll || "$TRIAL" == cards ]]; then
             repo=https://github.com/Ag3nt47/Aurelia-HUD---Augmentation-Engine
             git fetch --depth=1 --no-tags "$repo.git" refs/tags/v0.7.4
             [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == 54c769d4c3bfaa4b05bdf16adcbc540fe45a6fcc ]]
@@ -123,10 +135,16 @@ jobs:
             "$GITHUB_ACTIONS" "$RUNNER_OS" "$RUNNER_ENVIRONMENT" "$GITHUB_REPOSITORY" "$RUNNER_TEMP" "$TRIAL" <<'ISOLATED'
           umask 077
           test "$(id -u)" != 0
-          modes=(recovery request queued-project queued-access chat project)
-          if [[ "$3" == poll ]]; then modes=(poll); else test "$3" = harness; fi
+          case "$3" in
+            harness) modes=(recovery request queued-project queued-access chat project) ;;
+            poll) modes=(poll) ;;
+            cards) modes=(card-form card-diff card-approval card-chart card-table card-stats card-steps
+                          card-kanban card-tree card-matrix card-timeline card-map) ;;
+            *) exit 1 ;;
+          esac
+          failed=0
           for mode in "${modes[@]}"; do
-            xvfb-run -a -s '-screen 0 1460x1100x24 -dpi 96 -nolisten tcp' dbus-run-session -- bash -euo pipefail -s -- "$1" "$2" "$mode" <<'TRIAL'
+            if ! xvfb-run -a -s '-screen 0 1460x1100x24 -dpi 96 -nolisten tcp' dbus-run-session -- bash -euo pipefail -s -- "$1" "$2" "$mode" <<'TRIAL'
           gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
             --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>'
           xfwm4 --compositor=off &
@@ -139,6 +157,14 @@ jobs:
           done
           /usr/bin/python3 -u scripts/linux-linked-harness.py "$1" "$2" "$3"
           TRIAL
+            then
+              echo "Trial failed in $mode"
+              if [[ "$3" != cards ]]; then exit 1; fi
+              # Each card gets fresh profiles and a new display. Report every
+              # failed card without letting later passes mask an earlier failure.
+              failed=1
+            fi
           done
+          exit "$failed"
           ISOLATED
           sha256sum --check "$RUNNER_TEMP/linked-harness.sha256"
