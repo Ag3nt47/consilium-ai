@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const masks = ["an API key", "a GitHub token", "a cloud access key", "a password in an address", "a password setting", "a private key"];
@@ -97,6 +98,35 @@ const read = path => readFile(path, "utf8");
 const lines = async path => (await read(path)).trim().split(/\r?\n/).map(line => JSON.parse(line));
 const write = (path, data) => writeFile(path, JSON.stringify(data) + "\n", { flag: "wx" });
 
+// WebView2 can retain file handles after the app exits. Retry only cleanup,
+// rechecking the root before each attempt. Total backoff is at most 16.5 s.
+export async function removeFixture(fixture, { canonical = realpath, remove = rm, wait = delay } = {}) {
+  assert.match(basename(fixture), /^consilium-measure-[A-Za-z0-9]{6}$/);
+  for (let attempt = 1; ; attempt++) {
+    assert.equal(await canonical(fixture), fixture, "Fixture path changed");
+    try {
+      await remove(fixture, { recursive: true });
+      return;
+    } catch (error) {
+      if (attempt > 10 || !["EBUSY", "ENOTEMPTY", "EPERM", "EMFILE", "ENFILE"].includes(error.code)) throw error;
+      await wait(300 * attempt);
+    }
+  }
+}
+
+// Filesystem errors may have no caller frame. Keep paths and fixture data out of logs.
+export function failureMessage(stage, error) {
+  const code = /^E[A-Z_0-9]{1,32}$/.test(error.code) ? error.code : "Error";
+  const operation = /^[a-z]{2,20}$/.test(error.syscall ?? "") ? " " + error.syscall : "";
+  const location = error.stack?.match(/\bat [^\n]*?(windows-phase21\.mjs:\d+:\d+)/)?.[1];
+  return "Phase 21 " + stage + " failed: " + code + operation + (location ? " at " + location : "");
+}
+
+function fail(stage, error) {
+  console.error(failureMessage(stage, error));
+  process.exitCode = 1;
+}
+
 async function main() {
   const host = process.env;
   assert(process.platform === "win32" && host.RUNNER_OS === "Windows" && host.RUNNER_ENVIRONMENT === "github-hosted"
@@ -154,16 +184,13 @@ async function main() {
     assert.equal(council.auto_run_commands, false);
     assert.equal(council.auto_continue, false);
     console.log("Verified 18 JSON records, nine CSV records, two private rating decisions and the two original messages.");
+  } catch (error) {
+    fail("trial", error);
   } finally {
-    assert.equal(await realpath(fixture), fixture, "Fixture path changed");
-    await rm(fixture, { recursive: true, maxRetries: 5, retryDelay: 300 });
+    await removeFixture(fixture).catch(error => fail("fixture cleanup", error));
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch(error => {
-    const line = error.stack?.split("\n").find(item => item.includes("windows-phase21.mjs:"));
-    console.error(error.code === "ERR_ASSERTION" ? "A Phase 21 receipt check failed." : error.name, line);
-    process.exitCode = 1;
-  });
+  main().catch(error => fail("setup", error));
 }

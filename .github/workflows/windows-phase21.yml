@@ -2,7 +2,7 @@ name: Installed Windows Phase 21
 
 on:
   pull_request:
-    branches: [main]
+    # Check fixes to this trial on stacked PRs as well as on main.
     paths:
       - .github/workflows/windows-phase21.yml
       - scripts/windows-phase21.mjs
