@@ -224,20 +224,28 @@ def trial():
             "Selected message missing from transcript")
     print("Mixed-case two-word query, opposite word order, one-word exclusion and keyboard navigation verified")
 
+    def narrow_and_wait():
+        enter_query("jade tulip")
+        check_two()
+        # Send all five key events in one X11 request sequence, with zero inter-key
+        # delays. The native result is debounced for 180 ms.
+        owned()
+        start = time.monotonic()
+        x("key", "--clearmodifiers", "--delay", "0", "space", "4", "2", "1", "Return")
+        elapsed = (time.monotonic() - start) * 1000
+        print("Narrow and Enter dispatch ms", round(elapsed, 2))
+        require(elapsed < 160, "Input dispatch too slow to exercise the debounce regression")
+        until("specific new result", lambda: shown("Birch", fixtures["Birch"], "1 message in 1 conversation"))
+        require(dialog() is not None and not shown(fixtures["Cobalt"]), "Old match survived the new query")
+
     select_title("Sentinel")
-    enter_query("jade tulip")
-    check_two()
-    # Send all five key events in one X11 request sequence, with zero inter-key
-    # delays. The new search is debounced for 180 ms; a previous result must
-    # never be allowed to answer Enter while that new search is outstanding.
-    start = time.monotonic()
-    key("space", "4", "2", "1", "Return")
-    elapsed = (time.monotonic() - start) * 1000
-    until("specific new result", lambda: shown("Birch", fixtures["Birch"], "1 message in 1 conversation"))
-    require(current("Sentinel") and not shown(fixtures["Cobalt"]),
-            "Early Enter opened a previous conversation or kept an old match")
-    require(elapsed < 160, "Input dispatch too slow to exercise the debounce regression")
-    print("Immediate narrow-query plus Enter remained in search; dispatch ms", round(elapsed, 2))
+    narrow_and_wait()
+    # aria-modal excludes the underlying transcript from the accessibility tree.
+    # Escape must expose the unchanged chat; then repeat and open the fresh result.
+    key("Escape")
+    opened("Sentinel")
+    print("Immediate narrow-query plus Enter remained in search; Escape exposed the unchanged chat")
+    narrow_and_wait()
     key("Down", "Return")
     opened("Birch")
     require(any(norm(fixtures["Birch"]) in norm(p.get_name() or value(p)) for p in controls()),
@@ -246,7 +254,7 @@ def trial():
     enter_query("no-such-needle-941")
     until("no-match state", lambda: shown("No message or title holds that word"))
     key("Return")
-    require(dialog() is not None and current("Birch"), "Enter on an empty search navigated")
+    require(dialog() is not None, "Enter on an empty search closed the dialog")
     key("Escape")
     opened("Birch")
     unchanged()
