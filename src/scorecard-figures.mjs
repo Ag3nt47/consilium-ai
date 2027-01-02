@@ -293,13 +293,18 @@ export function summaryText(report, { memberIds = [], names = {}, scope = "all",
   if (!report || typeof report !== "object") return "Consilium scorecard: nothing was read.";
   const project = scope === "project" && report.project ? report.project : null;
   const { rows, others } = scoreRows(project ? report.here : report.overall, memberIds, taskKind);
-  const what = project ? `conversations in the project ${project}` : "every conversation on this computer";
   const read = report.read ?? {};
+  const omitted = count(read.conversations_left_out);
+  const shortened = count(read.logs_shortened);
+  const what = project ? `conversations in the project ${project}`
+    : omitted ? "conversations included in the scan on this computer" : "every conversation on this computer";
   const lines = [
     `Consilium scorecard: ${what}, ${stamp(report.from)} to ${stamp(report.to)}.`,
     ...(taskKind !== "all" && Object.hasOwn(TASK_KINDS, taskKind)
       ? [`Only task counts and completion comparisons are filtered to “${TASK_KINDS[taskKind]}”, estimated from current board titles.`] : []),
     `Built on this computer from ${plural(count(read.conversations), "conversation")}, ${plural(count(read.cloud_turns), "timed cloud turn")} and ${plural(count(read.local_turns), "logged local turn")}.`,
+    ...(omitted ? [`Read limit reached. ${plural(omitted, "conversation")} left out of the scan.`] : []),
+    ...(shortened ? [`Only the newest part of ${plural(shortened, "conversation")} was read.`] : []),
     `A share or a typical time is given for ${MIN_SAMPLES} samples or more (${MIN_TAIL_SAMPLES} for the slow end); below that it reads "${TOO_FEW}".`,
     "No cost is shown: Consilium holds no price for any AI.",
     "",

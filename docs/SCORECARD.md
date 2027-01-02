@@ -194,7 +194,8 @@ A conversation not touched since the window began is not opened. A line older th
 skipped by its time without being parsed. What was counted from a log is remembered until that
 log changes, in the cache the rest of the app uses for files (which always re-reads a file
 changed in the last three seconds). When a cap left something out, the window says how many
-conversations were left out or shortened.
+conversations were left out or shortened. **Copy summary** includes both counts when
+applicable. These limits apply to the scan before project and task filters are applied.
 
 ## What was verified
 

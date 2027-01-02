@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -181,6 +181,33 @@ test("the CLI estimates fit from the combined size of separate GGUF shards", (t)
   assert.equal(unrelated.status, 1);
   assert.match(unrelated.stderr, /Select one GGUF file or all numbered shards/);
   assert.equal(unrelated.stdout, "");
+});
+
+test("the CLI rejects two shard names pointing to one file but allows independently linked shards", (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "consilium-model-fit-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const first = join(folder, "model-00001-of-00002.gguf");
+  const second = join(folder, "model-00002-of-00002.gguf");
+  const run = () => spawnSync(process.execPath, [
+    "scripts/model-fit.mjs", "--json", "--gguf", first, "--gguf", second,
+  ], { encoding: "utf8" });
+
+  writeFileSync(first, Buffer.alloc(1024));
+  linkSync(first, second);
+  const duplicate = run();
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /List each GGUF shard only once/);
+  assert.equal(duplicate.stdout, "");
+
+  rmSync(second);
+  writeFileSync(second, Buffer.alloc(1024));
+  linkSync(first, join(folder, "first-backup"));
+  linkSync(second, join(folder, "second-backup"));
+  const distinct = run();
+  assert.equal(distinct.status, 0, distinct.stderr);
+  const plan = JSON.parse(distinct.stdout);
+  assert.equal(plan.ggufFileCount, 2);
+  assert.equal(plan.ggufBytes, 2048);
 });
 
 test("numbered GGUF shard sets must be complete and match one model", () => {
