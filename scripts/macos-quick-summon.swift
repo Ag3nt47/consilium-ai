@@ -63,10 +63,18 @@ func keyboard(_ key: CGKeyCode, down: Bool, flags: CGEventFlags = []) throws -> 
     event.flags = flags
     return event
 }
+func foreground(_ pid: pid_t) -> String {
+    guard let front = NSWorkspace.shared.frontmostApplication else { return "none" }
+    if front.processIdentifier == pid { return "fixture app" }
+    if front.processIdentifier == getpid() { return "blank helper" }
+    if front.bundleIdentifier == "com.apple.finder" { return "Finder" }
+    return "another app"
+}
+
 func key(_ pid: pid_t, _ code: CGKeyCode, flags: CGEventFlags = []) throws {
     let down = try keyboard(code, down: true, flags: flags)
     let up = try keyboard(code, down: false, flags: flags)
-    try require(NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, "App lost foreground focus")
+    try require(NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, "App lost foreground focus to " + foreground(pid))
     down.postToPid(pid)
     up.postToPid(pid)
     pauseFor(0.08)
@@ -216,6 +224,7 @@ func run() throws {
         let minimized = windows.contains { (read($0, "AXMinimized") as? Bool) == true }
         print("Fixture active=\(helper.isActive) key=\(focus.isKeyWindow) front=\(front == getpid())")
         print("Consilium front=\(front == pid) windows=\(windows.count) minimized=\(minimized)")
+        print("Foreground owner: " + foreground(pid))
         throw Failure("Timed out waiting for " + label)
     }
     let app: NSRunningApplication = try waitFor("registered Consilium app", 60) {
@@ -252,6 +261,25 @@ func run() throws {
                   !focused || (read(field, "AXFocused") as? Bool) == true else { return nil }
             return field
         }
+    }
+    // WebKit can report AXFocused before Launch Services finishes changing
+    // the front app. Require stable focus without reactivating either app.
+    func verifyInputFocus(_ field: Control, _ stage: String) throws {
+        var since: TimeInterval?
+        let _: Bool = try waitFor("stable foreground and focused editor " + stage, 12) {
+            guard app.isActive && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid &&
+                (read(field, "AXFocused") as? Bool) == true else {
+                since = nil
+                return nil
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard let start = since else {
+                since = now
+                return nil
+            }
+            return now - start >= 1.0 ? true : nil
+        }
+        print("Verified stable editor focus " + stage)
     }
     func settings(_ enable: Bool) throws {
         try press(button("Settings"))
@@ -307,7 +335,9 @@ func run() throws {
         let visible: Control = try waitFor("visible floating editor") {
             app.isActive ? window(promptTitle) : nil
         }
-        return (visible, try editor(visible, value: expected, focused: true))
+        let field = try editor(visible, value: expected, focused: true)
+        try verifyInputFocus(field, "after floating shortcut")
+        return (visible, field)
     }
     func confirmMain(_ expected: String, stage: String) throws {
         let _: Bool = try waitFor("closed prompt and restored main " + stage) {
@@ -320,7 +350,8 @@ func run() throws {
     let _: Bool = try waitFor("default shortcut to restore main") {
         app.isActive && window(promptTitle) == nil && (read(main, "AXMinimized") as? Bool) == false ? true : nil
     }
-    _ = try editor(main, value: "", focused: true)
+    let mainField = try editor(main, value: "", focused: true)
+    try verifyInputFocus(mainField, "after default shortcut")
     for code in [CGKeyCode(0), 37, 2, 14, 15] { try key(pid, code) } // alder
     var draft = "alder"
     _ = try editor(main, value: draft, focused: true)
