@@ -130,8 +130,11 @@ def pending():
     saved = json.loads(files[0].read_text())
     expected = dict(copy=mapped["id"], name="gallery", chosen=["index.html"], goal="", images=4, files=5,
                     bytes=len(page) + sum(map(len, images.values())), digest=plan_digest(), to=str(output))
+    words = (f"[HUMAN_ONLY] Deconstruct and reassemble: make the new folder {output} and copy 5 files of gallery "
+             f"(1 KB, list {plan_digest()[:12]}) into it. Parts: index.html, with what they need. "
+             f"Includes 4 referenced images with any embedded metadata. Nothing is run (once, ask {files[0].stem})")
     require(saved["feature"] == "deconstruct" and saved["conversation"] == mapped["conversation"]
-            and saved["action"] == expected and saved["request"].endswith("(once, ask " + files[0].stem + ")"),
+            and saved["action"] == expected and saved["request"] == words,
             "Wrong destination, selection, count, size, digest, mark or conversation")
     return saved["request"]
 
@@ -258,34 +261,40 @@ def approve_once():
           "Includes 4 referenced images", "index.html", "once, ask " + mark))
 
     def review():
-        # The same request may appear both in the transcript and the waiting tray.
-        # Require that each approval button belongs to this one exact card.
-        buttons = find("approvethisrequest", ("push button",))
-        if not buttons:
-            return None
-        require(len(buttons) <= 2, "Unexpected approval controls")
-        for item in buttons:
-            node = item
-            text = []
-            for _ in range(6):
-                node = node.get_parent()
-                if not node or node.get_role_name() in ("document web", "application", "frame"):
-                    break
-                stack, text = [node], []
-                while stack and len(text) < 50:
-                    part = stack.pop()
-                    text.append(norm(part.get_name()) + norm(value(part)))
-                    stack.extend(reversed(list(children(part))))
-                if norm(request) in "".join(text):
-                    break
-            else:
-                raise RuntimeError("Unrelated approval button")
-            require(node and norm(request) in "".join(text), "Approval is not on the reviewed card")
-        return buttons[0]
+        # WebKit renders the exact request in the transcript and again in the
+        # waiting tray. A tray button may be a sibling of the text section.
+        # Read the bounded client tree in document order, requiring the full
+        # card directly before each pair of controls. Never press both.
+        expected = norm("REQUEST: " + request)
+        buttons = []
+        card = None
+        for item in controls():
+            name = norm(item.get_name() or value(item)).rstrip("\ufffc")
+            if name.startswith("request:"):
+                if name != expected:
+                    mismatch = next((i for i, (x, y) in enumerate(zip(name, expected)) if x != y),
+                                    min(len(name), len(expected)))
+                    print("Unexpected card lengths and first mismatch", len(name), len(expected), mismatch)
+                    raise RuntimeError("Unrelated request text")
+                require(card is None, "Another card appeared before the controls")
+                card = "approve"
+            if item.get_role_name() != "push button":
+                continue
+            if name in ("approvethisrequest", "denythisrequest") or card is not None:
+                require(card and name == card + "thisrequest"
+                        and item.get_state_set().contains(Atspi.StateType.ENABLED), "Unexpected card actions")
+                if card == "approve":
+                    buttons.append(item)
+                    card = "deny"
+                else:
+                    card = None
+        require(card is None and len(buttons) <= 2, "Incomplete or excessive request controls")
+        return buttons[0] if buttons else None
 
     target = until("approval control for the reviewed request", review)
     events = journal()
-    require(sum("REQUEST: " + request in e["text"] for e in events) == 1
+    require([line for e in events for line in e["text"].splitlines()
+             if line.startswith("REQUEST:")] == ["REQUEST: " + request]
             and not any(e["sender"] == "human" for e in events)
             and not output.parent.exists() and pending() == request, "Changed or answered card")
     press(target, "Approve this request")
