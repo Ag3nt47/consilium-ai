@@ -58,6 +58,7 @@ jobs:
           echo "$DIGEST  $deb" | sha256sum --check
           dpkg-deb --extract "$deb" "$RUNNER_TEMP/skill-handoff-release"
           hash=$(sha256sum "$RUNNER_TEMP/skill-handoff-release/usr/bin/consilium" | cut -d' ' -f1)
+          [[ "$hash" == a6d7fe60c3ecceee4e71415b6c85e36a1028359357b4e648e65fdcd38912f5a6 ]]
           echo "$hash  /usr/bin/consilium" > "$RUNNER_TEMP/skill-handoff.sha256"
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y "./$deb" dbus-x11 gir1.2-atspi-2.0 python3-gi at-spi2-core \
