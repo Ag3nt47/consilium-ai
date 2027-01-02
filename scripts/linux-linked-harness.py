@@ -1,0 +1,397 @@
+"""Two published Consilium instances, ephemeral PeerLink records and a scripted chat-only pilot.
+This exercises the real linked-chat UI on one disposable Linux machine. It never pairs devices.
+"""
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import sqlite3
+import subprocess
+import sys
+from threading import Thread
+import time
+
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi, GLib
+
+
+def require(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def command(*args, **opts):
+    return subprocess.check_output(args, text=True, timeout=15, **opts).strip()
+
+
+def x(*args):
+    return command("xdotool", *args)
+
+
+base, node, mode = sys.argv[1:]
+base = Path(base).resolve()
+env = os.environ
+require(env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        and env.get("RUNNER_OS") == "Linux" and env.get("GITHUB_REPOSITORY") == "Ag3nt47/consilium-ai"
+        and os.geteuid() != 0 and [name for _, name in socket.if_nameindex()] == ["lo"]
+        and base.parent == Path(env["RUNNER_TEMP"]).resolve() and base.name.startswith("linked-harness-")
+        and Path.home() == base / "home" and mode in ("chat", "project")
+        and env.get("DISPLAY") and env.get("XAUTHORITY") and env.get("DBUS_SESSION_BUS_ADDRESS"),
+        "Disposable loopback-only hosted runner required")
+require(re.search(r"window id # 0x[1-9a-f]", command("xprop", "-root", "_NET_SUPPORTING_WM_CHECK"))
+        and not re.search(r"0x[0-9a-f]+", command("xprop", "-root", "_NET_CLIENT_LIST")),
+        "Expected an empty managed Xvfb display")
+root = base / mode
+root.mkdir()
+project = root / "project"
+project.mkdir()
+workspace = str(project) if mode == "project" else None
+binary = "/usr/bin/consilium"
+checker = str(Path(__file__).with_name("linked-harness-check.mjs").resolve())
+pilot = "orchid"
+source = "LH771-OWNER. Reply with OK only. No tools."
+draft = "LH771-DRAFT"
+ticket = secrets.token_hex(16)
+peer_key = secrets.token_hex(32)
+calls = []
+failures = []
+apps = []
+code = ""
+
+
+class Pilot(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def send_json(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path != "/v1/models":
+            return self.send_error(404)
+        self.send_json({"data": [{"id": pilot}]})
+
+    def do_POST(self):
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            require(0 < size < 1000000 and self.path == "/v1/chat/completions" and
+                    self.headers.get("Authorization") == "Bearer " + ticket, "Unexpected fixture request")
+            body = json.loads(self.rfile.read(size))
+            prompt = "\n".join(row["content"] for row in body["messages"])
+            require(body["model"] == pilot and code and code in prompt and "Linden" in prompt
+                    and "LH771-OWNER" not in prompt and draft not in prompt, "Wrong harness context")
+            calls.append(pilot)
+            self.send_json({"choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13}})
+        except Exception:
+            failures.append(True)
+            self.send_error(400)
+
+
+def write(path, data):
+    with path.open("x") as output:
+        json.dump(data, output)
+
+
+def profile(name, mirror):
+    home = root / name
+    home.mkdir()
+    opts = {k: env[k] for k in ("DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "LANG", "PATH")}
+    for key, folder in (("HOME", "home"), ("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "config"),
+                        ("XDG_CACHE_HOME", "cache"), ("XDG_RUNTIME_DIR", "runtime"),
+                        ("XDG_STATE_HOME", "state"), ("TMPDIR", "tmp"), ("CONSILIUM_DATA", "profile")):
+        (home / folder).mkdir()
+        opts[key] = str(home / folder)
+    data = home / "profile"
+    opts.update(GDK_BACKEND="x11", GTK_USE_PORTAL="0", WEBKIT_DISABLE_COMPOSITING_MODE="1",
+                WEBKIT_DISABLE_DMABUF_RENDERER="1", CONSILIUM_SKILLS_DIR=str(data / "skills"),
+                LIBGL_ALWAYS_SOFTWARE="1", LP_NUM_THREADS="1")
+    settings = dict(members=[pilot] if mirror else [], default_access="chat", auto_install_updates=False,
+                    auto_update_agent_clis=False, auto_update_switchblade=False, auto_continue=False,
+                    auto_run_commands=False, auto_local_backup=False, live_replies=False, super_harness=False)
+    prefs = {"consilium.prefs": dict(autoUpdate=False, autoApplyUi=False, bingWallpaper=False, effects=False)}
+    if mirror:
+        settings["default_workspace"] = workspace
+        prefs["consilium.council-harnesses.v1"] = [dict(kind="custom", id="custom:linden", name="Linden",
+                                                         agent=pilot, instructions="Reply OK. No tools.")]
+        write(data / "custom-ais.json", [dict(id=pilot, name="Orchid Pilot", model=pilot, local=False,
+                                             base_url="http://127.0.0.1:%d/v1" % server.server_port)])
+        write(data / "api-keys.json", {pilot: {"key": ticket}})
+    write(data / "council.json", settings)
+    storage = home / "data" / "io.github.ag3nt47.consilium" / "localstorage"
+    storage.mkdir(parents=True)
+    db = sqlite3.connect(storage / "tauri_localhost_0.localstorage")
+    db.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB NOT NULL ON CONFLICT FAIL)")
+    for key, value in prefs.items():
+        db.execute("INSERT INTO ItemTable VALUES(?, ?)", (key, json.dumps(value).encode("utf-16le")))
+    db.commit()
+    db.close()
+    return data, opts
+
+
+def link(data, local, remote, routes):
+    folder = data / "link"
+    folder.mkdir(exist_ok=True)
+    write(folder / "link.json", dict(enabled=True, node_id="node-" + local, name=local,
+                                     peers=[dict(node_id="node-" + remote, name=remote, key=peer_key, addrs=routes)]))
+
+
+def rows(data):
+    for path in (data / "conversations").glob("*.jsonl"):
+        if re.fullmatch("[0-9a-f-]{36}", path.stem):
+            for line in path.read_text().splitlines():
+                yield json.loads(line)
+
+
+def meta(data, chat):
+    return json.loads((data / "conversations" / (chat + ".json")).read_text())
+
+
+def owner_check():
+    result = command(node, checker, "owner", owner, owner_id)
+    require(re.fullmatch(r"Owner journal matches\. Trial code LH771-RUN-[0-9a-f]{20}", result), "Owner check failed")
+    return result.split()[-1]
+
+
+def until(label, read, seconds=35):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        require(all(app.poll() is None for app in apps), "Desktop exited before " + label)
+        require(not failures, "Pilot rejected an unexpected request")
+        for _ in range(64):
+            if not context.pending():
+                break
+            context.iteration(False)
+        try:
+            result = read()
+            if result:
+                return result
+        except (GLib.Error, json.JSONDecodeError, FileNotFoundError):
+            pass
+        time.sleep(0.2)
+    raise RuntimeError("Timed out waiting for " + label)
+
+
+def launch(data, options):
+    app = subprocess.Popen([binary], cwd=data.parent, env=options, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    apps.append(app)
+
+    def locate():
+        try:
+            return x("search", "--all", "--onlyvisible", "--pid", str(app.pid), "--name", "^Consilium$")
+        except subprocess.CalledProcessError:
+            return None
+
+    window = until("installed window", locate, 60)
+    require(window.isdigit() and x("getwindowpid", window) == str(app.pid)
+            and Path("/proc/%d/exe" % app.pid).resolve() == Path(binary), "Wrong installed window")
+    return app, window
+
+
+def children(item):
+    for i in range(item.get_child_count()):
+        part = item.get_child_at_index(i)
+        if part:
+            yield part
+
+
+def controls():
+    stack = [a for a in children(desktop) if a.get_process_id() == client.pid]
+    for _ in range(3500):
+        if not stack:
+            return
+        part = stack.pop()
+        yield part
+        stack.extend(reversed(list(children(part))))
+    raise RuntimeError("Accessibility tree limit")
+
+
+def norm(text):
+    return "".join((text or "").casefold().split())
+
+
+def value(part):
+    api = part.get_text_iface()
+    return (Atspi.Text.get_text(api, 0, -1) or "") if api else ""
+
+
+def visible(*labels):
+    fields = []
+    for part in controls():
+        fields.extend((part.get_name(), value(part)))
+    combined = "".join(norm(field) for field in fields)
+    return all(norm(item) in combined for item in labels)
+
+
+def owned():
+    require(x("getactivewindow") == window and x("getwindowpid", window) == str(client.pid),
+            "Lost focus on the linked desktop")
+
+
+def activate(label, pattern):
+    def locate():
+        matches = []
+        for part in controls():
+            if "button" not in part.get_role_name() and "menu item" not in part.get_role_name() and not part.get_state_set().contains(Atspi.StateType.FOCUSABLE):
+                continue
+            name = norm(part.get_name() or value(part))
+            if re.fullmatch(pattern, name) and part.get_state_set().contains(Atspi.StateType.ENABLED):
+                matches.append(part)
+        require(len(matches) <= 1, "Ambiguous control for " + label)
+        return matches[0] if matches else None
+
+    part = until(label, locate)
+    owned()
+    action = part.get_action_iface()
+    require(action and action.get_n_actions() and action.do_action(0), "Cannot activate " + label)
+    print("Activated", label)
+    time.sleep(0.4)
+
+
+def field(label, original, wanted):
+    def locate():
+        items = [p for p in controls() if p.get_state_set().contains(Atspi.StateType.EDITABLE)
+                 and p.get_state_set().contains(Atspi.StateType.MULTI_LINE) and value(p) == original]
+        require(len(items) <= 1, "Ambiguous input for " + label)
+        return items[0] if items else None
+
+    part = until(label, locate)
+    owned()
+    require(part.get_component_iface().grab_focus(), "Cannot focus " + label)
+    until("focused " + label, lambda: part.get_state_set().contains(Atspi.StateType.FOCUSED), 6)
+    owned()
+    x("type", "--delay", "20", wanted)
+    until("exact " + label, lambda: value(part) == wanted)
+    return part
+
+
+def run_id():
+    requests = [row for row in rows(linked) if row.get("harness")]
+    require(len(requests) <= 1, "Multiple harness submissions")
+    if not requests:
+        return None
+    ask = requests[0]
+    answers = [r for r in rows(linked) if r.get("trigger") == ask["id"] and r["kind"] == "message"]
+    if not answers:
+        return None
+    chat = ask["conversation"]
+    binding = json.dumps(["local-harness-v1", chat, pilot, workspace, "chat"], separators=(",", ":"))
+    require(ask.get("harness_scope") == sha256(binding.encode()).hexdigest() and ask["to"] == [pilot]
+            and meta(linked, chat).get("workspace") == workspace and len(answers) == 1
+            and answers[0]["sender"] == pilot and answers[0]["text"] == "OK", "Incorrect launch or reply")
+    return chat
+
+
+def switches():
+    folder = linked / "conversations"
+    saved = folder / "switched-off.json"
+    changes = json.loads(saved.read_text()) if saved.exists() else {}
+    return {key: changes.get(key) for key in (mirror_id, "host-on:" + mirror_id, "host-off:" + mirror_id)}
+
+
+def check_sources():
+    return [[row for row in rows(data) if row["conversation"] == chat] for data, chat in
+            ((owner, owner_id), (linked, mirror_id))]
+
+
+def listening():
+    with socket.socket() as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", 8470)) == 0
+
+
+os.umask(0o077)
+server = ThreadingHTTPServer(("127.0.0.1", 0), Pilot)
+Thread(target=server.serve_forever, daemon=True).start()
+Atspi.init()
+desktop = Atspi.get_desktop(0)
+context = GLib.MainContext.default()
+try:
+    print("Starting isolated", mode, "trial")
+    owner, left = profile("left", False)
+    linked, right = profile("right", True)
+    command(binary, "new", "Lighthouse fixture", cwd=owner.parent, env=left)
+    command(binary, "say", source, cwd=owner.parent, env=left)
+    owner_id, = [r["conversation"] for r in rows(owner) if r["sender"] == "human" and r["text"] == source]
+    code = owner_check()
+    link(owner, "blue", "amber", [])
+    link(linked, "amber", "blue", ["127.0.0.1:8470"])
+    host, other = launch(owner, left)
+    until("owner listener", listening)
+    client, window = launch(linked, right)
+    print("Verified two separate processes of the installed release and initial owner journal")
+    mirror_id = until("imported owner message", lambda: next((r["conversation"] for r in rows(linked)
+                      if r["sender"] == "human" and r["text"] == source and r.get("source_event")), None), 70)
+    mirror = meta(linked, mirror_id)
+    require(mirror.get("mirrored_at") and owner_id != mirror_id, "Missing linked origin")
+    print("Verified PeerLink delivery into a distinct mirror")
+    x("windowactivate", "--sync", window)
+    until("linked desktop controls", lambda: visible("Chat Selection"))
+    if not visible(source):
+        activate("Chat Selection", "chatselection.*")
+        activate("imported chat", re.escape(norm(mirror["title"])) + ".*")
+    until("mirrored source displayed", lambda: visible(source))
+    before = check_sources()
+    original_switches = switches()
+    require(not any(r.get("requests") for chat in before for r in chat), "Unexpected approval in the source")
+    field("unsent composer draft", "", draft)
+    activate("Add", "addanai,deviceorharness")
+    activate("Add New Harnesses", "(?:🧰)?addnewharnesses")
+    activate("Linden fixture", "linden(orchidpilot)?")
+    destination = ["Default project", workspace] if workspace else ["Without a default project, Chat files"]
+    until("displayed pilot, access and folder", lambda: visible("Another computer owns this chat",
+          "Assigned to Orchid Pilot", "Pilot setting", "Chat only", *destination))
+    print("Verified displayed destination, assigned pilot and chat-only access")
+    field("harness task", "", code + ". Reply with OK only. No tools.")
+    activate("Run in new local chat", "runinnewlocalchat")
+    run = until("new local request and pilot reply", run_id, 60)
+    until("preserved draft", lambda: any(p.get_state_set().contains(Atspi.StateType.EDITABLE)
+          and value(p) == draft for p in controls()))
+    time.sleep(5)
+    require(visible(source) and switches() == original_switches and check_sources() == before,
+            "Source selection, switches, approvals or journals changed")
+    require(run_id() == run and calls == [pilot] and not failures and not any(project.iterdir()),
+            "Unexpected provider or project activity")
+    result = command(node, checker, "linked", linked, mirror_id, run, code, mode, "--require-reply")
+    require(result.startswith("Linked journals and pilot reply match.") and owner_check() == code,
+            "Final linked or owner check failed")
+    print(mode, "passed owner, linked --require-reply and owner recheck. One request, one reply, unchanged draft and sources.")
+    for app, win in ((client, window), (host, other)):
+        x("windowactivate", "--sync", win)
+        require(x("getwindowpid", win) == str(app.pid) and x("getactivewindow") == win, "Wrong quit target")
+        x("key", "alt+F4")
+        require(app.wait(timeout=25) == 0, "Unexpected app exit")
+except Exception:
+    if "client" in globals() and client.poll() is None:
+        try:
+            items = list(controls())
+            print("Accessible nodes", len(items), "completion count", len(calls))
+            for item in items:
+                name = norm(item.get_name())
+                match = re.search("chatselection|lighthouse|addnewharness|addanai|linden|runinnewlocalchat|orchidpilot", name)
+                if match:
+                    print(item.get_role_name(), match.group(0))
+                if item.get_state_set().contains(Atspi.StateType.EDITABLE):
+                    print("Editable", item.get_role_name(), "multiline",
+                          item.get_state_set().contains(Atspi.StateType.MULTI_LINE))
+        except GLib.Error:
+            print("Accessibility tree retired")
+    raise
+finally:
+    for app in reversed(apps):
+        if app.poll() is None:
+            app.terminate()
+            app.wait(timeout=10)
+    server.shutdown()
+    server.server_close()
+    Atspi.exit()
