@@ -156,14 +156,20 @@ export function inspectDurableState(dataDir) {
   const peers = Array.isArray(config.value?.peers) ? config.value.peers : [];
   // Link::open expects a map of peer IDs to queues. Array indices are never peer IDs.
   let queueMap = outbox.value;
-  if (queueMap === null || typeof queueMap !== "object" || Array.isArray(queueMap)) {
+  const invalidMap = queueMap === null || typeof queueMap !== "object" || Array.isArray(queueMap);
+  if (invalidMap) {
     problems.push("outbox.json must be an object mapping peer IDs to peer queues.");
     queueMap = {};
   }
   const queues = Object.values(queueMap);
   const queued = queues.reduce((total, queue) => total + (Array.isArray(queue) ? queue.length : 0), 0);
-  if (queues.some((queue) => !Array.isArray(queue))) problems.push("outbox.json has an invalid peer queue");
-  if (queued > 0) warnings.push(`${queued} packet(s) are queued for authenticated retry`);
+  const invalidQueue = queues.some((queue) => !Array.isArray(queue));
+  if (invalidQueue) problems.push("outbox.json has an invalid peer queue");
+  // Link::open reads the entire map. One malformed queue prevents retry of the others.
+  const invalidOutbox = Boolean(outbox.error || invalidMap || invalidQueue);
+  if (queued > 0) warnings.push(invalidOutbox
+    ? `${queued} packet(s) found in readable queues. Preserve outbox.json before attempting recovery.`
+    : `${queued} packet(s) are queued for authenticated retry`);
   const queueHealth = inspectQueues(queueMap, peers);
   if (queueHealth.some((queue) => queue.selfRoutes === null)) {
     warnings.push("Network interfaces unavailable. Could not check whether saved routes point to this computer.");
@@ -200,6 +206,7 @@ export function inspectDurableState(dataDir) {
       routeCount: Array.isArray(peer?.addrs) ? peer.addrs.length : 0,
     })),
     queued,
+    invalidOutbox,
     queueHealth,
     ...inbox,
     mirrorCount,
@@ -282,6 +289,9 @@ export async function startIfNeeded(report, { platform = process.platform, env =
   if (state !== "closed") return { attempted: false, started: false, detail: probeProblem(state) };
   if (!report.enabled || report.peerCount === 0) {
     return { attempted: false, started: false, detail: "Sync is not enabled with a saved peer, so no app was started" };
+  }
+  if (report.invalidOutbox) {
+    return { attempted: false, started: false, detail: "Check the reported outbox.json problem before starting Consilium." };
   }
   if (env.CONSILIUM_DATA || env.CONSILIUM_DATA_DIR
       || (report.dataDir && path.resolve(report.dataDir) !== path.resolve(defaultDataDir(platform, env)))) {

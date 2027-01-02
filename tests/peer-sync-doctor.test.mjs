@@ -225,6 +225,54 @@ test("a closed port cannot cause an automatic launch for another profile", async
   assert.match(repair.detail, /custom profile/);
 });
 
+test("repair stops before app lookup for an unreadable or malformed outbox", async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sync-doctor-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const link = path.join(dir, "link");
+  mkdirSync(link);
+  writeFileSync(path.join(link, "link.json"), JSON.stringify({
+    enabled: true, node_id: "local", name: "Desktop",
+    peers: [{ node_id: "pc", name: "PC", key: "fixture", addrs: [] }],
+  }));
+  const file = path.join(link, "outbox.json");
+  const server = net.createServer();
+  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  await new Promise(resolve => server.close(resolve));
+
+  // Simulate the default profile. An empty Windows environment has no launch candidates.
+  const options = { port, platform: "win32", env: {} };
+  const repair = report => startIfNeeded({ ...report, dataDir: defaultDataDir("win32", {}) }, options);
+  for (const [bytes, count] of [
+    ["[]", 0],
+    ['{"pc":null}', 0],
+    ['{"pc":[{"id":"private-marker"}],"other":{}}', 1],
+    ['{"pc":', 0],
+  ]) {
+    writeFileSync(file, bytes);
+    const report = inspectDurableState(dir);
+    assert.equal(report.queued, count);
+    assert.match(report.problems.join(" "), /outbox\.json/);
+    assert.doesNotMatch(JSON.stringify(report), /private-marker|queued for authenticated retry/);
+    const status = await repair(report);
+    assert.equal(status.attempted, false);
+    assert.equal(status.started, false);
+    assert.match(status.detail, /outbox\.json|could not be read/);
+    assert.equal(readFileSync(file, "utf8"), bytes);
+  }
+
+  // A full but readable queue may need the app to restart and drain it.
+  const pc = Array.from({ length: OUTBOX_LIMIT }, (_, seq) => ({
+    version: 1, id: String(seq), node_id: "local", timestamp_ms: 1, kind: "chat",
+    seq, payload: {}, payload_sha256: "fixture", mac: "fixture",
+  }));
+  writeFileSync(file, JSON.stringify({ pc }));
+  const full = inspectDurableState(dir);
+  assert.match(full.problems.join(" "), /new messages/);
+  assert.match(full.warnings.join(" "), /queued for authenticated retry/);
+  assert.match((await repair(full)).detail, /Could not locate/);
+});
+
 test("diagnostics suppress excerpts from malformed link files", t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "sync-doctor-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
