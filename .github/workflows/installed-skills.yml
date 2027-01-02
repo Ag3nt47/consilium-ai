@@ -8,11 +8,13 @@ on:
     paths:
       - .github/workflows/installed-skills.yml
       - scripts/check-installed-skills.mjs
+      - scripts/check-installed-sandbox.sh
   pull_request:
     branches: [main]
     paths:
       - .github/workflows/installed-skills.yml
       - scripts/check-installed-skills.mjs
+      - scripts/check-installed-sandbox.sh
   workflow_dispatch:
 
 permissions:
@@ -79,6 +81,8 @@ jobs:
           [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
           browser=/opt/google/chrome/chrome
           test -x "$browser"
+          bash -n scripts/check-installed-sandbox.sh
+          bash scripts/check-installed-sandbox.sh /usr/bin/consilium
           node scripts/check-installed-skills.mjs /usr/bin/consilium --browser "$browser"
       - name: Install the app from the DMG and check the packaged tools
         if: runner.os == 'macOS'
