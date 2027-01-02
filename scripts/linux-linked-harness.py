@@ -16,6 +16,7 @@ import sys
 from threading import Thread
 import time
 
+import linked_recovery as recovery
 import linked_request_check as request
 import gi
 gi.require_version("Atspi", "2.0")
@@ -42,7 +43,7 @@ require(env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_ENVIRONMENT") ==
         and env.get("RUNNER_OS") == "Linux" and env.get("GITHUB_REPOSITORY") == "Ag3nt47/consilium-ai"
         and os.geteuid() != 0 and [name for _, name in socket.if_nameindex()] == ["lo"]
         and base.parent == Path(env["RUNNER_TEMP"]).resolve() and base.name.startswith("linked-harness-")
-        and Path.home() == base / "home" and mode in ("chat", "project", "request", "queued-project", "queued-access")
+        and Path.home() == base / "home" and mode in ("chat", "project", "request", "queued-project", "queued-access", "recovery")
         and env.get("DISPLAY") and env.get("XAUTHORITY") and env.get("DBUS_SESSION_BUS_ADDRESS"),
         "Disposable loopback-only hosted runner required")
 require(re.search(r"window id # 0x[1-9a-f]", command("xprop", "-root", "_NET_SUPPORTING_WM_CHECK"))
@@ -56,6 +57,7 @@ workspace = str(project) if mode == "project" else None
 binary = "/usr/bin/consilium"
 checker = str(Path(__file__).with_name("linked-harness-check.mjs").resolve())
 denial_trial = mode == "request"
+recovery_trial = mode == "recovery"
 queued_change = mode in ("queued-project", "queued-access")
 # Only the synthetic access-change case starts with Read on empty Chat files.
 # Restrict it to Chat before dispatch. The fixture never offers tools.
@@ -130,12 +132,12 @@ def profile(name, mirror):
     opts.update(GDK_BACKEND="x11", GTK_USE_PORTAL="0", WEBKIT_DISABLE_COMPOSITING_MODE="1",
                 WEBKIT_DISABLE_DMABUF_RENDERER="1", CONSILIUM_SKILLS_DIR=str(data / "skills"),
                 LIBGL_ALWAYS_SOFTWARE="1", LP_NUM_THREADS="1")
-    with_pilot = not mirror if denial_trial else mirror
+    with_pilot = not recovery_trial and (not mirror if denial_trial else mirror)
     settings = dict(members=[pilot] if with_pilot else [], default_access="chat", auto_install_updates=False,
                     auto_update_agent_clis=False, auto_update_switchblade=False, auto_continue=False,
                     auto_run_commands=False, auto_local_backup=False, live_replies=False, super_harness=False)
     prefs = {"consilium.prefs": dict(autoUpdate=False, autoApplyUi=False, bingWallpaper=False, effects=False)}
-    if mirror and not denial_trial:
+    if mirror and with_pilot:
         settings["default_workspace"] = workspace
         settings["default_access"] = reviewed
         prefs["consilium.council-harnesses.v1"] = [dict(kind="custom", id="custom:linden", name="Linden",
@@ -408,6 +410,16 @@ def wait_for_startup():
     print("Verified the idle owner startup report before selecting the mirror")
 
 
+def send_unaddressed(text):
+    # The active client for this part is the owner. Neither profile has a pilot.
+    x("windowactivate", "--sync", window)
+    until("original chat on owner", lambda: visible(source))
+    field("owner message", "", text)
+    owned()
+    x("key", "Return")
+    until("owner journal append", lambda: any(r["text"] == text for r in rows(owner)))
+
+
 def run_harness():
     before = check_sources()
     original_switches = switches()
@@ -557,15 +569,32 @@ try:
         activate("Chat Selection", "chatselection.*")
         activate("imported chat", re.escape(norm(mirror["title"])) + ".*")
     until("mirrored source displayed", lambda: visible(source))
-    if denial_trial:
+    closing = [(client, window), (host, other)]
+    if recovery_trial:
+        receiver = client
+        client, window = host, other
+        # The guard must retire the receiver itself. Keep monitoring the owner.
+        closing = [(host, other)]
+        apps.remove(receiver)
+        try:
+            evidence = recovery.run(owner, linked, owner_id, mirror_id, source, node, receiver,
+                                    rows, send_unaddressed, until, x)
+        finally:
+            apps.append(receiver)
+    elif denial_trial:
         decision = run_denial()
     else:
         queued = run_harness()
-    for app, win in ((client, window), (host, other)):
+    for app, win in closing:
         x("windowactivate", "--sync", win)
         require(x("getwindowpid", win) == str(app.pid) and x("getactivewindow") == win, "Wrong quit target")
         x("key", "alt+F4")
         require(app.wait(timeout=25) == 0, "Unexpected app exit")
+    if recovery_trial:
+        require(not calls and not failures and not any(project.iterdir()), "Unexpected provider or project activity")
+        require(recovery.checked(rows(owner), rows(linked), owner_id, mirror_id, source) == evidence,
+                "Messages changed during shutdown")
+        print("Post-exit checks passed. Four human messages per journal and zero pilot calls.")
     if queued_change:
         require(check_blocked(queued), "Queued refusal changed after shutdown")
         print(mode, "post-exit checks passed")

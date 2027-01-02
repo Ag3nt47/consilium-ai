@@ -77,3 +77,11 @@ Git does not know yet. The panel says so and gives the reason.
 `src-tauri/src/mission.rs` holds the rules and `src-tauri/src/restore.rs` the copies.
 
 To give the council several jobs and leave, see the [night shift](NIGHT_SHIFT.md).
+
+## Installed Linux real-model trial
+
+The [hosted desktop trial](https://github.com/Ag3nt47/consilium-ai/actions/runs/53325715599/job/165144448631) ran the published Consilium 0.6.27 DEB (tag commit `58c98240b53d1955ecc05ea7d1027f0affad1f79`, installer SHA-256 `33ec87ff6e7ee18ff212dfda5195de32f383cc8f2b2fe481b9ca7ee1aba5e3c7`) with a disposable profile, Git repository and private loopback model endpoint. The checker verified the installed executable before and after the trial.
+
+One real local Qwen2.5-Coder CPU model returned three grammar-constrained replies (2,920, 3,147 and 3,353 tokens including input). The native mission action started the job; no work happened before it. The first completion claim named a missing file and an unexecuted command, so Consilium withheld completion. It then received one of two allowed bounded commands, ran it under the fixture chat's existing Auto-run, and checked the real receipt, exact result file and successful project check. Its third reply earned the two proofs, a finished report and three passed checks. Undo left the project intact until the explicit native confirmation, then removed the result file, retained the previously staged caption, branch and HEAD, and preserved the report through normal exit. No remote, tag, external endpoint or personal account was used.
+
+This demonstrates a bounded mission and actual proof/undo behavior, not unaided model planning, a production cloud model, or an unrestricted command grant. The previous test run reached Mission but never reached the local model because the fixture used a member ID rejected by the app. The corrected fixture is [#1032](https://github.com/Ag3nt47/consilium-ai/pull/1032); its independent general CI remains required before integrating it.

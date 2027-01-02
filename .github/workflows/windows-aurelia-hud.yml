@@ -2,7 +2,11 @@ name: Installed Windows Aurelia storyline
 
 on:
   pull_request:
-    branches: [main, codex/doc7-windows-installed-aurelia-074-consilium-0626, automation/doc7-local-qwen-scene-after-983]
+    branches:
+      - main
+      - codex/doc7-windows-installed-aurelia-074-consilium-0626
+      - automation/doc7-local-qwen-scene-after-983
+      - automation/doc7-installed-windows-hud-reconnect-0627-after-991
     paths:
       - .github/workflows/windows-aurelia-hud.yml
       - scripts/windows-aurelia-hud.py
@@ -10,6 +14,10 @@ on:
       - scripts/windows-aurelia-model.mjs
   workflow_dispatch:
     inputs:
+      poll:
+        description: Vote on two versions of one installed 0.6.27 HUD poll with the scripted provider
+        type: boolean
+        default: false
       reconnect:
         description: Exercise installed 0.6.27 HUD restart with the scripted provider
         type: boolean
@@ -31,6 +39,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 12
     env:
+      POLL: ${{ inputs.poll || github.base_ref == 'automation/doc7-installed-windows-hud-reconnect-0627-after-991' }}
       RECONNECT: ${{ inputs.reconnect || github.base_ref == 'automation/doc7-local-qwen-scene-after-983' }}
       LIVE_MODEL: ${{ inputs.live_model || github.base_ref == 'codex/doc7-windows-installed-aurelia-074-consilium-0626' }}
     steps:
@@ -45,7 +54,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted Windows required.' }
-          if ($env:LIVE_MODEL -eq 'true' -and $env:RECONNECT -eq 'true') { throw 'Pick one trial mode.' }
+          $modes = @($env:LIVE_MODEL, $env:RECONNECT, $env:POLL) -eq 'true'
+          if (@($modes).Count -gt 1) { throw 'Pick one trial mode.' }
           $base = Join-Path $env:RUNNER_TEMP 'hud-proof'
           New-Item -ItemType Directory -Path $base | Out-Null
           $config = Join-Path $env:APPDATA 'consilium/messaging.json'
@@ -65,7 +75,7 @@ jobs:
             }
             Write-Output "Verified $Repo $Tag $Revision $Name SHA256 $Digest"
           }
-          if ($env:RECONNECT -eq 'true') {
+          if ($env:RECONNECT -eq 'true' -or $env:POLL -eq 'true') {
             $version = '0.6.27'
             Get-PinnedRelease 'consilium-ai' 'v0.6.27' '58c98240b53d1955ecc05ea7d1027f0affad1f79' 'Consilium-Windows-Setup.exe' 'f6fb21bf0a0a59a81040c961241e0a5a514a996ba8e5e8e4edf8c625fcfd68ad'
           } else {
@@ -104,10 +114,11 @@ jobs:
             throw 'Unexpected model digest.'
           }
           Write-Output 'Verified the Qwen2.5-Coder 0.5B Q4_K_M model digest.'
-      - name: Open the installed Windows HUD and choose a scene action in the installed desktop
+      - name: Answer on the installed Windows HUD and verify the reply in Consilium
         shell: pwsh
         run: |
           $options = @()
           if ($env:LIVE_MODEL -eq 'true') { $options = @('--live') }
           if ($env:RECONNECT -eq 'true') { $options = @('--reconnect') }
+          if ($env:POLL -eq 'true') { $options = @('--poll') }
           & "$env:RUNNER_TEMP/hud-proof/venv/Scripts/python.exe" -I -u scripts/windows-aurelia-hud.py @options
