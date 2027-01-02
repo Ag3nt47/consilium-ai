@@ -197,7 +197,7 @@
       "src-tauri/src/windows_powershell.rs": 7,
       "src-tauri/src/windows_update.rs": 15,
       "src-tauri/src/worker_program.rs": 9,
-      "src-tauri/src/worktree.rs": 5
+      "src-tauri/src/worktree.rs": 6
     },
     "osFiles": {
       "src-tauri/src/agent_pool.rs": "OS process-group isolation.",
@@ -293,7 +293,7 @@
       "src-tauri/src/windows_powershell.rs": "Resolves protected Windows system executables and launches native administrator consent for fixed scripts.",
       "src-tauri/src/windows_update.rs": "Windows installer reservation and exact native startup confirmation.",
       "src-tauri/src/worker_program.rs": "Windows starts a worker suspended and assigns its private job before execution. Unix waits briefly for the process group to exit before allowing a retry.",
-      "src-tauri/src/worktree.rs": "OS path normalization for git worktrees, and the link to the project's installed packages: a junction on Windows, a symbolic link on macOS and Linux."
+      "src-tauri/src/worktree.rs": "Git creates the same isolated worktree on all platforms. For a .git path over 220 bytes, Windows uses a shorter same-volume argument when available. macOS and Linux keep the original path. Installed packages use a junction on Windows and a symbolic link on macOS and Linux."
     }
   }
 }

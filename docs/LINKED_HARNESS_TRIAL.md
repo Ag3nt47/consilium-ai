@@ -1,6 +1,10 @@
 # Starting a local harness from a linked chat
 
-**Installed verification of #771 is pending.** The automated tests use disposable fixtures. No user data, credentials or log uploads are needed. This procedure is for a tester with two installed copies already linked, called A (original chat) and B (mirror and new local run).
+**Verification on two linked computers is pending.** The [Linux trial](https://github.com/Ag3nt47/consilium-ai/actions/runs/53287491466/job/165024156018) on January 2, 2027 used the published 0.6.26 DEB and two isolated profiles on one hosted Ubuntu 24.04 machine. It exercised #771 with real PeerLink traffic over loopback and a scripted chat-only pilot. No personal data, accounts or device pairing were involved.
+
+Both **Chat files** and a **default project** passed. Each trial verified the dialog's destination, pilot and access, then ran the harness once. The owner check, linked check with `--require-reply` and final owner check passed. Each new chat had one request and one reply. The unsent draft stayed in the mirror, the source journals and switches stayed unchanged, and neither source gained an approval request. The test did not exercise a changed destination or access level while queued.
+
+The [workflow](../.github/workflows/linux-linked-harness.yml) verifies the tag commit, package digest and installed executable, then runs the [desktop trial](../scripts/linux-linked-harness.py) with only loopback available. It tests the pinned release. To check two computers, use the steps below with two installed copies already linked, called A (original chat) and B (mirror and new local run).
 
 The checker is read-only and offline. Running a harness in the installed app is a separate action. It creates a chat and may use a model or sync messages under the existing settings. Use isolated test profiles with an available chat-only pilot, synthetic notes and a harmless harness. Leave permissions and approvals unchanged. Stop if any step would require more access or prompt for credentials.
 

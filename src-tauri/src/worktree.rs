@@ -150,6 +150,31 @@ pub(crate) fn share_builds(repo: &Path, copy: &Path, root: &Path) {
     share_target(&[repo.to_path_buf()], root);
 }
 
+// During checkout Git for Windows passes "<target>/.git" to a child process
+// as GIT_DIR, which setup.c limits to PATH_MAX - 40 bytes. Keep the layout
+// and branch intact. Only shorten the argument when the two directories can
+// be resolved on the same volume. Resolve both sides before counting ".." so
+// a junction in a project or profile cannot change where the walk ends.
+const WINDOWS_GIT_DIR_LIMIT: usize = 260 - 40;
+
+fn relative_add_target(repo: &Path, copy: &Path) -> Option<(PathBuf, PathBuf)> {
+    let from = plain(&repo.canonicalize().ok()?);
+    let parent = plain(&copy.parent()?.canonicalize().ok()?);
+    let mut relative = PathBuf::from(".");
+    for base in from.ancestors().take_while(|base| base.is_absolute()) {
+        if let Ok(rest) = parent.strip_prefix(base) {
+            relative.push(rest);
+            relative.push(copy.file_name()?);
+            if relative.join(".git").to_str()?.len() <= WINDOWS_GIT_DIR_LIMIT {
+                return Some((from.clone(), relative));
+            }
+            break;
+        }
+        relative.push("..");
+    }
+    None
+}
+
 /// Makes or refreshes one repository's copy on the AI's branch.
 fn prepare_repo(repo: &Path, copy: &Path, branch: &str) -> Result<(), String> {
     let head = git(repo, &["rev-parse", "HEAD"])?;
@@ -158,7 +183,9 @@ fn prepare_repo(repo: &Path, copy: &Path, branch: &str) -> Result<(), String> {
         // HEAD (everything it made has been merged or it made nothing). Work in progress is left
         // exactly as the AI left it.
         let clean = git(copy, &["status", "--porcelain"])?.is_empty();
-        let own = git(copy, &["rev-list", "--count", &format!("{head}..HEAD")])?;
+        // Without the separator Git also tries to stat the range as a filename.
+        // On Windows that can exceed MAX_PATH even when the checkout fits.
+        let own = git(copy, &["rev-list", "--count", &format!("{head}..HEAD"), "--"])?;
         if clean && own == "0" {
             git(copy, &["merge", "--ff-only", "--quiet", &head])?;
         }
@@ -169,12 +196,19 @@ fn prepare_repo(repo: &Path, copy: &Path, branch: &str) -> Result<(), String> {
     if let Some(parent) = copy.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("couldn't create {}: {e}", parent.display()))?;
     }
-    let copy_s = plain(copy).to_string_lossy().into_owned();
+    let target = plain(copy);
+    let short = if cfg!(windows) && target.join(".git").to_string_lossy().len() > WINDOWS_GIT_DIR_LIMIT {
+        relative_add_target(repo, &target)
+    } else {
+        None
+    };
+    let (base, destination) = short.as_ref().map_or((repo, target.as_path()), |(dir, path)| (dir.as_path(), path.as_path()));
+    let copy_s = destination.to_string_lossy();
     let exists = git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
     if exists {
-        git(repo, &["worktree", "add", "--quiet", &copy_s, branch])?;
+        git(base, &["worktree", "add", "--quiet", &copy_s, branch])?;
     } else {
-        git(repo, &["worktree", "add", "--quiet", "-b", branch, &copy_s, &head])?;
+        git(base, &["worktree", "add", "--quiet", "-b", branch, &copy_s, &head])?;
     }
     Ok(())
 }
@@ -382,6 +416,52 @@ mod tests {
         assert!(list(&data, &ws).is_empty());
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn long_specialist_checkout_stays_in_its_original_profile() {
+        let root = tmp("long");
+        let repo = root.join("release");
+        init(&repo);
+        let agent = format!("specialist-{}", uuid::Uuid::new_v4());
+        // Include a space and build a 227-byte .git path like the hosted
+        // Windows delegation failure, independent of the temporary root.
+        let target = |data: &Path| agent_root(data, &repo, &agent).join("release");
+        let start = target(&root.join("profile ")).join(".git").to_string_lossy().len();
+        let data = root.join(format!("profile {}", "p".repeat(227usize.saturating_sub(start))));
+        let copy = target(&data);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        assert!(copy.join(".git").to_string_lossy().len() > WINDOWS_GIT_DIR_LIMIT);
+        let (base, relative) = relative_add_target(&repo, &copy).unwrap();
+        assert!(relative.is_relative());
+        assert!(relative.join(".git").to_string_lossy().len() <= WINDOWS_GIT_DIR_LIMIT);
+        // Reuse a pre-existing branch. Agent Shed also covers a fresh branch.
+        let name = branch(&agent);
+        sh(&repo, &["branch", &name]);
+        let isolated = prepare(&data, &repo, &agent).unwrap().unwrap();
+        assert_eq!(isolated.dir, copy);
+        assert_eq!(base.join(relative).canonicalize().unwrap(), copy.canonicalize().unwrap());
+        assert_eq!(git(&copy, &["branch", "--show-current"]).unwrap(), name);
+        assert_eq!(git(&copy, &["status", "--porcelain"]).unwrap(), "");
+        assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "one\n");
+        // A clean copy must follow the main checkout, even at this path length.
+        std::fs::write(repo.join("b.txt"), "second\n").unwrap();
+        sh(&repo, &["add", "b.txt"]);
+        sh(&repo, &["commit", "-q", "-m", "add a file"]);
+        prepare(&data, &repo, &agent).unwrap();
+        assert_eq!(std::fs::read_to_string(copy.join("b.txt")).unwrap(), "second\n");
+
+        // Leave the same copy alone once it has work in progress.
+        std::fs::write(copy.join("a.txt"), "pending\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "third\n").unwrap();
+        sh(&repo, &["commit", "-q", "-am", "update the second file"]);
+        prepare(&data, &repo, &agent).unwrap();
+        assert_eq!(std::fs::read_to_string(copy.join("b.txt")).unwrap(), "second\n");
+        assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "pending\n");
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
+        discard(&data, &repo, "release", &agent).unwrap();
+        assert!(!copy.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

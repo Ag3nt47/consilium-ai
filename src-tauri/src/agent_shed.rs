@@ -12,7 +12,7 @@
 //! A purge takes the persona and all its versions away and leaves one line: the name, how many
 //! versions there were and when it went.
 
-use crate::agent_roster::Blueprint;
+use crate::agent_roster::{role_key, Blueprint};
 use crate::engine::Engine;
 use crate::feature_approval::Approved;
 use crate::file_cache::FileCache;
@@ -114,7 +114,7 @@ impl Kept {
 }
 
 fn same(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    role_key(a) == role_key(b)
 }
 
 fn find<'a>(shed: &'a Shed, role: &str) -> Option<&'a Kept> {
@@ -360,7 +360,7 @@ pub async fn agent_shed_view(state: tauri::State<'_, crate::AppState>) -> Result
     let engine = state.engine.clone();
     crate::ui_request::blocking(move || {
         let Shed { mut agents, mut purged } = shed(&engine.data);
-        agents.sort_by_key(|kept| kept.role().to_lowercase());
+        agents.sort_by_key(|kept| role_key(kept.role()));
         purged.reverse();
         Ok(View { agents, purged, built_in: crate::agent_roster::offered(None) })
     }).await
