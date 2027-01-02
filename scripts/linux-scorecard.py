@@ -124,6 +124,9 @@ def profile():
                               auto_continue=False, auto_run_commands=False, auto_local_backup=False,
                               guides_on_demand=True, live_replies=False, super_harness=False))
     save("features.json", {})
+    # The same pinned installation already ran the CLI stages below. This is not an update.
+    with (data / "last-version.txt").open("x") as output:
+        output.write("0.6.28")
     # Use the custom API transport on loopback with non-secret role markers.
     # No provider accounts, local power controls or credentials are used.
     endpoint = "http://127.0.0.1:%d/v1" % server.server_port
@@ -330,20 +333,34 @@ try:
     ev.verify_history(histories, calls, read(board))
     print("Verified actual five model replies, ten distinct task labels, one historical removal and exact reported usage.",
           "Tokens", sum(c["input"] + c["output"] for c in calls), flush=True)
+    # Preserve the exact model-created journals and task board across desktop launch.
+    # A once-per-start connection report is asynchronous; wait for that specific
+    # local system event before timing/reading the scorecard, not an arbitrary sleep.
+    journal_paths = {scope: meta.with_suffix(".jsonl") for scope, meta in chats.items()}
+    pre_launch = {scope: p.read_bytes() for scope, p in journal_paths.items()}
+    board_before = board.read_bytes()
     # The last CLI request was in the primary project. The UI chooses the last conversation.
     app = subprocess.Popen([binary], env=opts, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     window = until("native installed window", locate, 65)
     require(window.isdigit(), "Expected one desktop window")
     x("windowactivate", "--sync", window)
     until("chat selection", lambda: visible("Chat Selection"), 45)
+    def startup_complete():
+        require(board.read_bytes() == board_before, "Task board changed during startup")
+        return ev.verify_startup_tail(pre_launch, {scope: p.read_bytes() for scope, p in journal_paths.items()})
+
+    startup_scope = until("one native 0.6.28 startup report", startup_complete, 120)
+    ev.verify_history({scope: journal(meta) for scope, meta in chats.items()}, calls, read(board))
+    print("Verified one append-only startup report in", startup_scope, "journal before scorecard", flush=True)
+    watched = [board, *journal_paths.values()]
+    before = {p: sha256(p.read_bytes()).hexdigest() for p in watched}
     owned()
     x("key", "ctrl+k")
     until("command palette", lambda: visible("New Conversation", "Show Token Usage"))
     x("type", "--delay", "20", "Show Token Usage")
     activate("showtokenusageconversation&dailytotals|showtokenusage")
     until("usage", lambda: visible("Token Usage", "Scorecard"))
-    watched = [board, *(m.with_suffix(".jsonl") for m in chats.values())]
-    before = {p: sha256(p.read_bytes()).hexdigest() for p in watched}
+    require(before == {p: sha256(p.read_bytes()).hexdigest() for p in watched}, "Usage panel changed read-only records")
     # WebKit exposes aria-haspopup=dialog buttons as combo boxes; the installed
     # Token Usage control was observed with the exact name SCORECARD and this role.
     activate("scorecard", role="combo box")
