@@ -49,6 +49,60 @@ jobs:
         run: |
           ./source/tests/windows-screen-shot.test.ps1
           ./trial/scripts/windows-screenshot-trial.ps1 -TestOnly
+      - name: Check the source capture helper on a synthetic desktop before packaging
+        shell: powershell
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+              $env:GITHUB_REPOSITORY -ne 'Ag3nt47/consilium-ai' -or $env:RUNNER_TEMP -notmatch '^[A-Za-z]:\\') {
+            throw 'Synthetic desktop requires a disposable Windows runner and a local temporary folder.'
+          }
+          . ./source/src-tauri/src/screen_shot_windows.ps1
+          [void][Consilium.ScreenShot]::SetProcessDPIAware()
+          $display = [Windows.Forms.SystemInformation]::VirtualScreen
+          $blue = [Drawing.Color]::FromArgb(34,85,170)
+          $green = [Drawing.Color]::FromArgb(51,119,85)
+          $split = [Math]::Floor($display.Height / 2)
+          $root = Join-Path $env:RUNNER_TEMP ('consilium source shot ' + [char]0x03A9 + ' ' + [guid]::NewGuid())
+          $file = Join-Path $root 'shot-0.png'
+          [void](New-Item -ItemType Directory -Path $root)
+          $screen = [Windows.Forms.Form]::new()
+          try {
+            $screen.FormBorderStyle = 'None'
+            $screen.StartPosition = 'Manual'
+            $screen.Bounds = $display
+            $screen.TopMost = $true
+            $screen.BackColor = $green
+            $stripe = [Windows.Forms.Panel]::new()
+            $stripe.BackColor = $blue
+            $stripe.SetBounds(0,0,$display.Width,$split)
+            $screen.Controls.Add($stripe)
+            $screen.Show()
+            $screen.Refresh()
+            [Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 600
+            [Windows.Forms.Application]::DoEvents()
+            if (!$screen.Visible -or !$screen.TopMost -or $screen.Bounds -ne $display) { throw 'Missing synthetic backdrop.' }
+            $env:CONSILIUM_SHOT = '\\?\' + $file
+            Get-ConsiliumPicture
+            $picture = [Drawing.Bitmap]::new($file)
+            try {
+              if ($picture.RawFormat.Guid -ne [Drawing.Imaging.ImageFormat]::Png.Guid -or
+                  $picture.Width -ne $display.Width -or $picture.Height -ne $display.Height) { throw 'Unexpected capture size or format.' }
+              for ($y = 0; $y -lt $picture.Height; $y++) {
+                $expected = if ($y -lt $split) { $blue.ToArgb() } else { $green.ToArgb() }
+                for ($x = 0; $x -lt $picture.Width; $x++) {
+                  if ($picture.GetPixel($x,$y).ToArgb() -ne $expected) { throw "Unexpected source pixel at $x,$y." }
+                }
+              }
+            } finally { $picture.Dispose() }
+          } finally {
+            $screen.Dispose()
+            [IO.File]::Delete($file)
+            [IO.Directory]::Delete($root)
+          }
+          Write-Output "Source helper verified all $($display.Width * $display.Height) pixels on the $($display.Width) by $($display.Height) synthetic desktop and removed the PNG."
       - name: Require successful CI on the exact source before building the installer
         shell: pwsh
         env:
