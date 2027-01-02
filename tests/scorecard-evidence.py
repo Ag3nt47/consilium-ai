@@ -1,5 +1,6 @@
 """Fail-closed pure tests; the installed trial supplies the real records."""
 from copy import deepcopy
+import json
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -63,4 +64,25 @@ for left, right in [("primary", "other"), ("4 answered", "5 answered"), ("4.4k i
                     ("“Code”", "“Writing”"), ("not a fair ranking", "ranked"), ("No cost is shown", "Estimated price")]:
     reject(lambda: e.verify_summary(summary.replace(left, right), calls, "project", "code"))
 reject(lambda: e.verify_summary(summary + "\ntest amber", calls, "project", "code"))
-print("Scorecard evidence: live-history and copied-summary fixtures; 19 negative controls")
+def encoded(events):
+    return b"".join((json.dumps(event) + "\n").encode() for event in events)
+
+previous = {"sender": "human", "kind": "message", "conversation": "fixture-chat", "seq": 9, "text": "Original"}
+report = {"sender": "consilium", "kind": "system", "conversation": "fixture-chat", "seq": 10,
+          "text": "Startup check on fixture (Consilium 0.6.28): 1 problem(s) found.\n"
+                  "· Signal: not set up (Settings → Signal).\n"
+                  "✗ Internet: github.com couldn't be reached, so online AIs and GitHub won't work."}
+original = {"project": encoded([previous]), "other": encoded([previous])}
+after = {**original, "project": original["project"] + encoded([report])}
+assert e.verify_startup_tail(original, original) is None
+assert e.verify_startup_tail(original, after) == "project"
+for key, mutation in [("sender", "human"), ("kind", "message"), ("conversation", "wrong"), ("seq", 12),
+                      ("text", report["text"].replace("0.6.28", "0.6.27")), ("usage", {"output_tokens": 5}),
+                      ("source_event", {"id": "peer"}), ("to", ["qwen"]),
+                      ("text", report["text"].replace("Signal: not set up", "Signal: connected"))]:
+    candidate = {**report, key: mutation}
+    reject(lambda: e.verify_startup_tail(original, {**original, "project": original["project"] + encoded([candidate])}))
+reject(lambda: e.verify_startup_tail(original, {"project": after["project"], "other": after["project"]}))
+reject(lambda: e.verify_startup_tail(original, {**original, "project": encoded([report])}))
+reject(lambda: e.verify_startup_tail(original, {**original, "project": after["project"] + encoded([report])}))
+print("Scorecard evidence: live-history, copied-summary and append-only startup fixtures; 31 negative controls")

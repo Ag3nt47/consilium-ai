@@ -1,4 +1,5 @@
 """Evidence for a scorecard trial in disposable installed conversations."""
+import json
 import re
 
 MEMBER = "scorecardqwen"
@@ -68,6 +69,39 @@ def verify_history(histories, calls, board):
     require(actual == expected and all(item["owner"] == MEMBER for item in board["board"]["tasks"]),
             "Wrong current task board or missing historical removal")
     return task_ids
+
+
+def verify_startup_tail(before, after):
+    """Only one attributable startup report may be appended before native read checks."""
+    require(set(before) == set(after), "Different journals")
+    seen = []
+    for scope, original in before.items():
+        current = after[scope]
+        require(current.startswith(original), "Original journal changed during startup: " + scope)
+        extra = current[len(original):]
+        if not extra:
+            continue
+        # Incomplete writes are retried by the driver's JSONDecodeError handler.
+        events = [json.loads(line) for line in extra.splitlines()]
+        require(original.endswith(b"\n") and len(events) == 1, "Unexpected appended events: " + scope)
+        event = events[0]
+        previous = json.loads(original.splitlines()[-1])
+        require(event.get("sender") == "consilium" and event.get("kind") == "system" and
+                event.get("conversation") == previous.get("conversation") and
+                isinstance(event.get("seq"), int) and event["seq"] == previous["seq"] + 1 and
+                all(not event.get(key) for key in ("usage", "to", "requests", "add_ai", "seen",
+                    "attachments", "via", "source_event", "trigger", "signal_group", "harness", "harness_scope")),
+                "Unexpected startup event identity or metadata")
+        lines = event.get("text", "").splitlines()
+        require(lines and re.fullmatch(
+            r"Startup check on .{1,160} \(Consilium 0\.6\.28\): (?:everything is working\.|"
+            r"everything is connected; \d+ item\(s\) need attention\.|\d+ problem\(s\) found\.)", lines[0])
+            and "· Signal: not set up (Settings → Signal)." in lines
+            and "✗ Internet: github.com couldn't be reached, so online AIs and GitHub won't work." in lines,
+            "Unexpected startup report")
+        seen.append(scope)
+    require(len(seen) <= 1, "Duplicate startup reports")
+    return seen[0] if seen else None
 
 
 def compact(n):
