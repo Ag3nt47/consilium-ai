@@ -3,7 +3,7 @@ import { cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmS
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
-import { checkInstalled, renderedPage, runFixture } from "../scripts/check-installed-skills.mjs";
+import { checkInstalled, chromeDiagnostic, pageCheckFailure, renderedPage, runFixture } from "../scripts/check-installed-skills.mjs";
 
 const windows = process.platform === "win32";
 
@@ -112,4 +112,18 @@ test("real-browser acceptance needs a trusted absolute executable and fresh rend
   assert.match(html, /\["Rendered","offline","fixture"\]\.join\(" "\)/);
   assert.ok(!html.includes("Synthetic page fault"));
   assert.ok(renderedPage(true).includes('throw new Error("Synthetic page fault")'));
+});
+
+test("browser failure diagnostics report fixed categories without revealing paths or logs", () => {
+  const sensitive = "/private-runner/fixture-not-for-logs";
+  assert.equal(pageCheckFailure("The browser failed while checking " + sensitive), "browser process failed");
+  assert.equal(pageCheckFailure("Nothing answered at " + sensitive), "local target unavailable");
+  assert.equal(pageCheckFailure(sensitive), "unclassified page-check result");
+  const report = chromeDiagnostic({ status: 1, stdout: "", stderr: "FATAL: sandbox " + sensitive });
+  assert.equal(report, "exit 1; rendered heading=no; categories=sandbox or IPC, fatal browser error");
+  assert.ok(!report.includes(sensitive));
+  assert.equal(chromeDiagnostic({ status: 0, stdout: "<h1>Rendered offline fixture</h1>", stderr: sensitive }),
+    "exit 0; rendered heading=yes; categories=none");
+  assert.equal(chromeDiagnostic({ error: { code: "ETIMEDOUT", message: sensitive } }),
+    "timeout; rendered heading=no; categories=none");
 });

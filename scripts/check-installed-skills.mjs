@@ -109,13 +109,64 @@ export function runFixture(seed, { browser } = {}) {
   }
 }
 
+// The hosted fixture is synthetic, but browser diagnostics can still contain
+// runner paths. Emit only fixed categories, not the browser or shell log.
+export function pageCheckFailure(stdout) {
+  const categories = [
+    ["No browser that can run without a window", "browser unavailable"],
+    ["Could not prepare a temporary browser profile.", "temporary profile failed"],
+    ["The browser did not finish loading ", "browser timeout"],
+    ["Nothing answered at ", "local target unavailable"],
+    ["The browser failed while checking ", "browser process failed"],
+    ["The browser gave no page for ", "no DOM returned"],
+    ["No such file:", "fixture missing"],
+    ["Invalid page address.", "invalid address"],
+    ["page-check opens this project's own pages only", "external address refused"],
+  ];
+  return categories.find(([prefix]) => stdout.split(/\r?\n/).some(line => line.startsWith(prefix)))?.[1]
+    ?? "unclassified page-check result";
+}
+
+export function chromeDiagnostic(result) {
+  const stderr = result.stderr ?? "";
+  const categories = [
+    [/ERR_(?:CONNECTION_REFUSED|NAME_NOT_RESOLVED|ADDRESS_UNREACHABLE)/, "network error"],
+    [/sandbox|seatbelt|mach port/i, "sandbox or IPC"],
+    [/permission denied|operation not permitted/i, "permission"],
+    [/dyld|library not loaded/i, "dynamic loader"],
+    [/profile|SingletonLock/i, "profile"],
+    [/FATAL:/, "fatal browser error"],
+  ].filter(([pattern]) => pattern.test(stderr)).map(([, label]) => label);
+  const outcome = result.error ? (result.error.code === "ETIMEDOUT" ? "timeout" : "launch error")
+    : Number.isInteger(result.status) ? "exit " + result.status : "terminated";
+  const rendered = /<h1[^>]*>Rendered offline fixture<\/h1>/i.test(result.stdout ?? "");
+  return outcome + "; rendered heading=" + (rendered ? "yes" : "no")
+    + "; categories=" + (categories.join(", ") || "none");
+}
+
+function diagnoseMacBrowser(browser, env, project, target) {
+  const work = mkdtempSync(join(env.TMPDIR, "diagnose-browser-"));
+  try {
+    const args = ["--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+      "--disable-extensions", "--disable-background-networking", "--disable-component-update",
+      "--disable-sync", "--no-pings", "--user-data-dir=" + join(work, "profile"),
+      "--virtual-time-budget=5000", "--enable-logging=stderr", "--v=0"];
+    const result = spawnSync(browser, [...args, "--dump-dom", pathToFileURL(join(project, target)).href],
+      { cwd: project, env, encoding: "utf8", timeout: 45_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024 });
+    return chromeDiagnostic(result);
+  } finally {
+    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  }
+}
+
 function run(cwd, env, executable, args, expected = 0, input = "", label = executable, timeout = 30_000) {
   const result = spawnSync(executable, args, {
     cwd, env, input, windowsHide: true, timeout, killSignal: "SIGKILL",
     encoding: "utf8", maxBuffer: 256 * 1024,
   });
   if (result.error) throw new Error(`${label} failed (${result.error.code})`);
-  requireCheck(result.status === expected, `${label} expected exit ${expected}, received ${result.status ?? result.signal}`);
+  requireCheck(result.status === expected, `${label} expected exit ${expected}, received ${result.status ?? result.signal}`
+    + (label === "page-check" && result.status !== expected ? ` (${pageCheckFailure(result.stdout ?? "")})` : ""));
   return result.stdout.replaceAll("\r\n", "\n");
 }
 
@@ -272,7 +323,18 @@ function exerciseSkills({ env, bin, data, project }, browser) {
   } else {
     const html = renderedPage();
     write("rendered fixture.html", html);
-    check("page-check", ["rendered fixture.html"], 0, ["Page: Local sample", "Rendered offline fixture", "Script errors: none", "RESULT: OK"]);
+    try {
+      check("page-check", ["rendered fixture.html"], 0, ["Page: Local sample", "Rendered offline fixture", "Script errors: none", "RESULT: OK"]);
+    } catch (error) {
+      // A diagnostic launch distinguishes browser/runner startup from the
+      // emitted tool's own handling. It can never turn a failure into a pass.
+      if (process.platform === "darwin") {
+        let detail = "diagnostic unavailable";
+        try { detail = diagnoseMacBrowser(browser, env, project, "rendered fixture.html"); } catch {}
+        throw new Error(error.message + "; direct isolated Chrome: " + detail);
+      }
+      throw error;
+    }
     requireCheck(regular(join(project, "rendered fixture.html")) === html, "The rendered page changed on disk.");
     write("rendered fixture.html", renderedPage(true));
     check("page-check", ["rendered fixture.html"], 1, ["Synthetic page fault", "RESULT: PROBLEMS"]);
