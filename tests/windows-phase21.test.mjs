@@ -78,6 +78,10 @@ test("the only extra event allowed is this build's own startup report in the sam
   const inspect = rows => verifyJournal(rows, question, answer, "1.2.3", "marker", 100, 110);
   inspect([question, answer]);
   inspect([question, answer, report]);
+  const upgrade = { ...report, id: "upgrade", text: "Consilium was updated from the previous version to 1.2.3 and restarted." };
+  assert.throws(() => inspect([question, answer, upgrade]));
+  assert.throws(() => inspect([question, answer, upgrade, { ...report, seq: 4 }]));
+  assert.throws(() => inspect([{ ...question, text: "changed" }, answer, report]));
   assert.throws(() => inspect([question, { ...answer, text: "changed" }, report]));
   assert.throws(() => inspect([question, answer, report, report]));
   for (const patch of [{ kind: "message" }, { sender: "human" }, { conversation: "other" }, { to: ["member"] },

@@ -113,6 +113,10 @@ async function main() {
   try {
     await mkdir(profile);
     await mkdir(chats);
+    // This chat belongs to the installed build. Without this plain-text file,
+    // announce_update treats any existing chat as an upgrade and appends a notice.
+    const lastVersion = join(profile, "last-version.txt");
+    await writeFile(lastVersion, host.VERSION, { flag: "wx" });
     await write(join(profile, "council.json"), {
       members: [], local_joined: [], auto_install_updates: false, auto_update_agent_clis: false,
       auto_update_switchblade: false, auto_continue: false, auto_run_commands: false, auto_local_backup: false,
@@ -140,7 +144,9 @@ async function main() {
     console.log("600 messages, characters sent", long.system_chars + long.transcript_chars, "versus full", long.full_chars);
     verifyRatings(await lines(join(profile, "ratings.jsonl")), answer, start, end);
     verifyCases(await read(join(fixture, "cases.txt")), await read(join(fixture, "cases.csv")), marker);
+    assert.equal(await read(lastVersion), host.VERSION);
     const rows = await lines(journal);
+    console.log("Journal events after the two fixture messages:", rows.length - 2);
     verifyJournal(rows, question, answer, host.VERSION, marker, start, end);
     console.log("Source messages unchanged. Verified startup reports:", rows.length - 2);
     const council = JSON.parse(await read(join(profile, "council.json")));
