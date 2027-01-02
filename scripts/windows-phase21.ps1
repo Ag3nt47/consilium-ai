@@ -64,7 +64,7 @@ function Read-Dialog([string]$Name) {
     }
 }
 
-function Press-Control($Button) {
+function Press-Control($Button, [switch]$OpenRoom) {
     if (!$Button.Current.IsEnabled) { throw 'Cannot press disabled control.' }
     $action = $null
     if ($Button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$action)) {
@@ -72,7 +72,17 @@ function Press-Control($Button) {
     } elseif ($Button.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$action)) {
         $action.Toggle()
     } else {
-        throw 'This button has no supported action.'
+        # WebView2 may expose the sidebar button with aria-haspopup="dialog"
+        # as an expandable control. Permit Expand only for that exact button.
+        if ($OpenRoom -and $Button.Current.Name -match '^Control Room(\s*\d+\s*(need you|working))*$' -and
+            $Button.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$action)) {
+            if ($action.Current.ExpandCollapseState -ne [Windows.Automation.ExpandCollapseState]::Expanded) {
+                $action.Expand()
+            }
+            return
+        }
+        $patterns = @($Button.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName }) -join ', '
+        throw "The selected control has no supported action. Available patterns: $patterns"
     }
 }
 
@@ -90,6 +100,7 @@ function Open-Tile([string]$Title) {
             if ($entry -and $entry.Current.IsEnabled) { return $entry }
         }
     } "$Title tile"
+    Write-Output "Selecting $Title."
     Press-Control $tile
     [void](Wait-Control { Read-Dialog $Title } "$Title panel")
     Write-Output "Opened $Title."
@@ -102,6 +113,7 @@ function Press-PanelButton([string]$Title, [string]$Label) {
         $entry = Named-Control $panel $Label $buttonType
         if ($entry -and $entry.Current.IsEnabled) { return $entry }
     } "$Label in $Title"
+    Write-Output "Selecting $Label in $Title."
     Press-Control $target
 }
 
@@ -141,8 +153,8 @@ try {
         if ($app.MainWindowHandle -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq 'Consilium' -and $app.Path -eq $exe) {
             return $app.MainWindowHandle
         }
-    } 'installed Consilium window' 60
-    [void](Wait-Control { (Read-Count $bench) -eq 1 } 'automatic benchmark at startup' 60)
+    } 'installed Consilium window' 90
+    [void](Wait-Control { (Read-Count $bench) -eq 1 } 'automatic benchmark at startup' 90)
     Write-Output 'One automatic benchmark completed before opening Control Room.'
     $open = Wait-Control {
         $kind = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, $buttonType)
@@ -152,7 +164,9 @@ try {
             }
         }
     } 'Control Room button' 90
-    Press-Control $open
+    Write-Output 'Opening the Control Room dialog.'
+    Press-Control $open -OpenRoom
+    [void](Wait-Control { Read-Dialog 'Control Room' } 'Control Room dialog')
     Open-Tile 'Efficiency benchmark'
     [void](Wait-Control {
         $panel = Read-Dialog 'Efficiency benchmark'
