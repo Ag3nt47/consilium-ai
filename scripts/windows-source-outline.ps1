@@ -125,14 +125,40 @@ function Focus-Field($Field) {
     })
 }
 function Select-Source {
-    $picker = Wait-For 'Source file picker' { Find-Control 'Source file' }
-    Focus-Field $picker
+    # Chromium may include the selection state in a file input's accessible
+    # name. Verify its position as well as its label within the launched app.
+    $scope = Wait-For 'outline function scope' { Find-Control 'Top-level function' $edit }
+    Focus-Field $scope
+    Send-Focused $scope '+{TAB}'
+    $picker = Wait-For 'focused source picker before function scope' {
+        if ($scope.Current.HasKeyboardFocus -or [OutlineWindow]::GetForegroundWindow() -ne $main) { return }
+        $root = [Windows.Automation.AutomationElement]::FromHandle($main)
+        $focused = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::HasKeyboardFocusProperty, $true)
+        foreach ($item in $root.FindAll($descendants, $focused)) {
+            $info = $item.Current
+            if ($info.IsEnabled -and !$info.IsPassword -and $info.Name -match '(?i)\b(Source file|Choose File|No file chosen|Browse)\b') {
+                Write-Host "Confirmed adjacent file input ($($info.ControlType.ProgrammaticName))."
+                return $item
+            }
+        }
+    }
     Send-Focused $picker '{ENTER}'
-    $dialog = Wait-For 'owned Open dialog' {
-        $window = [OutlineWindow]::GetForegroundWindow()
-        if ($window -eq $main -or ![OutlineWindow]::OwnedBy($window, $main, $app.Id)) { return }
-        $root = [Windows.Automation.AutomationElement]::FromHandle($window)
-        if ($root.Current.ClassName -eq '#32770' -and $root.Current.Name -ceq 'Open') { return $root }
+    $seen = @{ popup = $false; owned = $false; native = $false }
+    try {
+        $dialog = Wait-For 'owned Open dialog' {
+            $window = [OutlineWindow]::GetForegroundWindow()
+            if ($window -eq $main -or $window -eq [IntPtr]::Zero) { return }
+            $seen.popup = $true
+            if (![OutlineWindow]::OwnedBy($window, $main, $app.Id)) { return }
+            $seen.owned = $true
+            $root = [Windows.Automation.AutomationElement]::FromHandle($window)
+            if ($root.Current.ClassName -ne '#32770') { return }
+            $seen.native = $true
+            if ($root.Current.Name -ceq 'Open') { return $root }
+        }
+    } catch {
+        Write-Host "File dialog observed=$($seen.popup) owned=$($seen.owned) native=$($seen.native)."
+        throw
     }
     $nameField = Wait-For 'Open dialog file name' {
         $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, $edit)
