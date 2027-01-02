@@ -248,21 +248,95 @@ def new_chat(title, folder):
     return fresh[0]
 
 
-def select(index, option):
+def select(label, chosen, option):
     def find():
         boxes = [p for p in controls() if p.get_role_name() == "combo box" and in_scope(p, "scorecard")
+                 and norm(p.get_name()).startswith(norm(label))
                  and p.get_state_set().contains(Atspi.StateType.ENABLED)]
-        return boxes if len(boxes) == 3 else None
-    box = until("three scorecard filters", find)[index]
+        require(len(boxes) <= 1, "Ambiguous scorecard picker " + label)
+        return boxes[0] if boxes else None
+
+    def selected():
+        box = find()
+        return box and norm(box.get_name()) == norm(label + " " + chosen)
+
+    def settle(seconds=2):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            for _ in range(48):
+                if not context.pending():
+                    break
+                context.iteration(False)
+            if selected():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def options(parent, depth=0):
+        if depth > 3:
+            return []
+        result = []
+        for index in range(parent.get_child_count()):
+            child = parent.get_child_at_index(index)
+            if child is None:
+                continue
+            if norm(child.get_name()) == norm(chosen):
+                result.append((parent, index, child))
+            result.extend(options(child, depth + 1))
+        return result
+
+    box = until("named scorecard picker " + label, find)
+    if selected():
+        return
     owned()
+    # Prefer the exposed selection operation, not assumptions about an opened popup's keys.
+    matches = options(box)
+    if len(matches) == 1:
+        parent, index, child = matches[0]
+        iface = parent.get_selection_iface()
+        if iface:
+            try:
+                iface.select_child(index)
+            except GLib.Error:
+                pass  # The closed native select may not expose selection at this layer.
+            if settle():
+                print("Selected", label, chosen, "via accessibility selection", flush=True)
+                return
     component = box.get_component_iface()
-    require(component and component.grab_focus(), "Cannot focus exact scorecard filter")
-    x("key", "space")
+    require(component and component.grab_focus(), "Cannot focus named scorecard picker")
+    until("focused " + label, lambda: find().get_state_set().contains(Atspi.StateType.FOCUSED), 6)
+    owned()
+    # In WebKitGTK a closed native select supports Home/Down. Do not send Space or
+    # Enter until a native popup is deliberately requested. Check the chosen value.
+    x("key", "Home")
+    for _ in range(option):
+        x("key", "Down")
+    if settle():
+        print("Selected", label, chosen, "via focused select", flush=True)
+        return
+    box = until("picker after keyboard attempt " + label, find)
+    require(box.get_component_iface().grab_focus(), "Cannot refocus native picker")
+    until("focused " + label, lambda: find().get_state_set().contains(Atspi.StateType.FOCUSED), 6)
+    owned()
+    x("key", "alt+Down")
+    time.sleep(0.3)
+    matches = options(find())
+    if len(matches) == 1:
+        parent, index, child = matches[0]
+        action = child.get_action_iface()
+        if action and action.get_n_actions():
+            action.do_action(0)
+            if settle():
+                print("Selected", label, chosen, "via named popup option", flush=True)
+                return
+    # Last bounded attempt against the explicitly opened picker; never accept
+    # the old scope or the wrong option even if a stale summary is on screen.
     x("key", "Home")
     for _ in range(option):
         x("key", "Down")
     x("key", "Return")
-    time.sleep(0.5)
+    require(settle(), "Native picker did not select " + chosen)
+    print("Selected", label, chosen, "via native popup keys", flush=True)
 
 
 def copied(scope, kind):
@@ -327,16 +401,16 @@ try:
     activate("scorecard", role="combo box")
     until("scorecard", lambda: visible("Figures for each AI in this council", "Counted from", "Copy summary", "6 of 9 finished"))
     copied("project", "all")
-    select(2, 1) # Code
+    select("Task kind", "Code", 1) # Code
     copied("project", "code")
-    select(2, 4) # Writing
+    select("Task kind", "Writing", 4) # Writing
     copied("project", "writing")
-    select(2, 6) # Unavailable
+    select("Task kind", "Unavailable", 6) # Unavailable
     copied("project", "unknown")
-    select(2, 0) # All tasks
-    select(1, 1) # All conversations
+    select("Task kind", "All tasks", 0) # All tasks
+    select("Counted from", "Every conversation", 1) # All conversations
     copied("all", "all")
-    select(2, 2) # Data
+    select("Task kind", "Data", 2) # Data
     copied("all", "data")
     require(before == {p: sha256(p.read_bytes()).hexdigest() for p in watched}, "Scorecard changed read-only records")
     owned()
