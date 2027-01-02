@@ -1,0 +1,109 @@
+name: Installed macOS quick summon
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/macos-quick-summon.yml
+      - scripts/macos-quick-summon.swift
+      - tests/quick-prompt.test.mjs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  summon:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: macos-26
+    timeout-minutes: 12
+    env:
+      VERSION: '0.6.26'
+      COMMIT: 5e1733558a97f1fe9a0ccc84707db8e9315d4fbd
+      DIGEST: aac519df0bf8c6806ca70b1cc5506fa1eccdc8cd31bfd7212b30786f87f84f91
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check key handling and receipt replay
+        run: node --test tests/quick-prompt.test.mjs
+      - name: Verify the installed Mac keyboard shortcut, floating prompt and unchanged draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == macOS ]]
+          [[ "$(uname -m)" == arm64 && "$(sysctl -in sysctl.proc_translated)" != 1 ]]
+          [[ ! -e "$HOME/Library/Application Support/consilium/messaging.json" &&
+             ! -e "$HOME/Library/Application Support/Consilium/messaging.json" &&
+             ! -e /Applications/Consilium.app ]]
+          scratch="$(mktemp -d "$RUNNER_TEMP/consilium-mac-summon.XXXXXXXX")"
+          mount="$scratch/mount"
+          mounted=false
+          cleanup() {
+            if [[ "$mounted" == true ]]; then hdiutil detach "$mount" || return 1; fi
+            rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
+          swiftc -parse-as-library scripts/macos-quick-summon.swift -o "$scratch/summon-driver"
+          "$scratch/summon-driver" --preflight
+          # Fetch the public tag without credentials and verify its exact commit.
+          git fetch --depth=1 --no-tags https://github.com/Ag3nt47/consilium-ai.git "refs/tags/v$VERSION"
+          [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$COMMIT" ]]
+          dmg="$scratch/Consilium-macOS.dmg"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/Consilium-macOS.dmg" -o "$dmg"
+          digest="$(shasum -a 256 < "$dmg")"
+          [[ "${digest%% *}" == "$DIGEST" ]]
+          mkdir "$mount"
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
+          mounted=true
+          ditto "$mount/Consilium.app" "$scratch/Consilium.app"
+          exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$scratch/Consilium.app/Contents/Info.plist")"
+          [[ -n "$exe" && "$exe" != */* ]]
+          binary="$scratch/Consilium.app/Contents/MacOS/$exe"
+          lipo "$binary" -verify_arch arm64 x86_64
+          [[ "$("$binary" --version)" == "consilium $VERSION" ]]
+          hash="$(shasum -a 256 < "$binary")"
+          echo "Verified published v$VERSION universal installer and arm64 executable."
+          export CONSILIUM_DATA="$scratch/profile"
+          mkdir -p "$CONSILIUM_DATA/conversations"
+          printf '%s\n' '{"members":[],"local_joined":[],"auto_install_updates":false,"auto_update_agent_clis":false,"auto_update_switchblade":false,"auto_continue":false,"auto_run_commands":false,"auto_local_backup":false}' > "$CONSILIUM_DATA/council.json"
+          printf '%s\n' '[]' > "$CONSILIUM_DATA/custom-ais.json"
+          id="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+          node --input-type=module - "$CONSILIUM_DATA" "$id" <<'NODE'
+          import { writeFileSync } from "node:fs";
+          import { join } from "node:path";
+          const [profile,id] = process.argv.slice(2);
+          const dir = join(profile, "conversations");
+          const now = Date.now();
+          writeFileSync(join(dir,id+".json"), JSON.stringify({ id, title:"Quick summon fixture",created:now,updated:now }), { flag:"wx" });
+          writeFileSync(join(dir,id+".jsonl"), "", { flag:"wx" });
+          NODE
+          "$scratch/summon-driver" "$scratch" "$binary" "$id"
+          node --input-type=module - "$CONSILIUM_DATA" "$id" <<'NODE'
+          import assert from "node:assert/strict";
+          import { readFileSync, readdirSync } from "node:fs";
+          import { join } from "node:path";
+          const [profile, id] = process.argv.slice(2);
+          const chats = join(profile, "conversations");
+          const files = readdirSync(chats);
+          assert.deepEqual(files.filter(n => n.endsWith(".jsonl")), [id+".jsonl"]);
+          assert.deepEqual(files.filter(n => n.endsWith(".files")), [id+".files"]);
+          const rows = readFileSync(join(chats, id+".jsonl"), "utf8").split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+          assert(rows.every(e => e.kind === "system" && e.conversation === id), "Unexpected chat message");
+          const config = JSON.parse(readFileSync(join(profile, "council.json"), "utf8"));
+          assert.deepEqual(config.members, []);
+          assert.deepEqual(config.local_joined, []);
+          assert.equal(config.auto_install_updates, false);
+          assert.equal(config.auto_run_commands, false);
+          console.log("Verified the original journal, empty Council and zero chat messages.");
+          NODE
+          [[ "$(shasum -a 256 < "$binary")" == "$hash" ]]
+          echo "Verified unchanged installed executable SHA256 ${hash%% *}."
