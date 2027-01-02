@@ -217,6 +217,33 @@ test("saved generation rates must match the placement and baseline in one unambi
   }
 });
 
+test("only a visible measurement table can satisfy a stage and its dependents", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "consilium archived rates "));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const measured = { source: "benchmark.md", placement: "Split", baseline: "Direct", value: "6.1", atLeast: "5.73" };
+  const table = [
+    "| Placement | Generation tok/s | Generation vs direct |",
+    "| --- | ---: | ---: |",
+    "| Direct | 5.73 ± 0.3 | baseline |",
+    "| Split | 6.1 ± 0.2 | +6.5% |",
+  ].join("\r\n");
+  const verify = (lines, expected) => {
+    writeFileSync(join(dir, measured.source), lines.join("\r\n"));
+    const result = stages({ 4: { gates: [{ measured }] }, 5: { needs: ["4"], gates: [{ measured }] } }, dir);
+    assert.equal(result.get("4").open, expected);
+    assert.equal(result.get("5").open, expected);
+    assert.deepEqual(result.get("5").closed, expected ? [] : ["4"]);
+  };
+  verify(["<!-- archived", table, "-->"], false);
+  verify(["   <!-- draft", table], false);
+  const slower = table.replace("6.1", "5.24").replace("+6.5%", "−8.6%");
+  verify(["<!-- archived", slower, "-->", "", table], true);
+  verify(["<!-- archived", table, "-->", "", slower], false);
+  verify(["<!-- archived", "~~~", table, "-->", "", table], true);
+  verify(["~~~", "<!--", "~~~", "", table], true);
+  verify(["<!-- note -->", "", table], true);
+});
+
 test("generation changes must agree with the measured baseline even when it appears last", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "consilium deltas "));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants, closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
+import { constants, closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -22,10 +22,17 @@ function listRunbooks() {
 }
 
 function readRunbook(name, reviewed) {
-  const fd = openSync(join(runbookDir, name), constants.O_RDONLY | constants.O_NONBLOCK);
+  const path = join(runbookDir, name);
+  const before = lstatSync(path, { bigint: true });
+  const valid = (info) => info.isFile() && info.size <= BigInt(limit);
+  if (!valid(before)) throw new Error("Runbook must be a regular Markdown file up to 16 KiB.");
+  // Opening a pathname after listing it is not proof that it is still the same file.
+  // Use no-follow where available and check the opened handle and pathname on every platform.
+  const same = (info) => valid(info) && ["dev", "ino", "size", "mtimeNs", "ctimeNs"].every((key) => info[key] === before[key]);
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
   try {
-    const info = fstatSync(fd);
-    if (!info.isFile() || info.size > limit) throw new Error("Runbook must be a regular Markdown file up to 16 KiB.");
+    const stable = () => same(fstatSync(fd, { bigint: true })) && same(lstatSync(path, { bigint: true }));
+    if (!stable()) throw new Error("The selected runbook changed while opening. Choose it again.");
     const buffer = Buffer.alloc(limit + 1);
     let offset = 0;
     while (offset < buffer.length) {
@@ -34,6 +41,7 @@ function readRunbook(name, reviewed) {
       offset += read;
     }
     if (offset > limit) throw new Error("Runbook exceeds 16 KiB.");
+    if (!stable() || BigInt(offset) !== before.size) throw new Error("The selected runbook changed while reading. Choose it again.");
     if (!reviewed) return buffer.toString("utf8", 0, offset).trim();
     const body = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, offset)).trim();
     if (!body || body.includes("\0")) throw new Error("Select nonempty plain-text runbooks for review.");

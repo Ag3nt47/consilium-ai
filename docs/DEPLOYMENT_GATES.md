@@ -35,6 +35,7 @@ to `0.0%` still fails.
 
 Keep the exact decimal strings from the report, including trailing zeros. Only one placement
 table is supported, with one row per placement and rates in the form `mean ± spread`.
+Tables inside fenced examples or HTML comment blocks do not count.
 A missing or ambiguous measurement counts as invalid evidence. A valid slower result
 keeps the performance gate closed.
 

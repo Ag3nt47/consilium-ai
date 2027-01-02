@@ -89,13 +89,18 @@ const disabled = (item) => item.disabled || item.enabled === false;
 // needs review, even if the same digits happen to appear elsewhere in the report.
 function matchesGenerationRates(text, { placement, baseline, value, atLeast }) {
   if (!text || !placement || !baseline || placement === baseline) return false;
-  // Examples in code fences are not measurements. Only a matching marker at
-  // least as long as the opener can close a fence. Keep the line boundaries.
+  // Skip fenced examples and HTML comment blocks. A marker inside one
+  // cannot start the other. Keep line boundaries between separate tables.
   let fence = "";
+  let inComment = false;
   const lines = text.split(/\r\n?|\n/).map((line) => {
     const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
     if (fence) {
       if (marker?.startsWith(fence) && line.trim() === marker) fence = "";
+      return "";
+    }
+    if (inComment || /^ {0,3}<!--/.test(line)) {
+      inComment = !line.includes("-->");
       return "";
     }
     if (marker) {

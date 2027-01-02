@@ -32,6 +32,8 @@ function summarize(log, expected) {
     const cache = /(?:^|\s)llama_kv_cache:\s+(.+?)\s+KV buffer size =\s*([\d.]+) MiB$/.exec(line);
     const sample = model ?? cache;
     if (sample) {
+      // A decode recorded before the final weight allocation cannot prove this split.
+      if (model) generation = null;
       const [, name, size] = sample;
       const value = Number(size);
       if (!Number.isFinite(value)) continue;
@@ -46,12 +48,16 @@ function summarize(log, expected) {
       const value = Number(load[1]);
       if (Number.isFinite(value)) loadMs = value;
     }
-    const evalTime = /(?:llama_perf_context_print:|print_timings?:.*\|)\s+eval time =\s*([\d.]+) ms\s*\/\s*(\d+) (?:tokens|runs)\s*\(\s*[\d.]+ ms per token,\s*([\d.]+) tokens per second\)$/.exec(line);
-    if (evalTime) {
-      const [elapsedMs, count, tokensPerSecond] = evalTime.slice(1).map(Number);
-      if ([elapsedMs, count, tokensPerSecond].every((value) => Number.isFinite(value) && value > 0)) {
-        generation = { elapsedMs, count, tokensPerSecond };
-      }
+    const decode = /(?:^|\s)(?:llama_perf_context_print:|print_timings?:.*\|)\s+eval time\b(.*)$/.exec(line);
+    if (!decode) continue;
+    // Keep only the final decode. A truncated or invalid retry supersedes an earlier rate.
+    generation = null;
+    const timing = /^\s*=\s*(\d+(?:\.\d+)?) ms\s*\/\s*(\d+) (?:tokens|runs)\s*\(\s*(\d+(?:\.\d+)?) ms per token,\s*(\d+(?:\.\d+)?) tokens per second\)$/.exec(decode[1]);
+    if (!timing) continue;
+    const [elapsedMs, count, msPerToken, tokensPerSecond] = timing.slice(1).map(Number);
+    if (Number.isSafeInteger(count) && count > 0 && Number.isFinite(msPerToken) &&
+      [elapsedMs, tokensPerSecond].every((value) => Number.isFinite(value) && value > 0)) {
+      generation = { elapsedMs, count, tokensPerSecond };
     }
   }
   const missingWeightBuffers = expected.filter((name) => !(buffers.get(name)?.weightMiB > 0));
