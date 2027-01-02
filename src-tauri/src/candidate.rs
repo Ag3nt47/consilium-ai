@@ -394,7 +394,10 @@ pub fn ready(engine: &Engine, conversation: &str) -> Vec<String> {
     let config = engine.config.get();
     let priority = config.local_ai_priority();
     let mut who = engine.automatic_members(conversation, &config.members);
-    who.retain(|id| agents::by_id(id).is_some_and(|agent| crate::limits::may_answer(&engine.data, &engine.store, conversation, agent)));
+    // Without a ranked backup list, automatic_members does not check local power.
+    // Council::ask cannot start a switched-off model, even as a second reader.
+    who.retain(|id| !crate::localpower::is_powered_off(id)
+        && agents::by_id(id).is_some_and(|agent| crate::limits::may_answer(&engine.data, &engine.store, conversation, agent)));
     who.sort_by_key(|id| agents::is_local_id(id).then(|| crate::task_balance::local_rank(&priority, id)));
     who
 }

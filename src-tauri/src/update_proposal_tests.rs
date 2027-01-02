@@ -230,3 +230,39 @@ fn the_card_names_who_is_sent_what_and_what_runs() {
     let seen = view(&bench.engine, Some(&conv)).unwrap();
     assert!(seen.problem.is_none() && seen.proposals.is_empty());
 }
+
+#[test]
+fn unranked_local_models_must_be_on_to_write_or_review_a_proposal() {
+    let local = "proposalpowerfixture";
+    crate::customai::test_member(crate::customai::CustomAi {
+        id: local.into(), name: local.into(), model: "fixture".into(), local: true,
+        base_url: "http://127.0.0.1:1/v1".into(), host: None, launcher: None,
+    });
+    let bench = crate::test_support::played(r#"{"members":["gpt"],"auto_local_backup":false}"#, |_, _| panic!("approval was never given"));
+    let engine = &bench.engine;
+    engine.config.set_member(local, true).unwrap();
+    crate::features::set(&engine.data, SWITCH, true).unwrap();
+    let folder = project(&[("item.txt", "fixture\n")]);
+    let chat = engine.store.create("Proposal power").unwrap().id;
+    engine.store.set_workspace(&chat, Some(&folder.0.to_string_lossy())).unwrap();
+    let subject = Subject { title: "Update the fixture".into(), detail: String::new(), source: Source::You };
+    let ready = || view(engine, Some(&chat)).unwrap().ready;
+    let latest = || engine.store.load(&chat).unwrap().last().unwrap().requests[0].clone();
+
+    assert!(engine.config.get().auto_local_backup_priority().is_empty());
+    assert_eq!(ready(), ["gpt"]);
+    assert!(ask(engine, &chat, subject.clone(), local).unwrap_err().contains("cannot answer now"));
+    assert!(!engine.store.load(&chat).unwrap().iter().any(|event| !event.requests.is_empty()));
+    ask(engine, &chat, subject.clone(), "gpt").unwrap();
+    assert!(latest().contains("no second AI is there to review it"));
+
+    crate::localpower::test_power(local, true);
+    let powered = ready();
+    let with_reader = ask(engine, &chat, subject.clone(), "gpt");
+    crate::localpower::test_power(local, false);
+    assert_eq!(powered, ["gpt", local]);
+    with_reader.unwrap();
+    assert!(latest().contains(&format!("{local} reads the patch and reviews it")));
+    assert_eq!(ready(), ["gpt"]);
+    assert!(ask(engine, &chat, subject, local).is_err());
+}
