@@ -1,21 +1,30 @@
 #!/bin/bash
 # sandbox-run: runs one command in a container that sees only this project folder and has no network.
-# Usage: bash sandbox-run.sh [--image NAME] [--net] COMMAND...     (--net lets it reach the network, for installing packages)
+# Usage: bash sandbox-run.sh [--image NAME] [--net] [--] COMMAND...     (--net lets it reach the network, for installing packages)
 # It needs docker or podman and an image that is already on this computer; it never downloads one. Exit 3 when it cannot run.
+usage() {
+  echo "Usage: sandbox-run [--image NAME] [--net] [--] COMMAND..."
+  exit 2
+}
+
 image=""
 net="--network none"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --image) image=$2; shift 2 ;;
+    --image)
+      # A failed shift would leave --image at the head of the loop.
+      if [[ $# -lt 2 || -z "$2" || "$2" == -* || "$2" == *[[:space:]]* || "$2" == *'"'* ]]; then
+        usage
+      fi
+      image=$2
+      shift 2
+      ;;
     --net) net=""; shift ;;
     --) shift; break ;;
     *) break ;;
   esac
 done
-if [ $# -eq 0 ]; then
-  echo "Usage: sandbox-run [--image NAME] [--net] COMMAND..."
-  exit 2
-fi
+if [ $# -eq 0 ]; then usage; fi
 engine=""
 for candidate in docker podman; do
   if command -v "$candidate" >/dev/null 2>&1; then engine=$candidate; break; fi
@@ -45,8 +54,9 @@ if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
   exit 3
 fi
 echo "Running in $image with $engine: ${net:+no network, }only this folder is visible."
+# An image can disappear after inspection. Forbid pulling even with --net.
 # shellcheck disable=SC2086
-"$engine" run --rm $net --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 4g -v "$PWD":/work -w /work "$image" sh -c "$*"
+"$engine" run --rm $net --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 4g --pull=never -v "$PWD":/work -w /work "$image" sh -c "$*"
 code=$?
 echo "RESULT: exit $code (in the sandbox)."
 exit $code

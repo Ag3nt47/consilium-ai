@@ -1,0 +1,71 @@
+name: Installed Linux sandbox
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/installed-sandbox.yml
+      - scripts/check-installed-sandbox.sh
+      - docs/local-skills/tools/sandbox-run.*
+      - tests/sandbox-run.test.mjs
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/installed-sandbox.yml
+      - scripts/check-installed-sandbox.sh
+      - docs/local-skills/tools/sandbox-run.*
+      - tests/sandbox-run.test.mjs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify and install the published DEB and the local fixture tools
+        shell: bash
+        env:
+          VERSION: '0.6.25'
+          ASSET: Consilium-Linux-amd64.deb
+          SHA256: 4ca4c8663dc870ca86590c68c98dbac7047aa43ada6098cc9b10aaa49156f612
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/$ASSET" -o "$ASSET"
+          printf '%s  %s\n' "$SHA256" "$ASSET" | sha256sum --check
+          sudo apt-get update
+          sudo apt-get install -y "./$ASSET" busybox-static jq
+          [[ "$(/usr/bin/consilium --version)" == "consilium $VERSION" ]]
+      - name: Run the installed sandbox-run script against a local Docker image
+        shell: bash
+        run: env -i PATH=/usr/bin:/bin /bin/bash scripts/check-installed-sandbox.sh
+      - name: Test the checkout Bash arguments with stand-in engines
+        run: node --test tests/sandbox-run.test.mjs
+      - name: Run the checkout Bash tool separately against a local Docker image
+        shell: bash
+        run: env -i PATH=/usr/bin:/bin /bin/bash scripts/check-installed-sandbox.sh --source
+
+  windows-source:
+    if: >-
+      github.repository == 'Ag3nt47/consilium-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the checkout Windows PowerShell arguments with stand-in engines
+        run: node --test tests/sandbox-run.test.mjs

@@ -1,16 +1,24 @@
 # sandbox-run: runs one command in a container that sees only this project folder and has no network.
-# Usage: & "...\sandbox-run.ps1" [--image NAME] [--net] COMMAND...     (--net lets it reach the network, for installing packages)
+# Usage: & "...\sandbox-run.ps1" [--image NAME] [--net] [--] COMMAND...     (--net lets it reach the network, for installing packages)
 # It needs docker or podman and an image that is already on this computer; it never downloads one. Exit 3 when it cannot run.
+$usage = "Usage: sandbox-run [--image NAME] [--net] [--] COMMAND..."
 $image = ""
 $net = @("--network", "none")
 $rest = @($args)
 while ($rest.Count -gt 0) {
-  if ($rest[0] -eq "--image" -and $rest.Count -gt 1) { $image = "$($rest[1])"; $rest = @($rest | Select-Object -Skip 2) }
+  if ($rest[0] -eq "--image") {
+    if ($rest.Count -lt 2 -or [string]::IsNullOrEmpty($rest[1]) -or $rest[1] -match '^-|\s|"') {
+      $usage
+      exit 2
+    }
+    $image = "$($rest[1])"
+    $rest = @($rest | Select-Object -Skip 2)
+  }
   elseif ($rest[0] -eq "--net") { $net = @(); $rest = @($rest | Select-Object -Skip 1) }
   elseif ($rest[0] -eq "--") { $rest = @($rest | Select-Object -Skip 1); break }
   else { break }
 }
-if ($rest.Count -eq 0) { "Usage: sandbox-run [--image NAME] [--net] COMMAND..."; exit 2 }
+if ($rest.Count -eq 0) { $usage; exit 2 }
 $engine = ""
 foreach ($candidate in "docker", "podman") {
   if (Get-Command $candidate -ErrorAction SilentlyContinue) { $engine = $candidate; break }
@@ -41,7 +49,8 @@ $quiet = ""
 if ($net.Count -gt 0) { $quiet = "no network, " }
 "Running in $image with ${engine}: ${quiet}only this folder is visible."
 $folder = (Get-Location).Path
-& $engine run --rm @net --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 4g -v "${folder}:/work" -w /work $image sh -c ($rest -join " ")
+# An image can disappear after inspection. Forbid pulling even with --net.
+& $engine run --rm @net --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 4g --pull=never -v "${folder}:/work" -w /work $image sh -c ($rest -join " ")
 $code = $LASTEXITCODE
 "RESULT: exit $code (in the sandbox)."
 exit $code
