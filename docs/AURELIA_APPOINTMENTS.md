@@ -60,3 +60,28 @@ Aurelia provider selection, UI outage recovery, or 0.6.25/0.6.26 executable
 verification. The 0.6.25 release was blocked by an unrelated gateway failure.
 Disk constraints prevented a current native build; no ledger status or version
 changes. Installed HUD/provider selection and outage UI acceptance remain open.
+
+### Packaged provider receipts
+
+The [0.6.24 installed run](https://github.com/Ag3nt47/consilium-ai/actions/runs/53239127055)
+at [2f75266](https://github.com/Ag3nt47/consilium-ai/commit/2f75266a57ca98e62242e5d029fc130b4566d630)
+passed on [Linux](https://github.com/Ag3nt47/consilium-ai/actions/runs/53239127055/job/164870026480),
+[Windows](https://github.com/Ag3nt47/consilium-ai/actions/runs/53239127055/job/164870026350),
+[Apple silicon](https://github.com/Ag3nt47/consilium-ai/actions/runs/53239127055/job/164870026538)
+and [Intel Mac](https://github.com/Ag3nt47/consilium-ai/actions/runs/53239127055/job/164870026437).
+Each job checked the published package digest and installed version. All four logs
+recorded the three-process denial, edit, retry, provider loss and reconnect checks.
+Those runs predate the additional receipt checks below.
+
+The updated probe checks a result ID, a key bound to the delivery and three
+distinct card IDs. It varies which deadline comes first across the delivery,
+approval message and grant. The result must be sent inside the delivery window
+and expire at the earliest deadline, compared at millisecond precision.
+
+In the first process a second message chain tries to use the already accepted
+grant. The provider must refuse it, return the original result unchanged for an
+exact retry and accept the second chain when only its grant changes. The
+[installed workflow](../.github/workflows/installed-skills.yml) runs these
+checks against digest-pinned 0.6.25 packages. The synthetic caller talks to
+the installed executable over local pipes. Provider selection, on-screen outage
+recovery and real Council handoff in Aurelia remain open.

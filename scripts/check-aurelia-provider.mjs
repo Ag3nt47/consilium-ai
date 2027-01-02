@@ -12,7 +12,7 @@ const fixture = async name => JSON.parse(await readFile(new URL(
   "../src-tauri/tests/fixtures/aurelia_wire/context-share-" + name + ".json", import.meta.url), "utf8"));
 const templates = { request: await fixture("request"), decision: await fixture("approved"), delivery: await fixture("delivery") };
 
-function exchange(instance, ageMs = 0) {
+function exchange(instance, ageMs = 0, firstExpiry = "grant") {
   const { request, decision, delivery } = structuredClone(templates);
   // A new approval is a new exchange, not the old grant with an edited route.
   const correlation = randomUUID();
@@ -31,7 +31,10 @@ function exchange(instance, ageMs = 0) {
   request.payload.captured_at = delivery.payload.captured_at = at(-6);
   decision.payload.decided_at = at(-4);
   decision.sent_at = at(-3);
-  decision.expires_at = decision.payload.valid_until = delivery.expires_at = at(60);
+  // Vary which approval boundary is earliest, keeping the exchange valid.
+  decision.expires_at = at(firstExpiry === "decision" ? 45 : 60);
+  decision.payload.valid_until = at(firstExpiry === "grant" ? 45 : 60);
+  delivery.expires_at = at(firstExpiry === "delivery" ? 45 : 60);
   delivery.sent_at = at(-2);
   decision.destination.instance_id = delivery.source.instance_id = delivery.destination.instance_id = instance;
   return { request, decision, delivery };
@@ -58,7 +61,7 @@ async function session(bin, run, { interrupt = false } = {}) {
   try {
     const greeting = await receive();
     assert.equal(greeting.wire_version, "1.0");
-    assert.match(greeting.provider_instance_id, /^[0-9a-f-]{36}$/);
+    assert.match(greeting.provider_instance_id, uuidV4);
     await run(greeting.provider_instance_id, send);
     if (interrupt) {
       // Only the disposable child spawned above: model an unexpected provider loss.
@@ -76,9 +79,20 @@ async function session(bin, run, { interrupt = false } = {}) {
   }
 }
 
+const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+function deadline({ decision, delivery }) {
+  return Math.min(Date.parse(decision.payload.valid_until), Date.parse(decision.expires_at), Date.parse(delivery.expires_at));
+}
+
 function checkResult(reply, { request, decision, delivery }) {
   assert.equal(reply?.wire_version, "1.0");
   assert.equal(reply.message_type, "aurelia.context.result");
+  assert.match(reply.message_id ?? "", uuidV4);
+  assert.equal(reply.idempotency_key, "consilium-result-" + delivery.message_id);
+  const expiry = deadline({ decision, delivery });
+  const sent = Date.parse(reply.sent_at);
+  assert.ok(sent >= Date.parse(delivery.sent_at) && sent < expiry, "Reply must fall inside the delivery window.");
+  assert.equal(Date.parse(reply.expires_at), expiry, "Reply must expire at the earliest approval boundary.");
   assert.equal(reply.correlation_id, request.correlation_id);
   assert.equal(reply.causation_id, delivery.message_id);
   assert.deepEqual(reply.source, delivery.destination);
@@ -96,6 +110,9 @@ function checkResult(reply, { request, decision, delivery }) {
   assert.deepEqual(result.proposals, []);
   const [{ starts_at, place, person }] = delivery.payload.content.data.entities;
   assert.ok(Array.isArray(result.cards));
+  const ids = result.cards.map(card => card.card_id);
+  for (const id of ids) assert.match(id ?? "", uuidV4);
+  assert.equal(new Set(ids).size, 3, "Each approved card needs its own ID.");
   assert.deepEqual(result.cards.map(({ kind, data }) => ({ kind, data })), [
     { kind: "calendar", data: { starts_at } },
     { kind: "map", data: { search_text: place } },
@@ -106,7 +123,7 @@ function checkResult(reply, { request, decision, delivery }) {
 export async function checkProvider(runSession) {
   let prior;
   await runSession(async (id, send) => {
-    prior = exchange(id);
+    prior = exchange(id, 0, "delivery");
     const denied = structuredClone(prior);
     denied.decision.payload.decision = "denied";
     assert.equal(await send(denied), null);
@@ -121,18 +138,25 @@ export async function checkProvider(runSession) {
     assert.equal(await send(changed), null);
     const ok = await send(prior);
     checkResult(ok, prior);
+    // A new message chain has its own IDs, keys and correlation. Change only
+    // its grant, then check the unmodified exchange as a positive control.
+    const another = exchange(id);
+    const reused = structuredClone(another);
+    reused.decision.payload.grant_id = reused.delivery.payload.grant_id = prior.decision.payload.grant_id;
+    assert.equal(await send(reused), null, "A new exchange cannot reuse an accepted grant.");
     assert.deepEqual(await send(prior), ok, "A retry should return the exact result.");
+    checkResult(await send(another), another);
   });
   await runSession(async (id, send) => {
     assert.notEqual(id, prior.delivery.destination.instance_id);
     assert.equal(await send(prior), null, "An old decision cannot be replayed on reconnect.");
-    const fresh = exchange(id);
+    const fresh = exchange(id, 0, "decision");
     checkResult(await send(fresh), fresh);
     prior = fresh;
   }, { interrupt: true });
   await runSession(async (id, send) => {
     assert.notEqual(id, prior.delivery.destination.instance_id);
-    assert.ok(Date.parse(prior.delivery.expires_at) > Date.now(), "The lost grant must still be within its deadline.");
+    assert.ok(deadline(prior) > Date.now(), "The lost grant must still be within its deadline.");
     assert.equal(await send(prior), null, "A lost provider's decision cannot be replayed.");
     const redirected = structuredClone(prior);
     // Keep the old decision and its causally matching delivery source. Change
@@ -150,5 +174,5 @@ if (import.meta.main ?? (process.argv[1] && resolve(process.argv[1]) === fileURL
   if (process.argv.length !== 3) throw new Error("Pass the path to a Consilium executable.");
   const bin = resolve(process.argv[2]);
   await checkProvider((run, options) => session(bin, run, options));
-  console.log("Passed synthetic appointment denial, expiry, edits, three cards, retry, EOF, abrupt provider loss, rejected old/redirected grants and fresh reconnect.");
+  console.log("Passed synthetic appointment denial, expiry, edits, three distinct card IDs, earliest reply deadline, rejected grant reuse, retry, EOF, abrupt provider loss, rejected old/redirected grants and fresh reconnect.");
 }
