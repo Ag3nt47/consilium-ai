@@ -64,7 +64,8 @@ func syntheticBitmap() throws -> NSBitmapImageRep {
         bytesPerRow: 0, bitsPerPixel: 0) else { throw TrialFailure("Could not create synthetic bitmap") }
     for y in 0..<height {
         for x in 0..<width {
-            expectedPixel(x, y).withUnsafeBufferPointer { bitmap.setPixel($0.baseAddress!, atX: x, y: y) }
+            var pixel = expectedPixel(x, y)
+            pixel.withUnsafeMutableBufferPointer { bitmap.setPixel($0.baseAddress!, atX: x, y: y) }
         }
     }
     return bitmap
