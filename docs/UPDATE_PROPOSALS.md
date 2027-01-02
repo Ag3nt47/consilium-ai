@@ -40,6 +40,10 @@ One proposal is one small change with its evidence.
 
 A change cannot touch the lists of checks and hooks or the scripts of a `package.json`. It can change a test, and a weakened one would pass: that is what the reviewer and your own reading are for.
 
-Pushing and releasing stay yours. With only one AI ready there is no second reader, and the panel says so.
+If the approval card names a reviewer, that AI must pass the patch. If it cannot answer,
+the proposal fails without creating a branch. You can start a new proposal to try again.
+When only one AI is available, the card tells you before approval that there will be no review.
+
+Pushing and releasing stay yours.
 
 Code: `src-tauri/src/ci_draft.rs`, `src-tauri/src/update_proposal.rs`, `src/features/update-proposals/`. Tests: `update_proposal_tests.rs`.

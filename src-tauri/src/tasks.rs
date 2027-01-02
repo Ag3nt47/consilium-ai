@@ -2853,6 +2853,51 @@ fn name(id: &str) -> String {
     }
 }
 
+/// Board actions, completion checks and checkpoints must agree about quoted examples.
+/// The native command index uses a separate triple-backtick grammar. Preserve the
+/// contents of shell and tool boxes even when mixed markers close a Markdown sample.
+#[derive(Default)]
+pub(crate) struct TaskFence {
+    sample: Option<(u8, usize)>,
+    // None outside an indexed block, Some(true) inside a shell or tool box.
+    indexed: Option<bool>,
+}
+
+impl TaskFence {
+    pub(crate) fn quoted(&mut self, line: &str) -> bool {
+        let line = line.trim();
+        let command = self.indexed == Some(true);
+        if self.indexed.is_some() {
+            if crate::runcmd::fenced_block_end(line) {
+                self.indexed = None;
+            }
+        } else {
+            self.indexed = crate::runcmd::fenced_block_start(line)
+                .map(|lang| lang == "mcp" || crate::runcmd::shell_for(&lang).is_some());
+        }
+        self.example(line) || command
+    }
+
+    // A person's message has only Markdown examples, never indexed tool boxes.
+    pub(crate) fn example(&mut self, line: &str) -> bool {
+        let line = line.trim();
+        if let Some((marker, width)) = self.sample {
+            if line.len() >= width && line.bytes().all(|b| b == marker) {
+                self.sample = None;
+            }
+            return true;
+        }
+        if let Some(marker @ (b'`' | b'~')) = line.bytes().next() {
+            let width = line.bytes().take_while(|&b| b == marker).count();
+            if width >= 3 {
+                self.sample = Some((marker, width));
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// The changes asked for on an answer's `TASK:` lines.
 ///
 /// `TASK: take <title or #n>` · `TASK: done <title or #n>` · `TASK: blocked <#n> - <why>` ·
@@ -2873,14 +2918,10 @@ pub(crate) fn handoff_targets(text: &str) -> impl Iterator<Item = String> {
 
 fn parse_task_lines(text: &str, resolve: fn(&str) -> String) -> Vec<Op> {
     let mut ops = Vec::new();
-    let mut fenced = false;
+    let mut fence = TaskFence::default();
     for line in text.lines() {
         let t = line.trim_start();
-        if t.starts_with("```") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced || !t.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("TASK:")) {
+        if fence.quoted(line) || !t.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("TASK:")) {
             continue;
         }
         let rest = t[5..].trim();
@@ -2946,15 +2987,11 @@ fn parse_task_lines(text: &str, resolve: fn(&str) -> String) -> Vec<Op> {
 /// The last `TITLE: <new title>` line outside code blocks: an AI renaming the conversation to fit
 /// the project.
 pub fn title_line(text: &str) -> Option<String> {
-    let mut fenced = false;
+    let mut fence = TaskFence::default();
     let mut found = None;
     for line in text.lines() {
         let t = line.trim_start();
-        if t.starts_with("```") {
-            fenced = !fenced;
-            continue;
-        }
-        if !fenced && t.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("TITLE:")) {
+        if !fence.quoted(line) && t.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("TITLE:")) {
             let title = t[6..].trim().trim_matches(|c| c == '"' || c == '`' || c == '*').trim();
             if !title.is_empty() {
                 found = Some(title.to_string());
@@ -5212,6 +5249,43 @@ mod tests {
         assert_eq!(board.tasks[1].note.as_deref(),
             Some("beyond a local model: `cargo test -- --nocapture` fails 3 times: missing file"));
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn fenced_examples_cannot_change_ownership_or_rename_the_chat() {
+        let mut board = Board::default();
+        board.apply("claude", &Op::Take { task: "Review the guide".into() }, 1).unwrap();
+        let original = board.clone();
+        for example in [
+            "~~~text\r\nTASK: hand #1 to @gpt\r\nTITLE: example\r\n~~~",
+            "````markdown\n```\nTASK: hand #1 to @gpt\nTITLE: example\n````",
+            "```text\n```not-a-close\nTASK: hand #1 to @gpt\nTITLE: example\n```",
+            "~~~~\n~~~\nTASK: hand #1 to @gpt\nTITLE: example\n~~~~~",
+        ] {
+            for op in task_lines(example) {
+                board.apply("claude", &op, 2);
+            }
+            assert_eq!(board, original, "{example}");
+            assert_eq!(title_line(example), None, "{example}");
+            assert!(handoff_targets(example).next().is_none(), "{example}");
+            let reply = format!("{example}\nTITLE: actual\nTASK: give #1 to @gemini");
+            assert_eq!(title_line(&reply).as_deref(), Some("actual"));
+            assert_eq!(handoff_targets(&reply).collect::<Vec<_>>(), ["@gemini"]);
+            assert_eq!(task_lines(&reply), task_lines("TASK: give #1 to @gemini"));
+        }
+    }
+
+    #[test]
+    fn unfinished_examples_and_mixed_command_markers_keep_task_lines_inert() {
+        for reply in [
+            "~~~\nTASK: done #1",
+            "````\n~~~\nTASK: done #1\n```\nTASK: done #2",
+            "~~~\n```bash\n~~~\nTASK: done #1\n```",
+            "```bash\n````\nTASK: done #1\n```",
+            "~~~\n```mcp\n~~~\nTASK: done #1\n```",
+        ] {
+            assert!(task_lines(reply).is_empty(), "{reply}");
+        }
     }
 
     #[test]

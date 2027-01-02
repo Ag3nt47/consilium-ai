@@ -22,3 +22,28 @@ This single run cannot establish a typical speedup. The [installed portable Linu
 The panel and CLI compare completion times only on a first attempt with one successful timed build each for macOS, Windows and Linux. Missing, duplicate or reversed build records can change which installer appears to finish last. In those cases, the build span, finishing order, gap between the last two builds and delay from builds to Intel verification stay unknown. Individual job and check durations and the overall time to publication remain available when their own timestamps permit.
 
 Run `node --test tests/release-timing.test.mjs` to check complete and incomplete records offline.
+
+## Exact package verification before publication
+
+The 0.6.24 automatic release passed its two native Mac installation/window checks, but the
+Windows installer and Linux package version checks were restricted to preview builds. The
+named Windows and Linux assets had GitHub digests, not receipts from the installer checks.
+
+The proposed next release gate runs the existing Windows silent-install ProductVersion and
+Linux DEB installed-executable checks for every actual release as well as previews. The
+AppImage entry point and extracted RPM also report the exact app version. Each check records
+the tested package's SHA-256 only after the successful version check and confirms the bytes
+did not change during verification. Publication requires those receipts, both existing Mac
+receipts, and digest equality for the named and versioned Windows/Linux aliases. A missing,
+duplicated, empty, changed or unverified required asset cannot pass. The additional
+Windows/Linux window-launch and Fedora install/window checks remain preview-only; MSI
+installation is not established by the NSIS check.
+
+The local regression uses the real Bash publication gate, jq, hashing and disposable
+stand-ins for installer commands. The Windows step was also run through PowerShell 7.7.1
+with synthetic installer and version-resource commands, checking success, installer failure,
+wrong installed version and package mutation. No release is contacted or published by the test. Against
+the previous gate, a missing verification receipt or a different digest still permitted
+`release edit`. The corrected gate refused it. The source-level tests do not establish the
+new automatic native runner results or their timings. Record the actual successful release
+before claiming installed-version verification across platforms.

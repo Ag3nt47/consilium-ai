@@ -1106,12 +1106,11 @@ pub(crate) fn quote_task_examples(events: &[Event], me: &str, reply: &str) -> Op
     }
     let ask = &events[focus_index(events, me)?];
     if ask.sender != "human" || ask.harness { return None; }
-    let mut fenced = false;
+    let mut fence = crate::tasks::TaskFence::default();
     let mut literal = false;
     let mut prohibited = false;
     for line in ask.text.lines().map(str::trim) {
-        if line.starts_with("```") { fenced = !fenced; continue; }
-        if fenced || line.starts_with('>') { continue; }
+        if fence.example(line) || line.starts_with('>') { continue; }
         for sentence in sentences(line) {
             let text = said(sentence.trim_end_matches(['.', '!', ':']));
             let text = text.strip_prefix("please ").unwrap_or(&text);
@@ -1129,13 +1128,10 @@ pub(crate) fn quote_task_examples(events: &[Event], me: &str, reply: &str) -> Op
     if !prohibited && !literal && claim.is_none() { return None; }
     let mut output = String::with_capacity(reply.len());
     let mut held = false;
-    fenced = false;
+    let mut fence = crate::tasks::TaskFence::default();
     for line in reply.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        // Use the board parser's fence rules. Keep commands and fenced examples intact.
-        if trimmed.starts_with("```") {
-            fenced = !fenced;
-        } else if !fenced && trimmed.get(..5).is_some_and(|tag| tag.eq_ignore_ascii_case("TASK:"))
+        if !fence.quoted(line) && trimmed.get(..5).is_some_and(|tag| tag.eq_ignore_ascii_case("TASK:"))
             && (prohibited || literal || claim_closed(trimmed, claim))
         {
             output.push_str("> ");
@@ -2732,6 +2728,24 @@ mod tests {
         edited = worked(TASK, &["cat src/pager.rs"]);
         edited.push(ev("h2", "human", "Look at that file once more, I just changed it by hand"));
         assert_eq!(focus(&edited, "qwen", true).unwrap().review(&boxed("cat src/pager.rs")), None);
+    }
+
+    #[test]
+    fn task_change_instructions_come_from_human_prose_outside_examples() {
+        let ask = |text: &str| quote_task_examples(&[ev("ask", "human", text)], "qwen", "TASK: done #1");
+        assert_eq!(ask("~~~text\nNo task changes.\n~~~\nFinish #1."), None);
+        let after = "```bash\nsample\n````\nNo task changes.";
+        assert_eq!(ask(after).as_deref(), Some("> TASK: done #1"));
+    }
+
+    #[test]
+    fn no_task_changes_preserves_fenced_samples_and_quotes_the_actual_line() {
+        let ask = ev("ask", "human", "No task changes.");
+        let example = "~~~text\r\nTASK: take Example\r\n~~~\r\n";
+        let reply = format!("{example}TASK: done #1");
+        let shown = quote_task_examples(&[ask], "qwen", &reply).unwrap();
+        assert_eq!(shown, format!("{example}> TASK: done #1"));
+        assert!(crate::tasks::task_lines(&shown).is_empty());
     }
 
     #[test]
