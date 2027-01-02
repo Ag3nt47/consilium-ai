@@ -121,6 +121,11 @@ function Wait-For([string]$Label, [scriptblock]$Read, [int]$Seconds = 25) {
         } catch [Windows.Automation.ElementNotAvailableException] {}
         Start-Sleep -Milliseconds 100
     } while ($timer.Elapsed.TotalSeconds -lt $Seconds)
+    if ($main -and $other) {
+        $front = [SummonDesktop]::GetForegroundWindow()
+        $floating = Get-Prompt
+        Write-Host "Main minimized=$([SummonDesktop]::IsIconic($main)), main focused=$($front -eq $main), form focused=$($front -eq $other.Handle), prompt open=$($null -ne $floating), prompt focused=$($front -eq $floating)."
+    }
     throw "Timed out waiting for $Label."
 }
 
@@ -179,10 +184,21 @@ function Get-Prompt {
     }
 }
 function Send-Shortcut([bool]$Minimize) {
-    if ($Minimize) { [void][SummonDesktop]::ShowWindowAsync($main, 6) }
-    $other.Activate()
-    [void][SummonDesktop]::SetForegroundWindow($other.Handle)
+    # WebView startup can bring main forward again after the initial minimize.
+    # Establish both preconditions before sending exactly one global shortcut.
     [void](Wait-For 'test form in front and minimized app' {
+        if (![SummonDesktop]::IsIconic($main)) {
+            if ($Minimize) { [void][SummonDesktop]::ShowWindowAsync($main, 6) }
+            return $false
+        }
+        if ([SummonDesktop]::GetForegroundWindow() -ne $other.Handle) {
+            $other.BringToFront()
+            $other.Activate()
+            [void][SummonDesktop]::SetForegroundWindow($other.Handle)
+            return $false
+        }
+        Start-Sleep -Milliseconds 150
+        [Windows.Forms.Application]::DoEvents()
         [SummonDesktop]::GetForegroundWindow() -eq $other.Handle -and [SummonDesktop]::IsIconic($main)
     })
     [SummonDesktop]::Summon($other.Handle, $PID)
@@ -306,6 +322,7 @@ try {
     [void](Wait-For 'installed composer' { Find-Control 'Attach clipboard image' } 90)
     [void][SummonDesktop]::SetForegroundWindow($main)
     [void](Focus-Control 'Attach clipboard image')
+    Write-Output 'The installed app is focused on the clipboard button before default summon.'
     Send-Shortcut $true
     $composer = Wait-For 'default shortcut restored and focused the composer' {
         if ([SummonDesktop]::GetForegroundWindow() -eq $main -and ![SummonDesktop]::IsIconic($main)) {
