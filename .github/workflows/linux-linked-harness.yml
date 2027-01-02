@@ -1,11 +1,14 @@
 name: Installed Linux linked harness
 
 on:
-  push:
-    branches: [codex/settings-linked-harness-desktops-0626]
+  pull_request:
+    branches: [main]
     paths:
       - .github/workflows/linux-linked-harness.yml
       - scripts/linux-linked-harness.py
+      - scripts/linked-harness-check.mjs
+      - tests/linked-harness-check.test.mjs
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,10 +17,12 @@ jobs:
   linked-harness:
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
-      github.event_name == 'push' && github.ref == 'refs/heads/codex/settings-linked-harness-desktops-0626'
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
+      # Review the release tag, DEB and installed binary digests together before changing pins.
       VERSION: '0.6.26'
       COMMIT: 5e1733558a97f1fe9a0ccc84707db8e9315d4fbd
       DIGEST: b3b154d28e01e424e47925dd83c7e82c6b849b79b08bc5399c25f7e06e9370ff
