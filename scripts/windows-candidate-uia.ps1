@@ -240,8 +240,13 @@ function Test-ClipboardImage {
         }
         $files = @(Get-ChildItem -LiteralPath $chats -File -Recurse -Filter '*-clipboard-1.png')
         if ($files.Count -ne 1) { throw 'Expected a single saved clipboard PNG.' }
-        $saved = [Drawing.Bitmap]::new($files[0].FullName)
+        # Decode and hash the same bytes. Windows PowerShell can inherit a module
+        # path without Get-FileHash when launched from a PowerShell Core job.
+        $bytes = [IO.File]::ReadAllBytes($files[0].FullName)
+        $stream = [IO.MemoryStream]::new($bytes, $false)
+        $saved = $null
         try {
+            $saved = [Drawing.Bitmap]::new($stream)
             if ($saved.RawFormat.Guid -ne [Drawing.Imaging.ImageFormat]::Png.Guid -or
                 $saved.Width -ne $bitmap.Width -or $saved.Height -ne $bitmap.Height) {
                 throw 'Unexpected attachment format or dimensions.'
@@ -255,10 +260,16 @@ function Test-ClipboardImage {
                     $count++
                 }
             }
-            $hash = (Get-FileHash -LiteralPath $files[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try {
+                $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+            } finally {
+                $sha.Dispose()
+            }
             return @{ draft_shown = $true; png_sha256 = $hash; width = $saved.Width; height = $saved.Height; pixels_checked = $count }
         } finally {
-            $saved.Dispose()
+            if ($saved) { $saved.Dispose() }
+            $stream.Dispose()
         }
     } finally {
         $bitmap.Dispose()
