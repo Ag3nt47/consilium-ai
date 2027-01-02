@@ -1,8 +1,6 @@
 name: Installed Linux Qwen trials
 
 on:
-  push:
-    branches: [automation/doc4-consensus-seen-receipts-after-1030-20270102]
   pull_request:
     paths:
       - .github/workflows/linux-evolution.yml
@@ -25,11 +23,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [consensus]
+        case: [evolution, discussion, consensus]
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/automation/doc4-consensus-seen-receipts-after-1030-20270102') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
