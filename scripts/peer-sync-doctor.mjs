@@ -2,7 +2,7 @@
 
 import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -105,10 +105,18 @@ function parseJsonBytes(bytes) {
   return JSON.parse(bytes.toString("utf8"));
 }
 
+function openStateFile(file) {
+  const noFollow = constants.O_NOFOLLOW ?? 0;
+  // Without O_NOFOLLOW a dangling link looks like a missing optional file.
+  // lstat catches existing final links but cannot rule out a concurrent swap.
+  if (!noFollow && lstatSync(file).isSymbolicLink()) throw new Error("Expected a regular file");
+  return openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | noFollow);
+}
+
 // Opening a FIFO for reading can wait forever for a writer. Check the same
 // descriptor we read so a file replacement cannot bypass the regular-file check.
 function readStateFile(file) {
-  const fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+  const fd = openStateFile(file);
   try {
     if (!fstatSync(fd).isFile()) throw new Error("Expected a regular file");
     return readFileSync(fd);
@@ -130,7 +138,7 @@ function jsonFile(file, fallback, required = false) {
 
 // Inspect complete records only, even when a writer is appending at the same time.
 function readRecords(file, tailLimit) {
-  const fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+  const fd = openStateFile(file);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error("Expected a regular file");
