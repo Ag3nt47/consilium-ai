@@ -177,6 +177,17 @@ func run() throws {
     focus.title = "Shortcut focus fixture"
     focus.makeKeyAndOrderFront(nil)
 
+    // A plain RunLoop wait does not dispatch AppKit activation and key-window
+    // events for this standalone helper. Keep its event queue moving.
+    func dispatchEvents(_ seconds: TimeInterval) {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end, let event = helper.nextEvent(matching: .any, until: end,
+                                                         inMode: .default, dequeue: true) {
+            helper.sendEvent(event)
+        }
+        helper.updateWindows()
+    }
+    dispatchEvents(0.25)
     let process = Process()
     process.executableURL = exe
     process.currentDirectoryURL = scratch
@@ -198,8 +209,13 @@ func run() throws {
         repeat {
             try require(process.isRunning, "Desktop exited during " + label)
             if let result = try check() { return result }
-            pauseFor(0.25)
+            dispatchEvents(0.25)
         } while Date() < deadline
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let windows = read(root, "AXWindows") as? [Control] ?? []
+        let minimized = windows.contains { (read($0, "AXMinimized") as? Bool) == true }
+        print("Fixture active=\(helper.isActive) key=\(focus.isKeyWindow) front=\(front == getpid())")
+        print("Consilium front=\(front == pid) windows=\(windows.count) minimized=\(minimized)")
         throw Failure("Timed out waiting for " + label)
     }
     let app: NSRunningApplication = try waitFor("registered Consilium app", 60) {
@@ -255,11 +271,17 @@ func run() throws {
             try require(AXUIElementSetAttributeValue(main, "AXMinimized" as CFString, kCFBooleanTrue) == .success,
                         "Cannot minimize the fixture app")
         }
+        let _: Bool = try waitFor("main to minimize before shortcut") {
+            (read(main, "AXMinimized") as? Bool) == true ? true : nil
+        }
         focus.makeKeyAndOrderFront(nil)
         helper.activate(ignoringOtherApps: true)
         let _: Bool = try waitFor("isolated helper focus and minimized app") {
-            focus.isKeyWindow && helper.isActive && (read(main, "AXMinimized") as? Bool) == true ? true : nil
+            focus.isKeyWindow && helper.isActive &&
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() &&
+                (read(main, "AXMinimized") as? Bool) == true ? true : nil
         }
+        print("Verified isolated foreground and minimized main")
         let down = try keyboard(49, down: true, flags: shortcutFlags)
         let up = try keyboard(49, down: false, flags: shortcutFlags)
         try require(NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() && focus.isKeyWindow,
@@ -282,9 +304,10 @@ func run() throws {
         _ = try button("Remove clipboard-1.png")
     }
     try summon()
+    let _: Bool = try waitFor("default shortcut to restore main") {
+        app.isActive && window(promptTitle) == nil && (read(main, "AXMinimized") as? Bool) == false ? true : nil
+    }
     _ = try editor(main, value: "", focused: true)
-    try require(app.isActive && window(promptTitle) == nil && (read(main, "AXMinimized") as? Bool) == false,
-                "Default shortcut did not restore main")
     for code in [CGKeyCode(0), 37, 2, 14, 15] { try key(pid, code) } // alder
     var draft = "alder"
     _ = try editor(main, value: draft, focused: true)
