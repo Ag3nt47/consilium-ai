@@ -111,7 +111,8 @@ function verify(args) {
   requireTrial(events[0] === human && human.kind === "message" && human.harness === true
     && human.via == null && human.source_event == null && human.trigger == null && human.signal_group == null
     && Array.isArray(human.to) && human.to.length === 1 && typeof human.to[0] === "string" && !!human.to[0].trim()
-    && human.text.startsWith("@" + human.to[0] + " ") && human.text.match(/\bLH771-RUN-[\w-]+/g)?.includes(code)
+    && human.text.startsWith("@" + human.to[0] + " ") && human.text.split(RUN).length === 2
+    && human.text.match(/\bLH771-RUN-[\w-]+/g)?.[0] === code
     && [human.seen, human.attachments].every((a) => a === undefined || (Array.isArray(a) && !a.length))
     && !saved.includes(SOURCE) && events.every((e) => e === human || !e.harness),
   "Expected one fresh local harness request, one pilot and no source marker, references or attachments.");
