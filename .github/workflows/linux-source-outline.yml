@@ -1,8 +1,6 @@
 name: Installed Linux source outline
 
 on:
-  push:
-    branches: [codex/doc5-webkit-978-controls-6565c983]
   pull_request:
     paths:
       - .github/workflows/linux-source-outline.yml
@@ -18,7 +16,6 @@ jobs:
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
       (github.ref == 'refs/heads/main' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/codex/doc5-webkit-978-controls-6565c983') ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 12
