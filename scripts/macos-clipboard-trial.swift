@@ -32,7 +32,7 @@ func exactButtons(_ root: AXUIElement, _ label: String) throws -> [AXUIElement] 
         visited.append(element)
         if attribute(element, "AXRole") as? String == "AXButton" {
             let labels = ["AXTitle", "AXDescription", "AXHelp"].compactMap { attribute(element, $0) as? String }
-            if labels.contains(label) { matches.append(element) }
+            if labels.contains(where: { $0.caseInsensitiveCompare(label) == .orderedSame }) { matches.append(element) }
         }
         if let children = attribute(element, "AXChildren") as? [AXUIElement] {
             try require(queue.count + children.count <= 2000, "Accessibility tree exceeded node bound")
@@ -48,7 +48,7 @@ func waitButton(_ root: AXUIElement, _ label: String, timeout: Double) throws ->
         if let button = try exactButtons(root, label).first {
             if (attribute(button, "AXEnabled") as? Bool) == true { return button }
         }
-        Thread.sleep(forTimeInterval: 0.5)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
     } while Date() < deadline
     throw TrialFailure("Exact enabled Accessibility button did not appear: " + label)
 }
@@ -103,6 +103,33 @@ func verifyAttachment(_ profile: URL, _ id: String) throws -> [String: Any] {
     return ["draft_shown": true, "png_sha256": digest(data), "png_bytes": data.count,
         "width": width, "height": height, "pixels_checked": width * height]
 }
+// The process can exist for several seconds before Launch Services knows about it.
+// Wait for the exact staged executable and for AppKit initialization to finish.
+func waitForDesktop(_ pid: pid_t, profile: URL) throws -> NSRunningApplication {
+    let scratch = profile.deletingLastPathComponent()
+    guard let runner = ProcessInfo.processInfo.environment["RUNNER_TEMP"],
+          scratch.lastPathComponent.hasPrefix("consilium-mac-clipboard."),
+          scratch.deletingLastPathComponent().resolvingSymlinksInPath().path ==
+              URL(fileURLWithPath: runner).resolvingSymlinksInPath().path,
+          profile.lastPathComponent == "profile",
+          let executable = Bundle(url: scratch.appendingPathComponent("Consilium.app"))?.executableURL else {
+        throw TrialFailure("Missing staged Consilium bundle or disposable profile")
+    }
+    let deadline = Date().addingTimeInterval(60)
+    repeat {
+        try require(kill(pid, 0) == 0, "Fixture process exited during registration")
+        if let app = NSRunningApplication(processIdentifier: pid), app.isFinishedLaunching,
+           let actual = app.executableURL {
+            try require(actual.resolvingSymlinksInPath().path == executable.resolvingSymlinksInPath().path,
+                "Registered executable does not match the staged bundle")
+            print("Verified the launched Consilium process and staged executable")
+            return app
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+    } while Date() < deadline
+    throw TrialFailure("Timed out waiting for desktop registration")
+}
+
 func run() throws {
     let env = ProcessInfo.processInfo.environment
     try require(env["GITHUB_ACTIONS"] == "true" && env["RUNNER_ENVIRONMENT"] == "github-hosted" &&
@@ -114,15 +141,18 @@ func run() throws {
         return
     }
     guard args.count == 5, let pid = Int32(args[1]), pid > 1,
-        UUID(uuidString: args[3]) != nil,
-        let app = NSRunningApplication(processIdentifier: pid) else { throw TrialFailure("Invalid fixture app") }
+        UUID(uuidString: args[3]) != nil, env["CONSILIUM_DATA"] == args[2] else {
+        throw TrialFailure("Invalid fixture arguments")
+    }
     let profile = URL(fileURLWithPath: args[2], isDirectory: true)
+    let app = try waitForDesktop(pid, profile: profile)
     let id = args[3]
     let receipt = URL(fileURLWithPath: args[4])
     let root = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(root, 0.5)
-    try require(app.activate(options: []), "Could not activate fixture app")
+    try require(app.isActive || app.activate(options: []), "Could not activate fixture app")
     let button = try waitButton(root, "Attach clipboard image", timeout: 90)
+    print("Found the native clipboard image control")
     let priorDraft = try exactButtons(root, "Remove clipboard-1.png")
     try require(priorDraft.isEmpty, "Unexpected draft attachment before trial")
     let chats = profile.appendingPathComponent("conversations", isDirectory: true)
@@ -146,6 +176,7 @@ func run() throws {
     try require(AXUIElementPerformAction(button, kAXPressAction as CFString) == .success,
         "Native clipboard button refused AXPress")
     _ = try waitButton(root, "Remove clipboard-1.png", timeout: 40)
+    print("Verified the attachment in the draft")
     let evidence = try verifyAttachment(profile, id)
     let bytes = try JSONSerialization.data(withJSONObject: evidence, options: [.sortedKeys])
     try bytes.write(to: receipt, options: .withoutOverwriting)
