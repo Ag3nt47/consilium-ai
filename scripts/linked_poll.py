@@ -27,6 +27,22 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
+def mirror_catalog(port):
+    # link::known_ais intersects the peer roll call with this profile's catalogue.
+    # A keyless, nonmember namesake allows the remote ID without a local fallback.
+    return [dict(id=PILOT, name="Orchid catalog", model=PILOT, local=False,
+                 base_url="http://127.0.0.1:%d/mirror-catalog" % port)]
+
+
+def check_catalog(folder, port):
+    catalog = folder / "custom-ais.json"
+    keys = folder / "api-keys.json"
+    require(catalog.is_file() and json.loads(catalog.read_text()) == mirror_catalog(port),
+            "Expected only the catalog entry for the linked pilot")
+    require(not keys.exists() or json.loads(keys.read_text()) == {}, "Unexpected mirror key")
+    require(json.loads((folder / "council.json").read_text())["members"] == [], "Unexpected mirror member")
+
+
 def card(version):
     question, choices = QUESTIONS[version]
     data = dict(question=question, multiple=version == 2, options=[dict(id=k, label=v) for k, v in choices])

@@ -2,7 +2,7 @@ name: Installed Linux linked harness
 
 on:
   pull_request:
-    branches: [main, codex/settings-linked-harness-desktops-0626, automation/d3-linked-request-denial-20270102, codex/settings-queued-harness-guard-20270102, automation/d3-installed-filing-restart-after-998-20270102]
+    branches: [main, codex/settings-linked-harness-desktops-0626, automation/d3-linked-request-denial-20270102, codex/settings-queued-harness-guard-20270102, automation/d3-installed-filing-restart-after-998-20270102, codex/doc7-linked-poll-on-installed-aurelia-after-1019]
     paths:
       - .github/workflows/linux-linked-harness.yml
       - scripts/linux-linked-harness.py
