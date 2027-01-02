@@ -249,6 +249,33 @@ def exact_download():
     return list(downloads.iterdir()) == [download] and not download.is_symlink() and download.read_bytes() == edited
 
 
+def choose(path):
+    activate("Source file")
+    picker = wait("native file picker", file_dialog)
+    x("key", "ctrl+l")
+    time.sleep(0.35)
+    owned(picker)
+    x("key", "ctrl+a")
+    x("type", "--delay", "12", str(path))
+    time.sleep(0.45)
+    owned(picker)
+    x("key", "Return")
+    wait("picker return", lambda: x("getactivewindow") == main)
+
+
+def refuse_export(label, path, change):
+    require(not refusal_shown(), "An earlier warning is still visible")
+    require(path.stat().st_size == len(change) and path.read_bytes() != change, "Expected an equal-size change")
+    path.write_bytes(change)
+    before = marker()
+    activate(label)
+    wait("stale file refusal", refusal_shown)
+    require(not control("Copy edited file") and not control("Download edited copy"), "Stale exports remained")
+    require(clipboard() == before and exact_download(), "Stale export changed clipboard or download")
+    require(path.read_bytes() == change, "Stale export changed the source")
+    print("Refused", label, "after an equal-size external edit. Both exports unavailable.")
+
+
 def trial():
     global main
     main = wait("installed window", main_window, 60)
@@ -256,17 +283,8 @@ def trial():
     activate("Tools and terminal")
     activate("Offline skills")
     activate("Source outline")
-    activate("Source file")
-    picker = wait("native file picker", file_dialog)
-    x("key", "ctrl+l")
-    time.sleep(0.35)
-    owned(picker)
-    x("key", "ctrl+a")
-    x("type", "--delay", "12", str(source))
-    time.sleep(0.45)
-    owned(picker)
-    x("key", "Return")
-    wait("picker return", lambda: x("getactivewindow") == main)
+    stamp = source.stat().st_mtime_ns
+    choose(source)
     activate("Build outline")
     copy("Copy outline", outline.encode())
     # Further requests must reuse the cached File after TypeScript imports the worker again.
@@ -286,23 +304,43 @@ def trial():
     time.sleep(2)
     require(exact_download() and source.read_bytes() == original, "Download or original changed")
     print("Independent 106-byte copy, SHA256", sha(download.read_bytes()), "original SHA256", sha(original))
-    source.write_bytes(changed)
-    before = marker()
-    activate("Copy edited file")
-    wait("stale file refusal", refusal_shown)
-    require(not control("Copy edited file") and not control("Download edited copy"), "Stale exports remained")
-    require(clipboard() == before and exact_download(), "Stale export changed clipboard or download")
+    refuse_export("Copy edited file", source, changed)
+
+    # A second path forces a fresh picker selection while keeping the same filename,
+    # byte count and modification time. The rebuilt outline must use the new text.
+    revised = source.parent / "revised" / source.name
+    revised.parent.mkdir()
+    revision = changed.replace(b"clear", b"reset")
+    revised.write_bytes(revision)
+    os.utime(revised, ns=(stamp, stamp))
+    require(revised.stat().st_size == len(original) and revised.stat().st_mtime_ns == stamp,
+            "Revised file metadata differs")
+    choose(revised)
+    wait("old outline cleared", lambda: not control("Copy outline") and not refusal_shown())
+    field("Symbol filter", "draw", "reset")
+    activate("Build outline")
+    copy("Copy outline", '"widget.ts" — 1 rows\n3 member Widget.reset'.encode())
+    activate("Preview one declaration replacement")
+    field("Declaration name", "", "Widget.reset")
+    activate("Read declaration")
+    field("Replacement (up to 64 KiB)", "reset() { return 7; }", "reset() { return 4; }")
+    activate("Preview replacement")
+    copy("Copy edited file", revision.replace(b"return 7", b"return 4"))
+    require(revised.read_bytes() == revision and exact_download(), "Rebuilt preview changed files")
+    external = revision.replace(b"jade", b"mint")
+    refuse_export("Download edited copy", revised, external)
     owned(main)
     x("key", "alt+F4")
     require(app.wait(timeout=25) == 0, "Abnormal exit")
-    require(source.read_bytes() == changed and exact_download(), "Unexpected source or edited copy after exit")
+    require(source.read_bytes() == changed and revised.read_bytes() == external and exact_download(),
+            "Unexpected source or edited copy after exit")
     council = json.loads(settings.read_text())
     require(not council["members"] and not council.get("local_joined") and not council["auto_run_commands"]
             and not council["auto_install_updates"], "Unexpected council settings")
     journals = list((profile / "conversations").glob("*.jsonl"))
     require(len(journals) == 1 and all(json.loads(line)["kind"] == "system"
             for line in journals[0].read_text().splitlines() if line.strip()), "Unexpected chat activity")
-    print("Stale copy refused, clipboard unchanged, equal-size external edit and single download survived exit.")
+    print("Stale copy and download refused. Both external edits and the single valid download survived exit.")
 
 
 app = subprocess.Popen([binary], cwd=root, env=app_env)
