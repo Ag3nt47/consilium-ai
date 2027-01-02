@@ -235,6 +235,7 @@ func run() throws {
         if !app.isActive {
             if #available(macOS 14.0, *) { helper.yieldActivation(to: app) }
             _ = app.activate(options: [])
+            _ = AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
             _ = AXUIElementPerformAction(main, kAXRaiseAction as CFString)
         }
         let _: Bool = try waitFor("installed app foreground") {
@@ -308,8 +309,8 @@ func run() throws {
         }
         return (visible, try editor(visible, value: expected, focused: true))
     }
-    func confirmMain(_ expected: String) throws {
-        let _: Bool = try waitFor("closed prompt and restored main") {
+    func confirmMain(_ expected: String, stage: String) throws {
+        let _: Bool = try waitFor("closed prompt and restored main " + stage) {
             app.isActive && window(promptTitle) == nil && (read(main, "AXMinimized") as? Bool) == false ? true : nil
         }
         _ = try editor(main, value: expected, focused: false)
@@ -331,7 +332,10 @@ func run() throws {
     _ = try button("Remove clipboard-1.png")
     let original = try attachment(chat, id: chatID)
     try settings(true)
-    try confirmMain(draft)
+    // Dismissing Settings is setup for the floating tests. Restore the exact
+    // fixture after that dialog, never after a summon or an accepted note.
+    try activateInstalledApp()
+    try confirmMain(draft, stage: "after Settings")
     print("Enabled the floating prompt with original draft and synthetic PNG intact")
 
     let note = "cedar\nbirch"
@@ -347,7 +351,7 @@ func run() throws {
                     "Cannot restore after Escape")
     }
     try activateInstalledApp()
-    try confirmMain(draft)
+    try confirmMain(draft, stage: "after Escape")
     print("Re-summon kept the same note. Escape preserved the main draft")
 
     for hold in [true, false] {
@@ -356,7 +360,7 @@ func run() throws {
         let field = try editor(next, value: note, focused: true)
         if hold { try holdReturn(pid, field: field) } else { try key(pid, 36) }
         draft += "\n\n" + note
-        try confirmMain(draft)
+        try confirmMain(draft, stage: hold ? "after held Enter" : "after separate Enter")
         print(hold ? "Enter added one note on release" : "An independent identical note added a second copy")
     }
     _ = try prompt()
