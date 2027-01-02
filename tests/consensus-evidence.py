@@ -24,6 +24,8 @@ chat = "fixture"
 members = list(ev.MEMBERS)
 log = []
 record("human", ev.ASK, to=members)
+for who in members:
+    record(who, "", "seen", seen=[log[0]["id"]])
 calls = []
 for i, who in enumerate(members, 1):
     ev.check_request(who, ev.ASK, calls, False)
@@ -49,6 +51,9 @@ for a in range(3):
     for b in range(3):
         log = first[1].copy()
         record("consilium", ev.STEP, "system", to=members)
+        for who in members:
+            other = next(e for e in log[3:5] if e["sender"] != who)
+            record(who, "", "seen", seen=[other["id"]])
         posted = calls.copy()
         for who, pick in zip(members, (a, b)):
             answer = f"VOTE: {pick}\nWHY: Compact."
@@ -60,20 +65,44 @@ for a in range(3):
         record("consilium", summary, "system")
         items = [dict(by=who, number=i, points=int(a == i) + int(b == i), text="")
                  for i, who in enumerate(members, 1)]
-        done = dict(recorded, phase="over", after=3, items=items, ended=summary, agreed=winner)
+        done = dict(recorded, phase="over", after=5, items=items, ended=summary, agreed=winner)
         final = dict(state, rounds={}, over=[done])
         assert ev.verify(chat, log, final, posted, first) == ([a, b], summary)
         assert ev.verify(chat, log, final, calls[::-1] + posted[2:][::-1], first) == ([a, b], summary)
         for change in [dict(id="other"), dict(agreed=not winner), dict(after=4), dict(phase="second"),
                        dict(items=items[::-1]), dict(items=[dict(items[0], points=9), items[1]])]:
             rejects(ev.verify, chat, log, dict(final, over=[dict(done, **change)]), posted, first)
-        for i, change in [(1, dict(id="new")), (3, dict(to=["iris"])), (4, dict(sender="wren")),
-                          (4, dict(usage=dict(total_tokens=1))), (5, dict(via="peer")), (6, dict(text="No consensus:"))]:
+        for i, change in [(3, dict(id="new")), (5, dict(to=["iris"])), (8, dict(sender="wren")),
+                          (8, dict(usage=dict(total_tokens=1))), (9, dict(via="peer")), (10, dict(text="No consensus:")),
+                          (6, dict(seen=[log[3]["id"]])), (7, dict(seen=[])), (6, dict(usage={"total_tokens": 1})),
+                          (6, dict(text="invented")), (7, dict(sender="iris")), (6, dict(kind="error"))]:
             broken = deepcopy(log)
             broken[i].update(change)
             rejects(ev.verify, chat, broken, final, posted, first)
         rejects(ev.verify, chat, log, final, posted + posted[-1:], first)
         rejects(ev.verify, chat, log[:-1], final, posted, first)
+
+        # The installed desktop recorded one status before the vote request
+        # and one between replies. The CLI snapshot still ends at sequence 5.
+        resumed = deepcopy(log)
+        for seq in (6, 11):
+            resumed.insert(seq - 1, dict(id=f"status-{seq}", conversation=chat, sender="consilium",
+                                         kind="system", text="Local status", to=[]))
+        for seq, event in enumerate(resumed, 1):
+            event["seq"] = seq
+        restarted = dict(final, over=[dict(done, after=6)])
+        assert ev.verify(chat, resumed, restarted, posted, first) == ([a, b], summary)
+        for boundary in (5, 7):
+            rejects(ev.verify, chat, resumed, dict(final, over=[dict(done, after=boundary)]), posted, first)
+        for change in [dict(to=members), dict(text=ev.STEP), dict(usage={"total_tokens": 1}),
+                       dict(trigger="1"), dict(sender="wren"), dict(via="peer")]:
+            broken = deepcopy(resumed)
+            broken[5].update(change)
+            rejects(ev.verify, chat, broken, restarted, posted, first)
+        broken = deepcopy(resumed)
+        broken[5], broken[7] = broken[7], broken[5]
+        broken[5]["seq"], broken[7]["seq"] = 6, 8
+        rejects(ev.verify, chat, broken, restarted, posted, first)
 for bad in ["VOTE: 3\nWHY: bad.", "VOTE: 1", "VOTE: 1, 2\nWHY: Bad.", "VOTE: 1\nWHY: Yes.\nVOTE: 2"]:
     rejects(ev.vote, bad)
 print("Verified all nine vote pairs, including abstentions, and rejected altered prompts, journals and tallies.")
