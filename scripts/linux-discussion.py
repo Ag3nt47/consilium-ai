@@ -1,4 +1,4 @@
-"""Installed Linux loop breaker and reversible state recovery on a disposable, loopback-only hosted runner."""
+"""Installed Linux discussion and vote checks on a disposable, loopback-only hosted runner."""
 from hashlib import sha256
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -17,6 +17,7 @@ import gi
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 
+import consensus_evidence as vote
 import discussion_evidence as ev
 from evolution_evidence import require
 
@@ -49,6 +50,7 @@ data = root / "profile"
 calls, failures, abandoned = [], [], []
 app = None
 phase = "setup"
+consensus = env["TRIAL"] == "consensus"
 
 
 def read(path):
@@ -87,7 +89,13 @@ class Provider(BaseHTTPRequestHandler):
                     and not body.get("tools") and not body.get("stream"), "Unexpected Council transport")
             prompt = "\n".join(m["content"] for m in body["messages"])
             resume = ev.RESUME in prompt
-            if resume:
+            model_task = "ballot"
+            if consensus:
+                require(phase in ("proposals", "votes") and not resume, "Unrequested vote")
+                vote.check_request(who, prompt, calls, phase == "votes")
+                turn = 1 if phase == "proposals" else 2
+                model_task = "proposal" if turn == 1 else "vote"
+            elif resume:
                 require(phase == "resume" and not any(row[0] == who for row in fresh), "Unexpected fresh ballot")
                 turn = 1
             else:
@@ -95,17 +103,24 @@ class Provider(BaseHTTPRequestHandler):
                         "Unrequested ballot or discussion limit exceeded")
                 turn = 1 + sum(c[0] == who for c in calls)
                 require(f"This is round {turn} of {ev.ROUNDS} of a discussion" in prompt, "Wrong discussion round")
-            saw_peer = any(other != who and answer in prompt for other, _, answer, _, _ in calls)
+            saw_peer = turn == 2 if consensus else any(
+                other != who and answer in prompt for other, _, answer, _, _ in calls)
             print("Received", who, "round", turn, "prompt characters", len(prompt), "peer context", saw_peer)
             # The other participant can still have a pending HTTP request as the
             # Council stops. Never inject an error to make the discussion end.
-            result = subprocess.run([node, driver, "ballot", str(len(calls) + len(fresh) + 1)],
+            result = subprocess.run([node, driver, model_task, str(len(calls) + len(fresh) + 1)],
                                     input=json.dumps(body["messages"]), cwd=root, timeout=115,
                                     text=True, check=True, stdout=subprocess.PIPE)
             generated = json.loads(result.stdout.strip().splitlines()[-1])
             answer, usage = generated["response"], generated["usage"]
             require(usage["prompt_tokens"] > 0 and usage["completion_tokens"] > 0 and
                     usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"], "Invalid usage")
+            if consensus:
+                choice = (ev.validate_ballot if turn == 1 else vote.vote)(answer)
+                calls.append((who, answer, usage["total_tokens"]))
+                print("Qwen CPU", who, model_task, choice, usage, "reply SHA256", sha256(answer.encode()).hexdigest())
+                return self.send_json({"model": who, "choices": [{"index": 0, "finish_reason": "stop",
+                                       "message": {"role": "assistant", "content": answer}}], "usage": usage})
             color = ev.validate_ballot(answer)
             receipt = who, turn, answer, usage["total_tokens"], saw_peer
             pending = not resume and held.exists() and chat in read(held)
@@ -144,7 +159,7 @@ def profile():
                               auto_install_updates=False, auto_update_agent_clis=False, auto_update_switchblade=False,
                               auto_continue=False, auto_run_commands=False, auto_local_backup=False,
                               guides_on_demand=True, live_replies=False, super_harness=False))
-    save("features.json", {"chat_breaker": True})
+    save("features.json", {"swarm_presets": True} if consensus else {"chat_breaker": True})
     # Use the custom API transport on loopback with non-secret role markers.
     # No provider accounts, local power controls or credentials are used.
     endpoint = "http://127.0.0.1:%d/v1" % server.server_port
@@ -274,6 +289,46 @@ def check(draft, history):
             and not fresh and len(abandoned) <= len(ev.MEMBERS), "Unexpected activity during hold")
 
 
+def run_vote():
+    global app, window, phase
+    rounds = data / "council-rounds.json"
+    # Only the preset is seeded. The installed CLI must create the round
+    # and the installed desktop watcher must finish it from the saved state.
+    with rounds.open("x") as output:
+        json.dump({"presets": {chat: "consensus"}}, output)
+    phase = "proposals"
+    ask(vote.ASK)
+    first = vote.verify(chat, journal(), read(rounds), calls)
+    print("Installed CLI saved two answers and a pending vote.", first[0])
+    phase = "votes"
+    app = subprocess.Popen([binary], env=opts, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    window = until("installed window", locate, 60)
+    require(window.isdigit(), "Expected one desktop window")
+    x("windowactivate", "--sync", window)
+    until("exactly one completed vote", lambda: read(rounds)["over"] and any(
+        e["text"].startswith(("Consensus:", "No consensus:")) for e in journal()), 320)
+    ballots, summary = vote.verify(chat, journal(), read(rounds), calls, first)
+    phase = "finished"
+    print("Original answers, vote, totals and majority agree.", ballots, summary, "tokens", sum(c[2] for c in calls))
+    until("chat with the final tally", lambda: visible(summary, "Chat Selection"), 45)
+    owned()
+    x("key", "ctrl+k")
+    until("command palette", lambda: visible("New Conversation", "Control Room"))
+    owned()
+    x("type", "--delay", "25", "Ways to share the work")
+    activate("waystosharethework.*")
+    until("finished consensus panel", lambda: visible("Finished in this conversation", "Vote on the answer", summary))
+    activate("done", "ideasandwaystosharethework")
+    # Keep the desktop open beyond a full watcher interval to catch duplicate calls.
+    time.sleep(3)
+    owned()
+    x("key", "alt+F4")
+    require(app.wait(timeout=25) == 0 and not failures, "Unexpected exit or extra call")
+    require(vote.verify(chat, journal(), read(rounds), calls, first) == (ballots, summary), "Result changed at exit")
+    ev.check_project(project, base, staged_tree, ev.DRAFT)
+    print("Installed vote verified through desktop exit. Four calls, two roles, one local model, no third turn.")
+
+
 server = HTTPServer(("127.0.0.1", 0), Provider)
 Thread(target=server.serve_forever, daemon=True).start()
 Atspi.init()
@@ -293,6 +348,9 @@ try:
     held = folder / "held.json"
     records = data / "chat-breaker" / (chat + ".json")
     require(not records.exists() and (not held.exists() or not read(held)), "Unexpected initial stop state")
+    if consensus:
+        run_vote()
+        raise SystemExit(0)
     phase = "discussion"
     print("Starting real local discussion, at most", ev.ROUNDS, "answers each")
     ask(ev.ASK, "--discuss", str(ev.ROUNDS))
@@ -359,7 +417,7 @@ try:
           "cancelled in flight", len(abandoned), "two roles on one local Qwen model.")
 except Exception:
     print("Stage", phase, "calls", len(calls), "cancelled", len(abandoned), "rejected", len(failures))
-    if records and records.is_file():
+    if not consensus and records and records.is_file():
         state = read(records)
         print("Snapshots", [s["by"] for s in state["states"]], "trip", bool(state["tripped"]))
     if records and transcript.is_file():
@@ -367,7 +425,7 @@ except Exception:
     if app and app.poll() is None:
         try:
             for part in controls():
-                match = re.search("loopbreaker|goback|laststop|beforeyou|putback|times|state|draft.txt|done|"
+                match = re.search("waystosharethework|ideasandways|finishedin|consensus|voteon|loopbreaker|goback|laststop|beforeyou|putback|times|state|draft.txt|done|"
                                   "chatselection|controlroom|gavethesameanswer|activitysummary|afteriris|afterwren",
                                   norm(part.get_name()) + norm(value(part)))
                 if match:

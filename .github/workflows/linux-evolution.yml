@@ -1,6 +1,8 @@
 name: Installed Linux Qwen trials
 
 on:
+  push:
+    branches: [automation/doc4-consensus-qwen-after-1017-20270102]
   pull_request:
     paths:
       - .github/workflows/linux-evolution.yml
@@ -11,6 +13,8 @@ on:
       - scripts/linux-discussion.py
       - scripts/discussion_evidence.py
       - tests/discussion-evidence.py
+      - scripts/consensus_evidence.py
+      - tests/consensus-evidence.py
   workflow_dispatch:
 
 permissions:
@@ -21,10 +25,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [evolution, discussion]
+        case: [consensus]
     if: >-
       github.repository == 'Ag3nt47/consilium-ai' &&
-      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      ((github.event_name == 'push' && github.ref == 'refs/heads/automation/doc4-consensus-qwen-after-1017-20270102') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -46,6 +51,7 @@ jobs:
         run: |
           /usr/bin/python3 -I tests/evolution-evidence.py
           /usr/bin/python3 -I tests/discussion-evidence.py
+          /usr/bin/python3 -I tests/consensus-evidence.py
           /usr/bin/python3 -m py_compile scripts/linux-evolution.py scripts/linux-discussion.py
           node --check scripts/evolution-model.mjs
       - name: Install the verified Linux release
@@ -58,6 +64,7 @@ jobs:
           [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$COMMIT" ]]
           git diff --exit-code "$COMMIT" HEAD -- src-tauri/src/{candidate,evolve,night_copy,work_check,feature_approval}.rs src/features/evolve/{EvolvePanel.tsx,runs.mjs}
           git diff --exit-code "$COMMIT" HEAD -- src-tauri/src/{council,oscillation,restore,held}.rs src/features/loop-breaker/LoopBreakerPanel.tsx
+          git diff --exit-code "$COMMIT" HEAD -- src-tauri/src/{council_rounds,background,engine,cli,apiagent,customai}.rs src/features/council-rounds/{feature,RoundsPanel}.tsx
           deb=Consilium-Linux-amd64.deb
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
             "https://github.com/Ag3nt47/consilium-ai/releases/download/v$VERSION/$deb" -o "$deb"
@@ -88,7 +95,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          [[ $TRIAL == evolution || $TRIAL == discussion ]]
+          [[ $TRIAL == evolution || $TRIAL == discussion || $TRIAL == consensus ]]
           fixture="$(mktemp -d "$RUNNER_TEMP/evolution-XXXXXXXX")"
           trap 'rm -rf -- "$fixture"' EXIT
           mkdir "$fixture"/{home,runtime,tmp}
@@ -114,7 +121,9 @@ jobs:
             if xprop -root _NET_SUPPORTING_WM_CHECK | grep -Eq 'window id # 0x[1-9a-f]'; then break; fi
             sleep 0.25
           done
-          /usr/bin/python3 -u "scripts/linux-$TRIAL.py" "$1" "$2"
+          script="$TRIAL"
+          if [[ "$script" == consensus ]]; then script=discussion; fi
+          /usr/bin/python3 -u "scripts/linux-$script.py" "$1" "$2"
           TRIAL
           ISOLATED
           sha256sum --check "$RUNNER_TEMP/evolution.sha256"
