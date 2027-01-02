@@ -411,8 +411,17 @@ def run_harness():
     until("preserved draft", lambda: any(p.get_state_set().contains(Atspi.StateType.EDITABLE)
           and value(p) == draft for p in controls()))
     time.sleep(5)
-    require(visible(source) and switches() == original_switches and check_sources() == before,
-            "Source selection, switches, approvals or journals changed")
+    after = check_sources()
+    for side, expected, observed in zip(("owner", "mirror"), before, after):
+        if observed != expected:
+            # Never log profile contents, message text, paths, IDs or credentials.
+            print(side, "original events", len(expected), "current events", len(observed),
+                  "new event kinds", [row["kind"] for row in observed if row not in expected])
+            raise RuntimeError(side + " source journal changed")
+    require(switches() == original_switches, "Mirror switches changed")
+    until("original source still displayed", lambda: visible(source), 10)
+    until("unsent draft still displayed", lambda: any(p.get_state_set().contains(Atspi.StateType.EDITABLE)
+          and value(p) == draft for p in controls()), 10)
     if queued_change:
         require(check_blocked(ask) and owner_check() == code, "Queued refusal changed")
         print(mode, "verified one settings refusal, no pilot turn, preserved draft and unchanged sources")
