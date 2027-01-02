@@ -36,6 +36,22 @@ def card(saved, mark, chat):
     return text
 
 
+def approval(rows, mark):
+    """Bind a button to the closest preceding card in the chat, never a button index."""
+    before = ""
+    matches = []
+    for caption, button in rows:
+        if button is not None:
+            seen = re.findall(r"once,ask([0-9a-f]{12})\)", before)
+            if seen and seen[-1] == mark and "checksum" + DIGEST[:16] in before and MEMBER in before:
+                matches.append(button)
+            before = ""
+        else:
+            before = (before + caption)[-1400:]
+    require(len(matches) <= 1, "Ambiguous approval for the current card")
+    return matches[0] if matches else None
+
+
 def delivery(body, message):
     require(body["model"] == MEMBER and not body.get("tools") and not body.get("stream") and
             [m["role"] for m in body["messages"]] == ["system", "user"], "Unexpected transport")

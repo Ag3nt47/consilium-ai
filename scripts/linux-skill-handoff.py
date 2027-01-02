@@ -333,10 +333,37 @@ def ask():
     marks.append(mark)
 
 
+def approval_control(mark):
+    # Walk down from the verified app's chat landmark. WebKit can expose more
+    # than one "Approve this request" and retire parent links between renders.
+    roots = [p for p in controls() if norm(p.get_name()) == "conversationandexplainability"]
+    require(len(roots) <= 1, "Ambiguous transcript")
+    if not roots:
+        return None
+    stack, rows = [roots[0]], []
+    for _ in range(5000):
+        if not stack:
+            return ev.approval(rows, mark)
+        part = stack.pop()
+        name = norm(part.get_name())
+        if name == "waitingrequests":
+            continue
+        action = ("button" in part.get_role_name() and name == "approvethisrequest" and
+                  part.get_state_set().contains(Atspi.StateType.ENABLED))
+        rows.append((name + norm(value(part)), part if action else None))
+        stack.extend(reversed(list(children(part))))
+    raise RuntimeError("Unexpected transcript size")
+
+
 def approve():
-    require(pending()[0] == marks[-1], "Approval identity changed")
-    activate("approvethisrequest", scope="conversationandexplainability")
-    until("claimed decision", lambda: (questions / (marks[-1] + ".answered")).is_file())
+    mark = marks[-1]
+    part = until("approval for the current card", lambda: approval_control(mark))
+    require(pending()[0] == mark, "Approval identity changed")
+    owned()
+    action = part.get_action_iface()
+    require(action and action.get_n_actions() and action.do_action(0), "Card activation failed")
+    until("claimed decision", lambda: (questions / (mark + ".answered")).is_file())
+    print("Claimed approval", len(marks), "by its current card mark")
 
 
 def verify(generated=None):

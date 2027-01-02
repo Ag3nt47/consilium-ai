@@ -46,6 +46,16 @@ class Evidence(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 ev.card(dict(saved, action=dict(saved["action"], **change)), marks[0], "fixture")
 
+    def test_approval_binding(self):
+        def row(i):
+            return [("".join(questions[i].casefold().split()), None), ("approvethisrequest", i + 1)]
+        self.assertEqual(ev.approval(row(0) + row(1), marks[1]), 2)
+        self.assertEqual(ev.approval(row(1) + row(0), marks[1]), 2)
+        self.assertIsNone(ev.approval(row(0), marks[1]))
+        self.assertIsNone(ev.approval(row(1)[:1] + row(0), marks[1]))
+        with self.assertRaises(RuntimeError):
+            ev.approval(row(1) + row(1), marks[1])
+
     def test_transport(self):
         def payload(prompt):
             return dict(model=ev.MEMBER, messages=[dict(role="system", content="test"), dict(role="user", content=prompt)])
