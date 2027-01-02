@@ -139,3 +139,113 @@ async fn the_council_is_told_of_the_roles_in_use_and_can_give_them_work() {
     let (_, sent) = crate::engine::cloud_answer(&bench.engine, &conv, "shedtold", vec!["That one."]).await;
     assert!((sent[0].0.clone() + &sent[0].1).contains("- Log Reader: Finds the first error"));
 }
+
+#[tokio::test]
+async fn an_approved_shed_role_completes_a_delegation_once_in_its_own_worktree() {
+    use crate::restore::git;
+    use crate::test_support::scripted_http::{ok, serve};
+    use tokio_util::sync::CancellationToken;
+
+    const REQUEST: &str = r#"SPECIALIST: {"role":" RÉSUMÉ ","task":"Find the release tag.","provider":"shedreader"}"#;
+    let (caller, calls) = crate::engine::model_server(vec![REQUEST]).await;
+    // Derive the report from this run's project notes, never a canned success.
+    let reader = serve(|path, body| match path {
+        "/props" => ok(json!({"n_ctx": 32768})),
+        "/v1/chat/completions" => {
+            let prompt = body["messages"][1]["content"].as_str().unwrap_or_default();
+            let tag = prompt.lines().find_map(|line| line.strip_prefix("Release tag: ")).unwrap_or("missing");
+            ok(json!({
+                "choices": [{"message": {"role": "assistant", "content": format!("Next release is {tag}.")}}],
+                "usage": {"prompt_tokens": 13, "completion_tokens": 4, "total_tokens": 17}
+            }))
+        }
+        _ => (404, String::new(), "{}".into()),
+    }).await;
+    struct Power;
+    impl Drop for Power {
+        fn drop(&mut self) {
+            for id in ["shedcaller", "shedreader"] {
+                crate::localpower::test_power(id, false);
+            }
+        }
+    }
+    let _power = Power;
+    for (id, base_url) in [("shedcaller", caller), ("shedreader", format!("{}/v1", reader.url))] {
+        crate::customai::test_member(crate::customai::CustomAi {
+            id: id.into(), name: id.into(), base_url, model: id.into(), local: true, host: None, launcher: None,
+        });
+        crate::localpower::test_power(id, true);
+    }
+    let bench = temp_engine(r#"{
+        "members": ["shedcaller", "shedreader"], "auto_local_backup": false,
+        "local_focus": false, "super_harness": false, "live_replies": false
+    }"#);
+    let engine = &bench.engine;
+    let conv = engine.store.create("Release handoff").unwrap().id;
+    // Keep the fixture checkout name short: Git repeats it in both the mirror and
+    // worktree administration paths. The unique outer folder still isolates each test.
+    let parent = crate::test_support::temp("shed");
+    let mut project = crate::restore::tests::project();
+    let checkout = parent.0.join("repo");
+    std::fs::rename(&project.0, &checkout).unwrap();
+    project.0 = checkout;
+    let tag = format!("finch-{}", &conv[..8]);
+    std::fs::write(project.0.join(crate::memory::PROJECT_NOTES), format!("Release tag: {tag}\n")).unwrap();
+    let before = git(&project.0, &["status", "--porcelain=v2", "--branch"]).unwrap();
+    engine.store.set_workspace(&conv, Some(project.0.to_str().unwrap())).unwrap();
+    crate::features::set(&engine.data, SWITCH, true).unwrap();
+    let role = draft("Résumé", "Report the tag from the project notes.");
+    answer(&bench, &conv, "create", "", Some(&role), true);
+
+    let ask = engine.send(&conv, "Delegate the release check to the Résumé specialist.", vec!["shedcaller".into()], 1).unwrap();
+    bench.idle(&conv).await;
+    let events = engine.store.load(&conv).unwrap();
+    let report = format!("Next release is {tag}.");
+    let published = events.iter().find(|event| event.kind == "system" && event.text.ends_with(&report))
+        .unwrap_or_else(|| panic!("Missing specialist report: {:?}", bench.texts(&conv)));
+    assert!(published.text.contains("Résumé specialist (shedreader)"));
+    assert!(events.iter().any(|event| event.sender == "shedcaller" && event.seq > published.seq
+        && event.text.contains("Résumé specialist completed") && !event.text.contains("SPECIALIST:")));
+    assert!(events.iter().any(|event| event.sender == "shedreader" && event.kind == "seen"
+        && event.usage.is_some_and(|usage| usage.total_tokens == 17)));
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0]["messages"][1]["content"].as_str().unwrap().contains("- Résumé: Writes release notes"));
+    }
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(engine.data.join("agent-roster.json")).unwrap()).unwrap();
+    assert_eq!(saved["delegated"][0]["generation"], ask.id);
+    assert_eq!(saved["specialists"].as_array().unwrap().len(), 1);
+    let specialist = &saved["specialists"][0];
+    assert_eq!(specialist["blueprint"]["role"], role.role);
+    assert_eq!(specialist["conversation"], conv);
+    assert_eq!(specialist["status"], "idle");
+    assert_eq!(specialist["summary"], report);
+    let worktree = Path::new(specialist["worktree"].as_str().unwrap());
+    assert!(worktree.join(".git").is_file());
+    assert_eq!(git(worktree, &["branch", "--show-current"]).unwrap(), crate::worktree::branch(specialist["id"].as_str().unwrap()));
+    assert_eq!(git(worktree, &["status", "--porcelain"]).unwrap(), "");
+    assert_eq!(git(&project.0, &["status", "--porcelain=v2", "--branch"]).unwrap(), before);
+
+    // Different case must resolve to the same receipt after the pool is reopened.
+    let cancel = CancellationToken::new();
+    let retry = crate::agent_roster::delegate(engine.specialist_runtime(), &conv, Some(&ask.id), "shedcaller",
+        &REQUEST.replace(" RÉSUMÉ ", "Résumé"), &cancel).await;
+    assert!(retry.contains("already delegated"), "{retry}");
+    let other = crate::agent_roster::delegate(engine.specialist_runtime(), &conv, Some(&ask.id), "shedcaller",
+        &REQUEST.replace(" RÉSUMÉ ", "Resume"), &cancel).await;
+    assert!(other.contains("in use in the Agent Shed"), "{other}");
+    answer(&bench, &conv, "retire", "résumé", None, true);
+    let later = engine.store.append(&conv, "human", "message", vec![], "Repeat the check.").unwrap();
+    let retired = crate::agent_roster::delegate(engine.specialist_runtime(), &conv, Some(&later.id), "shedcaller", REQUEST, &cancel).await;
+    assert!(retired.contains("in use in the Agent Shed"), "{retired}");
+
+    let requests = reader.seen.lock().unwrap();
+    let mut completions = requests.iter().filter(|(path, _)| path == "/v1/chat/completions");
+    let (_, request) = completions.next().unwrap();
+    assert!(completions.next().is_none());
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains(&role.instructions) && system.contains("Tool access: Chat"));
+    assert!(request["messages"][1]["content"].as_str().unwrap().contains("Current task:\nFind the release tag."));
+}
