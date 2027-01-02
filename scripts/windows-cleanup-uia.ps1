@@ -116,8 +116,105 @@ try {
             Press '^Control Room(\s*\d.*)?$'
             Press '^Clear up after finished work\s*On$'
             [void](Wait-Until {
-                (Find-Text 'dirty') -and (Find-Text 'It holds changes that were never committed.') -and
-                (Find-Text 'private') -and (Find-Text 'A generated folder contains possible private data or repository history. Review it before clearing this copy.')
+                # WebView2 combines the two spans into the accessible list item name.
+                # Check each reason on its own copy, even if a space separates them.
+                $kept = @(Find-Controls ([Windows.Automation.ControlType]::ListItem) | ForEach-Object { $_.Current.Name })
+                ($kept -match '^dirty\s*It holds changes that were never committed\.
+            } 'reasons for keeping dirty and private')
+            Select-Fixture
+        }
+        'reject' {
+            Press '^Delete the chosen(\u2026|\.\.\.)$'
+            [void](Wait-Until { Find-Text 'The selection changed. Look again and choose the current items.' } 'stale selection refusal')
+        }
+        'request' {
+            Press '^Look again$'
+            [void](Wait-Until { !(Find-Text 'The selection changed. Look again and choose the current items.') } 'refresh')
+            Select-Fixture
+            Press '^Delete the chosen(\u2026|\.\.\.)$'
+            [void](Wait-Until { Find-Text 'The card is in the chat. Nothing is deleted before you approve it.' } 'posted request')
+            Press '^Done$'
+            Press '^Close the Control Room$'
+        }
+        'approve' {
+            # Node has checked the saved action, conversation, Git refs and late edits.
+            # Only act on that exact visible inbox row, never on an arbitrary Approve button.
+            if ($env:CLEANUP_REQUEST -cnotmatch '^\[HUMAN_ONLY\] Clear up after finished work: .+ \(once, ask [a-f0-9]{12}\)$') {
+                throw 'Missing expected cleanup question.'
+            }
+            Press '^Waiting for you\s*1$'
+            $row = Wait-Until {
+                foreach ($item in (Find-Controls ([Windows.Automation.ControlType]::ListItem))) {
+                    if ($item.Current.Name -match '^Request from .+ in Cleanup trial$' -and (Find-Text $env:CLEANUP_REQUEST $item)) {
+                        return $item
+                    }
+                }
+            } 'the exact pending request in Cleanup trial'
+            Press '^Approve$' $row
+        }
+    }
+    Write-Output "Verified cleanup UI stage $Step"
+} catch {
+    # This window has only synthetic entries. Never print request bodies or paths.
+    try {
+        foreach ($item in ((Get-Root).FindAll($descendants, [Windows.Automation.Condition]::TrueCondition))) {
+            $label = $item.Current.Name
+            if ($label -match '^(Clear up|Control Room|Delete the chosen|Look again|[0-9]+ selected|The selection|The card|Waiting for you|Request from|Approve|Done|Close the Control|It holds|A generated|dirty|private|clean|late|spare|consilium/night-)') {
+                Write-Host $item.Current.ControlType.ProgrammaticName ($label -replace '(?i)[a-z]:\\.*$', '<fixture>')
+            }
+        }
+    } catch {}
+    throw
+}
+) -and
+                ($kept -match '^private\s*A generated folder contains possible private data or repository history\. Review it before clearing this copy\.
+            } 'reasons for keeping dirty and private')
+            Select-Fixture
+        }
+        'reject' {
+            Press '^Delete the chosen(\u2026|\.\.\.)$'
+            [void](Wait-Until { Find-Text 'The selection changed. Look again and choose the current items.' } 'stale selection refusal')
+        }
+        'request' {
+            Press '^Look again$'
+            [void](Wait-Until { !(Find-Text 'The selection changed. Look again and choose the current items.') } 'refresh')
+            Select-Fixture
+            Press '^Delete the chosen(\u2026|\.\.\.)$'
+            [void](Wait-Until { Find-Text 'The card is in the chat. Nothing is deleted before you approve it.' } 'posted request')
+            Press '^Done$'
+            Press '^Close the Control Room$'
+        }
+        'approve' {
+            # Node has checked the saved action, conversation, Git refs and late edits.
+            # Only act on that exact visible inbox row, never on an arbitrary Approve button.
+            if ($env:CLEANUP_REQUEST -cnotmatch '^\[HUMAN_ONLY\] Clear up after finished work: .+ \(once, ask [a-f0-9]{12}\)$') {
+                throw 'Missing expected cleanup question.'
+            }
+            Press '^Waiting for you\s*1$'
+            $row = Wait-Until {
+                foreach ($item in (Find-Controls ([Windows.Automation.ControlType]::ListItem))) {
+                    if ($item.Current.Name -match '^Request from .+ in Cleanup trial$' -and (Find-Text $env:CLEANUP_REQUEST $item)) {
+                        return $item
+                    }
+                }
+            } 'the exact pending request in Cleanup trial'
+            Press '^Approve$' $row
+        }
+    }
+    Write-Output "Verified cleanup UI stage $Step"
+} catch {
+    # This window has only synthetic entries. Never print request bodies or paths.
+    try {
+        foreach ($item in ((Get-Root).FindAll($descendants, [Windows.Automation.Condition]::TrueCondition))) {
+            $label = $item.Current.Name
+            if ($label -match '^(Clear up|Control Room|Delete the chosen|Look again|[0-9]+ selected|The selection|The card|Waiting for you|Request from|Approve|Done|Close the Control|It holds|A generated|dirty|private|clean|late|spare|consilium/night-)') {
+                Write-Host $item.Current.ControlType.ProgrammaticName ($label -replace '(?i)[a-z]:\\.*$', '<fixture>')
+            }
+        }
+    } catch {}
+    throw
+}
+)
             } 'reasons for keeping dirty and private')
             Select-Fixture
         }
