@@ -16,6 +16,28 @@ public static class OutlineWindow {
     [DllImport("user32.dll")] public static extern int CountClipboardFormats();
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint mode);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiThread info);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int length);
+    [StructLayout(LayoutKind.Sequential)]
+    struct GuiThread {
+        public int size, flags;
+        public IntPtr active, focus, capture, menu, move, caret;
+        public int left, top, right, bottom;
+    }
+    // The dialog's combo box and its inner edit control need not have the
+    // same accessible label or ID. Resolve the actual focused Edit HWND.
+    public static IntPtr FocusedEdit(IntPtr dialog, IntPtr main, int pid) {
+        if (dialog == main || GetForegroundWindow() != dialog || !OwnedBy(dialog, main, pid)) return IntPtr.Zero;
+        uint owner;
+        uint thread = GetWindowThreadProcessId(dialog, out owner);
+        var info = new GuiThread { size = Marshal.SizeOf(typeof(GuiThread)) };
+        var name = new System.Text.StringBuilder(64);
+        if (thread == 0 || !GetGUIThreadInfo(thread, ref info) || info.active != dialog ||
+            !IsChild(dialog, info.focus) || GetClassName(info.focus, name, name.Capacity) == 0 ||
+            name.ToString() != "Edit") return IntPtr.Zero;
+        return info.focus;
+    }
     public static bool OwnedBy(IntPtr target, IntPtr main, int pid) {
         uint owner;
         return main != IntPtr.Zero && target != IntPtr.Zero && GetWindowThreadProcessId(main, out owner) != 0 &&
@@ -160,21 +182,25 @@ function Select-Source {
         Write-Host "File dialog observed=$($seen.popup) owned=$($seen.owned) native=$($seen.native)."
         throw
     }
-    $nameField = Wait-For 'Open dialog file name' {
-        $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, $edit)
-        foreach ($field in $dialog.FindAll($descendants, $condition)) {
-            if ($field.Current.AutomationId -eq '1148' -or $field.Current.Name -match '^File name:?$') { return $field }
-        }
+    $handle = [IntPtr]$dialog.Current.NativeWindowHandle
+    if (![OutlineWindow]::OwnedBy($handle, $main, $app.Id) -or [OutlineWindow]::GetForegroundWindow() -ne $handle) {
+        throw 'The Open dialog lost focus.'
     }
+    # Use the File name mnemonic after confirming a foreground English Open dialog.
+    [Windows.Forms.SendKeys]::SendWait('%n')
+    $fieldHandle = Wait-For 'focused Open dialog Edit control' {
+        $focused = [OutlineWindow]::FocusedEdit($handle, $main, $app.Id)
+        if ($focused -ne [IntPtr]::Zero) { return $focused }
+    }
+    $nameField = [Windows.Automation.AutomationElement]::FromHandle($fieldHandle)
     $value = $nameField.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    if ($nameField.Current.IsPassword -or $value.Current.IsReadOnly -or
+        [OutlineWindow]::FocusedEdit($handle, $main, $app.Id) -ne $fieldHandle) { throw 'Unexpected file field.' }
     $value.SetValue($inputFile)
     [void](Wait-For 'synthetic path' { $value.Current.Value -ceq $inputFile })
-    $accept = $dialog.FindFirst($descendants, [Windows.Automation.PropertyCondition]::new(
-        [Windows.Automation.AutomationElement]::AutomationIdProperty, '1'))
-    if (!$accept -or $accept.Current.Name -cne 'Open' -or $accept.Current.ControlType -ne $button -or
-        ![OutlineWindow]::OwnedBy([IntPtr]$dialog.Current.NativeWindowHandle, $main, $app.Id) -or
-        $value.Current.Value -cne $inputFile) { throw 'Unexpected Open dialog.' }
-    $accept.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    if ($value.Current.Value -cne $inputFile -or
+        [OutlineWindow]::FocusedEdit($handle, $main, $app.Id) -ne $fieldHandle) { throw 'Lost the file name before accepting.' }
+    [Windows.Forms.SendKeys]::SendWait('{ENTER}')
     [void](Wait-For 'file accepted by WebView2' {
         [OutlineWindow]::GetForegroundWindow() -eq $main -and (Find-Control 'Build outline')
     })
