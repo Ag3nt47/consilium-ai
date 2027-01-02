@@ -119,7 +119,7 @@ assert rgba == row * 201 + covered * 200 + row * 201
 This exercises the installed WebKitGTK editor, native file handling and
 attachment path with two independent virtual screens. The adapter supplied
 the two-file input. Physical multi-monitor capture, stock OS multi-screen
-tools, Wayland, macOS and Windows still need separate trials.
+tools, Wayland and macOS still need separate trials. The [installed Windows candidate](https://github.com/Ag3nt47/consilium-ai/actions/runs/53275893653/job/165023916432) passed on one hosted display.
 
 ## Windows clipboard acceptance
 

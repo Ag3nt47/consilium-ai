@@ -14,7 +14,7 @@ Changing conversations clears the screenshot editor. Closing it while the PNG is
 prepared discards the export. Once the composer has accepted the file for saving, closing the
 editor does not undo the save. You can remove the attachment from the draft before sending.
 
-**Tried:** Linux with an X screen. **Not tried:** Wayland, macOS and Windows.
+Tested on Linux with an X screen and on a [hosted Windows desktop](https://github.com/Ag3nt47/consilium-ai/actions/runs/53275893653/job/165023916432) using the 0.6.27 candidate from #972. Wayland, macOS and a published Windows build with the fix still need trials.
 
 macOS asks once for permission to record the screen. Without it the picture holds only the desktop.
 
