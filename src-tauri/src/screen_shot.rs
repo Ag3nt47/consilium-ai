@@ -15,10 +15,7 @@ pub struct Taken { pub pictures: Vec<String>, pub with: String, pub note: String
 struct Tool { program: PathBuf, args: Vec<String>, name: &'static str }
 
 /// Everything on the desktop, whatever the scale of each screen, in one picture.
-const WINDOWS: &str = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing,System.Windows.Forms; \
-Add-Type -Name Dpi -Namespace Consilium -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();'; [void][Consilium.Dpi]::SetProcessDPIAware(); \
-$all=[System.Windows.Forms.SystemInformation]::VirtualScreen; $picture=New-Object System.Drawing.Bitmap $all.Width,$all.Height; \
-$paint=[System.Drawing.Graphics]::FromImage($picture); $paint.CopyFromScreen($all.Location,[System.Drawing.Point]::Empty,$all.Size); $picture.Save($env:CONSILIUM_SHOT,[System.Drawing.Imaging.ImageFormat]::Png)";
+const WINDOWS: &str = concat!(include_str!("screen_shot_windows.ps1"), "\nGet-ConsiliumPicture");
 
 /// The ways to take a picture on a system, best first. `there` finds a program by its name.
 fn tools(os: &str, wayland: bool, there: impl Fn(&str) -> Option<PathBuf>, out: &Path) -> Vec<Tool> {
